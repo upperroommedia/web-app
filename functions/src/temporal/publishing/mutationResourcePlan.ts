@@ -117,6 +117,13 @@ class Graph {
     if (!doc && required) invalid('PROVIDER_MUTATION_CANONICAL_DOCUMENT_MISSING');
     return doc;
   }
+  async mediaIdentity(sermonId: string, mediaId: string): Promise<void> {
+    const path = `sermons/${sermonId}`;
+    const doc = await this.read(path);
+    if (!doc || doc.data.subsplashId !== mediaId) invalid('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
+    // Other provider lanes update this sermon independently during the same workflow.
+    this.evidence.set(path, { subsplashId: mediaId });
+  }
   async rows(path: string): Promise<MutationCanonicalDocument[]> {
     const docs = (await this.reader.collection(path)).sort((a, b) => a.path.localeCompare(b.path));
     for (const doc of docs) {
@@ -275,6 +282,34 @@ export async function buildPublishingMutationResourcePlan(
   }
   if (options.logicalStep === 'metadata') await g.assets({ ...sermon, ...object(intent.payload.patch) });
   return g.finish(`publishing:${options.ref.jobId}:${options.logicalStep}`, intent);
+}
+/** A list publish only changes this destination's chain. A sibling membership
+ * appearing during revalidation is expected and cannot invalidate this graph. */
+export async function buildPublishingListDestinationPlan(
+  options: SourceOptions & {
+    intent: PrivatePublishingIntent;
+    listId: string;
+    rootId: string;
+    remoteId: string;
+    mediaId: string;
+    operation: string;
+  }
+): Promise<ImmutableMutationResourcePlan> {
+  const { intent, listId, rootId, operation } = options;
+  if (intent.action !== 'publish' || !intent.destinations.listIds.includes(listId))
+    return invalid('PROVIDER_MUTATION_CANONICAL_SCOPE_INVALID');
+  const g = graph(options);
+  await g.mediaIdentity(intent.sermonId, options.mediaId);
+  const list = await g.read(`lists/${listId}`);
+  if (
+    (identifier(list!.data.rootListId) ?? listId) !== rootId ||
+    identifier(list!.data.subsplashId) !== options.remoteId
+  )
+    return invalid('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
+  await g.list(listId);
+  await g.read(`sermons/${intent.sermonId}/sermonLists/${listId}`, false);
+  if (rootId !== listId) await g.read(`sermons/${intent.sermonId}/sermonLists/${rootId}`, false);
+  return g.finish(operation, intent);
 }
 export async function buildEntityMutationResourcePlan(
   options: SourceOptions & { intent: PublishingEntityIntent }

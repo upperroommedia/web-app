@@ -970,7 +970,8 @@ export async function prepareAcknowledgedProjectionPlan(
 /** Only the original desired final-commit adapter may invoke this, under its original actor and SDK epoch fence. */
 export async function prepareAcknowledgedProjectionSeal(
   tx: Transaction,
-  session: ProviderMutationSession
+  session: ProviderMutationSession,
+  options: { completesActivity?: boolean } = {}
 ): Promise<{ commit: () => void }> {
   if (isCriticalPublishingRepair()) fail();
   const target = session.db.doc(`${ACKNOWLEDGED_PROJECTION_PLANS}/${session.id}`),
@@ -1032,7 +1033,8 @@ export async function prepareAcknowledgedProjectionSeal(
   await prepareProviderMutationSessionCommit(tx, session);
   return {
     commit: () => {
-      if (completesActivity === false) tx.update(target, { completesActivity: true });
+      if (options.completesActivity !== false && completesActivity === false)
+        tx.update(target, { completesActivity: true });
     },
   };
 }

@@ -229,6 +229,7 @@ export async function acquireProviderMutationSession(options: {
   scope: ProviderMutationScope;
   resources: ProviderMutationResource[];
   assertCurrentInTransaction?: ProviderMutationFence;
+  prepareAdmission?: (tx: Transaction, existing: boolean) => Promise<() => void>;
   transactionRunner?: ProviderMutationTransactionRunner;
 }): Promise<ProviderMutationSession> {
   Object.values(options.scope).forEach(validate);
@@ -287,6 +288,8 @@ export async function acquireProviderMutationSession(options: {
         locks.some((lock) => lock.get('state') !== 'held' || lock.get('sessionId') !== id)
       )
         throw blocked(id);
+      const restore = await options.prepareAdmission?.(tx, true);
+      restore?.();
       return;
     }
     const previousOwners = await readLockOwners(tx, options.db, locks);
@@ -340,6 +343,8 @@ export async function acquireProviderMutationSession(options: {
       foreignSessionId ??= ownerId;
     }
     if (foreignSessionId) throw new ForeignProviderMutationLockError('PROVIDER_MUTATION_UNRESOLVED', foreignSessionId);
+    const reserve = await options.prepareAdmission?.(tx, false);
+    reserve?.();
     tx.create(ref, record);
     locks.forEach((lock) => tx.set(lock.ref, lockRecord));
   });

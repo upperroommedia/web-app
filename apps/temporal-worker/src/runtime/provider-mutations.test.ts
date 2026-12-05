@@ -18,7 +18,11 @@ import {
   acknowledgedProjectionDigest,
   ACKNOWLEDGED_PROJECTION_PLANS,
 } from '../../../../functions/src/temporal/publishing/criticalAcknowledgedRepair';
-import { publishingMutationRequestFingerprint } from '../../../../functions/src/temporal/publishing/durableOperationContext';
+import {
+  publishingMutationRequestFingerprint,
+  runDurablePublishingOperation,
+  runPublishingListDestination,
+} from '../../../../functions/src/temporal/publishing/durableOperationContext';
 jest.mock('../../../../functions/src/temporal/publishing/criticalAcknowledgedRepair', () => ({
   ...jest.requireActual('../../../../functions/src/temporal/publishing/criticalAcknowledgedRepair'),
   prepareAcknowledgedProjectionSeal: jest.fn(async () => ({ commit: jest.fn() })),
@@ -173,6 +177,38 @@ test('a held plan cannot grow or wait for another resource set', async () => {
     })
   ).rejects.toMatchObject({ code: 'PROVIDER_MUTATION_UNRESOLVED' });
   expect(acquireProviderMutationSession).toHaveBeenCalledTimes(1);
+});
+test('list destinations may own distinct complete chains within the same activity', async () => {
+  const f = setup();
+  const begin = (id: string) =>
+    runPublishingListDestination(id, () =>
+      f.registry.beginProviderMutationPlan(f.ref, {
+        operation: id,
+        resources: [{ ...f.plan.resources[0], resourceId: id }],
+      })
+    );
+  await runDurablePublishingOperation(
+    f.ref.jobId,
+    async () => {
+      await begin('root-a');
+      await begin('root-b');
+      await expect(
+        runPublishingListDestination('root-b', () =>
+          f.registry.runPublishingProviderMutation(f.ref, {
+            operation: 'root-a',
+            step: 'patch',
+            target: f.plan.resources[0],
+            method: 'PATCH',
+            payload: {},
+            send: async () => ({ completion: 'acknowledged' as const, result: {} }),
+          })
+        )
+      ).rejects.toMatchObject({ code: 'PROVIDER_MUTATION_UNRESOLVED' });
+    },
+    undefined,
+    { purpose: 'desired' }
+  );
+  expect(acquireProviderMutationSession).toHaveBeenCalledTimes(2);
 });
 test('each single-shot request and canonical prepare uses the actual current transaction fence', async () => {
   const f = setup();

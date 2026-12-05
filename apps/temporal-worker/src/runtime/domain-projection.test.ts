@@ -259,6 +259,21 @@ test('a proved unsent graph change requests a fresh intent without resuming an a
   });
 });
 
+test('a changed destination preserves confirmed siblings and directs the user to remaining lists', () => {
+  const projected = createDomainAttentionProjection({ kind: 'sermon.publish' }, 'lists', {
+    state: 'blocked',
+    code: 'PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT',
+  });
+  expect(projected).toMatchObject({
+    state: 'needs_attention',
+    actions: ['cancel'],
+    attention: {
+      kind: 'remote_drift',
+      message: expect.stringContaining('Confirmed list publications remain in place'),
+    },
+    error: { retryable: false, message: expect.stringContaining('publishing the remaining lists') },
+  });
+});
 test('deletion settlement pending remains an automatic proof wait until its explicit review budget expires', () => {
   expect(
     createDomainAttentionProjection({ kind: 'sermon.delete' }, 'projection', {

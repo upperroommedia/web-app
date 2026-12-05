@@ -1,3 +1,5 @@
+import { publishListDestinations } from './listDestinations';
+import { chooseListDestinationFormat } from './listDestinationAuthority';
 import { preparePublishingMetadataCheckpoint, assertPublishingMetadataCheckpoint } from './metadataCheckpoint';
 import {
   captureSermonDeletionDestinations,
@@ -514,6 +516,31 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
       if (!sermon.subsplashId) {
         if (!addIds.length) return;
         fail('PUBLISHING_MEDIA_MISSING');
+      }
+      if (
+        intent.action === 'publish' &&
+        !removeIds.length &&
+        !removals?.soundcloud &&
+        addIds.length > 1 &&
+        !membershipMutationScope.getStore()
+      ) {
+        const destinations = await runDurableTransaction(db(), (tx) =>
+          chooseListDestinationFormat(tx, db(), ref, {
+            listIds: addIds,
+            generation: intent.generation,
+            mediaId: sermon.subsplashId!,
+          })
+        );
+        if (destinations)
+          return publishListDestinations({
+            destinations,
+            db: db(),
+            ref,
+            intent,
+            mediaId: sermon.subsplashId!,
+            authorize: () => authorizedRequest(intent, {}),
+            commitCurrent: (write) => store.commitCurrent(ref, write),
+          });
       }
       const remoteToLocal = new Map<string, string>();
       const localLists = new Map<string, Record<string, unknown>>();

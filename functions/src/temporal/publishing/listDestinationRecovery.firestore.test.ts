@@ -1,0 +1,217 @@
+import { randomUUID } from 'node:crypto';
+import { initializeApp, deleteApp } from 'firebase-admin/app';
+import { getFirestore, type Transaction } from 'firebase-admin/firestore';
+import {
+  chooseListDestinationFormat,
+  listDestinationOperation,
+  prepareListDestinationSlot,
+} from './listDestinationAuthority';
+import {
+  acquireProviderMutationSession,
+  executeProviderMutationOnce,
+  providerMutationFingerprint as digest,
+  PROVIDER_MUTATION_SESSIONS,
+  PROVIDER_MUTATION_LOCKS,
+} from './providerMutationGuard';
+import { prepareAcknowledgedProjectionPlan } from './criticalAcknowledgedRepair';
+import { preparePublishingCriticalRepair, repairPublishingCritical } from './criticalRepair';
+import { compilePublishingCriticalRepairEvidence } from './criticalRepairCompilation';
+
+const emulator = process.env.FIRESTORE_EMULATOR_HOST?.endsWith(':18081') ? describe : describe.skip;
+emulator('parallel list format, crash budget, and independent factual repair', () => {
+  const projectId = process.env.GCLOUD_PROJECT ?? 'urm-app';
+  const app = initializeApp({ projectId }, 'list-destination-' + randomUUID()),
+    db = getFirestore(app);
+  afterAll(() => deleteApp(app));
+  const fence = async () => {};
+  async function fixture() {
+    const nonce = randomUUID(),
+      ref = { projectId, jobId: 'lists-' + nonce },
+      workflowId = 'wf-' + nonce;
+    const listIds = Array.from({ length: 6 }, (_, i) => 'list-' + i + '-' + nonce);
+    const mediaId = 'media-' + nonce;
+    const batch = db.batch();
+    for (const id of listIds) batch.set(db.doc('lists/' + id), { id, subsplashId: 'remote-' + id, title: 'Before' });
+    const admission = {
+      ...ref,
+      kind: 'sermon.publish',
+      generation: 1,
+      entity: { type: 'sermon', id: nonce },
+      publishingSourceProtocol: 'publishing-source-catalog-v1',
+      payload: { destinations: { listIds }, payload: { sermon: { subsplashId: mediaId } } },
+    };
+    batch.set(db.doc('durableJobIntents/' + ref.jobId), admission);
+    batch.set(db.doc('durableJobs/' + ref.jobId), {
+      ...ref,
+      kind: admission.kind,
+      entity: admission.entity,
+      generation: 1,
+      workflowId,
+      revision: 1,
+      state: 'needs_attention',
+      steps: [{ id: 'lists' }],
+    });
+    batch.set(db.doc('durableJobCriticalSections/' + ref.jobId), {
+      ...ref,
+      generation: 1,
+      workflowId,
+      reasonCode: 'PUBLISHING_ASSOCIATION_CRITICAL',
+    });
+    await batch.commit();
+    await db.runTransaction((tx) => chooseListDestinationFormat(tx, db, ref, { listIds, generation: 1, mediaId }));
+    const store = {
+      firestore: db,
+      commitCurrent: (_ref: typeof ref, run: (tx: Transaction) => Promise<void>) => db.runTransaction(run),
+      assertSourceProducerBarrier: async () => ({
+        allSourceWritersEnrolled: true as const,
+        originalSourceProgramsFrozen: true as const,
+      }),
+    };
+    const acquire = (i: number) => {
+      const operation = listDestinationOperation(ref, listIds[i]);
+      return acquireProviderMutationSession({
+        db,
+        scope: { ...ref, operation },
+        resources: [
+          { provider: 'subsplash', account: 'app:9XTSHD', resourceType: 'list', resourceId: 'remote-' + listIds[i] },
+        ],
+        assertCurrentInTransaction: fence,
+        prepareAdmission: (tx, existing) => prepareListDestinationSlot(tx, db, ref, operation, existing),
+      });
+    };
+    const sends = new Map<string, number>();
+    async function mutate(i: number, ack: boolean) {
+      const session = await acquire(i),
+        target = session.resources[0],
+        payload = { title: 'After' },
+        step = 'list-patch';
+      const frozen = {
+        step,
+        method: 'PATCH' as const,
+        target,
+        payload,
+        fingerprint: digest(['PATCH', { target, body: payload }]),
+      };
+      await db.runTransaction(async (tx) => {
+        const plan = await prepareAcknowledgedProjectionPlan(tx, session, {
+          requests: [frozen],
+          writes: [{ path: 'lists/' + listIds[i], expectedFields: { subsplashId: target.resourceId }, patch: payload }],
+          verifications: [{ ...target, resourceType: 'list', expectedProviderFields: payload }],
+          uiStepIds: ['lists'],
+          completesActivity: false,
+        });
+        plan.commit();
+      });
+      const send = executeProviderMutationOnce({
+        session,
+        step,
+        method: 'PATCH',
+        payload: { target, body: payload },
+        executionId: 'original-execution',
+        assertCurrentInTransaction: fence,
+        send: async () => {
+          sends.set(session.id, (sends.get(session.id) ?? 0) + 1);
+          if (!ack) throw Error('lost response');
+          return { completion: 'acknowledged' as const, result: { id: target.resourceId, ...payload } };
+        },
+      });
+      if (ack) await send;
+      else await expect(send).rejects.toThrow('PROVIDER_MUTATION_UNRESOLVED');
+      return session;
+    }
+    async function compile() {
+      for (let i = 0; i < 120; i++)
+        if ((await compilePublishingCriticalRepairEvidence(ref, store)).state === 'ready') return;
+      throw Error('repair compiler did not finish');
+    }
+    async function certify() {
+      await compile();
+      return db.runTransaction(async (tx) => {
+        const prepared = await preparePublishingCriticalRepair(tx, db, { ref, expectedRevision: 1 });
+        prepared.commit();
+        return prepared;
+      });
+    }
+    async function recoverCertificate(prepared: Awaited<ReturnType<typeof certify>>) {
+      const recover = () =>
+        repairPublishingCritical(ref, prepared.certificateId, {
+          ...store,
+          loadCertificate: async () => prepared.certificate,
+          authorizeOperation: fence,
+          getRepairObservationScope: async () => 'operator/certificate/attempt',
+          readProvider: async (op) => ({
+            state: 'present',
+            providerId: op.resourceId,
+            accountId: op.accountId,
+            body: { id: op.resourceId, title: 'After' },
+          }),
+        });
+      let result = await recover();
+      for (let i = 0; i < 30 && result.code === 'PUBLISHING_CRITICAL_REPAIR_PROJECTION_PENDING'; i++)
+        result = await recover();
+      return result;
+    }
+    return { ref, store, listIds, acquire, mutate, sends, compile, certify, recover: recoverCertificate };
+  }
+  test('two lost responses survive control compilation and the durable cap holds across a process restart', async () => {
+    const f = await fixture();
+    const [a, b] = await Promise.all([f.mutate(0, false), f.mutate(1, false)]);
+    const c = await f.acquire(2); // Crash after acquisition, before the first send.
+    const legacy = { ...f.ref, operation: `publishing:${f.ref.jobId}:lists:publish:all` };
+    await expect(
+      acquireProviderMutationSession({
+        db,
+        scope: legacy,
+        resources: [...a.resources, ...b.resources],
+        assertCurrentInTransaction: fence,
+      })
+    ).rejects.toThrow('PROVIDER_MUTATION_UNRESOLVED');
+    // Fresh callers have no local lane state: the persisted transaction is authoritative.
+    const rejected = await Promise.allSettled([3, 4, 5].map(f.acquire));
+    expect(rejected.every((result) => result.status === 'rejected')).toBe(true);
+    expect((await f.acquire(2)).id).toBe(c.id);
+    const cert = await f.certify();
+    expect(cert.certificate.operations).toEqual([]);
+    const result = await repairPublishingCritical(f.ref, cert.certificateId, {
+      ...f.store,
+      loadCertificate: async () => cert.certificate,
+      authorizeOperation: fence,
+    });
+    expect(result).toMatchObject({ state: 'blocked', code: 'PUBLISHING_CANCEL_MUTATION_REVIEW_REQUIRED' });
+    for (const session of [a, b]) {
+      expect((await db.doc(PROVIDER_MUTATION_SESSIONS + '/' + session.id).get()).get('state')).toBe('active');
+      expect((await db.collection(PROVIDER_MUTATION_LOCKS).where('sessionId', '==', session.id).get()).size).toBe(1);
+    }
+    expect((await db.doc(PROVIDER_MUTATION_SESSIONS + '/' + c.id).get()).get('state')).toBe('aborted');
+    expect([...f.sends.values()]).toEqual([1, 1]);
+  }, 90000);
+  test('a lost response cannot prevent a disjoint original ACK from being projected after process death', async () => {
+    const f = await fixture();
+    const [unknown, positive] = await Promise.all([f.mutate(0, false), f.mutate(1, true)]);
+    const prepared = await f.certify();
+    expect(
+      prepared.certificate.operations.filter((op) => op.kind === 'acknowledged_projection').map((op) => op.sessionId)
+    ).toEqual([positive.id]);
+    const result = await f.recover(prepared);
+    expect(result).toMatchObject({ state: 'blocked', mutationSessionId: unknown.id });
+    expect((await db.doc('lists/' + f.listIds[0]).get()).get('title')).toBe('Before');
+    expect((await db.doc('lists/' + f.listIds[1]).get()).get('title')).toBe('After');
+    expect((await db.doc(PROVIDER_MUTATION_SESSIONS + '/' + positive.id).get()).get('state')).toBe('committed');
+    expect((await db.doc(PROVIDER_MUTATION_SESSIONS + '/' + unknown.id).get()).get('state')).toBe('active');
+    expect([...f.sends.values()]).toEqual([1, 1]);
+  }, 90000);
+  test('two settled destination ACKs preserve their effects without declaring the complete list activity successful', async () => {
+    const f = await fixture();
+    const sessions = await Promise.all([f.mutate(0, true), f.mutate(1, true)]);
+    const result = await f.recover(await f.certify());
+    expect(result).toMatchObject({
+      state: 'completed',
+      mode: 'partial_stop',
+      providerEffects: 'partial',
+      contentPreserved: true,
+      settledMutationSessionIds: sessions.map((s) => s.id).sort(),
+    });
+    expect(result.settledUiStepIds).toBeUndefined();
+    expect([...f.sends.values()]).toEqual([1, 1]);
+  }, 90000);
+});
