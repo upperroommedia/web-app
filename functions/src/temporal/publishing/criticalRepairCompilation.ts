@@ -6,7 +6,11 @@ import {
 } from './criticalRepairCatalog';
 import { FieldPath, type Firestore, type Transaction } from 'firebase-admin/firestore';
 import type { DurableJobRef } from '@upperroom/contracts/temporal';
-import { assertListDestinationRepairSet, LIST_DESTINATION_LIMIT } from './listDestinationAuthority';
+import {
+  assertListDestinationRepairSet,
+  isListDestinationOperation,
+  LIST_DESTINATION_LIMIT,
+} from './listDestinationAuthority';
 import { PROVIDER_MUTATION_SESSIONS } from './providerMutationGuard';
 import {
   compileAcknowledgedRepairCandidatePage,
@@ -53,10 +57,7 @@ export async function compilePublishingCriticalRepairEvidence(
     .get();
   if (page.empty) return { state: 'ready', catalog: catalog.root };
   if (page.size > LIST_DESTINATION_LIMIT) throw new Error('PUBLISHING_CRITICAL_REPAIR_MULTIPLE_ACTIVE_PLANS');
-  if (
-    page.size > 1 ||
-    String(page.docs[0].get('scope.operation')).startsWith(`publishing:${ref.jobId}:lists:destination:`)
-  ) {
+  if (page.size > 1 || isListDestinationOperation(ref, page.docs[0].get('scope.operation'))) {
     await store.commitCurrent(ref, (tx) =>
       assertListDestinationRepairSet(
         tx,

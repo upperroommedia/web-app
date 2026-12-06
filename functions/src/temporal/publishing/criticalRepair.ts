@@ -1,4 +1,4 @@
-import { assertListDestinationRepairSet } from './listDestinationAuthority';
+import { assertListDestinationRepairSet, isListDestinationOperation } from './listDestinationAuthority';
 import {
   SERMON_DELETION_PARTIAL_STOPS,
   prepareSermonDeletionPartialStop,
@@ -420,12 +420,7 @@ export async function preparePublishingCriticalRepair(
         .where('scope.jobId', '==', ref.jobId)
         .where('state', '==', 'active')
     );
-    if (
-      sessions.size > 1 ||
-      sessions.docs.some((s) =>
-        String(s.get('scope.operation')).startsWith(`publishing:${ref.jobId}:lists:destination:`)
-      )
-    ) {
+    if (sessions.size > 1 || sessions.docs.some((s) => isListDestinationOperation(ref, s.get('scope.operation')))) {
       await assertListDestinationRepairSet(
         tx,
         db,
@@ -1312,7 +1307,7 @@ export async function repairPublishingCritical(
       !certifiedSessions.size ||
       deleteOperations.length ||
       !certificate.operations.every((op) => op.kind === 'acknowledged_projection' || op.kind === 'provider_read') ||
-      !remainingSessions.every((s) => s.operation.startsWith(`publishing:${ref.jobId}:lists:destination:`)) ||
+      !remainingSessions.every((s) => isListDestinationOperation(ref, s.operation)) ||
       !remainingSessions.some((s) => certifiedSessions.has(s.sessionId))
     ) {
       return {

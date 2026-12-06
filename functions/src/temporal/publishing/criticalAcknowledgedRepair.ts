@@ -1,3 +1,4 @@
+import { isListDestinationOperation, prepareListDestinationRepairReceipt } from './listDestinationAuthority';
 import { prepareListRootRemovalCheckpointFromAcknowledgedRepair } from '../../helpers/listDeletionMirrors';
 import type {
   AcknowledgedRepairCandidateRoot,
@@ -2208,7 +2209,18 @@ async function commitReadyCandidate(
         ...(proof.root.partialStop ? { partialStop: true as const } : { settledUiStepIds: proof.root.uiStepIds }),
       };
     }
+    const publishReceipt = isListDestinationOperation(ref, proof.session.scope.operation)
+      ? await prepareListDestinationRepairReceipt(
+          tx,
+          db,
+          ref,
+          proof.session.scope.operation,
+          proof.session.id,
+          await tx.get(proof.candidateRef.collection('settlement').doc('listDestination'))
+        )
+      : undefined;
     settlement.commit();
+    publishReceipt?.();
     return {
       alreadyCommitted: false,
       writesCompleted: 0,
@@ -2517,11 +2529,27 @@ async function commitReadyCandidate(
     });
   }
   const expectedMatches = immutableIdentity && (baselineMatches || (!!rootCheckpoint && snapshot.exists));
+  const selectedDestination =
+    isListDestinationOperation(ref, proof.session.scope.operation) &&
+    patch._durableListDestinationOperation === proof.session.scope.operation;
+  // An original actor can apply the ACK projection and refresh list metadata
+  // before dying. Only the exact source-bound membership fields certify that
+  // this selected create was already projected.
+  const selectedCreateProjected =
+    selectedDestination &&
+    plain(patch.uploadStatus) &&
+    ['id', 'subsplashId', '_durableMembershipJobId', '_durableListDestinationOperation'].every((key) =>
+      equal(key, patch[key])
+    ) &&
+    equal('uploadStatus.status', patch.uploadStatus.status) &&
+    equal('uploadStatus.listItemId', patch.uploadStatus.listItemId);
   const projected =
     write.mode === 'delete'
       ? !snapshot.exists
       : write.mode === 'set'
-      ? snapshot.exists && acknowledgedProjectionDigest(snapshot.data()) === acknowledgedProjectionDigest(patch)
+      ? snapshot.exists &&
+        (selectedCreateProjected ||
+          acknowledgedProjectionDigest(snapshot.data()) === acknowledgedProjectionDigest(patch))
       : snapshot.exists &&
         immutableIdentity &&
         Object.entries(patch).every(([key, value]) => equal(key, value)) &&
@@ -2569,6 +2597,17 @@ async function commitReadyCandidate(
         await preparePublishingAllocationRetirement(tx, db, { ref, sermonId: write.path.split('/')[1], provider }, id)
       );
     }
+  if (selectedDestination) {
+    const rowId =
+      patch['uploadStatus.listItemId'] ?? (plain(patch.uploadStatus) ? patch.uploadStatus.listItemId : undefined);
+    if (typeof rowId !== 'string' || !rowId || typeof patch.subsplashId !== 'string') fail();
+    tx.create(proof.candidateRef.collection('settlement').doc('listDestination'), {
+      membershipPath: write.path,
+      operation: proof.session.scope.operation,
+      remoteId: patch.subsplashId,
+      rowId,
+    });
+  }
   if (scope)
     tx.set(progressRef.collection('programSeals').doc(providerMutationFingerprint([scope, programId])), programSeal);
   if (expectedMatches) {

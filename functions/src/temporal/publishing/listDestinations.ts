@@ -1,6 +1,7 @@
 import { type Firestore, type Transaction } from 'firebase-admin/firestore';
 import { uploadStatus } from '@upperroom/shared/types/SermonTypes';
 import type { SubsplashMediaItem } from '@upperroom/contracts/types/Subsplash';
+import { runWithPublishingListDestinationProjection } from '../../helpers/addToListHelpers';
 import { addPublishingListDestination } from '../../addToList';
 import { withSubsplashLocks } from '../../locks/withSubsplashLocks';
 import { SUBSPLASH_LOCK_BUSY_CODE } from '../../locks/lockTypes';
@@ -21,23 +22,20 @@ import type { PrivatePublishingIntent, PublishingJobRef } from './types';
 
 import {
   LIST_DESTINATION_LIMIT,
+  type ListDestination,
   listDestinationOperation,
   prioritizedDestinationRoots,
   ListDestinationCapacityError,
 } from './listDestinationAuthority';
-const retainedErrors = new WeakSet<object>();
-function retainLane(error: unknown): never {
-  const cause = error instanceof Error ? error : new Error(String(error));
-  retainedErrors.add(cause);
-  throw cause;
+class RetainedDestinationError extends Error {
+  constructor(readonly original: unknown) {
+    super('A list destination still occupies its durable slot', { cause: original });
+  }
 }
 const failure = (code: string, mutationSessionId?: string) =>
   Object.assign(new Error(code), { code, ...(mutationSessionId ? { mutationSessionId } : {}) });
 
-interface Destination {
-  listId: string;
-  rootId: string;
-}
+type Destination = Pick<ListDestination, 'listId' | 'rootId'>;
 export async function runListDestinationGroups<T extends Destination>(
   destinations: T[],
   publish: (destination: T) => Promise<void>,
@@ -66,8 +64,7 @@ export async function runListDestinationGroups<T extends Destination>(
           failures.set(destination.listId, error);
           // An uncertain destination continues occupying one of the three durable
           // slots after this call returns. Only remaining lanes may take new work.
-          if (error instanceof ListDestinationCapacityError || (error instanceof Error && retainedErrors.has(error)))
-            return;
+          if (error instanceof ListDestinationCapacityError || error instanceof RetainedDestinationError) return;
           break;
         }
       }
@@ -76,13 +73,20 @@ export async function runListDestinationGroups<T extends Destination>(
   await Promise.all(Array.from({ length: Math.min(LIST_DESTINATION_LIMIT, groups.length) }, worker));
   if (failures.size) {
     const ordered = destinations.filter((d) => failures.has(d.listId)).map((d) => failures.get(d.listId));
-    const code = (error: unknown) => (error as { code?: string } | null)?.code;
-    throw (
+    const original = (error: unknown) => (error instanceof RetainedDestinationError ? error.original : error);
+    const codes = (error: unknown) => {
+      const value = original(error) as { code?: string; details?: { code?: string } } | null;
+      return [value?.code, value?.details?.code];
+    };
+    throw original(
       ordered.find((e) =>
-        ['PROVIDER_MUTATION_UNRESOLVED', 'PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED'].includes(code(e) ?? '')
+        codes(e).some(
+          (code) => code === 'PROVIDER_MUTATION_UNRESOLVED' || code === 'PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED'
+        )
       ) ??
-      ordered.find((e) => code(e) !== 'PUBLISHING_LIST_RESOURCE_BUSY') ??
-      ordered[0]
+        ordered.find((e) => e instanceof RetainedDestinationError) ??
+        ordered.find((e) => !codes(e).includes('PUBLISHING_LIST_RESOURCE_BUSY')) ??
+        ordered[0]
     );
   }
 }
@@ -91,7 +95,7 @@ interface Options {
   db: Firestore;
   ref: PublishingJobRef;
   intent: PrivatePublishingIntent;
-  destinations: Array<Destination & { remoteId: string }>;
+  destinations: ListDestination[];
   mediaId: string;
   authorize(): Promise<unknown>;
   commitCurrent(write: (tx: Transaction) => Promise<void>): Promise<void>;
@@ -138,22 +142,30 @@ export async function publishListDestinations({
             const claims = await session.collection('requests').limit(1).get();
             // A lost response or a crash before canonical settlement requires the
             // original claim. Fresh provider state cannot authorize another request.
-            if (!claims.empty) retainLane(failure('PROVIDER_MUTATION_UNRESOLVED', session.id));
+            if (!claims.empty) throw new RetainedDestinationError(failure('PROVIDER_MUTATION_UNRESOLVED', session.id));
           }
+          const changedBeforeSend = async (): Promise<never> => {
+            if (original.exists) {
+              try {
+                await runPublishingListDestination(operation, () => abortProviderMutationPlan({ operation }));
+              } catch (error) {
+                throw new RetainedDestinationError(error);
+              }
+            }
+            throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');
+          };
           const listRef = db.collection('lists').doc(listId);
           const list = (await listRef.get()).data();
           if (!list || (list.rootListId || listId) !== rootId || list.subsplashId !== remoteId)
-            throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');
-          const listData = { ...list, id: listId, subsplashId: remoteId };
+            return changedBeforeSend();
           const rebuild = () =>
             buildPublishingListDestinationPlan({ db, ref, intent, listId, rootId, remoteId, mediaId, operation });
           const plan = await rebuild().catch((error: unknown) => {
             if (error instanceof Error && error.message === 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT')
-              throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');
+              return changedBeforeSend();
             throw error;
           });
-          if (!plan.resources.some((r) => r.resourceId === remoteId))
-            throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');
+          if (!plan.resources.some((r) => r.resourceId === remoteId)) return changedBeforeSend();
           let acquired = false;
           try {
             await withSubsplashLocks(
@@ -170,21 +182,34 @@ export async function publishListDestinations({
                     acquired = false;
                     throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');
                   }
-                  const result = await addPublishingListDestination(
-                    remoteId,
-                    mediaItem,
-                    token,
-                    `${prefix}:list-add:${destinationKey}`
+                  const result = await runWithPublishingListDestinationProjection(
+                    {
+                      jobId: ref.jobId,
+                      operation,
+                      sermonId: intent.sermonId,
+                      mediaId,
+                      destination: { listId, rootId, remoteId },
+                    },
+                    () =>
+                      addPublishingListDestination(remoteId, mediaItem, token, `${prefix}:list-add:${destinationKey}`)
                   );
                   const listItemId = result.listItemId ?? result.actualPlacement?.listItemId;
                   if (!listItemId) throw failure('PUBLISHING_LIST_PARTIAL');
                   await commitCurrent(async (tx) => {
                     const settlement = await prepareProviderMutationPlanCommit(tx, { operation });
                     if (settlement.alreadyCommitted) throw failure('PROVIDER_MUTATION_UNRESOLVED', session.id);
+                    const currentList = (await tx.get(listRef)).data();
+                    if (
+                      !currentList ||
+                      (currentList.rootListId || listId) !== rootId ||
+                      currentList.subsplashId !== remoteId
+                    )
+                      throw failure('PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED', session.id);
                     tx.set(
                       db.collection('sermons').doc(intent.sermonId).collection('sermonLists').doc(listId),
                       {
-                        ...listData,
+                        ...currentList,
+                        id: listId,
                         _durableMembershipJobId: ref.jobId,
                         uploadStatus: { status: uploadStatus.UPLOADED, listItemId },
                       },
@@ -197,7 +222,7 @@ export async function publishListDestinations({
               { waitTimeoutMs: 0, operationKey: operation }
             );
           } catch (error) {
-            if (acquired) retainLane(error);
+            if (acquired) throw new RetainedDestinationError(error);
             if (error instanceof ForeignProviderMutationLockError)
               throw failure('PUBLISHING_LIST_RESOURCE_BUSY', error.mutationSessionId);
             if ((error as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)

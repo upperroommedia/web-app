@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { initializeApp, deleteApp } from 'firebase-admin/app';
-import { getFirestore, type Transaction } from 'firebase-admin/firestore';
+import { getFirestore, type Firestore, type Transaction } from 'firebase-admin/firestore';
 import {
   chooseListDestinationFormat,
   listDestinationOperation,
@@ -16,15 +16,37 @@ import {
 import { prepareAcknowledgedProjectionPlan } from './criticalAcknowledgedRepair';
 import { preparePublishingCriticalRepair, repairPublishingCritical } from './criticalRepair';
 import { compilePublishingCriticalRepairEvidence } from './criticalRepairCompilation';
+import {
+  createListRow,
+  patchListRows,
+  runWithPublishingListDestinationProjection,
+} from '../../helpers/addToListHelpers';
+import type { SubsplashListRow } from '../../types/Subsplash';
+import { beginProviderMutationPlan, runDurablePublishingOperation } from './durableOperationContext';
+import axios from 'axios';
+
+let mockDb: Firestore;
+let mockProjectId: string;
+jest.mock('@upperroom/shared/firebase/firebaseAdmin', () => ({
+  __esModule: true,
+  default: { firestore: () => mockDb, app: () => ({ options: { projectId: mockProjectId } }) },
+}));
+jest.mock('../../subsplashUtils', () => ({
+  createAxiosConfig: (url: string, _token: string, method: string, data?: unknown) => ({ url, method, data }),
+}));
+jest.mock('./providerAssociations', () => ({ reserveSubsplashAssociation: jest.fn(async () => {}) }));
+jest.mock('axios', () => ({ __esModule: true, default: jest.fn() }));
 
 const emulator = process.env.FIRESTORE_EMULATOR_HOST?.endsWith(':18081') ? describe : describe.skip;
 emulator('parallel list format, crash budget, and independent factual repair', () => {
   const projectId = process.env.GCLOUD_PROJECT ?? 'urm-app';
   const app = initializeApp({ projectId }, 'list-destination-' + randomUUID()),
     db = getFirestore(app);
+  mockDb = db;
+  mockProjectId = projectId;
   afterAll(() => deleteApp(app));
   const fence = async () => {};
-  async function fixture() {
+  async function fixture(overflow = false) {
     const nonce = randomUUID(),
       ref = { projectId, jobId: 'lists-' + nonce },
       workflowId = 'wf-' + nonce;
@@ -32,6 +54,10 @@ emulator('parallel list format, crash budget, and independent factual repair', (
     const mediaId = 'media-' + nonce;
     const batch = db.batch();
     for (const id of listIds) batch.set(db.doc('lists/' + id), { id, subsplashId: 'remote-' + id, title: 'Before' });
+    if (overflow) {
+      batch.update(db.doc('lists/' + listIds[0]), { moreSermonsRef: 'remote-' + listIds[1] });
+      batch.update(db.doc('lists/' + listIds[1]), { rootListId: listIds[0], overflowDepth: 1 });
+    }
     const admission = {
       ...ref,
       kind: 'sermon.publish',
@@ -72,9 +98,12 @@ emulator('parallel list format, crash budget, and independent factual repair', (
       return acquireProviderMutationSession({
         db,
         scope: { ...ref, operation },
-        resources: [
-          { provider: 'subsplash', account: 'app:9XTSHD', resourceType: 'list', resourceId: 'remote-' + listIds[i] },
-        ],
+        resources: (overflow && i <= 1 ? listIds.slice(0, 2) : [listIds[i]]).map((id) => ({
+          provider: 'subsplash',
+          account: 'app:9XTSHD',
+          resourceType: 'list',
+          resourceId: 'remote-' + id,
+        })),
         assertCurrentInTransaction: fence,
         prepareAdmission: (tx, existing) => prepareListDestinationSlot(tx, db, ref, operation, existing),
       });
@@ -132,7 +161,10 @@ emulator('parallel list format, crash budget, and independent factual repair', (
         return prepared;
       });
     }
-    async function recoverCertificate(prepared: Awaited<ReturnType<typeof certify>>) {
+    async function recoverCertificate(
+      prepared: Awaited<ReturnType<typeof certify>>,
+      bodyFor = (id: string): Record<string, unknown> => ({ id, title: 'After' })
+    ) {
       const recover = () =>
         repairPublishingCritical(ref, prepared.certificateId, {
           ...store,
@@ -143,7 +175,7 @@ emulator('parallel list format, crash budget, and independent factual repair', (
             state: 'present',
             providerId: op.resourceId,
             accountId: op.accountId,
-            body: { id: op.resourceId, title: 'After' },
+            body: bodyFor(op.resourceId),
           }),
         });
       let result = await recover();
@@ -151,7 +183,19 @@ emulator('parallel list format, crash budget, and independent factual repair', (
         result = await recover();
       return result;
     }
-    return { ref, store, listIds, acquire, mutate, sends, compile, certify, recover: recoverCertificate };
+    return {
+      ref,
+      store,
+      listIds,
+      mediaId,
+      sermonId: nonce,
+      acquire,
+      mutate,
+      sends,
+      compile,
+      certify,
+      recover: recoverCertificate,
+    };
   }
   test('two lost responses survive control compilation and the durable cap holds across a process restart', async () => {
     const f = await fixture();
@@ -214,4 +258,111 @@ emulator('parallel list format, crash budget, and independent factual repair', (
     expect(result.settledUiStepIds).toBeUndefined();
     expect([...f.sends.values()]).toEqual([1, 1]);
   }, 90000);
+  test.each([
+    { overflow: true, existing: false, crashBeforeProjection: true },
+    { overflow: true, existing: true, crashBeforeProjection: true },
+    { overflow: false, existing: false, crashBeforeProjection: false },
+    { overflow: true, existing: true, crashBeforeProjection: true, contradictoryAck: true },
+  ])(
+    'repairs the actual list PATCH and its selected receipt after death ($overflow, $existing, $crashBeforeProjection, $contradictoryAck)',
+    async ({ overflow, existing, crashBeforeProjection, contradictoryAck }) => {
+      const f = await fixture(overflow);
+      const listId = f.listIds[1],
+        rootId = overflow ? f.listIds[0] : listId;
+      const remoteId = 'remote-' + listId;
+      await db.doc('sermons/' + f.sermonId).set({ id: f.sermonId, subsplashId: f.mediaId });
+      const session = await f.acquire(1),
+        operation = session.scope.operation;
+      const acknowledged: SubsplashListRow = {
+        id: 'original-subsplash-row',
+        app_key: '9XTSHD',
+        position: 1,
+        type: 'media-item',
+        method: 'static',
+        _embedded: { 'media-item': { id: f.mediaId }, 'source-list': { id: remoteId } },
+      };
+      const patchRow = existing ? acknowledged : createListRow({ id: f.mediaId, type: 'media-item' }, remoteId, 1);
+      const result = {
+        id: remoteId,
+        app_key: '9XTSHD',
+        _embedded: { 'list-rows': [contradictoryAck ? { ...acknowledged, id: 'wrong-original-row' } : acknowledged] },
+      };
+      const provider = axios as unknown as jest.Mock<Promise<unknown>, [{ method: string }]>;
+      provider.mockClear();
+      provider.mockImplementation(async (config) => ({
+        status: 200,
+        data: config.method === 'GET' ? { id: remoteId, _embedded: {} } : result,
+      }));
+      const run = runDurablePublishingOperation(
+        f.ref.jobId,
+        async () => {
+          await beginProviderMutationPlan({ operation, resources: session.resources });
+          return runWithPublishingListDestinationProjection(
+            {
+              jobId: f.ref.jobId,
+              operation,
+              sermonId: f.sermonId,
+              mediaId: f.mediaId,
+              destination: { listId, rootId, remoteId },
+            },
+            () => patchListRows(remoteId, [patchRow], 'test-provider')
+          );
+        },
+        (mutate) => db.runTransaction(mutate),
+        {
+          purpose: 'desired',
+          beginProviderMutationPlan: fence,
+          getSourceStepIds: () => ['lists'],
+          markCritical: fence,
+          prepareAcknowledgedProjectionPlan: (tx, plan) => prepareAcknowledgedProjectionPlan(tx, session, plan),
+          runPublishingProviderMutation: async (request) => {
+            const value = await executeProviderMutationOnce({
+              session,
+              step: request.step,
+              method: request.method,
+              payload: { target: request.target, body: request.payload },
+              executionId: 'original-execution',
+              assertCurrentInTransaction: fence,
+              normalizeAcknowledgement: request.normalizeAcknowledgement,
+              send: request.send,
+            });
+            if (crashBeforeProjection) throw Error('original actor lost after ACK');
+            return value;
+          },
+        }
+      );
+      const membership = db.doc(`sermons/${f.sermonId}/sermonLists/${listId}`);
+      if (contradictoryAck) {
+        await expect(run).rejects.toThrow('PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED');
+        expect((await f.certify()).certificate.operations).toEqual([]);
+        expect((await membership.get()).exists).toBe(false);
+        expect(provider.mock.calls.filter(([config]) => config.method === 'PATCH')).toHaveLength(1);
+        return;
+      }
+      if (crashBeforeProjection) await expect(run).rejects.toThrow('original actor lost after ACK');
+      else {
+        await run;
+        // The normal domain refreshes this mirror after the PATCH projection and
+        // before the last transaction records the receipt.
+        await membership.update({ logicalCount: 1, updatedAtMillis: 123 });
+      }
+      expect((await membership.get()).exists).toBe(!crashBeforeProjection);
+      const repaired = await f.recover(await f.certify(), () => result);
+      expect(repaired).toMatchObject({ state: 'completed', settledMutationSessionIds: [session.id] });
+      expect((await membership.get()).data()).toMatchObject({
+        id: listId,
+        _durableMembershipJobId: f.ref.jobId,
+        uploadStatus: { status: 'UPLOADED', listItemId: acknowledged.id },
+      });
+      expect((await db.doc(PROVIDER_MUTATION_SESSIONS + '/' + session.id).get()).data()).toMatchObject({
+        state: 'committed',
+        publishedDestinationId: listId,
+        publishedMediaId: f.mediaId,
+      });
+      if (!crashBeforeProjection)
+        expect((await membership.get()).data()).toMatchObject({ logicalCount: 1, updatedAtMillis: 123 });
+      expect(provider.mock.calls.filter(([config]) => config.method === 'PATCH')).toHaveLength(1);
+    },
+    90000
+  );
 });

@@ -7,6 +7,7 @@ import {
   prepareAcknowledgedProjectionPlan,
   publishingMutationRequestFingerprint,
 } from '../temporal/publishing/durableOperationContext';
+import type { ListDestination } from '../temporal/publishing/listDestinationAuthority';
 import type { FrozenListRowBinding, FrozenProjectionWrite } from '../temporal/publishing/criticalAcknowledgedRepair';
 import { uploadStatus } from '@upperroom/shared/types/SermonTypes';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -47,6 +48,7 @@ type FrozenListMutationProgram = {
   listId: string;
   writes: FrozenProjectionWrite[];
   expectedRows: ExpectedMediaRow[];
+  selectedRow?: ExpectedMediaRow;
   verificationRows: Record<string, unknown>[];
 };
 type PendingListCanonicalWrite = { path: string; data: Record<string, unknown>; merge?: boolean };
@@ -68,6 +70,20 @@ export const runWithListProjectionProgram = <T>(
   hook: ListProjectionProgramHook,
   operation: () => Promise<T>
 ): Promise<T> => listProjectionHooks.run(hook, operation);
+type PublishingListDestinationProjection = {
+  jobId: string;
+  operation: string;
+  sermonId: string;
+  mediaId: string;
+  destination: ListDestination;
+};
+const publishingListDestinationProjection = new AsyncLocalStorage<PublishingListDestinationProjection>();
+
+export const runWithPublishingListDestinationProjection = <T>(
+  projection: PublishingListDestinationProjection,
+  run: () => Promise<T>
+): Promise<T> => publishingListDestinationProjection.run(projection, run);
+
 const plainRecord = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 const setField = (record: Record<string, unknown>, field: string, value: unknown): void => {
@@ -98,6 +114,7 @@ export async function freezeListMutationProjection(options: {
   let writes: FrozenProjectionWrite[] = [];
   let normalWrites: FrozenProjectionWrite[] = [];
   let expectedRows: ExpectedMediaRow[] = [];
+  let selectedRow: ExpectedMediaRow | undefined;
   let verificationRows: Record<string, unknown>[] = [];
   await runDurableTransaction(db, async (tx) => {
     const physicalMatches = await tx.get(db.collection('lists').where('subsplashId', '==', options.listId).limit(2));
@@ -329,6 +346,55 @@ export async function freezeListMutationProjection(options: {
     };
     // Parent final writes are frozen now, but its normal execution owns their
     // timing after the nested domain has finished refreshing intermediate state.
+    const selected = publishingListDestinationProjection.getStore();
+    if (selected && options.method === 'PATCH' && selected.destination.remoteId === options.listId) {
+      if (
+        operation !== selected.operation ||
+        physical.id !== selected.destination.listId ||
+        rootId !== selected.destination.rootId
+      )
+        throw new Error('PUBLISHING_LIST_CANONICAL_GRAPH_CHANGED');
+      const matches = content.filter(
+        (row) => row.type === 'media-item' && row._embedded['media-item']?.id === selected.mediaId
+      );
+      if (matches.length > 1) throw new Error('PUBLISHING_LIST_ACK_ROW_ID_UNPROVEN');
+      if (matches.length === 1) {
+        const [row] = matches;
+        if (row.id && (row.app_key !== '9XTSHD' || row._embedded['source-list']?.id !== options.listId))
+          throw new Error('PUBLISHING_LIST_ACK_ROW_ID_UNPROVEN');
+        selectedRow = { id: row.id, mediaId: selected.mediaId, position: row.position };
+        if (!expectedRows.some((expected) => expected.mediaId === selected.mediaId)) expectedRows.push(selectedRow);
+        const path = `sermons/${selected.sermonId}/sermonLists/${physical.id}`;
+        const seed: Record<string, unknown> = { ...physicalData, id: physical.id };
+        delete seed.count;
+        delete seed.updatedAtMillis;
+        // For a selected root this replaces the generic membership write to
+        // the same path with the stronger, ACK-bound version.
+        writes = writes.filter((write) => write.path !== path);
+        await append(
+          path,
+          {
+            id: physical.id,
+            subsplashId: options.listId,
+            _durableMembershipJobId: selected.jobId,
+            _durableListDestinationOperation: operation,
+            'uploadStatus.status': uploadStatus.UPLOADED,
+            ...(row.id ? { 'uploadStatus.listItemId': row.id } : {}),
+          },
+          seed,
+          row.id
+            ? []
+            : [
+                {
+                  field: 'uploadStatus.listItemId',
+                  requestStep: options.step,
+                  listId: options.listId,
+                  mediaId: selected.mediaId,
+                },
+              ]
+        );
+      }
+    }
     normalWrites = [...writes];
     const hook = listProjectionHooks.getStore();
     if (hook)
@@ -410,6 +476,7 @@ export async function freezeListMutationProjection(options: {
     listId: options.listId,
     writes: normalWrites,
     expectedRows,
+    selectedRow,
     verificationRows,
   };
 }
@@ -823,7 +890,26 @@ export async function patchListRows(
       target: { provider: 'subsplash', account: 'app:9XTSHD', resourceType: 'list', resourceId: listId },
       method: 'PATCH',
       payload,
-      normalizeAcknowledgement: (result) => normalizeSubsplashListPatchAck(result, listId),
+      normalizeAcknowledgement: (result) => {
+        const acknowledgement = normalizeSubsplashListPatchAck(result, listId);
+        const expected = program?.selectedRow;
+        if (acknowledgement && expected) {
+          const rows = acknowledgement._embedded['list-rows'];
+          const matches = rows.filter(
+            (row) => row.type === 'media-item' && row._embedded['media-item']?.id === expected.mediaId
+          );
+          const [row] = matches;
+          if (
+            matches.length !== 1 ||
+            (expected.id && row.id !== expected.id) ||
+            rows.filter((other) => other.id === row.id).length !== 1 ||
+            row.position !== expected.position ||
+            row._embedded['source-list']?.id !== listId
+          )
+            throw new Error('PUBLISHING_LIST_ACK_ROW_ID_UNPROVEN');
+        }
+        return acknowledgement;
+      },
       send: async () => {
         const response = await axios(config);
         assertSynchronousProviderMutationCompleted(response);

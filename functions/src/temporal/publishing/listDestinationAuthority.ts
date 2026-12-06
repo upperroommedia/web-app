@@ -1,4 +1,5 @@
 import type { DocumentSnapshot, Firestore, Transaction } from 'firebase-admin/firestore';
+import { uploadStatus } from '@upperroom/shared/types/SermonTypes';
 import type { DurableJobRef } from '@upperroom/contracts/temporal';
 import { PUBLISHING_SOURCE_PROTOCOL } from '../../../../packages/orchestration/src/job-store';
 import {
@@ -10,6 +11,18 @@ import {
 } from './providerMutationGuard';
 
 export const LIST_DESTINATION_LIMIT = 3;
+export interface ListDestination {
+  listId: string;
+  rootId: string;
+  remoteId: string;
+}
+
+function isListDestination(value: unknown): value is ListDestination {
+  if (!value || typeof value !== 'object') return false;
+  const row = value as Partial<ListDestination>;
+  return [row.listId, row.rootId, row.remoteId].every((id) => typeof id === 'string' && id.length > 0);
+}
+
 const format = 'subsplash-list-destinations-v1';
 export class ListDestinationCapacityError extends Error {
   readonly code = 'PROVIDER_MUTATION_UNRESOLVED';
@@ -27,11 +40,22 @@ const oldScope = (ref: DurableJobRef) => ({
 });
 const markerRef = (db: Firestore, ref: DurableJobRef) =>
   db.collection(PROVIDER_MUTATION_SESSIONS).doc(digest(oldScope(ref)));
+const listDestinationOperationPrefix = (ref: DurableJobRef) => `publishing:${ref.jobId}:lists:destination:`;
 export const listDestinationOperation = (ref: DurableJobRef, listId: string) =>
-  `publishing:${ref.jobId}:lists:destination:${digest(listId)}`;
+  listDestinationOperationPrefix(ref) + digest(listId);
+
+export function isListDestinationOperation(ref: DurableJobRef, operation: unknown): boolean {
+  const prefix = listDestinationOperationPrefix(ref);
+  return (
+    typeof operation === 'string' &&
+    operation.startsWith(prefix) &&
+    /^[a-f0-9]{64}$/.test(operation.slice(prefix.length))
+  );
+}
 
 function readMarker(ref: DurableJobRef, snap: DocumentSnapshot) {
   const row = snap.data();
+  const destinations: unknown = row?.destinations;
   if (
     !row ||
     row.format !== format ||
@@ -39,30 +63,17 @@ function readMarker(ref: DurableJobRef, snap: DocumentSnapshot) {
     row.jobId !== ref.jobId ||
     row.scope !== undefined ||
     row.state !== undefined ||
-    !Array.isArray(row.destinations) ||
-    row.destinations.length < 2 ||
-    row.destinations.length > 500 ||
+    !Array.isArray(destinations) ||
+    destinations.length < 2 ||
+    destinations.length > 500 ||
+    !destinations.every(isListDestination) ||
     !Number.isSafeInteger(row.generation) ||
     typeof row.mediaId !== 'string' ||
-    row.destinations.some(
-      (d: any) =>
-        !d ||
-        typeof d.listId !== 'string' ||
-        !d.listId ||
-        typeof d.rootId !== 'string' ||
-        !d.rootId ||
-        typeof d.remoteId !== 'string' ||
-        !d.remoteId
-    ) ||
-    new Set(row.destinations.map((d: any) => d.listId)).size !== row.destinations.length ||
+    new Set(destinations.map((destination) => destination.listId)).size !== destinations.length ||
     snap.id !== digest(oldScope(ref))
   )
     return fail();
-  return row as {
-    generation: number;
-    mediaId: string;
-    destinations: Array<{ listId: string; rootId: string; remoteId: string }>;
-  };
+  return { generation: row.generation as number, mediaId: row.mediaId, destinations };
 }
 
 /** This immutable record occupies the aggregate session's exact address. Old
@@ -256,4 +267,61 @@ export async function assertListDestinationRepairSet(
       }
     }
   }
+}
+
+/** Settle a destination receipt only when the original ACK projection wrote
+ * the selected membership. An intermediate ACK can close without publishing it. */
+export async function prepareListDestinationRepairReceipt(
+  tx: Transaction,
+  db: Firestore,
+  ref: DurableJobRef,
+  operation: string,
+  sessionId: string,
+  checkpoint: DocumentSnapshot
+) {
+  if (!isListDestinationOperation(ref, operation)) return;
+  if (!checkpoint.exists) return;
+  const [marker, intent] = await tx.getAll(markerRef(db, ref), db.doc(`durableJobIntents/${ref.jobId}`));
+  const selection = readMarker(ref, marker);
+  const destination = selection.destinations.find(({ listId }) => listDestinationOperation(ref, listId) === operation);
+  const sermonId: unknown = intent.get('entity.id');
+  if (
+    !destination ||
+    typeof sermonId !== 'string' ||
+    !sermonId ||
+    intent.get('kind') !== 'sermon.publish' ||
+    intent.get('projectId') !== ref.projectId ||
+    intent.get('jobId') !== ref.jobId ||
+    intent.get('generation') !== selection.generation ||
+    digest(intent.get('payload.destinations.listIds')) !== digest(selection.destinations.map(({ listId }) => listId))
+  )
+    return fail(sessionId);
+  const { listId, rootId, remoteId } = destination;
+  const [membership, list] = await tx.getAll(
+    db.doc(`sermons/${sermonId}/sermonLists/${listId}`),
+    db.doc(`lists/${listId}`)
+  );
+  const rowId: unknown = membership.get('uploadStatus.listItemId');
+  if (
+    checkpoint.get('membershipPath') !== membership.ref.path ||
+    checkpoint.get('operation') !== operation ||
+    checkpoint.get('remoteId') !== remoteId ||
+    checkpoint.get('rowId') !== rowId ||
+    !list.exists ||
+    (list.get('rootListId') || listId) !== rootId ||
+    list.get('subsplashId') !== remoteId ||
+    membership.get('id') !== listId ||
+    membership.get('subsplashId') !== remoteId ||
+    membership.get('_durableListDestinationOperation') !== operation ||
+    membership.get('_durableMembershipJobId') !== ref.jobId ||
+    membership.get('uploadStatus.status') !== uploadStatus.UPLOADED ||
+    typeof rowId !== 'string' ||
+    !rowId
+  )
+    return fail(sessionId);
+  return () =>
+    tx.update(db.collection(PROVIDER_MUTATION_SESSIONS).doc(sessionId), {
+      publishedDestinationId: listId,
+      publishedMediaId: selection.mediaId,
+    });
 }

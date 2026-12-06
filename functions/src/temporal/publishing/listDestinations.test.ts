@@ -59,6 +59,22 @@ test('three independent chains run at once, while a failed chain keeps later pag
   expect(peak).toBe(3);
 });
 
+test('a nested provider review code takes priority over an unsent sibling', async () => {
+  const unknown = Object.assign(new Error('original response unknown'), {
+    code: 'failed-precondition',
+    details: { code: 'PROVIDER_MUTATION_UNRESOLVED' },
+  });
+  await expect(
+    runListDestinationGroups(
+      ['a', 'b'].map((id) => ({ listId: id, rootId: id })),
+      async ({ listId }) => {
+        if (listId === 'b') throw unknown;
+        throw Object.assign(new Error('graph changed'), { code: 'PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT' });
+      }
+    )
+  ).rejects.toBe(unknown);
+});
+
 test('sibling ownership, committed projections and original unknown requests survive an activity retry', async () => {
   const records = new Map<string, Record<string, unknown>>();
   const claims = new Set<string>();
@@ -85,6 +101,7 @@ test('sibling ownership, committed projections and original unknown requests sur
     getAll: (...refs: Array<{ get(): Promise<unknown> }>) => Promise.all(refs.map((r) => r.get())),
   } as unknown as Firestore;
   const tx = {
+    get: (target: { get(): Promise<unknown> }) => target.get(),
     set: (target: { path: string }, data: Record<string, unknown>) => records.set(target.path, data),
     update: (target: { path: string }, data: Record<string, unknown>) =>
       records.set(target.path, { ...records.get(target.path), ...data }),
@@ -114,6 +131,7 @@ test('sibling ownership, committed projections and original unknown requests sur
     claims.add(sessionPath(operation));
     if (id === 'a')
       throw Object.assign(new Error('original request unresolved'), { code: 'PROVIDER_MUTATION_UNRESOLVED' });
+    records.set('lists/' + id, { ...records.get('lists/' + id), title: 'Current ' + id });
     return { listItemId: 'row-' + id };
   });
   let foreignListHeld = true;
@@ -161,6 +179,7 @@ test('sibling ownership, committed projections and original unknown requests sur
       publishedDestinationId: id,
     });
     expect(records.get('sermons/s/sermonLists/' + id)).toMatchObject({
+      title: 'Current ' + id,
       uploadStatus: { status: 'UPLOADED', listItemId: 'row-' + id },
     });
   }
