@@ -1,5 +1,26 @@
 ARG NODE_VERSION=22
 ARG PNPM_VERSION=12.11.2
+FROM node:${NODE_VERSION}-bookworm AS media-tools
+# Upstream release tarballs are retained. Pin the bytes verified with the
+# FFmpeg release key FCF986EA15E6E293A5644F10B4322F04D67658D8.
+ARG FFMPEG_VERSION=8.1.4
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl g++ libgnutls28-dev libmp3lame-dev make nasm pkg-config xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src/ffmpeg
+RUN curl -fsSL --retry 3 "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o /tmp/ffmpeg.tar.xz \
+    && echo "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac  /tmp/ffmpeg.tar.xz" | sha256sum --check --strict \
+    && tar -xJf /tmp/ffmpeg.tar.xz --strip-components=1 \
+    && rm /tmp/ffmpeg.tar.xz \
+    && ./configure --disable-autodetect --disable-debug --disable-doc --disable-ffplay --enable-libmp3lame --enable-gnutls \
+    && make -j2 ffmpeg ffprobe \
+    && install -m 0755 ffmpeg ffprobe /usr/local/bin/ \
+    && ffmpeg -version | head -n 1 | grep -F "ffmpeg version ${FFMPEG_VERSION}" \
+    && ffmpeg -v error -f lavfi -i sine=frequency=440:duration=1 -c:a libmp3lame /tmp/test.mp3 \
+    && ffmpeg -v error -i /tmp/test.mp3 -c:a aac /tmp/test.m4a \
+    && ffprobe -v error -show_entries stream=codec_name -of csv=p=0 /tmp/test.m4a | grep -Fx aac \
+    && rm /tmp/test.mp3 /tmp/test.m4a
+
 FROM node:${NODE_VERSION}-bookworm AS build
 ARG PNPM_VERSION
 WORKDIR /workspace
@@ -39,31 +60,22 @@ RUN printf '%s' "${TEMPORAL_IMAGE_BUILD_ID}" | grep -Eq '^[0-9a-f]{40}$' \
 ARG YT_DLP_VERSION=2026.08.19
 ARG BGUTIL_YTDLP_POT_PROVIDER_VERSION=1.3.2
 ARG DENO_VERSION=2.9.5
-ARG FFMPEG_VERSION=8.1.3
-ARG FFMPEG_RELEASE=autobuild-2026-11-18-12-39
-ARG FFMPEG_BUILD=n8.1.3-36-ge22a4510c9
 ENV NODE_ENV=production PORT=8080
 ENV FFMPEG_PATH=/usr/local/bin/ffmpeg FFPROBE_PATH=/usr/local/bin/ffprobe YTDLP_PATH=/usr/local/bin/yt-dlp
 ENV TEMPORAL_WORKFLOW_BUNDLE=/workspace/apps/temporal-worker/lib/workflow-bundle.js
 WORKDIR /workspace
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip xz-utils python3 python3-pip aria2 tini \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libgnutls30 libmp3lame0 unzip python3 python3-pip aria2 tini \
     && python3 -m pip install --break-system-packages --no-cache-dir "yt-dlp[default]==${YT_DLP_VERSION}" "bgutil-ytdlp-pot-provider==${BGUTIL_YTDLP_POT_PROVIDER_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
-# Versioned release assets and publisher-reported SHA256 digests, checked before extraction.
-# Digests: GitHub release API for Deno v2.9.5 and BtbN autobuild-2026-11-18-12-39.
+# Deno v2.9.5 release asset digests from the publisher's GitHub release API.
 RUN arch="$(dpkg --print-architecture)" \
-    && case "$arch" in amd64) deno_arch=x86_64; ffmpeg_arch=linux64; deno_sha=8b010a3b1a4a0188a67cdb8a7a27348b2a501af78aec7fc74f2ace167368d530; ffmpeg_sha=fce424851b0a982bdd4ac4e96f0e7b32cf29de999e54500676d41ad175ed0c79 ;; arm64) deno_arch=aarch64; ffmpeg_arch=linuxarm64; deno_sha=6b7cae3a8fc4385a59dea3146fcb8bad7fea4230e0ad36a8c692afacbc254be0; ffmpeg_sha=c99da5b6996d28203180bcb0497f6ad58902e9a6eab96a4f563a3819c0545dde ;; *) exit 1 ;; esac \
+    && case "$arch" in amd64) deno_arch=x86_64; deno_sha=8b010a3b1a4a0188a67cdb8a7a27348b2a501af78aec7fc74f2ace167368d530 ;; arm64) deno_arch=aarch64; deno_sha=6b7cae3a8fc4385a59dea3146fcb8bad7fea4230e0ad36a8c692afacbc254be0 ;; *) exit 1 ;; esac \
     && curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${deno_arch}-unknown-linux-gnu.zip" -o /tmp/deno.zip \
     && echo "${deno_sha}  /tmp/deno.zip" | sha256sum --check --strict \
     && unzip /tmp/deno.zip -d /usr/local/bin && rm /tmp/deno.zip \
     && deno --version | head -n 1 | grep -F "deno ${DENO_VERSION}" \
-    && curl -fsSL "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE}/ffmpeg-${FFMPEG_BUILD}-${ffmpeg_arch}-gpl-8.1.tar.xz" -o /tmp/ffmpeg.tar.xz \
-    && echo "${ffmpeg_sha}  /tmp/ffmpeg.tar.xz" | sha256sum --check --strict \
-    && mkdir /tmp/ffmpeg && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg --strip-components=1 \
-    && cp /tmp/ffmpeg/bin/ffmpeg /tmp/ffmpeg/bin/ffprobe /usr/local/bin/ \
-    && rm -rf /tmp/ffmpeg /tmp/ffmpeg.tar.xz \
-    && ffmpeg -version | head -n 1 | grep -F "${FFMPEG_VERSION}" \
     && yt-dlp --version | grep -Fx "${YT_DLP_VERSION}"
+COPY --from=media-tools /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
 COPY --from=build --chown=node:node /workspace/node_modules ./node_modules
 COPY --from=build --chown=node:node /workspace/packages ./packages
 COPY --from=build --chown=node:node /workspace/function-kits ./function-kits
