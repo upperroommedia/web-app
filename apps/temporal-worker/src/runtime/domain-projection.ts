@@ -74,7 +74,11 @@ export function createDomainAttentionProjection(
   const metadataDestinationsChanged = result.code === 'PUBLISHING_METADATA_DESTINATIONS_CHANGED';
   const allocationSourceChanged = result.code === 'PUBLISHING_ALLOCATION_SOURCE_CHANGED';
   const sourceFrozen = result.code === 'PUBLISHING_SOURCE_CLAIMS_FROZEN';
-  const graphChangedUnsent = result.code === 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT';
+  const listChangedUnsent = result.code === 'PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT';
+  const graphChangedUnsent = listChangedUnsent || result.code === 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT';
+  const graphChangedMessage = listChangedUnsent
+    ? 'A selected list changed before its update was sent. Confirmed list publications remain in place. Review list status before publishing the remaining lists.'
+    : 'The destination changed before any request was sent. Refresh it and submit a new task.';
   const quarantinedResult = result.code === 'PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED';
   const mutationResult =
     result.mutationSessionId && /^[a-f0-9]{64}$/.test(result.mutationSessionId)
@@ -201,7 +205,7 @@ export function createDomainAttentionProjection(
               : sourceFrozen
               ? 'This task is paused while its destination changes are reviewed.'
               : graphChangedUnsent
-              ? 'The destination changed before any request was sent. Refresh it and submit a new task.'
+              ? graphChangedMessage
               : quarantinedResult
               ? 'The destination response could not be safely recorded. Tracking needs review before this task can continue.'
               : mutableUnresolved
@@ -228,7 +232,7 @@ export function createDomainAttentionProjection(
         : sourceFrozen
         ? 'This task is paused while its destination changes are reviewed.'
         : graphChangedUnsent
-        ? 'The destination changed before any request was sent. Refresh it and submit a new task.'
+        ? graphChangedMessage
         : quarantinedResult
         ? 'The destination response could not be safely recorded. Tracking needs review before this task can continue.'
         : mutableUnresolved

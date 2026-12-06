@@ -88,6 +88,7 @@ const context = new AsyncLocalStorage<
     jobId: string;
     commitCurrent?: DurableProjectionCommit;
     activeMutationOperation?: string;
+    listDestinationOperation?: string;
   } & DurablePublishingContextOptions
 >();
 
@@ -98,6 +99,14 @@ export const runDurablePublishingOperation = <T>(
   commitCurrent?: DurableProjectionCommit,
   options: DurablePublishingContextOptions = {}
 ): Promise<T> => context.run({ jobId, commitCurrent, ...options }, operation);
+/** A destination owns its activity-local operation pointer and one whole physical list chain. */
+export function runPublishingListDestination<T>(operation: string, run: () => Promise<T>): Promise<T> {
+  const parent = context.getStore();
+  if (!parent || parent.purpose !== 'desired' || parent.activeMutationOperation || parent.listDestinationOperation)
+    throw new Error('PROVIDER_MUTATION_PLAN_CONTEXT_REQUIRED');
+  return context.run({ ...parent, listDestinationOperation: operation }, run);
+}
+export const getPublishingListDestination = (): string | undefined => context.getStore()?.listDestinationOperation;
 export const runCriticalPublishingRepair = <T>(
   jobId: string,
   operation: () => Promise<T>,

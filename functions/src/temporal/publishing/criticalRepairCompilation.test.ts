@@ -35,7 +35,7 @@ function fixture(
   const page = {
     empty: !states.active,
     size: states.active ? 1 : 0,
-    docs: states.active ? [{ id: 'b'.repeat(64), ref: { collection: () => requests } }] : [],
+    docs: states.active ? [{ id: 'b'.repeat(64), get: () => 'legacy', ref: { collection: () => requests } }] : [],
   };
   const query = { where: jest.fn(), orderBy: jest.fn(), limit: jest.fn(), get: jest.fn(async () => page) };
   query.where.mockReturnValue(query);

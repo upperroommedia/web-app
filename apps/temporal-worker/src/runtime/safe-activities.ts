@@ -68,6 +68,7 @@ export function safeActivities<T extends object>(
                     'PUBLISHING_CANCEL_MUTATION_REVIEW_REQUIRED',
                     'PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED',
                     'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT',
+                    'PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT',
                     'PUBLISHING_CANONICAL_DELETION_EFFECT_FORBIDDEN',
                     'PUBLISHING_SOURCE_CLAIMS_FROZEN',
                     'PUBLISHING_ALLOCATION_SOURCE_CHANGED',

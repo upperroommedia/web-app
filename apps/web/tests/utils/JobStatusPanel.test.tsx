@@ -168,6 +168,22 @@ describe('accessible truthful job details', () => {
     expect(html).not.toContain('Resume task');
     expect(html).not.toContain('original request may still arrive');
   });
+  it('shows the affected list outcome without prescribing a whole-task replay after sibling publication', () => {
+    const message = 'A selected list changed before its update was sent. Confirmed list publications remain in place.';
+    const html = renderToStaticMarkup(
+      <JobStatusPanel
+        job={job({
+          state: 'needs_attention',
+          actions: ['cancel'],
+          error: { code: 'PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT', message, retryable: false },
+          attention: { kind: 'remote_drift', message, stepId: 'lists' },
+        })}
+      />
+    );
+    expect(html).toContain('Confirmed list publications remain in place');
+    expect(html).not.toContain('before any request was sent');
+    expect(html).not.toContain('submit a new task');
+  });
   it('keeps unresolved mutable requests paused without replay, cancellation or provider-ID resolution', () => {
     const html = renderToStaticMarkup(
       <JobStatusPanel

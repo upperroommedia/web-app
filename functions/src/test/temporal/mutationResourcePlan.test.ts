@@ -4,6 +4,7 @@ import {
   assertMutationResourcePlanCurrent,
   buildEntityMutationResourcePlan,
   buildPublishingMutationResourcePlan,
+  buildPublishingListDestinationPlan,
   firestoreMutationCanonicalReader,
   type MutationCanonicalReader,
 } from '../../temporal/publishing/mutationResourcePlan';
@@ -53,6 +54,37 @@ test('canonical root and remote overflow mapping acquire both pages before mutat
       buildPublishingMutationResourcePlan({ reader, ref, intent, logicalStep: 'lists' })
     )
   ).resolves.toBeUndefined();
+});
+test('a destination owns every page and ignores sibling membership commits during revalidation', async () => {
+  const { reader, records } = fixture(base);
+  const options = {
+    reader,
+    ref,
+    intent,
+    listId: 'root',
+    rootId: 'root',
+    mediaId: 'media-s',
+    remoteId: 'list-root',
+    operation: 'destination',
+  };
+  const plan = await buildPublishingListDestinationPlan(options);
+  expect(plan.resources.map((r) => r.resourceId).sort()).toEqual(['list-page', 'list-root']);
+  records.set('sermons/s', { subsplashId: 'media-s', status: { soundCloud: 'UPLOADED' } });
+  await expect(
+    assertMutationResourcePlanCurrent(plan, () => buildPublishingListDestinationPlan(options))
+  ).resolves.toBeUndefined();
+  records.set('sermons/s', { subsplashId: 'changed-media' });
+  await expect(buildPublishingListDestinationPlan(options)).rejects.toThrow('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
+  records.set('sermons/s', { subsplashId: 'media-s' });
+  records.set('sermons/s/sermonLists/sibling', { uploadStatus: { status: 'UPLOADED' } });
+  await expect(
+    assertMutationResourcePlanCurrent(plan, () => buildPublishingListDestinationPlan(options))
+  ).resolves.toBeUndefined();
+  records.set('lists/page', { ...base['lists/page'], moreSermonsRef: 'other-page' });
+  records.set('lists/third', { rootListId: 'root', subsplashId: 'other-page' });
+  await expect(
+    assertMutationResourcePlanCurrent(plan, () => buildPublishingListDestinationPlan(options))
+  ).rejects.toThrow('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
 });
 test('fresh canonical reread detects new overflow before any HTTP and never expands held plan', async () => {
   const { reader, records } = fixture(base);

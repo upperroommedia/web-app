@@ -1,8 +1,10 @@
+import { prepareListDestinationSlot } from '../../../../functions/src/temporal/publishing/listDestinationAuthority';
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
 import type { DurableJobRef } from '@upperroom/contracts/temporal';
 import type { DurableActivityExecution } from '@upperroom/orchestration/job-store';
 import {
   publishingMutationRequestFingerprint,
+  getPublishingListDestination,
   type PublishingMutationFinalSettlement,
   type PublishingMutationEffectsClosure,
   type PublishingMutationPlan,
@@ -46,6 +48,7 @@ interface Plan {
   session: ProviderMutationSession;
   fingerprint: string;
   committed: boolean;
+  listDestination?: boolean;
 }
 /** Process memory locates the current activity's handles; Firestore owns every lock and request fact. */
 export function createProviderMutationRegistry(options: {
@@ -80,7 +83,13 @@ export function createProviderMutationRegistry(options: {
     }
     return plans;
   };
+  const destinationFor = (operation: string) => {
+    const destination = getPublishingListDestination();
+    if (destination && destination !== operation) fail();
+    return destination;
+  };
   const get = (ref: DurableJobRef, operation: string) => {
+    destinationFor(operation);
     const plan = context(ref).get(operation) ?? fail();
     if (plan.session.scope.projectId !== ref.projectId || plan.session.scope.jobId !== ref.jobId) fail();
     return plan;
@@ -92,6 +101,7 @@ export function createProviderMutationRegistry(options: {
     validateSourceCompletion?: PublishingMutationFinalSettlement['validateSourceCompletion'],
     closing = false
   ): Promise<Plan> => {
+    destinationFor(operation);
     await options.assertCurrentInTransaction(tx, ref);
     const cached = context(ref).get(operation);
     if (cached) return cached;
@@ -136,6 +146,7 @@ export function createProviderMutationRegistry(options: {
     },
     async beginProviderMutationPlan(ref: DurableJobRef, plan: PublishingMutationPlan): Promise<void> {
       if (!isPrivateProviderMutationSimulation()) assertLiveProviderMutationProject(ref.projectId);
+      const destination = destinationFor(plan.operation);
       const plans = context(ref),
         fingerprint = providerMutationFingerprint(plan),
         prior = plans.get(plan.operation);
@@ -148,11 +159,23 @@ export function createProviderMutationRegistry(options: {
           fail();
         return;
       }
-      // A caller must plan the whole set, rather than hold A while waiting for B.
-      if ([...plans.values()].some((value) => !value.committed)) {
+      // A standalone destination acquires its complete chain atomically. Its siblings
+      // never acquire or wait for another chain while holding one. All other callers
+      // retain the single open plan rule.
+      if (
+        destination !== undefined &&
+        (options.getExecution()?.activityType !== 'applyPublishingLists' ||
+          !plan.resources.length ||
+          plan.resources.some(
+            (r) => r.provider !== 'subsplash' || r.account !== 'app:9XTSHD' || r.resourceType !== 'list'
+          ))
+      )
+        fail();
+      const previousPlans = [...plans.values()].filter((value) => !destination || !value.listDestination);
+      if (previousPlans.some((value) => !value.committed)) {
         await options.firestore.runTransaction(async (tx) => {
           await options.assertCurrentInTransaction(tx, ref);
-          for (const value of plans.values()) {
+          for (const value of previousPlans) {
             const existing = await tx.get(
               options.firestore.collection(PROVIDER_MUTATION_SESSIONS).doc(value.session.id)
             );
@@ -186,9 +209,20 @@ export function createProviderMutationRegistry(options: {
           db: options.firestore,
           scope,
           resources: plan.resources,
+          ...(destination
+            ? {
+                prepareAdmission: (tx: Transaction, existing: boolean) =>
+                  prepareListDestinationSlot(tx, options.firestore, ref, destination, existing),
+              }
+            : {}),
           assertCurrentInTransaction: (tx) => options.assertCurrentInTransaction(tx, ref).then(() => {}),
         }));
-      plans.set(plan.operation, { session, fingerprint, committed: Boolean(committed) });
+      plans.set(plan.operation, {
+        session,
+        fingerprint,
+        committed: Boolean(committed),
+        listDestination: Boolean(destination),
+      });
     },
     async runPublishingProviderMutation<T>(ref: DurableJobRef, request: PublishingMutationRequest<T>): Promise<T> {
       const plan = get(ref, request.operation);
@@ -291,7 +325,9 @@ export function createProviderMutationRegistry(options: {
         options.firestore.collection(PROVIDER_MUTATION_SESSIONS).doc(plan.session.id).collection('requests')
       );
       if (requests.empty) return prepared;
-      const seal = await prepareAcknowledgedProjectionSeal(tx, plan.session);
+      const seal = await prepareAcknowledgedProjectionSeal(tx, plan.session, {
+        completesActivity: !plan.listDestination,
+      });
       return {
         alreadyCommitted: false,
         commit: () => {
@@ -353,6 +389,7 @@ export function createProviderMutationRegistry(options: {
       );
     },
     async abortProviderMutationPlan(ref: DurableJobRef, input: { operation: string }): Promise<void> {
+      destinationFor(input.operation);
       let session = context(ref).get(input.operation)?.session;
       if (!session) {
         session = await options.firestore.runTransaction(async (tx) => {

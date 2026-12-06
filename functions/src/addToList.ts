@@ -2,6 +2,8 @@ import {
   createDurableWriteBatch,
   commitDurableProjection,
   isDurablePublishingOperation,
+  getPublishingListDestination,
+  getPublishingMutationOperation,
 } from './temporal/publishing/durableOperationContext';
 import { CallableRequest, HttpsError, onCall } from 'firebase-functions/v2/https';
 import { isAxiosError } from 'axios';
@@ -1656,6 +1658,20 @@ const recoverPlacementAfterFailedMutation = async ({
     actualPlacement,
   };
 };
+
+/** The worker holds the media lease once and every physical list lease in this
+ * destination's revalidated chain. Keep the recursive overflow writes ordered. */
+export async function addPublishingListDestination(
+  listId: string,
+  mediaItem: SubsplashMediaItem,
+  token: string,
+  operationKey: string
+) {
+  if (!getPublishingListDestination() || getPublishingListDestination() !== getPublishingMutationOperation())
+    throw new Error('PROVIDER_MUTATION_PLAN_CONTEXT_REQUIRED');
+  await assertSubsplashMediaItemExists(mediaItem, token);
+  return processListStep(listId, mediaItem, token, getConfiguredMaxListSize(), true, true, true, operationKey);
+}
 
 export const addToListDomain = async (
   request: Pick<CallableRequest<AddtoListInputType>, 'data' | 'auth'>

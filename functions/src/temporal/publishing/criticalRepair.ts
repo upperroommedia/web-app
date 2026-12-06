@@ -1,3 +1,4 @@
+import { assertListDestinationRepairSet, isListDestinationOperation } from './listDestinationAuthority';
 import {
   SERMON_DELETION_PARTIAL_STOPS,
   prepareSermonDeletionPartialStop,
@@ -419,6 +420,14 @@ export async function preparePublishingCriticalRepair(
         .where('scope.jobId', '==', ref.jobId)
         .where('state', '==', 'active')
     );
+    if (sessions.size > 1 || sessions.docs.some((s) => isListDestinationOperation(ref, s.get('scope.operation')))) {
+      await assertListDestinationRepairSet(
+        tx,
+        db,
+        ref,
+        sessions.docs.map((s) => s.id)
+      );
+    }
     for (const session of sessions.docs) {
       if (session.get('state') !== 'active') continue;
       try {
@@ -1275,25 +1284,48 @@ export async function repairPublishingCritical(
       .filter((op): op is AcknowledgedProjectionOperation => op.kind === 'acknowledged_projection')
       .map((op) => op.sessionId)
   );
-  const held = (
-    await abortProvablyUnsentProviderMutationSessionsForJob(
-      deps.firestore,
-      ref,
-      async (mutate) => {
-        let result: Awaited<ReturnType<typeof mutate>> | undefined;
-        await deps.commitCurrent(ref, async (tx) => {
-          result = await mutate(tx);
-        });
-        return result!;
-      },
-      { preserveSessionIds: certifiedDeleteId ? [certifiedDeleteId] : [] }
-    )
-  ).find(
+  const remainingSessions = await abortProvablyUnsentProviderMutationSessionsForJob(
+    deps.firestore,
+    ref,
+    async (mutate) => {
+      let result: Awaited<ReturnType<typeof mutate>> | undefined;
+      await deps.commitCurrent(ref, async (tx) => {
+        result = await mutate(tx);
+      });
+      return result!;
+    },
+    { preserveSessionIds: certifiedDeleteId ? [certifiedDeleteId] : [] }
+  );
+  const held = remainingSessions.find(
     (session) =>
       session.state === 'active' && !certifiedSessions.has(session.sessionId) && session.sessionId !== certifiedDeleteId
   );
-  if (held)
-    return { state: 'blocked', code: 'PUBLISHING_CANCEL_MUTATION_REVIEW_REQUIRED', mutationSessionId: held.sessionId };
+  if (held) {
+    // Only disjoint, format-bound destination projections may settle while an
+    // uncertified sibling stays held. The job itself remains blocked afterwards.
+    if (
+      !certifiedSessions.size ||
+      deleteOperations.length ||
+      !certificate.operations.every((op) => op.kind === 'acknowledged_projection' || op.kind === 'provider_read') ||
+      !remainingSessions.every((s) => isListDestinationOperation(ref, s.operation)) ||
+      !remainingSessions.some((s) => certifiedSessions.has(s.sessionId))
+    ) {
+      return {
+        state: 'blocked',
+        code: 'PUBLISHING_CANCEL_MUTATION_REVIEW_REQUIRED',
+        mutationSessionId: held.sessionId,
+      };
+    }
+    await deps.commitCurrent(ref, (tx) =>
+      assertListDestinationRepairSet(
+        tx,
+        deps.firestore,
+        ref,
+        remainingSessions.map((s) => s.sessionId),
+        [...certifiedSessions]
+      )
+    );
+  }
   if (certifiedDeleteId) {
     const persisted = await deps.firestore.doc(`${PROVIDER_MUTATION_SESSIONS}/${certifiedDeleteId}`).get();
     if (persisted.get('state') === 'committed') {
@@ -1372,12 +1404,13 @@ export async function repairPublishingCritical(
   const observations = new Map<string, CriticalRepairObservation>();
   const providerObservations: import('./criticalAcknowledgedRepair').AcknowledgedProviderObservation[] = [];
   const settledUiSteps = new Set<string>(),
-    settledSessions = new Set<string>();
+    settledSessions = new Set<string>(),
+    preservedSessions = new Set<string>();
   let readsCompleted = 0,
     writesCompleted = 0,
     deletesCompleted = 0,
     partialStop = false,
-    factualPrefixPreservesContent = false;
+    onlyReadsAndAcknowledgedProjections = true;
   const key = (resource: RepairResource) => publishingCriticalRepairDigest(resource);
   const read = async (op: Extract<FixedRepairOperation, { kind: 'provider_read' }>, persistAbsence = true) => {
     await deps.authorizeOperation(op);
@@ -1422,6 +1455,15 @@ export async function repairPublishingCritical(
     return value;
   };
   const operationStream = async function* () {
+    if (held) {
+      // This narrow pass may only apply a sibling's certified original ACK
+      // projection. All other certificate operations await the unresolved owner.
+      for (const op of certificate.operations) {
+        if (op.kind === 'acknowledged_projection' && remainingSessions.some((s) => s.sessionId === op.sessionId))
+          yield op;
+      }
+      return;
+    }
     if (certificate.catalog) {
       let cursor = 0;
       do {
@@ -1437,6 +1479,8 @@ export async function repairPublishingCritical(
   };
   const observationScope = deps.getRepairObservationScope ? await deps.getRepairObservationScope() : undefined;
   for await (const op of operationStream()) {
+    if (op.kind !== 'provider_read' && op.kind !== 'acknowledged_projection')
+      onlyReadsAndAcknowledgedProjections = false;
     if (!validateCriticalRepairOperation(op)) fail();
     if (op.kind === 'publishing_zero_effects_stop' || op.kind === 'sermon_deletion_partial_stop') fail();
     if (op.kind === 'local_sermon_delete') {
@@ -1575,7 +1619,7 @@ export async function repairPublishingCritical(
       settledSessions.add(op.sessionId);
       // Only the immutable candidate's explicit root/reference preservation
       // proof may suppress cleanup. A generic partial result is insufficient.
-      factualPrefixPreservesContent ||= committed.factualNonDestructiveStop === true;
+      if (committed.factualNonDestructiveStop === true) preservedSessions.add(op.sessionId);
       if (!committed.partialStop) for (const step of committed.settledUiStepIds ?? []) settledUiSteps.add(step);
       continue;
     }
@@ -1829,6 +1873,16 @@ export async function repairPublishingCritical(
       };
     }
   }
+  if (held)
+    return {
+      state: 'blocked',
+      code: 'PUBLISHING_CANCEL_MUTATION_REVIEW_REQUIRED',
+      mutationSessionId: held.sessionId,
+      settledMutationSessionIds: [...settledSessions].sort(),
+      readsCompleted,
+      writesCompleted,
+      deletesCompleted,
+    };
   if (deleteGuard)
     return {
       state: 'blocked',
@@ -1843,10 +1897,10 @@ export async function repairPublishingCritical(
     ...(settledSessions.size ? { settledMutationSessionIds: [...settledSessions].sort() } : {}),
     ...(!partialStop && settledUiSteps.size ? { settledUiStepIds: [...settledUiSteps].sort() } : {}),
     ...(partialStop &&
-    factualPrefixPreservesContent &&
+    onlyReadsAndAcknowledgedProjections &&
     deletesCompleted === 0 &&
-    certificate.operations.filter((op) => op.kind === 'acknowledged_projection').length === 1 &&
-    certificate.operations.every((op) => op.kind === 'acknowledged_projection' || op.kind === 'provider_read')
+    certifiedSessions.size > 0 &&
+    [...certifiedSessions].every((sessionId) => preservedSessions.has(sessionId))
       ? { providerEffects: 'partial' as const, contentPreserved: true as const }
       : {}),
     mode:
