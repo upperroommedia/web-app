@@ -106,6 +106,8 @@ describe('editSubsplashSermon lock contract', () => {
   it('publishes all tags at the supported limits', async () => {
     const topics = Array.from({ length: 10 }, (_, index) => `Topic ${index}`);
     const speakers = Array.from({ length: 3 }, (_, index) => ({ name: `Speaker ${index}` }));
+    const tags = [...speakers.map(({ name }) => `speaker:${name}`), ...topics.map((topic) => `topic:${topic}`)];
+    mockAxios.mockResolvedValue({ data: { id: 'media-item-123', tags } } as never);
     await editHandler({ auth: { token: { role: 'admin' } }, data: { ...buildValidPayload(), topics, speakers } });
     const mediaCall = mockAxios.mock.calls.find(([config]) =>
       (config as { url?: string }).url?.includes('/media/v1/media-items')
@@ -123,12 +125,28 @@ describe('editSubsplashSermon lock contract', () => {
   ])('preserves the omitted tag category on a partial edit: %j', async ({ change, expected }) => {
     mockAxios.mockResolvedValueOnce({ data: { tags: ['speaker:Fr Michael Sorial', 'topic:Faith'] } } as never);
     const { operationKey, subsplashId } = buildValidPayload();
+    mockAxios.mockResolvedValue({ data: { id: subsplashId, tags: expected } } as never);
     await editHandler({
       auth: { token: { role: 'admin' } },
       data: { operationKey, subsplashId, ...change },
     });
     const patch = mockAxios.mock.calls[1][0] as unknown as { data: string };
     expect(JSON.parse(patch.data).tags).toEqual(expected);
+  });
+
+  it('waits for an explicit clear to persist without issuing a second PATCH', async () => {
+    const { subsplashId } = buildValidPayload();
+    mockAxios.mockResolvedValueOnce({ data: { id: subsplashId } } as never)
+      .mockResolvedValueOnce({ data: { id: subsplashId, tags: ['speaker:Still visible'] } } as never)
+      .mockResolvedValueOnce({ data: { id: subsplashId } } as never);
+
+    await editHandler({ auth: { token: { role: 'admin' } }, data: buildValidPayload() });
+
+    expect(mockAxios.mock.calls.map(([config]) => config)).toEqual([
+      expect.objectContaining({ method: 'PATCH' }),
+      expect.objectContaining({ method: 'GET' }),
+      expect.objectContaining({ method: 'GET' }),
+    ]);
   });
 
   it('wraps edit mutations with idempotency and media-item lock scope', async () => {
@@ -164,7 +182,7 @@ describe('editSubsplashSermon lock contract', () => {
     const second = await editHandler(request);
 
     expect(first).toEqual(second);
-    expect(mockAxios).toHaveBeenCalledTimes(1);
+    expect(mockAxios).toHaveBeenCalledTimes(2);
   });
 
   it('preserves standard busy lock details when contention occurs', async () => {
@@ -270,6 +288,9 @@ describe('editSubsplashSermon lock contract', () => {
       }
       if (method === 'PUT' && request.url === 'https://upload.test/wide-repaired') {
         return Promise.resolve({ data: null, status: 200 } as never);
+      }
+      if (method === 'GET' && request.url === 'https://core.subsplash.com/media/v1/media-items/media-item-123') {
+        return Promise.resolve({ data: { id: 'media-item-123' } } as never);
       }
       if (method === 'PATCH' && request.url === 'https://core.subsplash.com/media/v1/media-items/media-item-123') {
         return Promise.resolve({ data: { ok: true } } as never);

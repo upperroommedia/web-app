@@ -12,7 +12,7 @@ import { withSubsplashLocks } from './locks/withSubsplashLocks';
 import { emitOperationalAlert } from './notifications/emitOperationalAlert';
 import { subsplashSecretsWithRuntimeAlerts } from './subsplashSecrets';
 import { getSubsplashMediaItemDetails } from './helpers/subsplashMediaItems';
-import { buildSubsplashTags } from './helpers/subsplashTags';
+import { buildSubsplashTags, readVerifiedSubsplashTags } from './helpers/subsplashTags';
 import { repairMismatchedSubsplashImageRefs } from './helpers/subsplashImageRefs';
 
 const normalizeOptionalText = (value: unknown): string | undefined => {
@@ -114,7 +114,8 @@ const editSubsplashSermon = onCall(
               'PATCH',
               requestData
             );
-            return (await axios(config)).data;
+            const result = (await axios(config)).data;
+            return tags === undefined ? result : await readVerifiedSubsplashTags(subsplashId, bearerToken, tags);
           },
           { operationKey }
         )

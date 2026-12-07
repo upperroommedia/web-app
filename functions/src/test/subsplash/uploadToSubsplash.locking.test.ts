@@ -1,3 +1,4 @@
+import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import axios from 'axios';
 import { HttpsError } from 'firebase-functions/v2/https';
 import { buildSubsplashLockBusyError } from '../../locks/contentionError';
@@ -111,15 +112,14 @@ describe('uploadToSubsplash lock contract', () => {
     const tags = [...speakers.map(({ name }) => `speaker:${name}`), ...topics.map((topic) => `topic:${topic}`)];
     mockAxios.mockResolvedValue({ data: { id: 'media-item-1', tags } } as never);
     await uploadHandler({ auth: { token: { role: 'admin' } }, data: { ...buildValidPayload(), topics, speakers } });
-    const mediaCall = mockAxios.mock.calls.find(([config]) =>
-      (config as { url?: string }).url?.includes('/media/v1/media-items')
-    );
-    expect(mediaCall).toBeDefined();
-    expect(mockAxios).toHaveBeenCalledTimes(3);
-    expect(JSON.parse(String((mediaCall![0] as unknown as { data: string }).data)).tags).toEqual([
-      ...speakers.map((speaker) => `speaker:${speaker.name}`),
-      ...topics.map((topic) => `topic:${topic}`),
+    const mediaUrl = 'https://core.subsplash.com/media/v1/media-items';
+    const requests = mockAxios.mock.calls.map(([request]) => request);
+    expect(requests.slice(2)).toEqual([
+      expect.objectContaining({ method: 'POST', url: mediaUrl }),
+      expect.objectContaining({ method: 'PATCH', url: mediaUrl + '/media-item-1', data: expect.objectContaining({ tags }) }),
+      expect.objectContaining({ method: 'GET', url: mediaUrl + '/media-item-1' }),
     ]);
+    expect(JSON.parse(String((requests[2] as unknown as { data: string }).data))).not.toHaveProperty('tags');
   });
 
   it('resumes an unconfirmed tag update on the same media item after a fresh publish click', async () => {
@@ -133,21 +133,48 @@ describe('uploadToSubsplash lock contract', () => {
       .mockResolvedValueOnce({ data: { id: 'audio-1' } } as never)
       .mockResolvedValueOnce({ data: { status: 'queued' } } as never)
       .mockResolvedValueOnce({ data: created } as never)
-      .mockResolvedValueOnce({ data: created } as never);
+      .mockResolvedValueOnce({ data: { ...created, tags } } as never)
+      .mockResolvedValue({ data: created } as never);
 
     await expect(uploadHandler(request)).rejects.toThrow();
     mockAxios
       .mockResolvedValueOnce({ data: created } as never)
-      .mockResolvedValueOnce({ data: { ...created, tags } } as never);
+      .mockResolvedValueOnce({ data: { ...created, tags } } as never)
+      .mockResolvedValueOnce({ data: { ...created, tags: [...tags].reverse() } } as never);
     await expect(uploadHandler({ ...request, data: { ...request.data, operationKey: 'retry' } }))
-      .resolves.toMatchObject({ id: created.id, tags });
+      .resolves.toMatchObject({ id: created.id, tags: [...tags].reverse() });
 
     const requests = mockAxios.mock.calls.map(([config]) => config);
     const mediaItemUrl = 'https://core.subsplash.com/media/v1/media-items/remote-item';
     const tagPatch = expect.objectContaining({
       method: 'PATCH', url: mediaItemUrl, data: { id: created.id, app_key: '9XTSHD', tags },
     });
-    expect(requests.slice(3)).toEqual([tagPatch, expect.objectContaining({ method: 'GET', url: mediaItemUrl }), tagPatch]);
+    const getItem = expect.objectContaining({ method: 'GET', url: mediaItemUrl });
+    expect(requests.slice(3)).toEqual([tagPatch, getItem, getItem, getItem, getItem, tagPatch, getItem]);
+  });
+
+  it('reconciles a changed selection on resume and preserves independently added tags', async () => {
+    const lockKey = 'sermon-with-pending-tags';
+    const mediaItemId = 'existing-media';
+    const pending = firebaseAdmin.firestore().collection('subsplashPendingUploadTags').doc(lockKey);
+    await pending.set({ mediaItemId, requestedTags: ['speaker:Previous'] });
+    const expected = ['topic:Added on dashboard', 'speaker:Replacement'];
+    mockAxios
+      .mockResolvedValueOnce({ data: { id: mediaItemId, tags: ['speaker:Previous', expected[0]] } } as never)
+      .mockResolvedValueOnce({ data: {} } as never)
+      .mockResolvedValueOnce({ data: { id: mediaItemId, tags: expected } } as never);
+
+    await uploadHandler({
+      auth: { token: { role: 'admin' } },
+      data: { ...buildValidPayload(), lockKey, speakers: [{ name: 'Replacement' }] },
+    });
+
+    expect(mockAxios.mock.calls.map(([request]) => request)).toEqual([
+      expect.objectContaining({ method: 'GET' }),
+      expect.objectContaining({ method: 'PATCH', data: expect.objectContaining({ tags: expected }) }),
+      expect.objectContaining({ method: 'GET' }),
+    ]);
+    expect((await pending.get()).exists).toBe(false);
   });
 
   it('wraps mutations with idempotency and media-item lock scope', async () => {

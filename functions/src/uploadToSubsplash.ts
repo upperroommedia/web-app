@@ -13,7 +13,7 @@ import { withSubsplashLocks } from './locks/withSubsplashLocks';
 import { emitOperationalAlert } from './notifications/emitOperationalAlert';
 import { subsplashSecretsWithRuntimeAlerts } from './subsplashSecrets';
 import { getSubsplashMediaItemDetails, type SubsplashMediaItemDetails } from './helpers/subsplashMediaItems';
-import { buildSubsplashTags } from './helpers/subsplashTags';
+import { buildSubsplashTags, hasSameSubsplashTags, readVerifiedSubsplashTags } from './helpers/subsplashTags';
 import { repairMismatchedSubsplashImageRefs } from './helpers/subsplashImageRefs';
 
 export interface UPLOAD_TO_SUBSPLASH_INCOMING_DATA {
@@ -56,8 +56,7 @@ const transcodeAudio = async (audioSrc: string, audioId: string, bearerToken: st
 
 const createMediaItem = async (
   data: UPLOAD_TO_SUBSPLASH_INCOMING_DATA,
-  bearerToken: string,
-  tags: string[]
+  bearerToken: string
 ): Promise<SubsplashMediaItemDetails> => {
   // Post the audio and retrieve the audio id
   const audioId = await createAudioRef(data.audioTitle, bearerToken);
@@ -69,8 +68,6 @@ const createMediaItem = async (
 
   const requestData = JSON.stringify({
     app_key: '9XTSHD',
-    scriptures: [],
-    tags,
     title: data.title,
     subtitle: data.subtitle,
     summary: data.description,
@@ -144,7 +141,9 @@ const uploadToSubsplash = onCall({ secrets: subsplashSecretsWithRuntimeAlerts },
           const tags = buildSubsplashTags(data);
           // The UI can use a fresh operation key on retry. Recover by sermon while its media-item lock is held.
           const pending = firebaseAdmin.firestore().collection('subsplashPendingUploadTags').doc(lockKey);
-          const pendingId: string | undefined = (await pending.get()).get('mediaItemId');
+          const checkpoint = await pending.get();
+          const pendingId: string | undefined = checkpoint.get('mediaItemId');
+          const previousTags: string[] = checkpoint.get('requestedTags') ?? [];
           let item: SubsplashMediaItemDetails | undefined;
           if (pendingId) {
             try {
@@ -153,29 +152,31 @@ const uploadToSubsplash = onCall({ secrets: subsplashSecretsWithRuntimeAlerts },
               if (!isAxiosError(error) || error.response?.status !== 404) throw error;
             }
           }
-          item ??= await createMediaItem(data, bearerToken, tags);
-          if (!item.id) throw new Error('Subsplash returned a media item without an ID.');
+          const resuming = item !== undefined;
+          item ??= await createMediaItem(data, bearerToken);
+          if (!item.id || (resuming && item.id !== pendingId)) throw new Error('Subsplash returned an invalid media ID.');
 
-          // Subsplash can accept the POST but omit its tags. A PATCH on the existing item persists them.
-          if (tags.every((tag) => item.tags?.includes(tag))) {
+          // Tag PATCH replaces the whole array. Preserve unrelated tags, including ones added while retrying.
+          const retained = (item.tags ?? []).filter((tag) => !resuming || !previousTags.includes(tag));
+          const expected = [...new Set([...retained, ...tags])];
+          if (resuming ? hasSameSubsplashTags(item.tags, expected) : !tags.length) {
             if (pendingId) await pending.delete();
             return item;
           }
 
-          if (pendingId !== item.id) await pending.set({ mediaItemId: item.id });
-          const expected = [...new Set([...(item.tags ?? []), ...tags])];
+          // Keep ownership of earlier attempts until verification so a changed selection can still remove them.
+          const requestedTags = resuming ? [...new Set([...previousTags, ...tags])] : tags;
+          await pending.set({ mediaItemId: item.id, requestedTags });
           const config = createAxiosConfig(
             `https://core.subsplash.com/media/v1/media-items/${item.id}`,
             bearerToken,
             'PATCH',
             { id: item.id, app_key: '9XTSHD', tags: expected }
           );
-          const patched = (await axios<SubsplashMediaItemDetails>(config)).data;
-          if (patched.id !== item.id || !expected.every((tag) => patched.tags?.includes(tag))) {
-            throw new Error(`Subsplash did not confirm tags for media item ${item.id}.`);
-          }
+          await axios(config);
+          const verified = await readVerifiedSubsplashTags(item.id, bearerToken, expected);
           await pending.delete();
-          return patched;
+          return verified;
         },
         { operationKey }
       )

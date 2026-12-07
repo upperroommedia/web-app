@@ -59,3 +59,11 @@ _Avoid_: Speaker submission, pending speaker
 **Role Request**:
 A user's request for elevated app permissions such as uploader or publisher.
 _Avoid_: Permission request, access request
+
+## Subsplash media item tags
+
+The media library dashboard creates an item before saving its speaker and topic tags. In December 2026 we reproduced a successful media-item POST that silently dropped every tag on a private draft. Our publisher saves the returned media ID, applies tags with PATCH, and confirms them with a fresh GET before completing the tagged upload.
+
+On PATCH, omitting `tags` preserves the existing tags. Sending `tags` replaces the entire array. An empty array clears the tags, and subsequent reads can omit the field. Compare the persisted tags as a set. A topics-only edit must carry forward existing speakers, and a speakers-only edit must carry forward existing topics.
+
+For other media metadata, the observed create responses trimmed surrounding whitespace, omitted blank subtitles, and stored the calendar date at midnight UTC. Audio and image references can be compared by their IDs.
