@@ -11,6 +11,8 @@ import { withIdempotency } from './locks/withIdempotency';
 import { withSubsplashLocks } from './locks/withSubsplashLocks';
 import { emitOperationalAlert } from './notifications/emitOperationalAlert';
 import { subsplashSecretsWithRuntimeAlerts } from './subsplashSecrets';
+import { getSubsplashMediaItemDetails } from './helpers/subsplashMediaItems';
+import { buildSubsplashTags } from './helpers/subsplashTags';
 import { repairMismatchedSubsplashImageRefs } from './helpers/subsplashImageRefs';
 
 const normalizeOptionalText = (value: unknown): string | undefined => {
@@ -59,15 +61,16 @@ const editSubsplashSermon = onCall(
       return await withIdempotency(operationKey, async () =>
         withSubsplashLocks(
           [`media-item:${subsplashId}`],
-	          async () => {
-	            const bearerToken = await authenticateSubsplash();
-            // create media item with title
-            let tags: string[] = [];
-            if (Array.isArray(data.speakers)) {
-              tags = tags.concat(data.speakers.map((speaker) => `speaker:${speaker.name}`));
-            }
-            if (Array.isArray(data.topics)) {
-              tags = tags.concat(data.topics.map((topic: string) => `topic:${topic}`));
+          async () => {
+            const bearerToken = await authenticateSubsplash();
+            let tags: string[] | undefined;
+            if (data.speakers !== undefined || data.topics !== undefined) {
+              tags = buildSubsplashTags(data);
+              if (data.speakers === undefined || data.topics === undefined) {
+                const current = await getSubsplashMediaItemDetails(subsplashId, bearerToken);
+                const replacedPrefix = data.speakers === undefined ? 'topic:' : 'speaker:';
+                tags = [...(current.tags ?? []).filter((tag) => !tag.startsWith(replacedPrefix)), ...tags];
+              }
             }
 
             const repairedImages = Array.isArray(data.images)
@@ -93,7 +96,7 @@ const editSubsplashSermon = onCall(
             // only send non null values to subsplash
             const requestData = JSON.stringify({
               app_key: '9XTSHD',
-              ...(Array.isArray(data.speakers) || Array.isArray(data.topics) ? { tags } : {}),
+              tags,
               ...(typeof data.title === 'string' ? { title: data.title } : {}),
               ...(normalizedSubtitle ? { subtitle: normalizedSubtitle } : {}),
               ...(typeof data.description === 'string' ? { summary: data.description } : {}),

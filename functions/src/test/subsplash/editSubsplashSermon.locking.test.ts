@@ -117,6 +117,20 @@ describe('editSubsplashSermon lock contract', () => {
     ]);
   });
 
+  it.each([
+    { change: { topics: ['Grace'] }, expected: ['speaker:Fr Michael Sorial', 'topic:Grace'] },
+    { change: { speakers: [] }, expected: ['topic:Faith'] },
+  ])('preserves the omitted tag category on a partial edit: %j', async ({ change, expected }) => {
+    mockAxios.mockResolvedValueOnce({ data: { tags: ['speaker:Fr Michael Sorial', 'topic:Faith'] } } as never);
+    const { operationKey, subsplashId } = buildValidPayload();
+    await editHandler({
+      auth: { token: { role: 'admin' } },
+      data: { operationKey, subsplashId, ...change },
+    });
+    const patch = mockAxios.mock.calls[1][0] as unknown as { data: string };
+    expect(JSON.parse(patch.data).tags).toEqual(expected);
+  });
+
   it('wraps edit mutations with idempotency and media-item lock scope', async () => {
     await editHandler({
       auth: { token: { role: 'admin' } },

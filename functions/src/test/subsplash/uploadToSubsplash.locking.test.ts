@@ -18,6 +18,7 @@ jest.mock('../../subsplashUtils', () => ({
 }));
 
 jest.mock('axios');
+jest.mock('../../notifications/emitOperationalAlert', () => ({ emitOperationalAlert: jest.fn() }));
 jest.mock('../../locks/withIdempotency', () => ({
   withIdempotency: jest.fn(async (_operationKey: string, run: () => Promise<unknown>) => run()),
 }));
@@ -107,15 +108,46 @@ describe('uploadToSubsplash lock contract', () => {
   it('publishes all tags at the supported limits', async () => {
     const topics = Array.from({ length: 10 }, (_, index) => `Topic ${index}`);
     const speakers = Array.from({ length: 3 }, (_, index) => ({ name: `Speaker ${index}` }));
+    const tags = [...speakers.map(({ name }) => `speaker:${name}`), ...topics.map((topic) => `topic:${topic}`)];
+    mockAxios.mockResolvedValue({ data: { id: 'media-item-1', tags } } as never);
     await uploadHandler({ auth: { token: { role: 'admin' } }, data: { ...buildValidPayload(), topics, speakers } });
     const mediaCall = mockAxios.mock.calls.find(([config]) =>
       (config as { url?: string }).url?.includes('/media/v1/media-items')
     );
     expect(mediaCall).toBeDefined();
+    expect(mockAxios).toHaveBeenCalledTimes(3);
     expect(JSON.parse(String((mediaCall![0] as unknown as { data: string }).data)).tags).toEqual([
       ...speakers.map((speaker) => `speaker:${speaker.name}`),
       ...topics.map((topic) => `topic:${topic}`),
     ]);
+  });
+
+  it('resumes an unconfirmed tag update on the same media item after a fresh publish click', async () => {
+    const created = { id: 'remote-item' };
+    const tags = ['speaker:Fr Michael Sorial', 'topic:Faith'];
+    const request = {
+      auth: { token: { role: 'admin' } },
+      data: { ...buildValidPayload(), speakers: [{ name: 'Fr Michael Sorial' }], topics: ['Faith'] },
+    };
+    mockAxios
+      .mockResolvedValueOnce({ data: { id: 'audio-1' } } as never)
+      .mockResolvedValueOnce({ data: { status: 'queued' } } as never)
+      .mockResolvedValueOnce({ data: created } as never)
+      .mockResolvedValueOnce({ data: created } as never);
+
+    await expect(uploadHandler(request)).rejects.toThrow();
+    mockAxios
+      .mockResolvedValueOnce({ data: created } as never)
+      .mockResolvedValueOnce({ data: { ...created, tags } } as never);
+    await expect(uploadHandler({ ...request, data: { ...request.data, operationKey: 'retry' } }))
+      .resolves.toMatchObject({ id: created.id, tags });
+
+    const requests = mockAxios.mock.calls.map(([config]) => config);
+    const mediaItemUrl = 'https://core.subsplash.com/media/v1/media-items/remote-item';
+    const tagPatch = expect.objectContaining({
+      method: 'PATCH', url: mediaItemUrl, data: { id: created.id, app_key: '9XTSHD', tags },
+    });
+    expect(requests.slice(3)).toEqual([tagPatch, expect.objectContaining({ method: 'GET', url: mediaItemUrl }), tagPatch]);
   });
 
   it('wraps mutations with idempotency and media-item lock scope', async () => {
@@ -201,7 +233,7 @@ describe('uploadToSubsplash lock contract', () => {
       if (method === 'PUT' && request.url === 'https://upload.test/wide-repaired') {
         return Promise.resolve({ data: null, status: 200 } as never);
       }
-      if (method === 'POST' && request.url === ' https://core.subsplash.com/files/v1/audios') {
+      if (method === 'POST' && request.url === 'https://core.subsplash.com/files/v1/audios') {
         return Promise.resolve({ data: { id: 'audio-1' } } as never);
       }
       if (method === 'POST' && request.url === 'https://core.subsplash.com/transcoder/v1/jobs') {

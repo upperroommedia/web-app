@@ -1,3 +1,4 @@
+import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { getSubsplashTagValidationError } from '@upperroom/shared/shared/subsplashTagValidation';
 import { logger } from 'firebase-functions/v2';
 import { onCall, CallableRequest, HttpsError } from 'firebase-functions/v2/https';
@@ -11,6 +12,8 @@ import { withIdempotency } from './locks/withIdempotency';
 import { withSubsplashLocks } from './locks/withSubsplashLocks';
 import { emitOperationalAlert } from './notifications/emitOperationalAlert';
 import { subsplashSecretsWithRuntimeAlerts } from './subsplashSecrets';
+import { getSubsplashMediaItemDetails, type SubsplashMediaItemDetails } from './helpers/subsplashMediaItems';
+import { buildSubsplashTags } from './helpers/subsplashTags';
 import { repairMismatchedSubsplashImageRefs } from './helpers/subsplashImageRefs';
 
 export interface UPLOAD_TO_SUBSPLASH_INCOMING_DATA {
@@ -30,7 +33,7 @@ export interface UPLOAD_TO_SUBSPLASH_INCOMING_DATA {
 
 const createAudioRef = async (title: string, bearerToken: string): Promise<string> => {
   const data = { app_key: '9XTSHD', title: title };
-  const axiosConfig = createAxiosConfig(' https://core.subsplash.com/files/v1/audios', bearerToken, 'POST', data);
+  const axiosConfig = createAxiosConfig('https://core.subsplash.com/files/v1/audios', bearerToken, 'POST', data);
   return (await axios(axiosConfig)).data.id;
 };
 
@@ -49,6 +52,55 @@ const transcodeAudio = async (audioSrc: string, audioId: string, bearerToken: st
   };
   const axiosConfig = createAxiosConfig('https://core.subsplash.com/transcoder/v1/jobs', bearerToken, 'POST', data);
   return await axios(axiosConfig);
+};
+
+const createMediaItem = async (
+  data: UPLOAD_TO_SUBSPLASH_INCOMING_DATA,
+  bearerToken: string,
+  tags: string[]
+): Promise<SubsplashMediaItemDetails> => {
+  // Post the audio and retrieve the audio id
+  const audioId = await createAudioRef(data.audioTitle, bearerToken);
+  logger.info(`Audio ID: ${audioId}`);
+  // transcode the audio from a public url tagged to the audio id
+  const transcodeResponse = await transcodeAudio(data.audioUrl, audioId, bearerToken);
+  logger.info(`Transcode status: ${transcodeResponse.data.status}`);
+  const repairedImages = await repairMismatchedSubsplashImageRefs(data.images, bearerToken);
+
+  const requestData = JSON.stringify({
+    app_key: '9XTSHD',
+    scriptures: [],
+    tags,
+    title: data.title,
+    subtitle: data.subtitle,
+    summary: data.description,
+    date: data.date,
+    auto_publish: data.autoPublish ?? false,
+    _embedded: {
+      images: repairedImages
+        .map((image) => {
+          const remoteImageId = image.subsplashId || image.id;
+          if (!remoteImageId) {
+            return undefined;
+          }
+
+          return {
+            id: remoteImageId,
+            type: image.type,
+          };
+        })
+        .filter((image): image is { id: string; type: ImageType['type'] } => image !== undefined),
+      audio: { id: audioId },
+    },
+  });
+  logger.log('request data', requestData);
+  const config = createAxiosConfig(
+    'https://core.subsplash.com/media/v1/media-items',
+    bearerToken,
+    'POST',
+    requestData
+  );
+  return (await axios<SubsplashMediaItemDetails>(config)).data;
 };
 
 const isTransientUpstreamError = (error: unknown): error is AxiosError =>
@@ -89,57 +141,41 @@ const uploadToSubsplash = onCall({ secrets: subsplashSecretsWithRuntimeAlerts },
         [`media-item:${lockKey}`],
         async () => {
           const bearerToken = await authenticateSubsplash();
-          // create media item with title
-          let tags: string[] = [];
-          if (Array.isArray(data.speakers)) {
-            tags = tags.concat(data.speakers.map((speaker) => `speaker:${speaker.name}`));
+          const tags = buildSubsplashTags(data);
+          // The UI can use a fresh operation key on retry. Recover by sermon while its media-item lock is held.
+          const pending = firebaseAdmin.firestore().collection('subsplashPendingUploadTags').doc(lockKey);
+          const pendingId: string | undefined = (await pending.get()).get('mediaItemId');
+          let item: SubsplashMediaItemDetails | undefined;
+          if (pendingId) {
+            try {
+              item = await getSubsplashMediaItemDetails(pendingId, bearerToken);
+            } catch (error) {
+              if (!isAxiosError(error) || error.response?.status !== 404) throw error;
+            }
           }
-          if (Array.isArray(data.topics)) {
-            tags = tags.concat(data.topics.map((topic: string) => `topic:${topic}`));
+          item ??= await createMediaItem(data, bearerToken, tags);
+          if (!item.id) throw new Error('Subsplash returned a media item without an ID.');
+
+          // Subsplash can accept the POST but omit its tags. A PATCH on the existing item persists them.
+          if (tags.every((tag) => item.tags?.includes(tag))) {
+            if (pendingId) await pending.delete();
+            return item;
           }
-          // Post the audio and retrieve the audio id
-          const audioId = await createAudioRef(data.audioTitle, bearerToken);
-          logger.info(`Audio ID: ${audioId}`);
-          // transcode the audio from a public url tagged to the audio id
-          const transcodeResponse = await transcodeAudio(data.audioUrl, audioId, bearerToken);
-          logger.info(`Transcode Statues: ${transcodeResponse.data.status}`);
-          // uploadToSubsplash with the audio id
-          const repairedImages = await repairMismatchedSubsplashImageRefs(data.images, bearerToken);
 
-          const requestData = JSON.stringify({
-            app_key: '9XTSHD',
-            scriptures: [],
-            tags: tags,
-            title: data.title,
-            subtitle: data.subtitle,
-            summary: data.description,
-            date: data.date,
-            auto_publish: data.autoPublish ?? false,
-            _embedded: {
-              images: repairedImages
-                .map((image) => {
-                  const remoteImageId = image.subsplashId || image.id;
-                  if (!remoteImageId) {
-                    return undefined;
-                  }
-
-                  return {
-                    id: remoteImageId,
-                    type: image.type,
-                  };
-                })
-                .filter((image): image is { id: string; type: ImageType['type'] } => image !== undefined),
-              audio: { id: audioId },
-            },
-          });
-          logger.log('request data', requestData);
+          if (pendingId !== item.id) await pending.set({ mediaItemId: item.id });
+          const expected = [...new Set([...(item.tags ?? []), ...tags])];
           const config = createAxiosConfig(
-            'https://core.subsplash.com/media/v1/media-items',
+            `https://core.subsplash.com/media/v1/media-items/${item.id}`,
             bearerToken,
-            'POST',
-            requestData
+            'PATCH',
+            { id: item.id, app_key: '9XTSHD', tags: expected }
           );
-          return (await axios(config)).data;
+          const patched = (await axios<SubsplashMediaItemDetails>(config)).data;
+          if (patched.id !== item.id || !expected.every((tag) => patched.tags?.includes(tag))) {
+            throw new Error(`Subsplash did not confirm tags for media item ${item.id}.`);
+          }
+          await pending.delete();
+          return patched;
         },
         { operationKey }
       )
