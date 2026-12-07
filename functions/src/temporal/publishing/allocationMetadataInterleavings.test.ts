@@ -20,7 +20,7 @@ function mockReference(path: string): any {
         : {
             exists: mockRecords.has(path),
             data: () => mockRecords.get(path),
-            get: (key: string) => mockRecords.get(path)?.[key],
+            get: (key: string) => key.split('.').reduce<any>((value, part) => value?.[part], mockRecords.get(path)),
           },
   };
 }
@@ -29,9 +29,14 @@ jest.mock('@upperroom/shared/firebase/firebaseAdmin', () => ({
   __esModule: true,
   default: {
     firestore: () => mockDb,
-    storage: () => ({ bucket: () => ({ file: () => ({}) }) }),
+    storage: () => ({ bucket: () => ({ name: 'urm-app.firebasestorage.app', file: () => ({}) }) }),
     auth: () => ({ getUser: async () => ({ uid: 'actor', customClaims: { role: 'admin' } }) }),
   },
+}));
+jest.mock('../../providerSandbox/http', () => ({
+  __esModule: true,
+  default: jest.fn(),
+  currentSandboxProfile: () => ({ mode: 'sandbox' }),
 }));
 jest.mock('../../uploadToSubsplash', () => ({ uploadToSubsplashDomain: jest.fn() }));
 jest.mock('../../uploadToSoundCloud', () => ({ uploadToSoundCloudDomain: jest.fn() }));
@@ -94,11 +99,19 @@ jest.mock('../../../../packages/orchestration/src/provider-usage', () => ({
     async (_tx, _db, input) => () => mockEvents.push(`index-settle-${input.resource.provider}`)
   ),
 }));
-jest.mock('./providerReadiness', () => ({}));
+jest.mock('./providerReadiness', () => ({ isSubsplashMediaPlayable: jest.fn(async () => true) }));
+jest.mock('./settlePublishingDeletionReceipts', () => ({ settlePublishingDeletionReceipts: jest.fn() }));
 jest.mock('./cancellation', () => ({}));
 jest.mock('./audioReplacement', () => ({}));
-jest.mock('./providerMutationGuard', () => ({ listProviderMutationSessionsForJob: jest.fn() }));
+jest.mock('./providerMutationGuard', () => ({
+  providerMutationFingerprint: jest.requireActual('./providerMutationGuard').providerMutationFingerprint,
+  listProviderMutationSessionsForJob: jest.fn(),
+}));
 jest.mock('./durableOperationContext', () => ({
+  isDurablePublishingOperation: () => true,
+  getDurablePublishingJobId: () => 'list-job',
+  runDurableTransaction: jest.fn(),
+  runPublishingProviderMutation: jest.fn(),
   beginProviderMutationPlan: jest.fn(async () => {
     mockEvents.push('acquire');
   }),
@@ -143,13 +156,24 @@ jest.mock('./updateMembership', () => ({
   commitPublishingUpdateMemberships: jest.fn(),
 }));
 
+import { addToListDomain } from '../../addToList';
+import { completeSubsplashUploadTags } from '../../helpers/subsplashUploadTags';
 import { createFirebasePublishingDependencies } from './firebaseDependencies';
+import { uploadEditorialFingerprint, uploadProviderMetadataFingerprint } from '../../helpers/subsplashUploadMetadata';
 import { capturePublishingAllocationSource } from './allocationBarrier';
 import { readPublishingAudioUrl } from '../../storageDownloadUrl';
 import { uploadToSubsplashDomain } from '../../uploadToSubsplash';
 import { editSubsplashSermonDomain } from '../../editSubsplashSermon';
 import { editSoundCloudSermonDomain } from '../../editSoundCloudSermon';
-import { beginProviderMutationPlan, prepareAcknowledgedProjectionPlan } from './durableOperationContext';
+import providerHttp from '../../providerSandbox/http';
+import { withSubsplashLocks } from '../../locks/withSubsplashLocks';
+import { createAxiosConfig } from '../../subsplashUtils';
+import {
+  beginProviderMutationPlan,
+  prepareAcknowledgedProjectionPlan,
+  runDurableTransaction,
+  runPublishingProviderMutation,
+} from './durableOperationContext';
 import { providerReceiptId } from './providerReceipts';
 jest.mock('../../storageDownloadUrl', () => ({
   readPublishingAudioUrl: jest.fn(async () => 'https://synthetic.invalid/audio'),
@@ -275,6 +299,288 @@ test('factory cannot bind an original positive create result after the captured 
   expect(mockRecords.get('durableActivityExecutions/original-create')).toEqual(evidence!.head);
   expect(uploadToSubsplashDomain).toHaveBeenCalledTimes(1);
   expect(f.store.releaseAudio).not.toHaveBeenCalled();
+});
+test('ordinary readiness cannot pass a pending or missing required tag checkpoint', async () => {
+  const f = factory(),
+    request = intent();
+  request.payload.sermon = { ...source(), topics: ['One'] };
+  mockRecords.set('sermons/sermon', { ...source(), subsplashId: 'original-media' });
+  await expect(f.deps.awaitSubsplashReady(ref, request)).rejects.toMatchObject({
+    code: 'PUBLISHING_PROVIDER_REPAIR_REQUIRED',
+  });
+  mockRecords.set('subsplashPendingUploadTags/sermon', {
+    mediaItemId: 'original-media',
+    state: 'durable_acknowledged',
+    desiredTags: ['topic:One'],
+  });
+  await expect(f.deps.awaitSubsplashReady(ref, request)).rejects.toMatchObject({
+    code: 'PUBLISHING_PROVIDER_REPAIR_REQUIRED',
+  });
+  expect(providerHttp).not.toHaveBeenCalled();
+  expect(beginProviderMutationPlan).not.toHaveBeenCalled();
+});
+
+test('a fresh publishing job repairs the original media with its own guarded PATCH after allocation was committed', async () => {
+  const f = factory();
+  const original = intent();
+  const sermon = { ...source(), topics: ['Original'] };
+  mockRecords.set('sermons/sermon', sermon);
+  original.payload.sermon = sermon;
+  original.payload.allocationSource = capturePublishingAllocationSource(sermon);
+  jest.mocked(uploadToSubsplashDomain).mockImplementationOnce(async (_input, callbacks) => {
+    await callbacks!.beforeCreateMedia!();
+    await callbacks!.commitCreatedMedia({ id: 'original-media' });
+    throw new Error('Interrupted before tag repair');
+  });
+  await expect(f.deps.ensureSubsplashMedia(ref, original)).rejects.toThrow('Interrupted before tag repair');
+  expect(mockRecords.get('sermons/sermon')?.subsplashId).toBe('original-media');
+  const checkpoint = 'subsplashPendingUploadTags/sermon';
+  expect(mockRecords.get(checkpoint)).toMatchObject({
+    state: 'pending',
+    mediaItemId: 'original-media',
+    desiredTags: ['topic:Original'],
+  });
+
+  const next = { ...ref, jobId: 'fresh-click' };
+  jest.mocked(withSubsplashLocks).mockImplementation(async (_keys, run) => run());
+  jest.mocked(runDurableTransaction).mockImplementation(async (_db, mutate) => {
+    let result: any;
+    await f.store.commitCurrent(next, async (tx) => {
+      result = await mutate(tx);
+    });
+    return result;
+  });
+  jest.mocked(createAxiosConfig).mockImplementation((url, _token, method, data) => ({ url, method, data }));
+  let tags = ['custom:Keep'];
+  jest.mocked(providerHttp).mockImplementation(async (request: any) => {
+    if (request.method === 'PATCH') tags = request.data.tags;
+    return { status: 200, data: { id: 'original-media', tags } } as never;
+  });
+  jest.mocked(runPublishingProviderMutation).mockImplementation(async (request) => {
+    const acknowledged = await request.send();
+    if (acknowledged.completion !== 'acknowledged') throw new Error('Missing original acknowledgement');
+    return acknowledged.result;
+  });
+  original.payload.sermon = { ...sermon, topics: ['Changed'] };
+  await f.deps.ensureSubsplashMedia(next, original);
+  expect(uploadToSubsplashDomain).toHaveBeenCalledTimes(1);
+  expect(f.store.leaseAudio).toHaveBeenCalledTimes(1);
+  expect(tags).toEqual(['custom:Keep', 'topic:Changed']);
+  const plan = jest.mocked(prepareAcknowledgedProjectionPlan).mock.calls[0][1];
+  expect(plan.operation).toContain('fresh-click');
+  expect(plan.requests).toEqual([expect.objectContaining({ step: 'upload-tags', method: 'PATCH' })]);
+  expect(runPublishingProviderMutation).toHaveBeenCalledTimes(1);
+  expect(mockRecords.get(checkpoint)).toMatchObject({ state: 'verified', requestedTags: ['topic:Changed'] });
+});
+
+test('publishes original tags, commits a verified metadata edit, then adds another list without restoring the old tags', async () => {
+  const f = factory();
+  const mediaId = 'original-media',
+    original = intent();
+  const sermon = { ...source(), topics: ['Original'] };
+  mockRecords.set('sermons/sermon', sermon);
+  original.payload.sermon = sermon;
+  original.payload.allocationSource = capturePublishingAllocationSource(sermon);
+  for (const id of ['list', 'another-list']) mockRecords.set('lists/' + id, { name: id, subsplashId: 'remote-' + id });
+  mockRecords.set('durableJobs/' + editRef.jobId, { createdAt: 1000 });
+
+  let tags = ['custom:Keep'];
+  const patchedTags: string[][] = [];
+  jest.mocked(providerHttp).mockImplementation(async (config: any) => {
+    if (config.method === 'PATCH') {
+      tags = (typeof config.data === 'string' ? JSON.parse(config.data) : config.data).tags;
+      patchedTags.push([...tags]);
+    }
+    return { status: 200, data: { id: mediaId, tags } } as never;
+  });
+  jest.mocked(createAxiosConfig).mockImplementation((url, _token, method, data) => ({ url, method, data }));
+  jest.mocked(withSubsplashLocks).mockImplementation(async (_keys, run) => run());
+  jest.mocked(runDurableTransaction).mockImplementation(async (_db, mutate) => {
+    let value: any;
+    await f.store.commitCurrent(ref, async (tx) => {
+      value = await mutate(tx);
+    });
+    return value;
+  });
+  jest.mocked(runPublishingProviderMutation).mockImplementation(async (request) => {
+    const ack = await request.send();
+    if (ack.completion !== 'acknowledged') throw new Error('Missing acknowledgement');
+    return ack.result;
+  });
+  jest.mocked(uploadToSubsplashDomain).mockImplementationOnce(async (input, callbacks) => {
+    await callbacks!.beforeCreateMedia!();
+    await callbacks!.commitCreatedMedia({ id: mediaId });
+    await completeSubsplashUploadTags(input.lockKey, mediaId, input.operationKey, ['topic:Original']);
+    return { id: mediaId };
+  });
+  jest
+    .mocked(editSubsplashSermonDomain)
+    .mockImplementationOnce(jest.requireActual('../../editSubsplashSermon').editSubsplashSermonDomain);
+  jest
+    .mocked(addToListDomain)
+    .mockImplementation(async ({ data }) =>
+      data.destinationListIds.map((listId) => ({ status: 'success' as const, listId, listItemId: 'item-' + listId }))
+    );
+
+  await f.deps.ensureSubsplashMedia(ref, original);
+  await f.deps.awaitSubsplashReady(ref, original);
+  await f.deps.mutateLists(ref, original);
+  await f.deps.commitProjection(ref, original);
+  const marker = 'subsplashPendingUploadTags/sermon';
+  const verifiedAllocation = { ...mockRecords.get(marker)! };
+  expect(verifiedAllocation).toMatchObject({ state: 'verified', desiredTags: ['topic:Original'] });
+
+  const edit = intent('update');
+  edit.payload.patch = { topics: ['Edited'] };
+  edit.payload.sermon = { ...mockRecords.get('sermons/sermon'), topics: ['Edited'] };
+  await f.deps.updateMetadata(editRef, edit);
+  await f.deps.commitProjection(editRef, edit);
+  expect(mockRecords.get('sermons/sermon')).toMatchObject({ topics: ['Edited'], subsplashId: mediaId });
+  expect(mockRecords.get('durableJobIntents/' + editRef.jobId + '/publishingCheckpoints/metadata')).toMatchObject({
+    state: 'completed',
+    subsplashId: mediaId,
+  });
+
+  const later = intent(),
+    laterRef = { ...ref, jobId: 'add-another-list' };
+  later.payload.sermon = { ...mockRecords.get('sermons/sermon') };
+  later.destinations.listIds = ['another-list'];
+  await f.deps.ensureSubsplashMedia(laterRef, later);
+  await f.deps.awaitSubsplashReady(laterRef, later);
+  await f.deps.mutateLists(laterRef, later);
+  await f.deps.commitProjection(laterRef, later);
+  expect(mockRecords.get('sermons/sermon/sermonLists/another-list')).toMatchObject({
+    uploadStatus: { listItemId: 'item-remote-another-list' },
+  });
+  expect(mockRecords.get(marker)).toEqual(verifiedAllocation);
+  expect(patchedTags).toEqual([
+    ['custom:Keep', 'topic:Original'],
+    ['custom:Keep', 'topic:Edited'],
+  ]);
+  expect(uploadToSubsplashDomain).toHaveBeenCalledTimes(1);
+
+  for (const unproved of [
+    { ...verifiedAllocation, state: 'sending' },
+    { ...verifiedAllocation, state: 'durable_acknowledged' },
+    { ...verifiedAllocation, verifiedTags: ['topic:Edited'] },
+    { ...verifiedAllocation, mediaItemId: 'other-media' },
+  ]) {
+    mockRecords.set(marker, unproved);
+    await expect(f.deps.awaitSubsplashReady(laterRef, later)).rejects.toMatchObject({
+      code: 'PUBLISHING_PROVIDER_REPAIR_REQUIRED',
+    });
+  }
+});
+
+const originalLegacyMedia = {
+  id: 'original-media',
+  app_key: '9XTSHD',
+  title: source().title,
+  subtitle: source().subtitle,
+  summary: source().description,
+  date: new Date(source().dateMillis).toISOString(),
+  _embedded: { images: [], audio: { id: 'original-audio' } },
+};
+function legacyUploadFixture() {
+  const f = factory(),
+    current = { ...ref, projectId: 'urm-app' };
+  const audioSource = { bucket: 'urm-app.firebasestorage.app', path: 'audio/original', generation: '100' };
+  const sermon = {
+    ...source(),
+    topics: ['One'],
+    audioArtifacts: { finalPath: audioSource.path, finalGeneration: audioSource.generation },
+  };
+  const original = intent();
+  original.payload.sermon = sermon;
+  original.payload.allocationSource = capturePublishingAllocationSource(sermon);
+  mockRecords.set('sermons/sermon', sermon);
+  const path = 'subsplashPendingUploadTags/sermon';
+  mockRecords.set(path, {
+    mediaItemId: originalLegacyMedia.id,
+    audioSource,
+    providerAudioId: 'original-audio',
+    editorialFingerprint: uploadEditorialFingerprint(sermon, new Date(sermon.dateMillis)),
+    providerMetadataFingerprint: uploadProviderMetadataFingerprint(originalLegacyMedia),
+    state: 'acknowledged',
+    createOperationKey: 'original-legacy-create',
+    desiredTags: ['topic:One'],
+    expectedTags: ['topic:One'],
+    requestedTags: ['topic:One'],
+  });
+  jest.mocked(withSubsplashLocks).mockImplementation(async (_keys, run) => run());
+  jest.mocked(runDurableTransaction).mockImplementation(async (_db, mutate) => {
+    let value: any;
+    await f.store.commitCurrent(current, async (tx) => {
+      value = await mutate(tx);
+    });
+    return value;
+  });
+  jest.mocked(createAxiosConfig).mockImplementation((url, _token, method, data) => ({ url, method, data }));
+  return { f, current, path, original, audioSource, media: originalLegacyMedia };
+}
+
+test.each(['unbound old marker', 'different provider audio', 'different generation', 'verified 404'])(
+  'retains the original ID and declines allocation for %s',
+  async (scenario) => {
+    const { f, current, path, original, audioSource, media } = legacyUploadFixture();
+    if (scenario === 'unbound old marker') mockRecords.set(path, { mediaItemId: media.id });
+    if (scenario === 'different generation')
+      Object.assign(mockRecords.get(path)!, { audioSource: { ...audioSource, generation: '99' } });
+    if (scenario === 'verified 404') Object.assign(mockRecords.get(path)!, { state: 'verified' });
+    jest.mocked(providerHttp).mockImplementation(async () => {
+      if (scenario === 'verified 404')
+        throw Object.assign(new Error('Read unavailable'), { isAxiosError: true, response: { status: 404 } });
+      return {
+        status: 200,
+        data: scenario === 'different provider audio' ? { ...media, _embedded: { audio: { id: 'other' } } } : media,
+      } as never;
+    });
+    await expect(f.deps.ensureSubsplashMedia(current, original)).rejects.toThrow();
+    expect(mockRecords.get(path)).toMatchObject({ mediaItemId: media.id });
+    expect(mockRecords.get('sermons/sermon')).not.toHaveProperty('subsplashId');
+    expect(uploadToSubsplashDomain).not.toHaveBeenCalled();
+    expect(f.store.leaseAudio).not.toHaveBeenCalled();
+  }
+);
+
+test.each(['later admitted title', 'changed remote title', 'missing editorial proof', 'missing provider proof'])(
+  'declines legacy adoption with identical audio but %s before publication',
+  async (scenario) => {
+    const { f, current, path, original, media } = legacyUploadFixture();
+    if (scenario === 'later admitted title') {
+      const changed = { ...mockRecords.get('sermons/sermon')!, title: 'New title', editedAtMillis: 2 };
+      mockRecords.set('sermons/sermon', changed);
+      original.payload.sermon = changed;
+      original.payload.allocationSource = capturePublishingAllocationSource(changed);
+    }
+    if (scenario === 'missing editorial proof') delete mockRecords.get(path)!.editorialFingerprint;
+    if (scenario === 'missing provider proof') delete mockRecords.get(path)!.providerMetadataFingerprint;
+    jest.mocked(providerHttp).mockResolvedValue({
+      status: 200,
+      data: scenario === 'changed remote title' ? { ...media, title: 'Unexpected provider title' } : media,
+    } as never);
+    await expect(f.deps.ensureSubsplashMedia(current, original)).rejects.toThrow();
+    expect(mockRecords.get(path)).toMatchObject({ mediaItemId: media.id, state: 'acknowledged' });
+    expect(mockRecords.get('sermons/sermon')).not.toHaveProperty('subsplashId');
+    expect(uploadToSubsplashDomain).not.toHaveBeenCalled();
+    expect(runPublishingProviderMutation).not.toHaveBeenCalled();
+  }
+);
+
+test('Temporal adopts the exact legacy audio generation and reads a stale acknowledged PATCH without resending', async () => {
+  const { f, current, path, original, media } = legacyUploadFixture();
+  let tags: string[] = [];
+  jest.mocked(providerHttp).mockImplementation(async () => ({ status: 200, data: { ...media, tags } } as never));
+  await expect(f.deps.ensureSubsplashMedia(current, original)).rejects.toMatchObject({
+    details: { code: 'PUBLISHING_TAG_READBACK_PENDING' },
+  });
+  expect(mockRecords.get(path)).toMatchObject({ mediaItemId: media.id, state: 'acknowledged', durable: true });
+  expect(mockRecords.get('sermons/sermon')).toMatchObject({ subsplashId: media.id });
+  tags = ['topic:One'];
+  await f.deps.ensureSubsplashMedia(current, original);
+  expect(mockRecords.get(path)).toMatchObject({ state: 'verified' });
+  expect(uploadToSubsplashDomain).not.toHaveBeenCalled();
+  expect(runPublishingProviderMutation).not.toHaveBeenCalled();
 });
 test('factory final edit rejects a new bound provider after its metadata checkpoint proved provider absence', async () => {
   const f = factory(),

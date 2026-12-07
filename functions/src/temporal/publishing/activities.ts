@@ -134,6 +134,8 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
         ? 'PUBLISHING_SOURCE_CLAIMS_FROZEN'
         : [SOUNDCLOUD_AUTH_RECONNECT_REQUIRED_CODE, 'SOUNDCLOUD_RECONNECT_REQUIRED'].includes(String(detailCode))
         ? 'SOUNDCLOUD_RECONNECT_REQUIRED'
+        : detailCode === 'PUBLISHING_TAG_READBACK_PENDING'
+        ? 'PUBLISHING_TAG_READBACK_PENDING'
         : detailCode === 'PUBLISHED_LIST_DRIFT_BLOCKED'
         ? 'PUBLISHING_DRIFT'
         : reason === 'PROVIDER_UPLOAD_SLOT_UNAVAILABLE'
@@ -187,6 +189,7 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
           code === 'PROVIDER_CREATE_AMBIGUOUS' || code === 'PUBLISHING_DRIFT'
             ? 'needs_review'
             : [
+                'PUBLISHING_TAG_READBACK_PENDING',
                 'PUBLISHING_METADATA_DESTINATIONS_CHANGED',
                 'PUBLISHING_ALLOCATION_SOURCE_CHANGED',
                 'PUBLISHING_SOURCE_CLAIMS_FROZEN',

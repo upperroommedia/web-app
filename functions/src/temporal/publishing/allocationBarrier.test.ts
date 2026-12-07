@@ -10,6 +10,7 @@ import type { Firestore, Transaction } from 'firebase-admin/firestore';
 import {
   claimPublishingAllocation,
   preparePublishingAllocationCommit,
+  preparePublishingAllocationRetirement,
   settleCancelledPublishingAllocations,
   assertPublishingDeletionAllocationsSettled,
   capturePublishingAllocationSource,
@@ -71,6 +72,23 @@ describe('persistent cross-job provider allocation ownership', () => {
     records.set('sermons/sermon', {});
     jest.clearAllMocks();
   });
+  test('retires only the matching upload checkpoint behind confirmed deletion settlement', async () => {
+    const tagPath = 'subsplashPendingUploadTags/sermon';
+    records.set(tagPath, { mediaItemId: 'known', state: 'verified' });
+    const owner = { ref: second, sermonId: 'sermon', provider: 'subsplash' as const };
+    (await preparePublishingAllocationRetirement(tx as unknown as Transaction, db, owner, 'foreign'))();
+    expect(records.get(tagPath)?.state).toBe('verified');
+    const settle = await preparePublishingAllocationRetirement(tx as unknown as Transaction, db, owner, 'known');
+    expect(records.get(tagPath)?.state).toBe('verified');
+    settle();
+    expect(records.get(tagPath)).toMatchObject({
+      mediaItemId: 'known',
+      state: 'retired',
+      settlement: 'verified_provider_absence',
+      retiredByJobId: second.jobId,
+    });
+  });
+
   it('blocks a second entity job after lock expiry and worker crash without dispatching another POST', async () => {
     await claimPublishingAllocation(db, store, input());
     const post = jest.fn();

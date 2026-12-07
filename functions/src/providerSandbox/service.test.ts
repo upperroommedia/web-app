@@ -167,6 +167,16 @@ it('preserves filtering, pagination, totals, next links and order', async () => 
   expect(result.data._embedded['media-items'][0].id).toBe('b');
   expect(result.data._links.next.href).toContain('page%5Bnumber%5D=2');
 });
+it('drops media create tags and only persists taggings when the existing media item is patched', async () => {
+  const path = '/media/v1/media-items';
+  const payload = { app_key: '9XTSHD', title: 'Draft', tags: ['topic:Grace'] };
+  const created = await request(path, 'POST', payload);
+  const media = path + '/' + created.data.id;
+  expect((await request(media)).data.tags).toEqual([]);
+  await request(media, 'PATCH', { app_key: payload.app_key, tags: payload.tags });
+  expect((await request(media)).data.tags).toEqual(payload.tags);
+});
+
 it('transcodes genuine staged source, delays outputs and probes the exact virtual resource', async () => {
   seed('audios', 'audio', {});
   const created = await request('/transcoder/v1/jobs', 'POST', {
