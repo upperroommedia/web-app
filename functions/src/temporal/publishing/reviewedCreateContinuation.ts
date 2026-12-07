@@ -1,3 +1,4 @@
+import { buildSubsplashTags, uploadTagVerification } from '../../helpers/subsplashTags';
 import { createHash } from 'node:crypto';
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
 import type { DurableJobRef } from '@upperroom/contracts/temporal';
@@ -350,6 +351,17 @@ async function deriveStages(
         )
           continue;
         proof = { ...execution, canonicalId: known, marker: marker.data(), receiptDigest: digest(receipt) };
+      }
+      if (provider === 'subsplash') {
+        const checkpoint = (await tx.get(db.doc('subsplashPendingUploadTags/' + plan.sermonId))).data();
+        const status = uploadTagVerification(
+          checkpoint,
+          known,
+          object(original).subsplashId,
+          buildSubsplashTags(object(original))
+        );
+        if (status === 'pending') continue;
+        if (status === 'verified') proof = { ...proof, uploadTagCheckpoint: digest(checkpoint) };
       }
     }
     if (stage === 'checkPublishingMediaReady' && ref.projectId === 'urm-app') {

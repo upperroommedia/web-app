@@ -50,6 +50,11 @@ async function waitForEntityRetry(
   evidenceVersion: () => number,
   rotate: () => Promise<never>
 ): Promise<void> {
+  if (outcome.code === 'PUBLISHING_TAG_READBACK_PENDING' && attempt.audio < 120) {
+    attempt.audio++;
+    await sleep('30 seconds');
+    return;
+  }
   if (outcome.code === 'PUBLISHING_DELETION_SETTLEMENT_PENDING' && attempt.settlement < 120) {
     attempt.settlement++;
     await sleep('30 seconds');
@@ -74,6 +79,7 @@ async function waitForEntityRetry(
     await recovery.projectPublishingEntityAttention(ref, 'PUBLISHING_DELETION_SETTLEMENT_REVIEW_REQUIRED');
   if (
     outcome.code === 'PUBLISHING_PROVIDER_ALLOCATION_PENDING' ||
+    outcome.code === 'PUBLISHING_TAG_READBACK_PENDING' ||
     outcome.code === 'PUBLISHING_AUDIO_PROCESSING' ||
     outcome.code === 'PUBLISHING_TRANSIENT'
   )

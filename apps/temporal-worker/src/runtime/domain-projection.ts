@@ -13,6 +13,7 @@ export interface DomainStepResult {
 export const isRetryingDomainStep = (code?: string): boolean =>
   [
     'PUBLISHING_AUDIO_PROCESSING',
+    'PUBLISHING_TAG_READBACK_PENDING',
     'PUBLISHING_TRANSIENT',
     'PUBLISHING_PROVIDER_ALLOCATION_PENDING',
     'PUBLISHING_LIST_RESOURCE_BUSY',

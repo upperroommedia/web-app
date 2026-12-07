@@ -555,6 +555,8 @@ export async function handleSandboxRequest(
           record.body._embedded = { ...record.body._embedded, 'list-rows': [] };
         }
         if (family === 'media-items') {
+          // Subsplash may accept tags in the create payload without persisting any taggings.
+          record.body.tags = [];
           record.body.status ??= payload.auto_publish ? 'published' : 'draft';
           record.body.position ??= 1;
         }

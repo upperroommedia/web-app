@@ -39,6 +39,9 @@ const mockReference = (path: string): any => ({
   id: path.split('/').pop(),
   collection: (name: string) => mockCollection(path + '/' + name),
   get: async () => mockSnapshot(path),
+  set: async (value: Record<string, any>) => mockDocuments.set(path, JSON.parse(JSON.stringify(value))),
+  update: async (patch: Record<string, any>) => mockDocuments.set(path, { ...mockDocuments.get(path), ...patch }),
+  delete: async () => mockDocuments.delete(path),
 });
 const mockCollection = (path: string): any => ({ path, doc: (id: string) => mockReference(path + '/' + id) });
 const mockFirestore = {
@@ -123,7 +126,7 @@ jest.mock('@upperroom/shared/firebase/firebaseAdmin', () => ({
     app: () => ({ options: { projectId: 'urm-app-staging' } }),
     firestore: () => mockFirestore,
     storage: () => ({
-      bucket: (name: string) => {
+      bucket: (name = mockBucket.name) => {
         expect(name).toBe(mockBucket.name);
         return mockBucket;
       },
@@ -170,6 +173,10 @@ jest.mock('./store', () => ({
     return result;
   },
 }));
+jest.mock('../notifications/emitOperationalAlert', () => ({
+  emitOperationalAlert: jest.fn(),
+  hasOperationalAlertBeenEmitted: () => false,
+}));
 jest.mock('../locks/withSubsplashLocks', () => ({
   withSubsplashLocks: async (_keys: string[], work: () => Promise<unknown>) => work(),
 }));
@@ -189,6 +196,7 @@ jest.mock('../temporal/publishing/providerReceipts', () => ({
   sameResourceAcknowledgementProvesReceipt: () => false,
 }));
 jest.mock('../temporal/publishing/durableOperationContext', () => ({
+  ...jest.requireActual('../temporal/publishing/durableOperationContext'),
   getDurablePublishingJobId: () => 'consumer-protocol-job',
   getPublishingSourceStepIds: () => ['subsplash-upload', 'soundcloud-upload'],
   isFactualPublishingCleanup: () => false,
@@ -290,6 +298,9 @@ beforeEach(() => {
       durationSeconds: 1,
       contentType: 'audio/wav',
     },
+  });
+  mockDocuments.set('sermons/' + entity.id, {
+    audioArtifacts: { finalPath: 'audio/consumer.wav', finalGeneration: '100' },
   });
   mockDocuments.set('durableJobIntents/' + jobId, {
     schemaVersion: 1,
@@ -411,7 +422,7 @@ async function assertIndependentPrivateCopy(resource: SandboxResource) {
     sha256: createHash('sha256').update(mockAudio.subarray(0, 1024)).digest('hex'),
   });
 }
-it('real Subsplash upload/auth/config/facade emits compatible relationships and readiness after genuine measured source processing', async () => {
+it('reuses the confirmed sandbox media after interrupted tag repair and verifies persisted taggings and readiness', async () => {
   const input: UPLOAD_TO_SUBSPLASH_INCOMING_DATA = {
     operationKey: 'consumer-subsplash',
     lockKey: 'sermon-fixture',
@@ -452,13 +463,32 @@ it('real Subsplash upload/auth/config/facade emits compatible relationships and 
   expect(createAxiosConfig('https://core.subsplash.com/files/v1/audios', token, 'GET').headers).toEqual(
     expect.objectContaining({ Authorization: `Bearer ${token}` })
   );
-  const commitCreatedMedia = jest.fn();
-  const result = (await uploadToSubsplashDomain(input, {
-    readExistingMedia: async () => undefined,
-    commitCreatedMedia,
-  })) as { id: string };
+  // Interrupt after the original allocation and its tag checkpoint, before the tag PATCH.
+  let createdId = '';
+  const commitCreatedMedia = jest.fn(async (media: { id: string }) => {
+    createdId = media.id;
+    expect(mockResources.get(mockKey('subsplash', 'media-items', media.id))!.body.tags).toEqual([]);
+    expect(mockDocuments.get('subsplashPendingUploadTags/' + input.lockKey)).toMatchObject({
+      mediaItemId: media.id,
+      audioSource: { bucket: mockBucket.name, path: 'audio/consumer.wav', generation: '100' },
+      providerAudioId: mockResources.get(mockKey('subsplash', 'media-items', media.id))!.body._embedded.audio.id,
+    });
+    throw new Error('Interrupted after create');
+  });
+  await expect(
+    uploadToSubsplashDomain(input, {
+      readExistingMedia: async () => undefined,
+      commitCreatedMedia,
+    })
+  ).rejects.toThrow('Interrupted after create');
+  expect(createdId).toBeTruthy();
+  const result = (await uploadToSubsplashDomain({ ...input, operationKey: 'new-publish-click' })) as { id: string };
+  expect(result.id).toBe(createdId);
+  const requests = mockOperations.filter((op) => op.path === '/media/v1/media-items/' + createdId);
+  expect(requests.map((op) => op.method)).toEqual(['GET', 'PATCH', 'GET']);
+  expect(mockDocuments.get('subsplashPendingUploadTags/' + input.lockKey)).toMatchObject({ state: 'verified' });
   expect(result.id).toEqual(expect.any(String));
-  expect(commitCreatedMedia).toHaveBeenCalledWith(result);
+  expect(commitCreatedMedia).toHaveBeenCalledTimes(1);
   const media = mockResources.get(mockKey('subsplash', 'media-items', result.id))!;
   expect(media.body).toMatchObject({
     title: input.title,
