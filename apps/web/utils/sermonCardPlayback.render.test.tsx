@@ -13,6 +13,7 @@ jest.mock('../context/user/UserContext', () => ({
   __esModule: true,
   default: () => ({ user: { uid: 'uploader', isAdmin: () => false, canPublish: () => false } }),
 }));
+jest.mock('../context/audio/audioPlayback', () => ({ usePlaybackActions: () => ({ togglePaused: jest.fn() }) }));
 jest.mock('../firebase/firestore', () => ({
   __esModule: true,
   default: {},
@@ -21,7 +22,9 @@ jest.mock('../firebase/firestore', () => ({
 }));
 jest.mock('react-firebase-hooks/firestore', () => ({ useDocument: () => [undefined, false, undefined] }));
 jest.mock('../utils/createFunction', () => ({ createFunctionV2: jest.fn() }));
-jest.mock('../hooks/useDurableJobs', () => ({ useEntityJobSummary: () => ({ job: undefined, jobs: [], stale: false }) }));
+jest.mock('../hooks/useDurableJobs', () => ({
+  useEntityJobSummary: () => ({ job: undefined, jobs: [], stale: false }),
+}));
 jest.mock('../components/UserAvatar', () => ({ __esModule: true, default: () => null }));
 jest.mock('../components/AvatarWithDefaultImage', () => ({ __esModule: true, default: () => null }));
 
