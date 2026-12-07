@@ -98,7 +98,7 @@ test('cancellation during the primary check prevents the backup check', async ()
   expect(request).toHaveBeenCalledTimes(1);
 });
 
-test('a non-media release can carry the exact active renderer receipts forward without reauthorizing altered data', async () => {
+function authorityFixture() {
   const releaseId = '98f75345-abcd-4e11-8ecd-123456789abc';
   const globalReleaseId = '438c1f6a-abcd-4e11-8ecd-123456789abc';
   const commit = mosesCommit;
@@ -126,7 +126,12 @@ test('a non-media release can carry the exact active renderer receipts forward w
       media: { owner: 'temporal', admission: 'open' },
     },
   };
-  const release = {
+  const release: {
+    releaseId: string;
+    controlRevision: number;
+    phase: string;
+    mediaRenderBinding: Record<string, unknown>;
+  } = {
     releaseId: globalReleaseId,
     controlRevision: 21,
     phase: 'complete',
@@ -161,6 +166,11 @@ test('a non-media release can carry the exact active renderer receipts forward w
     },
     firestore as unknown as Firestore
   )!;
+  return { authority, control, release, moses, hetzner, releaseId, commit };
+}
+
+test('a non-media release can carry the exact active renderer receipts forward without reauthorizing altered data', async () => {
+  const { authority, control, moses, commit } = authorityFixture();
   await expect(authority.load()).resolves.toEqual({
     moses: { runtimeId: mosesId, commit },
     hetzner: { runtimeId: hetznerId, commit },
@@ -170,4 +180,87 @@ test('a non-media release can carry the exact active renderer receipts forward w
   control.admission = 'open';
   moses.runtimeId = hetznerId;
   await expect(authority.load()).rejects.toHaveProperty('type', 'YOUTUBE_RENDER_TARGET_UNAVAILABLE');
+});
+
+function mosesOnlyFixture() {
+  const f = authorityFixture();
+  f.control.releaseId = f.release.releaseId = f.releaseId;
+  const binding = f.release.mediaRenderBinding;
+  binding.youtubeRenderPolicy = 'moses-only';
+  delete binding.hetznerActivation;
+  // The paused backup has no valid enabled runtime.
+  f.hetzner.mode = 'off';
+  return f;
+}
+
+test('Moses-only accepts the pinned guest renderer with an unavailable backup', async () => {
+  const { authority } = mosesOnlyFixture();
+  const request = jest.fn(async (url: URL) => activeRenderer(url, 'moses'));
+  const select = createStagingYouTubeRenderSelector(authority.load, request as unknown as typeof fetch);
+  await expect(select(new AbortController().signal)).resolves.toEqual({
+    target: 'moses',
+    runtimeId: mosesId,
+    commit: mosesCommit,
+  });
+  expect(request.mock.calls.map(([url]) => url.origin)).toEqual(['https://yt-moses-staging.upperroommedia.org']);
+});
+
+test('Moses-only fails a new reservation if Moses is down and leaves a guest challenge without a backup', async () => {
+  const { authority } = mosesOnlyFixture();
+  const request = jest.fn().mockResolvedValue(new Response(null, { status: 502 }));
+  const select = createStagingYouTubeRenderSelector(authority.load, request);
+  const signal = new AbortController().signal;
+  await expect(select(signal)).rejects.toMatchObject({
+    type: 'YOUTUBE_RENDER_TARGET_UNAVAILABLE',
+    nonRetryable: false,
+  });
+  await expect(select(signal, true)).resolves.toBeUndefined();
+  expect(request.mock.calls.map(([url]) => url.origin)).toEqual(['https://yt-moses-staging.upperroommedia.org']);
+});
+
+test('a release pause still preserves a pinned Moses guest challenge without contacting any renderer', async () => {
+  const fixture = mosesOnlyFixture();
+  fixture.control.admission = 'paused';
+  const request = jest.fn();
+  const select = createStagingYouTubeRenderSelector(fixture.authority.load, request);
+  const signal = new AbortController().signal;
+  await expect(select(signal, true)).resolves.toBeUndefined();
+  await expect(select(signal)).rejects.toHaveProperty('type', 'YOUTUBE_RENDER_TARGET_UNAVAILABLE');
+  expect(request).not.toHaveBeenCalled();
+});
+
+test('a non-Media release can carry the exact Moses-only renderer receipt forward', async () => {
+  const fixture = mosesOnlyFixture();
+  fixture.control.releaseId = fixture.release.releaseId = hetznerId;
+  await expect(fixture.authority.load()).resolves.toEqual({
+    youtubeRenderPolicy: 'moses-only',
+    moses: { runtimeId: mosesId, commit: mosesCommit },
+  });
+});
+
+test('Moses-only rejects foreign release, conflicting policy, altered activation and unrelated Media build', async () => {
+  for (const invalidate of [
+    (f: ReturnType<typeof mosesOnlyFixture>) => {
+      f.control.releaseId = hetznerId;
+    },
+    (f: ReturnType<typeof mosesOnlyFixture>) => {
+      f.release.mediaRenderBinding.releaseId = hetznerId;
+    },
+    (f: ReturnType<typeof mosesOnlyFixture>) => {
+      f.release.mediaRenderBinding.hetznerActivation = {};
+    },
+    (f: ReturnType<typeof mosesOnlyFixture>) => {
+      f.release.mediaRenderBinding.youtubeRenderPolicy = 'unknown';
+    },
+    (f: ReturnType<typeof mosesOnlyFixture>) => {
+      f.moses.guestOnly = false;
+    },
+    (f: ReturnType<typeof mosesOnlyFixture>) => {
+      f.release.mediaRenderBinding.workerBuildId = hetznerCommit;
+    },
+  ]) {
+    const fixture = mosesOnlyFixture();
+    invalidate(fixture);
+    await expect(fixture.authority.load()).rejects.toHaveProperty('type', 'YOUTUBE_RENDER_TARGET_UNAVAILABLE');
+  }
 });

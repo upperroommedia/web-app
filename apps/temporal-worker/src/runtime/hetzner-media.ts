@@ -81,6 +81,7 @@ function runtimeBinding(o: RuntimeYouTubeBinding, expected: 'hetzner-v1' | 'hetz
       if (guestFailoverFrom) {
         if (!existing.exists || !selectNewTarget || readYouTubeRenderHeadTarget(existing) !== 'moses') return fail();
         choice = await selectNewTarget(signal, true);
+        if (!choice) return undefined;
         renderTarget = choice.target;
       } else if (existing.exists) renderTarget = readYouTubeRenderHeadTarget(existing);
       else if (selectNewTarget) {
@@ -115,7 +116,7 @@ function runtimeBinding(o: RuntimeYouTubeBinding, expected: 'hetzner-v1' | 'hetz
         await o.assertCurrent(tx, bound);
         if (choice && authority) {
           const selected = (await authority.read(tx))[choice.target];
-          if (selected.commit !== choice.commit || selected.runtimeId !== choice.runtimeId) return fail();
+          if (!selected || selected.commit !== choice.commit || selected.runtimeId !== choice.runtimeId) return fail();
         }
         signal.throwIfAborted();
       },
@@ -196,7 +197,7 @@ export function createRuntimeYouTubeRender(o: RuntimeYouTubeBinding & { bucket: 
     archiveResume?: MediaArchiveWait,
     authenticationGeneration?: string
   ) => {
-    const render = async ({ caller, episodeId, renderTarget }: Awaited<ReturnType<typeof bind>>) => {
+    const render = async ({ caller, episodeId, renderTarget }: NonNullable<Awaited<ReturnType<typeof bind>>>) => {
       const verifiedCallerEmail = caller.serviceAccount;
       const transport = createHetznerAcquisitionTransport(o.projectId, { episodeId }, renderTarget);
       const context = Context.current();
@@ -243,10 +244,11 @@ export function createRuntimeYouTubeRender(o: RuntimeYouTubeBinding & { bucket: 
       return result;
     };
     const original = await bind(ref, signal, archiveResume, authenticationGeneration);
+    if (!original) return fail();
     let result = await render(original);
     if (original.renderTarget === 'moses' && result.kind === 'waiting_auth') {
       const backup = await bind(ref, signal, undefined, undefined, original.episodeId);
-      result = await render(backup);
+      if (backup) result = await render(backup);
     }
     if (result.kind === 'cancelled') return { kind: 'cancelled' } as const;
     if (result.kind === 'waiting_auth')
