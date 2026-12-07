@@ -15,7 +15,9 @@ interface ExpectedRenderer {
 }
 
 type RendererIdentity = { runtimeId: string; commit: string };
-type RendererPair = Record<YouTubeRenderTarget, RendererIdentity>;
+type AuthorizedRenderers =
+  | { youtubeRenderPolicy?: undefined; moses: RendererIdentity; hetzner: RendererIdentity }
+  | { youtubeRenderPolicy: 'moses-only'; moses: RendererIdentity; hetzner?: never };
 export type YouTubeRenderChoice = RendererIdentity & { target: YouTubeRenderTarget };
 
 const unavailable = () =>
@@ -56,13 +58,13 @@ function rendererIdentity(snapshot: DocumentSnapshot, proof: unknown, releaseId:
   return { runtimeId: received.runtimeId, commit };
 }
 
-/** A renderer becomes selectable only after the staging release operator checkpoints both activations. */
+/** Only renderers pinned by the staging release checkpoint can receive a new episode. */
 export function createStagingYouTubeRenderAuthority(env: NodeJS.ProcessEnv, firestore: Firestore) {
   if (readYouTubeRenderTarget(env.TEMPORAL_MEDIA_YOUTUBE_RENDER_TARGET) === 'hetzner') return undefined;
   const releaseId = env.TEMPORAL_MEDIA_YOUTUBE_RENDER_RELEASE_ID;
   const build = env.TEMPORAL_BUILD_ID;
   if (!releaseId || !uuid.test(releaseId) || !build || !/^[a-f0-9]{40}$/.test(build)) throw unavailable();
-  const read = async (tx: Transaction) => {
+  const read = async (tx: Transaction, backupOnly = false): Promise<AuthorizedRenderers> => {
     const [control, state, moses, hetzner] = await tx.getAll(
       firestore.doc('_control/temporalRelease'),
       firestore.doc('_control/temporalReleaseState'),
@@ -72,15 +74,16 @@ export function createStagingYouTubeRenderAuthority(env: NodeJS.ProcessEnv, fire
     const current = control.data();
     const checkpoint = state.data();
     const binding = checkpoint?.mediaRenderBinding;
+    const open = current?.admission === 'open' && current.domains?.media?.admission === 'open';
+    const inspectMosesOnly = backupOnly && binding?.youtubeRenderPolicy === 'moses-only';
     if (
       !current ||
-      current.admission !== 'open' ||
-      current.domains?.media?.admission !== 'open' ||
-      current.domains.media.owner !== 'temporal' ||
+      (!open && !inspectMosesOnly) ||
+      current.domains?.media?.owner !== 'temporal' ||
       !checkpoint ||
       checkpoint.releaseId !== current.releaseId ||
       checkpoint.controlRevision !== current.revision ||
-      !['open', 'complete'].includes(checkpoint.phase) ||
+      (!inspectMosesOnly && !['open', 'complete'].includes(checkpoint.phase)) ||
       !binding ||
       binding.releaseId !== releaseId ||
       binding.workerBuildId !== build ||
@@ -89,15 +92,28 @@ export function createStagingYouTubeRenderAuthority(env: NodeJS.ProcessEnv, fire
       throw unavailable();
     const commit: string = binding.compatibilityCommit;
     const primary = rendererIdentity(moses, binding.mosesActivation, releaseId, commit);
-    const backup = rendererIdentity(hetzner, binding.hetznerActivation, releaseId, commit);
     if (moses.get('target') !== 'moses' || moses.get('guestOnly') !== true) throw unavailable();
+    if (binding.youtubeRenderPolicy === 'moses-only') {
+      if (
+        commit !== build ||
+        Object.keys(binding).sort().join(',') !==
+          'compatibilityCommit,mosesActivation,releaseId,workerBuildId,youtubeRenderPolicy'
+      )
+        throw unavailable();
+      return { youtubeRenderPolicy: 'moses-only', moses: primary };
+    }
+    if (binding.youtubeRenderPolicy !== undefined) throw unavailable();
+    const backup = rendererIdentity(hetzner, binding.hetznerActivation, releaseId, commit);
     return { moses: primary, hetzner: backup };
   };
-  return { load: () => firestore.runTransaction(read, { readOnly: true }), read };
+  return {
+    load: (backupOnly = false) => firestore.runTransaction(tx => read(tx, backupOnly), { readOnly: true }),
+    read,
+  };
 }
 
 /** Probe before a first reservation or an expressly authorized guest handoff. */
-export function createStagingYouTubeRenderSelector(load: () => Promise<RendererPair>, request = fetch) {
+export function createStagingYouTubeRenderSelector(load: (backupOnly?: boolean) => Promise<AuthorizedRenderers>, request = fetch) {
   function expected({ runtimeId, commit }: RendererIdentity): ExpectedRenderer {
     if (!uuid.test(runtimeId) || !/^[a-f0-9]{40}$/.test(commit)) throw unavailable();
     return { runtimeId, sentryRelease: `process-audio-hetzner@staging-${commit}` };
@@ -139,13 +155,22 @@ export function createStagingYouTubeRenderSelector(load: () => Promise<RendererP
     }
   }
 
-  return async (signal: AbortSignal, backupOnly = false): Promise<YouTubeRenderChoice> => {
+  function select(signal: AbortSignal): Promise<YouTubeRenderChoice>;
+  function select(signal: AbortSignal, backupOnly: true): Promise<YouTubeRenderChoice | undefined>;
+  async function select(signal: AbortSignal, backupOnly = false): Promise<YouTubeRenderChoice | undefined> {
     signal.throwIfAborted();
-    const pair = await load();
-    const moses = expected(pair.moses);
-    const hetzner = expected(pair.hetzner);
-    if (!backupOnly && (await ready('moses', moses, signal))) return { target: 'moses', ...pair.moses };
-    if (await ready('hetzner', hetzner, signal)) return { target: 'hetzner', ...pair.hetzner };
+    const renderers = await load(backupOnly);
+    signal.throwIfAborted();
+    if (renderers.youtubeRenderPolicy === 'moses-only') {
+      if (backupOnly) return undefined;
+      if (await ready('moses', expected(renderers.moses), signal)) return { target: 'moses', ...renderers.moses };
+      throw unavailable();
+    }
+    const moses = expected(renderers.moses);
+    const hetzner = expected(renderers.hetzner);
+    if (!backupOnly && (await ready('moses', moses, signal))) return { target: 'moses', ...renderers.moses };
+    if (await ready('hetzner', hetzner, signal)) return { target: 'hetzner', ...renderers.hetzner };
     throw unavailable();
-  };
+  }
+  return select;
 }
