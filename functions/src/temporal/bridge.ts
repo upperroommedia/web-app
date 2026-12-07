@@ -232,8 +232,8 @@ async function resumeJoinedTagReadback(
     return ownsReadback ? (job.get('revision') as number) : undefined;
   });
   if (owner !== undefined) {
-    const { commandServerDurableJob } = await import('./admission');
-    await commandServerDurableJob(actorUid, {
+    const { executeDurableJobCommand } = await import('./durableJobCommand');
+    await executeDurableJobCommand(actorUid, {
       jobId: receipt.jobId,
       action: 'resume',
       expectedRevision: owner,
