@@ -12,9 +12,14 @@ export type GenerateSecuredApiKeyOutputType = string;
 const generateSecuredApiKey = onCall(
   { secrets: algoliaSecretsWithRuntimeAlerts },
   (request: CallableRequest<GenerateSecuredApiKeyInputType>): GenerateSecuredApiKeyOutputType => {
+    const authenticatedUid = request.auth?.uid;
+    if (!authenticatedUid) {
+      // The web client can refresh its session and retry an unauthenticated call.
+      throw new HttpsError('unauthenticated', 'Sign in to generate a restricted Algolia key.');
+    }
+
     try {
-      const authenticatedUid = request.auth?.uid;
-      if (!authenticatedUid || !canUserRoleUpload(request.auth?.token.role)) {
+      if (!canUserRoleUpload(request.auth?.token.role)) {
         throw new HttpsError('permission-denied', 'You are not allowed to generate a restricted Algolia key.');
       }
 
@@ -46,8 +51,10 @@ const generateSecuredApiKey = onCall(
         request,
         context: {
           functionName: 'generateSecuredApiKey',
-          userId: request.data.userId,
-          hasAlgoliaAppId: Boolean(process.env.NEXT_PUBLIC_ALGOLIA_APP_ID?.trim() || process.env.ALGOLIA_APP_ID?.trim()),
+          userId: authenticatedUid,
+          hasAlgoliaAppId: Boolean(
+            process.env.NEXT_PUBLIC_ALGOLIA_APP_ID?.trim() || process.env.ALGOLIA_APP_ID?.trim()
+          ),
           hasAlgoliaSearchApiKey: Boolean(
             process.env.ALGOLIA_SEARCH_API_KEY?.trim() || process.env.NEXT_PUBLIC_ALGOLIA_API_KEY?.trim()
           ),
