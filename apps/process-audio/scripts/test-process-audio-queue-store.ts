@@ -165,7 +165,8 @@ async function testMosesPilotAdmission(): Promise<void> {
     PROCESS_AUDIO_RUNTIME_PROFILE: 'hetzner', FIREBASE_PROJECT_ID: 'urm-app', GOOGLE_CLOUD_PROJECT: 'urm-app',
     GCLOUD_PROJECT: 'urm-app', PROCESS_AUDIO_MOSES_GUEST_PILOT_SERMON_ID: payload.id,
     PROCESS_AUDIO_MOSES_GUEST_PILOT_NOT_BEFORE: queuedAt, MOSES_GUEST_AUDIO_VIDEO_IDS: 'dKaZ89SkVYY',
-    MOSES_GUEST_AUDIO_ENABLED: 'true',
+    MOSES_GUEST_AUDIO_ENABLED: 'true', MOSES_GUEST_AUDIO_PRIMARY: undefined,
+    MOSES_GUEST_AUDIO_ORIGIN: 'https://moses-guest.upperroommedia.org',
     FIRESTORE_EMULATOR_HOST: undefined,
     FIREBASE_DATABASE_EMULATOR_HOST: undefined, FUNCTIONS_EMULATOR: undefined,
   };
@@ -184,6 +185,13 @@ async function testMosesPilotAdmission(): Promise<void> {
     const fixture = (overrides: Record<string, unknown> = {}) =>
       createMockDatabase({ [requestPath]: original, [receiptPath]: receipt, ...overrides });
     const fresh = () => fixture();
+    setEnv({ MOSES_GUEST_AUDIO_PRIMARY: 'true', MOSES_GUEST_AUDIO_VIDEO_IDS: undefined });
+    const queued = () => fixture({ [requestPath]: { ...original, mosesGuestPilot: null } });
+    assert.equal(await mark(queued(), null), true);
+    assert.equal(await mark(queued(), null, 'wrong-task'), false);
+    setEnv({ GCLOUD_PROJECT: 'urm-app-staging' });
+    assert.equal(await mark(queued(), null), false);
+    setEnv(pilotEnv);
     const admitted = fresh();
     assert.equal(await mark(admitted), true);
     assert.deepEqual(Object.keys(admitted.store), [requestPath, receiptPath], 'admission must not add queue state');

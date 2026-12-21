@@ -84,7 +84,7 @@ const trimAndTranscode = async (
   startTime?: number,
   duration?: number,
   ctx?: LogContext,
-  mosesPilotEligible = false,
+  mosesEligible = false,
   deferredRecovery = false,
   backlogStorage?: MosesBacklogStorage,
   verifySource?: () => Promise<unknown>
@@ -290,7 +290,7 @@ const trimAndTranscode = async (
       );
       let downloadedFile: string | undefined;
       try {
-        if (mosesPilotEligible && ctx) {
+        if (mosesEligible && ctx) {
           const config = readMosesGuestAudioConfig();
           const canonicalUrl = normalizeYouTubeUrl(audioSource.source);
           const videoId = canonicalUrl && new URL(canonicalUrl).searchParams.get('v');
@@ -299,7 +299,8 @@ const trimAndTranscode = async (
           if (sectionRequired && (!section || !config?.sectionEnabled || !videoId || !config.videoIds?.has(videoId))) {
             throw new Error('Moses guest section is outside the authorized scope');
           }
-          if (config && videoId && config.videoIds?.has(videoId)) {
+          const primary = !deferredRecovery && process.env.MOSES_GUEST_AUDIO_PRIMARY === 'true' && !config?.videoIds;
+          if (config && videoId && (primary || config.videoIds?.has(videoId))) {
             const result = await downloadMosesGuestAudio({
               config,
               videoId,

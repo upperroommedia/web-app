@@ -983,7 +983,7 @@ function isInitialMosesPilotMarker(
     computeProcessAudioTaskId(payload.id, requestVersion, `sermon-create:${marker.eventId}:${marker.queuedAt}`) === taskId;
 }
 
-function ownsPilotDelivery(
+function ownsQueuedDelivery(
   state: StoredProcessAudioRequestState,
   payload: AddIntroOutroInputType,
   requestVersion: string,
@@ -1063,7 +1063,7 @@ export async function markProcessAudioRequestRunning(args: {
 
     if ('youtubeUrl' in sanitizedPayload &&
         (await database.ref(`${YOUTUBE_QUEUE_DEFERRED_PATH}/${sanitizedPayload.id}/mosesRecoveryReservation`).get()).exists()) return 'stale';
-    let mosesPilotEligible = false;
+    let mosesEligible = false;
     if (
       typeof args.verifiedMosesPilotIntentNonce === 'string' &&
       /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(args.verifiedMosesPilotIntentNonce)
@@ -1083,11 +1083,11 @@ export async function markProcessAudioRequestRunning(args: {
           // An original pending delivery can still take the incumbent path.
           const pending = existingState.mosesGuestPilot == null &&
             isDeepStrictEqual(existingState.mosesGuestPilotIntent, marker) &&
-            ownsPilotDelivery(existingState, sanitizedPayload, requestVersion, null);
-          if (!pending && (!requestSnapshot.exists() || !ownsPilotDelivery(existingState, sanitizedPayload, requestVersion, taskId))) {
+            ownsQueuedDelivery(existingState, sanitizedPayload, requestVersion, null);
+          if (!pending && (!requestSnapshot.exists() || !ownsQueuedDelivery(existingState, sanitizedPayload, requestVersion, taskId))) {
             return 'stale';
           }
-          mosesPilotEligible = existingState.mosesGuestPilotIntent == null &&
+          mosesEligible = existingState.mosesGuestPilotIntent == null &&
             isDeepStrictEqual(existingState.mosesGuestPilot, marker) &&
             existingState.queuedAt === marker.queuedAt && isPristinePilotRow(existingState) &&
             !deferred.exists() && (!probe.exists() || (typeof probeOwner === 'string' && probeOwner !== sanitizedPayload.id));
@@ -1096,6 +1096,14 @@ export async function markProcessAudioRequestRunning(args: {
         log.warn('Moses guest pilot skipped because queue eligibility could not be verified');
       }
     }
+
+    const primary = process.env.MOSES_GUEST_AUDIO_PRIMARY === 'true' &&
+      process.env.MOSES_GUEST_AUDIO_ENABLED === 'true' && isProductionMosesGuestWorker() &&
+      process.env.MOSES_GUEST_AUDIO_ORIGIN === 'https://moses-guest.upperroommedia.org' &&
+      !process.env.MOSES_GUEST_AUDIO_VIDEO_IDS && !!taskId && 'youtubeUrl' in sanitizedPayload &&
+      !sanitizedPayload.skipTranscode && existingState.deferredAt == null &&
+      existingState.mosesGuestPilot == null && existingState.mosesGuestPilotIntent == null &&
+      ownsQueuedDelivery(existingState, sanitizedPayload, requestVersion, taskId);
 
     // This delivery consumes the pilot authorization even when it takes the legacy route.
     // A queued retry must never adopt a previous delivery's grant or pending enqueue intent.
@@ -1117,12 +1125,12 @@ export async function markProcessAudioRequestRunning(args: {
       delete runningState.mosesGuestPilotIntent;
       return runningState;
     };
-    if (mosesPilotEligible) {
+    if (mosesEligible || primary) {
       // A replacement can win if the additional remote reads outlive the queue claim.
       // Grant Moses only on the transaction that consumes the original snapshot.
       const transition = await requestRef.transaction((current) => {
         const sameSnapshot = isDeepStrictEqual(current, existingState);
-        mosesPilotEligible = sameSnapshot && current?.nextPayload == null;
+        mosesEligible = sameSnapshot && current?.nextPayload == null;
         if (current === null) return null; // Allow RTDB to resolve a cold cache without recreating a deleted row.
         if (!current || (!sameSnapshot && !hasOnlyStagedNextRequest(current, existingState))) return undefined;
         return markRunning(current);
@@ -1137,7 +1145,7 @@ export async function markProcessAudioRequestRunning(args: {
       requestVersion,
       taskId,
     });
-    return mosesPilotEligible;
+    return mosesEligible;
   });
 }
 
@@ -1207,7 +1215,7 @@ export async function completeProcessAudioSuccess(args: {
       const adoption = await requestRef.transaction((current: StoredProcessAudioRequestState | null) => {
         completedWithoutSuccessor = false;
         if (current === null) return null;
-        if (!current || !ownsPilotDelivery(current, sanitizedPayload, version, taskId) ||
+        if (!current || !ownsQueuedDelivery(current, sanitizedPayload, version, taskId) ||
           !isPristinePilotRow(current) || current.mosesGuestPilotIntent != null ||
           current.queuedAt !== marker.queuedAt || !isDeepStrictEqual(current.mosesGuestPilot, marker)) return undefined;
         if (current.nextPayload == null) {

@@ -261,7 +261,12 @@ recovery_enabled = setting('PROCESS_AUDIO_MOSES_RECOVERY_ENABLED', r'true|false'
 section_enabled = setting('MOSES_GUEST_AUDIO_SECTION_ENABLED', r'true|false') if 'MOSES_GUEST_AUDIO_SECTION_ENABLED' in os.environ else 'false'
 if section_enabled == 'true' and (recovery_enabled != 'true' or 'PROCESS_AUDIO_MOSES_RECOVERY_COHORT_B64URL' not in os.environ):
     sys.exit('Moses section acquisition requires an explicit production recovery cohort')
-if 'PROCESS_AUDIO_MOSES_RECOVERY_COHORT_B64URL' in os.environ:
+primary = setting('MOSES_GUEST_AUDIO_PRIMARY', r'true|false') == 'true' if 'MOSES_GUEST_AUDIO_PRIMARY' in os.environ else False
+if primary:
+    if recovery_enabled == 'true' or 'MOSES_GUEST_AUDIO_VIDEO_IDS' in os.environ or 'PROCESS_AUDIO_MOSES_RECOVERY_COHORT_B64URL' in os.environ:
+        sys.exit('Primary Moses routing cannot be mixed with a pilot or recovery cohort')
+    selection = {'MOSES_GUEST_AUDIO_PRIMARY': 'true', 'PROCESS_AUDIO_YTDLP_DOWNLOAD_CONCURRENCY': '1'}
+elif 'PROCESS_AUDIO_MOSES_RECOVERY_COHORT_B64URL' in os.environ:
     if recovery_enabled != 'true':
         sys.exit('Moses recovery cohort requires explicit production recovery activation')
     cohort = setting('PROCESS_AUDIO_MOSES_RECOVERY_COHORT_B64URL', r'[A-Za-z0-9_-]{2,12000}')
@@ -343,7 +348,9 @@ else:
         'PROCESS_AUDIO_MOSES_GUEST_PILOT_SERMON_ID': sermon,
         'PROCESS_AUDIO_MOSES_GUEST_PILOT_NOT_BEFORE': start,
     }
-subject = setting('PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_SUBJECT', r'[1-9][0-9]{20}')
+if not primary:
+    subject = setting('PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_SUBJECT', r'[1-9][0-9]{20}')
+    selection.update(MOSES_GUEST_AUDIO_VIDEO_IDS=video, PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_SUBJECT=subject)
 version = setting('MOSES_GUEST_AUDIO_TOKEN_VERSION', r'[1-9][0-9]{0,18}')
 
 metadata = env_file.lstat()
@@ -368,10 +375,9 @@ if base64.urlsafe_b64encode(base64.urlsafe_b64decode(token + b'='))[:-1] != toke
 with env_file.open('a', encoding='ascii') as output:
     output.write(
         f'MOSES_GUEST_AUDIO_ENABLED=true\nMOSES_GUEST_AUDIO_ORIGIN={origin}\n'
-        f'MOSES_GUEST_AUDIO_VIDEO_IDS={video}\nMOSES_GUEST_AUDIO_TOKEN={token.decode("ascii")}\n'
+        f'MOSES_GUEST_AUDIO_TOKEN={token.decode("ascii")}\n'
         f'PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_AUDIENCE={audience}\n'
         f'PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_SERVICE_ACCOUNT={account}\n'
-        f'PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_SUBJECT={subject}\n'
     )
     for key, value in selection.items():
         output.write(f'{key}={value}\n')

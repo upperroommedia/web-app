@@ -346,6 +346,14 @@ Primary scripts:
 - [scripts/deploy-process-audio-hetzner.sh](/Users/yasaad/Projects/upper-room-media/web-app/scripts/deploy-process-audio-hetzner.sh)
 - [scripts/setup-process-audio-hetzner-host-browser-auth.sh](/Users/yasaad/Projects/upper-room-media/web-app/scripts/setup-process-audio-hetzner-host-browser-auth.sh)
 
+### Production YouTube acquisition
+
+The production workflow sets `MOSES_GUEST_AUDIO_ENABLED=true`, `MOSES_GUEST_AUDIO_PRIMARY=true`, `MOSES_GUEST_AUDIO_ORIGIN=https://moses-guest.upperroommedia.org` and `MOSES_GUEST_AUDIO_TOKEN_VERSION=1`. Use those settings for a production-only YouTube deployment. The deploy account reads that numbered version of `MOSES_GUEST_AUDIO_TOKEN` from Secret Manager in `urm-app`. Keep the token out of workflow variables. The single-request Moses service needs `PROCESS_AUDIO_YTDLP_DOWNLOAD_CONCURRENCY=1`, which the deploy script sets for primary mode.
+
+Hetzner checks the task ID and current request version against the production queue before sending a public YouTube video ID to MosesTheStrong. Hetzner verifies the returned audio, applies the saved trim, adds the intro and outro, and stores the result. If acquisition fails, Hetzner tries its existing download path. Files, pilot grants, and separately reserved recovery deliveries retain their existing handling.
+
+Check worker logs for `Moses supplied verified guest audio` followed by `Completed process-audio request successfully` for the same sermon. The existing YouTube canaries measure Hetzner's own download paths. A healthy Moses transfer can coexist with a degraded Hetzner fallback. Enabling primary mode does not dispatch already deferred jobs.
+
 ### Sentry Configuration
 
 Hetzner `process-audio` reports to Sentry project `process-audio-hetzner` in org `upper-room-media`.
