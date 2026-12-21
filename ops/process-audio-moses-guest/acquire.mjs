@@ -247,13 +247,16 @@ function boundedInteger(value, limit) {
 export function createGuestAudioServer({
   token, ytDlpPath, ffprobePath, ffmpegPath, scratchRoot = tmpdir(), timeoutMs = timeLimit,
   maxBytes = byteLimit, shutdownSignal,
+  canaryVideoId, checkIntervalMs = 600_000, maxCheckAgeMs = 900_000,
 }) {
   if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token) ||
       Buffer.from(token, 'base64url').toString('base64url') !== token ||
       ![ytDlpPath, ffprobePath, scratchRoot, ...(ffmpegPath === undefined ? [] : [ffmpegPath])]
         .every((path) => typeof path === 'string' && isAbsolute(path)) ||
       !boundedInteger(timeoutMs, timeLimit) || !boundedInteger(maxBytes, byteLimit) ||
-      process.platform === 'win32') {
+      (canaryVideoId !== undefined && (typeof canaryVideoId !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(canaryVideoId))) ||
+      !boundedInteger(checkIntervalMs, 86_400_000) || !boundedInteger(maxCheckAgeMs, 172_800_000) ||
+      maxCheckAgeMs <= checkIntervalMs || process.platform === 'win32') {
     throw new Error('Invalid guest acquisition configuration');
   }
   for (const executable of [ytDlpPath, ffprobePath, ...(ffmpegPath === undefined ? [] : [ffmpegPath])]) {
@@ -266,10 +269,87 @@ export function createGuestAudioServer({
   const config = { ytDlpPath, ffmpegPath, maxBytes };
   let busy = false;
   let cleanupFailed = false;
-  return createServer({
+  let lastCheck;
+  let activeCheck;
+  let timer;
+  const stopped = () => cleanupFailed || shutdownSignal?.aborted || !server.listening;
+
+  async function checkDownload(controller) {
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.min(timeoutMs, 45_000))]);
+    let directory;
+    let file;
+    let result;
+    try {
+      directory = await mkdtemp(join(scratchRoot, 'moses-check-'));
+      const path = join(directory, 'audio');
+      file = await open(path, 'wx+', 0o600);
+      const { size } = await acquire(canaryVideoId, file, directory,
+        { ...config, maxBytes: Math.min(maxBytes, 4 * 1024 * 1024) }, signal);
+      await validateAudio(path, directory, ffprobePath, signal);
+      signal.throwIfAborted();
+      result = { ok: true, bytes: size };
+    } catch (error) {
+      if (error instanceof GroupCleanupFailure) cleanupFailed = true;
+      result = { ok: false, reason: signal.aborted ? 'timeout' : 'download_or_validation_failed' };
+    } finally {
+      try {
+        await file?.close();
+      } catch { cleanupFailed = true; }
+      try {
+        if (directory) await rm(directory, { recursive: true, force: true });
+      } catch { cleanupFailed = true; }
+    }
+    // Preemption by real work is neither a failed check nor new evidence.
+    if (!controller.signal.aborted) {
+      lastCheck = { ...result, checkedAt: new Date().toISOString() };
+      console.info('YouTube guest check', lastCheck);
+    }
+  }
+
+  function schedule(waitMs) {
+    if (!canaryVideoId || stopped()) return;
+    timer = setTimeout(async () => {
+      if (stopped()) return;
+      const retryMs = Math.min(checkIntervalMs, 30_000);
+      if (busy) return schedule(retryMs);
+      const controller = new AbortController();
+      activeCheck = { controller, done: checkDownload(controller) };
+      await activeCheck.done;
+      activeCheck = undefined;
+      schedule(controller.signal.aborted ? retryMs : checkIntervalMs);
+    }, waitMs);
+    timer.unref();
+  }
+
+  function status(req, res) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return failResponse(res, 405);
+    const live = !stopped();
+    let body = { ok: live, service: 'moses-guest' };
+    if (req.url === '/readyz') {
+      let dependencies = true;
+      try {
+        for (const path of [ytDlpPath, ffprobePath, ffmpegPath].filter(Boolean)) {
+          if (!statSync(path).isFile()) dependencies = false;
+          accessSync(path, constants.X_OK);
+        }
+        if (!statSync(scratchRoot).isDirectory()) dependencies = false;
+        accessSync(scratchRoot, constants.W_OK | constants.X_OK);
+      } catch { dependencies = false; }
+      const age = lastCheck && Date.now() - Date.parse(lastCheck.checkedAt);
+      const fresh = age >= 0 && age <= maxCheckAgeMs;
+      const ready = live && dependencies && fresh && lastCheck.ok;
+      body = { ...body, ok: ready, ready, dependencies, busy,
+        youtube: { ...lastCheck, fresh, checking: Boolean(activeCheck), intervalMs: checkIntervalMs, maxAgeMs: maxCheckAgeMs } };
+    }
+    res.writeHead(body.ok ? 200 : 503, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  }
+
+  const server = createServer({
     maxHeaderSize: 4096, headersTimeout: 10_000, requestTimeout: timeLimit,
     connectionsCheckingInterval: 1000, keepAliveTimeout: 1000,
   }, async (req, res) => {
+    if (req.url === '/healthz' || req.url === '/readyz') return status(req, res);
     const section = req.url === sectionEndpoint;
     if (section ? !ffmpegPath : req.url !== endpoint) return failResponse(res, 404);
     if (req.method !== 'POST') return failResponse(res, 405);
@@ -294,6 +374,12 @@ export function createGuestAudioServer({
     let failure;
     try {
       const input = await readAcquisitionRequest(req, signal, section);
+      if (activeCheck) {
+        activeCheck.controller.abort();
+        await activeCheck.done;
+        if (cleanupFailed) throw new RequestFailure(503);
+        signal.throwIfAborted();
+      }
       directory = await mkdtemp(join(scratchRoot, 'moses-guest-'));
       let artifact;
       if (section) {
@@ -335,6 +421,14 @@ export function createGuestAudioServer({
     }
     if (failure) failResponse(res, failure);
   });
+  const stopChecks = () => {
+    clearTimeout(timer);
+    activeCheck?.controller.abort();
+  };
+  server.once('listening', () => schedule(0));
+  server.once('close', stopChecks);
+  shutdownSignal?.addEventListener('abort', stopChecks, { once: true });
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -345,6 +439,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const ffprobePath = process.env.MOSES_GUEST_FFPROBE_PATH;
     const server = createGuestAudioServer({
       token: process.env.MOSES_GUEST_TOKEN,
+      canaryVideoId: process.env.MOSES_GUEST_CANARY_VIDEO_ID ?? 'jNQXAC9IVRw',
       ytDlpPath: process.env.MOSES_GUEST_YTDLP_PATH,
       ffprobePath,
       ffmpegPath: process.env.MOSES_GUEST_FFMPEG_PATH ?? (ffprobePath && join(dirname(ffprobePath), 'ffmpeg')),
