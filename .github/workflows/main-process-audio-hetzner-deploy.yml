@@ -82,6 +82,10 @@ jobs:
 
       - name: Deploy production Hetzner worker
         env:
+          MOSES_GUEST_AUDIO_ENABLED: 'true'
+          MOSES_GUEST_AUDIO_PRIMARY: 'true'
+          MOSES_GUEST_AUDIO_ORIGIN: https://moses-guest.upperroommedia.org
+          MOSES_GUEST_AUDIO_TOKEN_VERSION: '1'
           PROCESS_AUDIO_HETZNER_SMOKE_PROFILE: ${{ vars.PROCESS_AUDIO_HETZNER_SMOKE_PROFILE }}
           PROCESS_AUDIO_HETZNER_SSH_TARGET: ${{ secrets.HETZNER_PROCESS_AUDIO_SSH_TARGET }}
           PROCESS_AUDIO_HETZNER_PUBLIC_SMOKE_YOUTUBE_URL: ${{ vars.PROCESS_AUDIO_HETZNER_PUBLIC_SMOKE_YOUTUBE_URL }}

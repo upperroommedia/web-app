@@ -88,6 +88,17 @@ esac
             self.assertEqual('PROCESS_AUDIO_RECOVER_ORPHANED_STATE_ON_STARTUP=false' in rendered,
                              target == 'production')
 
+    def test_primary_production(self):
+        primary = {'MOSES_GUEST_AUDIO_ENABLED': 'true', 'MOSES_GUEST_AUDIO_PRIMARY': 'true',
+                   'MOSES_GUEST_AUDIO_ORIGIN': origin, 'MOSES_GUEST_AUDIO_TOKEN_VERSION': '12'}
+        code, rendered, access = self.render(primary)
+        self.assertEqual(code, 0)
+        self.assertTrue(access)
+        self.assertIn('MOSES_GUEST_AUDIO_PRIMARY=true', rendered)
+        self.assertIn('PROCESS_AUDIO_YTDLP_DOWNLOAD_CONCURRENCY=1', rendered)
+        self.assertNotIn('MOSES_GUEST_AUDIO_VIDEO_IDS=', rendered)
+        self.assertNotEqual(self.render({**pilot, **primary})[0], 0)
+
     def test_armed_production(self):
         code, rendered, access = self.render(pilot)
         self.assertEqual(code, 0)
