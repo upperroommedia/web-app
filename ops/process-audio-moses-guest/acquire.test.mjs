@@ -139,7 +139,7 @@ async function startFixture(t, mode = 'ok', limits = {}) {
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...headers },
     });
   }
-  return { post, scratch, marker };
+  return { post, scratch, marker, origin, ytDlpPath };
 }
 
 test('v2 emits only the cookie-free requested section with its native hash and exact range', async t => {
@@ -311,4 +311,57 @@ test('bounds concurrent work, then drains on caller disconnect before accepting 
   await assertChildStopped(pid);
   await assertClean(scratch);
   await checkMedia(await post());
+});
+
+test('public liveness and readiness are cached, no-store, and require fresh verified audio', async t => {
+  const { origin, marker, scratch, ytDlpPath } = await startFixture(t, 'ok', { canaryVideoId: videoId });
+  const ready = () => fetch(origin + '/readyz');
+  await eventually(async () => (await ready()).ok, 'expected a successful startup check');
+  for (const path of ['/healthz', '/readyz']) {
+    const result = await fetch(origin + path, { method: 'HEAD' });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('cache-control'), 'no-store');
+    assert.equal(await result.text(), '');
+    assert.equal((await fetch(origin + path, { method: 'POST' })).status, 405);
+    assert.equal((await fetch(origin + path + '?videoId=other')).status, 404);
+  }
+  const { youtube } = await (await ready()).json();
+  assert.equal(youtube.ok, true);
+  assert.equal(youtube.bytes, payload.length);
+  assert.match(await readFile(marker, 'utf8'), /^[0-9]+\n$/);
+  await assertClean(scratch);
+  const now = Date.now();
+  const clock = t.mock.method(Date, 'now', () => now + 901_000);
+  assert.equal((await ready()).status, 503);
+  clock.mock.restore();
+  await rm(ytDlpPath);
+  assert.equal((await ready()).status, 503);
+  assert.equal((await fetch(origin + '/healthz')).status, 200);
+});
+
+test('real downloads preempt the startup check and a later scheduled check restores readiness', async t => {
+  const { origin, marker, post } = await startFixture(t, 'hang-once', {
+    canaryVideoId: videoId, checkIntervalMs: 250,
+  });
+  const pid = await waitForChild(marker);
+  assert.equal((await fetch(origin + '/readyz')).status, 503);
+  assert.equal((await fetch(origin + '/healthz')).status, 200);
+  const result = await post();
+  assert.equal(result.status, 200);
+  assert.deepEqual(Buffer.from(await result.arrayBuffer()), payload);
+  await assertChildStopped(pid);
+  await eventually(async () => (await fetch(origin + '/readyz')).ok, 'expected a later automatic check');
+});
+
+test('invalid downloaded media fails readiness without leaking details or failing liveness', async t => {
+  const { origin, scratch } = await startFixture(t, 'bad-probe', { canaryVideoId: videoId });
+  await eventually(async () => {
+    const result = await fetch(origin + '/readyz');
+    assert.equal(result.status, 503);
+    const body = await result.json();
+    assert.ok(!JSON.stringify(body).includes(videoId));
+    return body.youtube.reason === 'download_or_validation_failed';
+  }, 'expected media validation failure');
+  await assertClean(scratch);
+  assert.equal((await fetch(origin + '/healthz')).status, 200);
 });
