@@ -14,3 +14,9 @@ At startup and 10 minutes after each completed check, the relay downloads public
 Sermons take priority. The relay skips a busy slot or stops an active check, waits for cleanup and retries the check after 30 seconds. A preempted check leaves the previous result unchanged. Check `youtube.checkedAt`, `youtube.fresh`, `youtube.bytes` and `youtube.reason` to distinguish stale results from failed downloads.
 
 Run `node --test ops/process-audio-moses-guest/acquire.test.mjs` from the repository root. After deployment, verify both public URLs and confirm that `youtube.checkedAt` advances on the next interval.
+
+## Acquisition logs
+
+Each accepted download with a valid payload emits a single JSON event named `moses_guest_audio`. Match the YouTube video ID and timestamp to the queued sermon. Check `stage`, `status` and `elapsedMs` first. On a tool failure, `upstreamStatus` is the HTTP code reported by the tool, while `status` is the relay outcome. A true `challengeFailed` records a solver warning and does not prove it caused a later HTTP error. The relay classifies the last 16 KiB of stderr in memory and never logs raw tool output, URLs, headers or credentials.
+
+For whole-sermon requests only, a normal yt-dlp exit reporting HTTP 403, 500, 502, 503 or 504 triggers one fresh attempt after one second. Both attempts share the original deadline. The event's `retry` field preserves the first failure even when the second attempt succeeds. Rate limits, sign-in prompts, canaries, section recovery and validation failures do not trigger this retry.

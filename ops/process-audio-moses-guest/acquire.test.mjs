@@ -64,6 +64,12 @@ async function startFixture(t, mode = 'ok', limits = {}) {
     const first = !fs.existsSync(marker);
     fs.appendFileSync(marker, String(process.pid) + '\\n');
     const mode = ${JSON.stringify(mode)};
+    if (mode === 'recover-once' && first) {
+      process.stdout.write('partial');
+      process.stderr.write('HTTP Error 403: Forbidden');
+      process.exitCode = 1;
+      return;
+    }
     if (mode === 'section-signaled') {
       process.kill(process.pid, 'SIGKILL');
       return;
@@ -82,7 +88,9 @@ async function startFixture(t, mode = 'ok', limits = {}) {
       setImmediate(() => {
         process.stdout.write(data.subarray(7));
         if (mode === 'partial-exit') {
-          process.stderr.write('fixture-private-diagnostic');
+          process.stderr.write('x'.repeat(262144));
+          process.stderr.write('n challenge solving failed\\nDownloading 1 format(s): 251\\n');
+          process.stderr.write('HTTP Error 403: Forbidden https://example.invalid/?sig=fixture-private-diagnostic');
           process.exitCode = 7;
         }
       });
@@ -364,4 +372,34 @@ test('invalid downloaded media fails readiness without leaking details or failin
   }, 'expected media validation failure');
   await assertClean(scratch);
   assert.equal((await fetch(origin + '/healthz')).status, 200);
+});
+
+test('logs only classified diagnostics even for large private stderr', async t => {
+  const { post, marker } = await startFixture(t, 'partial-exit');
+  const log = t.mock.method(console, 'error', () => {});
+  const response = await post();
+  assert.equal(response.status, 502);
+  assert.equal(await response.text(), 'Guest audio unavailable\n');
+  assert.equal(log.mock.calls.length, 1);
+  const [entry] = log.mock.calls[0].arguments;
+  assert.doesNotMatch(entry, /fixture-private|example.invalid|sig=|https:/);
+  const { elapsedMs, retry, ...event } = JSON.parse(entry);
+  assert.equal(retry.upstreamStatus, 403);
+  assert.equal((await readFile(marker, 'utf8')).trim().split('\n').length, 2);
+  assert.ok(elapsedMs >= 0);
+  assert.deepEqual(event, {
+    event: 'moses_guest_audio', videoId, scope: 'whole', status: 502, stage: 'acquire',
+    tool: 'yt-dlp', exitCode: 7, signal: null, upstreamStatus: 403, formatId: '251',
+    challengeFailed: true, reason: 'upstream_http',
+  });
+});
+
+test('one fresh download replaces partial audio after a transient 403', async t => {
+  const { post, marker, scratch } = await startFixture(t, 'recover-once');
+  const response = await post();
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-content-sha256'), createHash('sha256').update(payload).digest('hex'));
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), payload);
+  assert.equal((await readFile(marker, 'utf8')).trim().split('\n').length, 2);
+  await eventually(async () => (await readdir(scratch)).length === 0, 'Retry scratch should close');
 });

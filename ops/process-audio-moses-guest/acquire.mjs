@@ -16,9 +16,10 @@ const byteLimit = 200 * 1024 * 1024;
 const timeLimit = 120_000;
 
 class RequestFailure extends Error {
-  constructor(status) {
+  constructor(status, reason) {
     super('Guest audio unavailable');
     this.status = status;
+    if (reason) this.diagnostic = { reason };
   }
 }
 
@@ -114,15 +115,20 @@ async function confirmGroupExit(pid) {
 
 // Run each fixed executable in its own POSIX process group. Its output consumer
 // may fail first (size limit, disk error). Always join the native close event.
-async function runTool(executable, args, directory, signal, consume) {
+async function runTool(tool, executable, args, directory, signal, consume) {
   signal.throwIfAborted();
   const child = spawn(executable, args, {
     cwd: directory,
     detached: true,
     env: { HOME: directory, TMPDIR: directory, PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C' },
-    stdio: ['ignore', 'pipe', 'ignore'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
+  // Drain stderr continuously. Only fixed labels and numeric codes may leave this scope.
+  let tail = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { tail = (tail + chunk).slice(-16384); });
   let failed = false;
+  child.stderr.on('error', () => { failed = true; });
   const closed = new Promise((resolve) => {
     child.once('error', () => { failed = true; });
     child.once('close', (code, exitSignal) => resolve({ code, exitSignal }));
@@ -149,15 +155,28 @@ async function runTool(executable, args, directory, signal, consume) {
   }
   signal.throwIfAborted();
   const { code, exitSignal } = await closed;
-  if (failed || !child.pid || exitSignal !== null) throw new RequestFailure(502);
-  if (code > 0) throw new GuestToolExited();
-  if (code !== 0) throw new RequestFailure(502);
+  if (failed || !child.pid || exitSignal !== null || code !== 0) {
+    const error = !failed && child.pid && !exitSignal && code > 0 ? new GuestToolExited() : new RequestFailure(502);
+    const httpStatus = tail.match(/HTTP Error ([45]\d\d)\b/i)?.[1];
+    error.diagnostic = {
+      tool, exitCode: code, signal: exitSignal,
+      upstreamStatus: httpStatus ? Number(httpStatus) : undefined,
+      formatId: tail.match(/Downloading 1 format\(s\): (\d{1,5})\b/)?.[1],
+      challengeFailed: /challenge solving failed|error solving .*? challenge/i.test(tail),
+      reason: failed || !child.pid ? 'tool_start_or_io' : exitSignal ? 'tool_signal'
+        : /sign in to confirm|confirm you.re not a bot/i.test(tail) ? 'sign_in_required'
+        : /requested format is not available/i.test(tail) ? 'format_unavailable'
+        : /larger than max-filesize/i.test(tail) ? 'size_limit'
+        : httpStatus ? 'upstream_http' : 'tool_exit',
+    };
+    throw error;
+  }
 }
 
 async function acquire(videoId, file, directory, config, signal) {
   const hash = createHash('sha256');
   let size = 0;
-  await runTool(config.ytDlpPath, [
+  await runTool('yt-dlp', config.ytDlpPath, [
     '--ignore-config', '--no-plugin-dirs', '--no-remote-components',
     '--no-cookies', '--no-cookies-from-browser', '--no-cache-dir', '--no-playlist',
     '--retries', '0', '--extractor-retries', '0', '--fragment-retries', '0',
@@ -168,12 +187,13 @@ async function acquire(videoId, file, directory, config, signal) {
     for await (const chunk of stdout) {
       signal.throwIfAborted();
       size += chunk.length;
-      if (size > config.maxBytes) throw new RequestFailure(502);
+      if (size > config.maxBytes) throw new RequestFailure(502, 'size_limit');
       await file.writeFile(chunk);
       hash.update(chunk);
     }
   });
-  if (size === 0 || (await file.stat()).size !== size) throw new RequestFailure(502);
+  if (size === 0) throw new RequestFailure(502, 'empty_audio');
+  if ((await file.stat()).size !== size) throw new RequestFailure(502, 'size_mismatch');
   return { size, digest: hash.digest('hex') };
 }
 
@@ -185,7 +205,7 @@ async function acquireSection({ videoId, startSeconds, durationSeconds }, direct
   } catch (error) {
     // runTool joins the process group before propagating a known exit. The
     // request handler also removes scratch before returning this refusal.
-    if (error instanceof GuestToolExited && !signal.aborted) throw new RequestFailure(422);
+    if (error instanceof GuestToolExited && !signal.aborted) error.status = 422;
     throw error;
   } finally {
     await file.close();
@@ -193,7 +213,7 @@ async function acquireSection({ videoId, startSeconds, durationSeconds }, direct
   // Seek and encode from the bounded local file. The YouTube stream for the
   // incident source could be downloaded directly, but did not finish remote seeking.
   const path = join(directory, 'section.mka');
-  await runTool(config.ffmpegPath, [
+  await runTool('ffmpeg', config.ffmpegPath, [
     '-nostdin', '-v', 'error', '-xerror', '-ss', String(startSeconds),
     '-protocol_whitelist', 'file', '-i', source, '-t', String(durationSeconds),
     '-map', '0:a:0', '-vn', '-c:a', 'libopus', '-b:a', '96k', '-f', 'matroska', '-n', path,
@@ -208,7 +228,7 @@ async function acquireSection({ videoId, startSeconds, durationSeconds }, direct
   for await (const chunk of createReadStream(path, { signal })) {
     signal.throwIfAborted();
     size += chunk.length;
-    if (size > config.maxBytes) throw new RequestFailure(502);
+    if (size > config.maxBytes) throw new RequestFailure(502, 'size_limit');
     hash.update(chunk);
   }
   if (size !== metadata.size) throw new RequestFailure(502);
@@ -218,7 +238,7 @@ async function acquireSection({ videoId, startSeconds, durationSeconds }, direct
 async function validateAudio(path, directory, ffprobePath, signal, expectedDuration) {
   const chunks = [];
   let size = 0;
-  await runTool(ffprobePath, [
+  await runTool('ffprobe', ffprobePath, [
     '-v', 'error', '-protocol_whitelist', 'file',
     '-format_whitelist', 'matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,ogg,aac,mp3,flac,wav',
     '-count_packets', '-show_entries', 'stream=codec_type,nb_read_packets:format=duration',
@@ -236,7 +256,7 @@ async function validateAudio(path, directory, ffprobePath, signal, expectedDurat
   if (!Array.isArray(streams) || streams.length !== 1 || streams[0].codec_type !== 'audio' ||
       !Number.isSafeInteger(packets) || packets < 1 || !Number.isFinite(duration) || duration <= 0 ||
       (expectedDuration !== undefined && Math.abs(duration - expectedDuration) > 2)) {
-    throw new RequestFailure(502);
+    throw new RequestFailure(502, 'invalid_media');
   }
 }
 
@@ -372,25 +392,50 @@ export function createGuestAudioServer({
     let directory;
     let file;
     let failure;
+    let input;
+    let diagnostic;
+    let retry;
+    let stage = 'request';
+    const started = performance.now();
     try {
-      const input = await readAcquisitionRequest(req, signal, section);
+      input = await readAcquisitionRequest(req, signal, section);
       if (activeCheck) {
         activeCheck.controller.abort();
         await activeCheck.done;
         if (cleanupFailed) throw new RequestFailure(503);
         signal.throwIfAborted();
       }
+      stage = 'scratch';
       directory = await mkdtemp(join(scratchRoot, 'moses-guest-'));
+      stage = 'acquire';
       let artifact;
       if (section) {
         artifact = await acquireSection(input, directory, config, signal);
       } else {
         const path = join(directory, 'audio');
         file = await open(path, 'wx+', 0o600);
-        artifact = { path, ...await acquire(input.videoId, file, directory, config, signal) };
+        try {
+          artifact = { path, ...await acquire(input.videoId, file, directory, config, signal) };
+        } catch (error) {
+          // Only repeat a completed guest download attempt. Keep the original
+          // deadline and slot, and never append to the first attempt's bytes.
+          const detail = error.diagnostic;
+          if (!(error instanceof GuestToolExited) || signal.aborted ||
+              detail.reason !== 'upstream_http' ||
+              ![403, 500, 502, 503, 504].includes(detail.upstreamStatus)) throw error;
+          await file.close();
+          file = undefined;
+          await rm(path);
+          await delay(1000, undefined, { signal });
+          file = await open(path, 'wx+', 0o600);
+          retry = detail;
+          artifact = { path, ...await acquire(input.videoId, file, directory, config, signal) };
+        }
       }
       const { path, size, digest } = artifact;
+      stage = 'validate';
       await validateAudio(path, directory, ffprobePath, signal, input.durationSeconds);
+      stage = 'transfer';
       signal.throwIfAborted();
       res.writeHead(200, {
         'Cache-Control': 'no-store', 'Content-Type': 'application/octet-stream',
@@ -403,6 +448,7 @@ export function createGuestAudioServer({
         cleanupFailed = true;
         console.error('Guest subprocess cleanup failed');
       }
+      diagnostic = error.diagnostic;
       failure = signal.reason?.name === 'TimeoutError' ? 504 : error.status ?? 502;
     } finally {
       res.off('close', disconnect);
@@ -418,6 +464,16 @@ export function createGuestAudioServer({
     }
     if (failure === 422 && signal.aborted) {
       failure = signal.reason?.name === 'TimeoutError' ? 504 : 503;
+    }
+    if (input) {
+      const event = {
+        event: 'moses_guest_audio', videoId: input.videoId, scope: section ? 'section' : 'whole',
+        status: failure ?? 200, stage: failure ? stage : 'complete', elapsedMs: Math.round(performance.now() - started),
+        reason: failure === 504 ? 'timeout' : signal.aborted ? 'cancelled' : undefined,
+        retry, ...diagnostic,
+      };
+      if (failure) console.error(JSON.stringify(event));
+      else console.info(JSON.stringify(event));
     }
     if (failure) failResponse(res, failure);
   });
