@@ -85,6 +85,43 @@ describe('durable admission transport boundaries', () => {
       expect(value).toMatch(/^[\da-f-]{36}$/);
     }
   });
+  describe('uploads paused during a release', () => {
+    const pause = Object.assign(
+      new Error(
+        'New tasks are paused for a release change. Your existing tasks remain available; try again after the release is ready.'
+      ),
+      { code: 'functions/unavailable' }
+    );
+    const upload = { ...input, kind: 'upload.create' as const };
+
+    it('explains the pause and keeps the same upload request for a later retry', async () => {
+      const payload = buildStableUploadPayload({ title: 'Paused upload', dateMillis: 0 } as Sermon, [], 0, {
+        type: 'file',
+        name: 'audio.wav',
+        size: 123,
+        fingerprint: { value: 'paused-upload-hash' },
+      });
+      const submitUpload = async () => {
+        const requestId = await getUploadAdmissionIdentity(payload);
+        return submitDurableIntent({ ...upload, requestId, entity: { type: 'sermon', id: requestId }, payload });
+      };
+      call('submitDurableJob').mockRejectedValue(pause);
+      call('getDurableJobReceipt').mockResolvedValue(null);
+      await expect(submitUpload()).rejects.toThrow('New uploads are paused for a release');
+      call('submitDurableJob').mockResolvedValue({ jobId: 'accepted-after-release' });
+      await expect(submitUpload()).resolves.toMatchObject({ jobId: 'accepted-after-release' });
+      const [first, retry] = call('submitDurableJob').mock.calls;
+      expect(first[0]).toEqual(retry[0]);
+    });
+
+    it('prefers an existing receipt and preserves uncertainty if the receipt lookup fails', async () => {
+      call('submitDurableJob').mockRejectedValue(pause);
+      const getReceipt = call('getDurableJobReceipt');
+      getReceipt.mockResolvedValueOnce({ jobId: 'already-accepted' }).mockRejectedValueOnce(new Error('offline'));
+      await expect(submitDurableIntent(upload)).resolves.toMatchObject({ jobId: 'already-accepted' });
+      await expect(submitDurableIntent(upload)).rejects.toBeInstanceOf(DurableAdmissionUnknownError);
+    });
+  });
   it('creation identity survives reload uncertainty and is released only after acceptance', async () => {
     const payload = { title: 'Series', images: [] };
     const first = await getPendingCreationId('series.create', payload);

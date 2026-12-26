@@ -131,7 +131,14 @@ const AudioTrimmer: FunctionComponent<AudioTrimmerProps> = ({
 
       {/* Controls and Time Inputs */}
       <Stack spacing={2} sx={{ display: { xs: 'flex', sm: 'none' } }}>
-        <Stack direction="row" spacing={2} alignItems="stretch" justifyContent="space-between">
+        <Stack
+          direction="row"
+          spacing={2}
+          useFlexGap
+          alignItems="stretch"
+          justifyContent="space-between"
+          sx={{ '@media (max-width: 359px)': { flexDirection: 'column', alignItems: 'center' } }}
+        >
           <EditableTimeInput type="start" label="Trim Start" resetValue={savedTrimStart} />
           <EditableTimeInput type="end" label="Trim End" resetValue={savedTrimEnd} />
         </Stack>

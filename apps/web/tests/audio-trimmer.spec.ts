@@ -75,7 +75,7 @@ const outageTest = createMediaTest<{ pageErrors: string[]; rejected: Set<string>
 });
 
 const mobileTrimTest = createMediaTest<void>(async (page, usePrepared) => {
-  await page.setViewportSize({ width: 360, height: 640 });
+  await page.setViewportSize({ width: 320, height: 640 });
   await usePrepared({ callbackPath: '/', data: undefined });
 });
 
@@ -290,6 +290,13 @@ test.describe('Audio trimmer', () => {
       const viewportSize = page.viewportSize();
       const startBox = await trimStartInput.boundingBox();
       const endBox = await trimEndInput.boundingBox();
+      const timeline = page.getByTestId('audio-trim-timeline');
+      const timeLabel = timeline.getByText('00:00:00.0', { exact: true });
+      await expect(timeLabel).toBeVisible();
+      const timelineBox = await timeline.boundingBox();
+      const labelBox = await timeLabel.boundingBox();
+      expect(labelBox!.x).toBeGreaterThanOrEqual(timelineBox!.x);
+      expect(labelBox!.x + labelBox!.width).toBeLessThanOrEqual(timelineBox!.x + timelineBox!.width);
       if (viewportSize && startBox) {
         expect(startBox.x).toBeGreaterThanOrEqual(0);
         expect(startBox.x + startBox.width).toBeLessThanOrEqual(viewportSize.width);

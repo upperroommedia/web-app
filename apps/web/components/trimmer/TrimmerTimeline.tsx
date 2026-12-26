@@ -38,6 +38,8 @@ function TrimmerTimeline({ onSeek, height = 80, showTimeMarkers = true, backgrou
   const trimStartPercent = duration > 0 ? (trimStart / duration) * 100 : 0;
   const trimEndPercent = duration > 0 ? (trimEnd / duration) * 100 : 100;
   const playheadPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
+  const playheadTime = formatTimeWithSubseconds(currentTime);
+  const labelInset = `calc(${playheadTime.length / 2}ch + ${theme.spacing(0.75)} + 1px)`;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -69,8 +71,7 @@ function TrimmerTimeline({ onSeek, height = 80, showTimeMarkers = true, backgrou
 
     const niceIntervals = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
     const interval =
-      niceIntervals.find((candidate) => candidate >= rawInterval) ||
-      niceIntervals[niceIntervals.length - 1];
+      niceIntervals.find((candidate) => candidate >= rawInterval) || niceIntervals[niceIntervals.length - 1];
 
     const markers: { time: number; percent: number }[] = [];
     for (let t = 0; t <= duration; t += interval) {
@@ -139,7 +140,9 @@ function TrimmerTimeline({ onSeek, height = 80, showTimeMarkers = true, backgrou
           height: `${height}px`,
           bgcolor: theme.palette.mode === 'dark' ? colors.dark.background.default : colors.light.background.elevated,
           // borderRadius: 1.5,
-          border: `1px solid ${theme.palette.mode === 'dark' ? colors.dark.border.default : colors.light.border.default}`,
+          border: `1px solid ${
+            theme.palette.mode === 'dark' ? colors.dark.border.default : colors.light.border.default
+          }`,
           overflow: 'visible',
           cursor: 'pointer',
         }}
@@ -316,12 +319,14 @@ function TrimmerTimeline({ onSeek, height = 80, showTimeMarkers = true, backgrou
         <Box
           sx={{
             position: 'absolute',
-            left: `${playheadPercent}%`,
+            left: `clamp(${labelInset}, ${playheadPercent}%, calc(100% - ${labelInset}))`,
             top: '-28px',
             transform: 'translateX(-50%)',
             bgcolor: theme.palette.mode === 'dark' ? colors.dark.background.elevated : colors.light.background.paper,
             color: theme.palette.text.primary,
-            border: `1px solid ${theme.palette.mode === 'dark' ? colors.dark.border.light : colors.light.border.default}`,
+            border: `1px solid ${
+              theme.palette.mode === 'dark' ? colors.dark.border.light : colors.light.border.default
+            }`,
             px: 0.75,
             py: 0.25,
             borderRadius: 1,
@@ -330,12 +335,10 @@ function TrimmerTimeline({ onSeek, height = 80, showTimeMarkers = true, backgrou
             fontWeight: 500,
             whiteSpace: 'nowrap',
             pointerEvents: 'none',
-            boxShadow: theme.palette.mode === 'dark'
-              ? '0 2px 8px rgba(0,0,0,0.4)'
-              : '0 2px 8px rgba(0,0,0,0.1)',
+            boxShadow: theme.palette.mode === 'dark' ? '0 2px 8px rgba(0,0,0,0.4)' : '0 2px 8px rgba(0,0,0,0.1)',
           }}
         >
-          {formatTimeWithSubseconds(currentTime)}
+          {playheadTime}
         </Box>
       </Box>
 

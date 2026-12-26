@@ -52,6 +52,10 @@ export class DurableAdmissionUnknownError extends Error {
     this.name = 'DurableAdmissionUnknownError';
   }
 }
+
+const RELEASE_PAUSE_RESPONSE =
+  'New tasks are paused for a release change. Your existing tasks remain available; try again after the release is ready.';
+
 export const canonicalIntent = (value: unknown): string => {
   if (Array.isArray(value)) return `[${value.map(canonicalIntent).join(',')}]`;
   if (value && typeof value === 'object') {
@@ -200,17 +204,29 @@ export async function submitDurableIntent(
       forget(pending.key);
       throw error;
     }
+    let receipt: DurableAdmissionReceipt | null;
     try {
       const getReceipt = createFunctionV2<{ requestId: string }, DurableAdmissionReceipt | null>(
         'getDurableJobReceipt'
       );
-      const receipt = await getReceipt({ requestId: pending.requestId });
-      if (receipt) {
-        forget(pending.key);
-        return receipt;
-      }
+      receipt = await getReceipt({ requestId: pending.requestId });
     } catch {
-      /* Keep the same ID until admission can be checked safely. */
+      throw new DurableAdmissionUnknownError(pending.requestId);
+    }
+    if (receipt) {
+      forget(pending.key);
+      return receipt;
+    }
+    // The existing backend sends this denial without structured details. Keep the request ID for retry.
+    if (
+      receipt === null &&
+      input.kind === 'upload.create' &&
+      error instanceof Error &&
+      error.message === RELEASE_PAUSE_RESPONSE &&
+      'code' in error &&
+      error.code === 'functions/unavailable'
+    ) {
+      throw new Error('New uploads are paused for a release. Keep this draft and try again when the release is ready.');
     }
     throw new DurableAdmissionUnknownError(pending.requestId);
   }

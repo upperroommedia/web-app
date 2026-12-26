@@ -121,7 +121,7 @@ test.describe('Audio player (floating bar)', () => {
   });
 
   mobileTest(
-    'mobile playback can start before the audio is ready and leaves room below the content',
+    'mobile playback can start before the audio is ready and resume from the same position using the sermon card',
     async ({ authenticatedMedia: { page, data: seededSermon } }) => {
       await expect(page.getByRole('heading', { name: 'Sermons' })).toBeVisible({
         timeout: 15_000,
@@ -157,6 +157,24 @@ test.describe('Audio player (floating bar)', () => {
       }
 
       await expect.poll(() => audio.evaluate((node: HTMLAudioElement) => node.currentTime)).toBeGreaterThan(0);
+      await expect
+        .poll(() => audio.evaluate((node: HTMLAudioElement) => (node.seekable.length ? node.seekable.end(0) : 0)))
+        .toBeGreaterThan(20);
+      const card = page.locator('.MuiCard-root').filter({ has: page.getByText(seededSermon.title, { exact: true }) });
+      const position = bar.getByRole('slider', { name: 'Playback position' });
+      await position.press('PageUp');
+      await expect.poll(() => audio.evaluate((node: HTMLAudioElement) => node.currentTime)).toBeGreaterThan(5);
+      await card.getByRole('button', { name: 'Pause sermon', exact: true }).click();
+      await expect(bar).toBeVisible();
+      await expect.poll(() => audio.evaluate((node: HTMLAudioElement) => node.paused)).toBe(true);
+      const pausedAt = await audio.evaluate((node: HTMLAudioElement) => node.currentTime);
+      expect(pausedAt).toBeGreaterThan(5);
+
+      await card.getByRole('button', { name: 'Play sermon', exact: true }).click();
+      await expect.poll(() => audio.evaluate((node: HTMLAudioElement) => node.paused)).toBe(false);
+      expect(await audio.evaluate((node: HTMLAudioElement) => node.currentTime)).toBeGreaterThanOrEqual(pausedAt);
+      await expect.poll(() => audio.evaluate((node: HTMLAudioElement) => node.currentTime)).toBeGreaterThan(pausedAt);
+
       const paddingBottom = await page.getByTestId('main-content-scroll').evaluate((el) => {
         return parseFloat(getComputedStyle(el).paddingBottom) || 0;
       });

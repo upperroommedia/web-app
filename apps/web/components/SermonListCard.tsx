@@ -42,6 +42,7 @@ import { DirectoryUser, User } from '../types/User';
 import { createFunctionV2 } from '../utils/createFunction';
 import UserAvatar from './UserAvatar';
 import useAuth from '../context/user/UserContext';
+import { usePlaybackActions } from '../context/audio/audioPlayback';
 import LinearProgress from '@mui/material/LinearProgress';
 import { sermonConverter } from '../types/Sermon';
 import AvatarWithDefaultImage from './AvatarWithDefaultImage';
@@ -205,6 +206,7 @@ const SermonListCard: FunctionComponent<Props> = ({
 }: Props) => {
   const router = useRouter();
   const { user } = useAuth();
+  const { togglePaused } = usePlaybackActions();
   const theme = useTheme();
   const isDesktop = useMediaQuery(theme.breakpoints.up('md'));
   const isTablet = useMediaQuery(theme.breakpoints.up('sm'));
@@ -413,7 +415,7 @@ const SermonListCard: FunctionComponent<Props> = ({
     if (audioPlayerCurrentSermonId !== currentSermon.id) {
       audioPlayerSetCurrentSermon(currentSermon);
     } else {
-      audioPlayerSetCurrentSermon(undefined);
+      togglePaused();
     }
   };
 
