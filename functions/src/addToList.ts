@@ -254,10 +254,9 @@ const findItemInOverflowChain = async (
 const findItemInOverflowChainWithRetry = async (
   rootSubsplashListId: string,
   itemToAdd: SubsplashMediaItem,
-  token: string
+  token: string,
+  retryDelaysMs = [0, 50, 150, 300, 500]
 ): Promise<{ listId: string; listItemId: string } | null> => {
-  const retryDelaysMs = [0, 50, 150, 300, 500];
-
   for (const delayMs of retryDelaysMs) {
     if (delayMs > 0) {
       await sleep(delayMs);
@@ -1164,7 +1163,11 @@ async function processListStepOnce(
       }
     | undefined;
 
-  const resolvedPlacement = await findItemInOverflowChain(listId, itemToAdd, token);
+  // A successful PATCH can be visible in its acknowledgement before list reads catch up.
+  // Keep the one-second retry budget and verify placement before synchronizing counts.
+  const resolvedPlacement = await findItemInOverflowChainWithRetry(
+    listId, itemToAdd, token, [0, 25, 50, 100, 150, 250, 425]
+  );
   if (resolvedPlacement) {
     const physicalListQuery = await firestoreDB
       .collection('lists')
