@@ -1,3 +1,4 @@
+import { GuideButton } from '../guides/GuideContext';
 import { useAdminDebug } from '../context/user/AdminDebugContext';
 /**
  * SidebarLayout - Modern sidebar navigation
@@ -152,6 +153,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
         <ListItemButton
           component={Link}
           href={item.path}
+          data-guide={item.path === '/admin/sermons' ? 'sermons' : item.path === '/admin/users' ? 'people' : undefined}
           aria-label={item.label}
           selected={isActivePath(item.path)}
           aria-current={isActivePath(item.path) ? 'page' : undefined}
@@ -361,6 +363,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
 
       {/* Spacer */}
       <Box sx={{ flex: 1 }} />
+      <GuideButton onOpen={closeDrawerIfMobile} />
 
       <Divider sx={{ mx: 1.5 }} />
 

@@ -536,6 +536,7 @@ function SermonPublishPanel({
             />
           }
           aria-expanded={advancedOpen}
+          data-guide="destinations"
           aria-controls={advancedConfigId}
           onClick={() => setAdvancedOpen((previous) => !previous)}
           sx={{ alignSelf: { xs: 'flex-start', sm: 'center' } }}
@@ -549,6 +550,7 @@ function SermonPublishPanel({
                 variant="contained"
                 size="large"
                 color="primary"
+                data-guide="publish"
                 startIcon={isRunningBasicPublish ? <CircularProgress size={18} color="inherit" /> : <CloudUploadIcon />}
                 onClick={() => {
                   void publishEverywhere();

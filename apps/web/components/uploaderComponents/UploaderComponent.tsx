@@ -1129,6 +1129,7 @@ const Uploader = (props: UploaderProps) => {
                 flexGrow: 2,
               }}
               fullWidth
+              data-guide={props.existingSermon ? undefined : 'details'}
               id="title-input"
               label="Title"
               name="title"
@@ -1289,6 +1290,7 @@ const Uploader = (props: UploaderProps) => {
               size="small"
               variant="text"
               sx={{ minWidth: 'auto', px: 0.5, textTransform: 'none' }}
+              data-guide={props.existingSermon ? undefined : 'lists'}
               onClick={() => setShowAdvancedListConfig((prev) => !prev)}
             >
               {showAdvancedListConfig ? 'Hide lists' : 'Advanced list config'}
@@ -1485,6 +1487,7 @@ const Uploader = (props: UploaderProps) => {
                         inputProps={{ 'aria-label': 'Upload from Youtube Url toggle' }}
                       />
                     }
+                    data-guide="audio"
                     label="Upload from Youtube Url"
                   />
                   {useYouTubeUrl ? (
@@ -1519,6 +1522,7 @@ const Uploader = (props: UploaderProps) => {
                   <Box sx={{ textAlign: 'center', mb: 1 }}>
                     <FormControlLabel
                       sx={{ mr: 0 }}
+                      data-guide="automatic"
                       label="Publish automatically"
                       control={
                         <Switch
@@ -1545,6 +1549,7 @@ const Uploader = (props: UploaderProps) => {
                 <Box display="flex" justifyContent="center" flexWrap="wrap" gap={{ xs: 1, sm: 2 }}>
                   <Box
                     component="fieldset"
+                    data-guide="upload"
                     disabled={catalogBlocksNewAdmission(
                       Boolean(uploadReceipt),
                       subtitlesLoading || latestListLoading || Boolean(catalogErrors.subtitles || catalogErrors.latest)

@@ -119,6 +119,24 @@ service cloud.firestore {
 
     match /_durableAccountClaimResources/{document=**} { allow read, write: if false; }
 
+    match /walkthroughPreferences/{userId}/roles/{role} {
+      function ownsPreference() {
+        return isAuthorized() && request.auth.uid == userId
+          && role in ['user', 'uploader', 'publisher', 'admin']
+          && request.auth.token.get('role', 'user') == role;
+      }
+      function validPreference() {
+        return request.resource.data.keys().hasOnly(['dismissedThrough'])
+          && request.resource.data.dismissedThrough is int
+          && request.resource.data.dismissedThrough > 0
+          && request.resource.data.dismissedThrough <= 2147483647;
+      }
+      allow get: if ownsPreference();
+      allow create: if ownsPreference() && validPreference();
+      allow update: if ownsPreference() && validPreference()
+        && request.resource.data.dismissedThrough >= resource.data.dismissedThrough;
+    }
+
     match /adminPreferences/{userId} {
       allow get: if isAdmin() && request.auth.uid == userId;
       allow create, update: if isAdmin() && request.auth.uid == userId
