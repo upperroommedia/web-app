@@ -160,6 +160,16 @@ Kit unit tests run independently with `npm test` from each kit source directory 
 - Production promotion must happen via PR from `staging` into `main`.
 - PRs into `main` from any non-`staging` branch are blocked by CI (`main-from-staging`).
 
+### Automated pull requests
+
+GitHub opens [Dependabot security updates](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference#target-branch) against the default branch. The npm configuration groups security fixes and keeps routine version updates off. The API-only `route-dependabot` workflow moves verified same-repository npm updates to `staging`. It never checks out code or approves or merges PRs.
+
+The read-only `main-from-staging` workflow verifies the new target and tests the exact update merged locally with staging. This also covers base edits that generate no follow-up Actions event. If routing fails, check the router run and retarget the verified update to staging. Resolve genuine lockfile conflicts there, then use the normal release process. Security alerts can stay open until the fix reaches `main`.
+
+The nightly media updater refreshes its single rolling PR when its input files change on staging. It skips unchanged revisions and closes its own PR once staging has all the current pins.
+
+Run `python3 scripts/test-automation-policy.py` with PyYAML and jq to exercise the routing rules offline.
+
 ## Staging Deployment Pipeline
 
 - Pushes to `staging` run `.github/workflows/staging-selective-deploy.yml`.

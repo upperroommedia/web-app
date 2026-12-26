@@ -225,7 +225,12 @@ for (const source of sources) {
         );
         if (image && process.platform === 'linux' && process.arch === 'x64') {
           rmSync(join(directory, 'node_modules'), { recursive: true, force: true });
-          cpSync(join(root, 'scripts/tests/fixtures/image-kit-darwin-lock.json'), join(directory, 'package-lock.json'));
+          // Reproduce the historical deployment as a pair. Mixing its lock
+          // with today's manifest can fail npm ci before Sharp ever loads.
+          const fixture = join(root, 'scripts/tests/fixtures/image-kit-darwin-lock.json');
+          const historicalRoot = JSON.parse(readFileSync(fixture, 'utf8')).packages[''];
+          writeFileSync(join(directory, 'package.json'), JSON.stringify(historicalRoot));
+          cpSync(fixture, join(directory, 'package-lock.json'));
           npm(directory, 'production');
           assert.throws(
             () =>

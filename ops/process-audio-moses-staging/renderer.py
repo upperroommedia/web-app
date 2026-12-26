@@ -170,8 +170,8 @@ def check_image(image):
     allowed = {'PATH', 'NODE_VERSION', 'YARN_VERSION', 'NODE_ENV', 'PROCESS_AUDIO_RUNTIME_PROFILE',
                'PROCESS_AUDIO_YT_DLP_VERSION', 'PROCESS_AUDIO_FFMPEG_VERSION'}
     require(set(image_env) <= allowed and image_env.get('PROCESS_AUDIO_RUNTIME_PROFILE') == 'hetzner'
-            and image_env.get('PROCESS_AUDIO_YT_DLP_VERSION') == '2026.11.23'
-            and image_env.get('PROCESS_AUDIO_FFMPEG_VERSION') == '8.1' and not config.get('Volumes'),
+            and image_env.get('PROCESS_AUDIO_YT_DLP_VERSION') == '2026.12.12'
+            and image_env.get('PROCESS_AUDIO_FFMPEG_VERSION') == '9.1' and not config.get('Volumes'),
             'Unexpected image runtime contract')
 
 
