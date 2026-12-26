@@ -120,6 +120,24 @@ class AutomationPolicy(unittest.TestCase):
         for name in ["apps/process-audio/yt-dlp.lock", "renderer.py", "inspect-renderer.cjs"]:
             self.assertIn(name, commit)
 
+    def test_current_media_does_not_trigger_another_update(self):
+        resolve = next(s["run"] for s in MEDIA["steps"] if s.get("id") == "version-check")
+        check = resolve[resolve.index("pot_provider_refs_current="):resolve.index("latest_playwright_version=")]
+        with tempfile.TemporaryDirectory() as directory:
+            audio = Path(directory) / "apps" / "process-audio"
+            audio.mkdir(parents=True)
+            (audio / "compose.dev.yaml").write_text("image: current")
+            test = audio / "compose.youtube-test.yaml"
+            test.write_text("image: ${PROCESS_AUDIO_BGUTIL_IMAGE:?PROCESS_AUDIO_BGUTIL_IMAGE must come from media-runtime-versions.env}")
+            def probe(image):
+                return subprocess.run(["bash", "-ec", check + 'echo "$pot_provider_refs_current"'],
+                                      cwd=directory, text=True, capture_output=True,
+                                      env={"PATH": os.environ["PATH"], "expected_pot_provider_image": image})
+            self.assertEqual(probe("current").stdout.strip(), "true")
+            self.assertEqual(probe("new").stdout.strip(), "false")
+            test.write_text("image: current")
+            self.assertNotEqual(probe("current").returncode, 0)
+
     def test_security_updates_cover_all_locks(self):
         config, = yaml.safe_load((ROOT / "dependabot.yml").read_text())["updates"]
         self.assertNotIn("target-branch", config)
