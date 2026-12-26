@@ -1,13 +1,12 @@
 # Process Audio
 
-Shared `process-audio` runtime with two deployment profiles:
+Production uses the [Moses guest downloader](../../ops/process-audio-moses-guest/README.md) with the private Cloud Run processor. Staging uses a separate [Temporal renderer on Moses](../../docs/temporal/MOSES_YOUTUBE_STAGING.md). Both use guest extraction. For staged recovery, consult [the durable media guide](../../docs/temporal/MEDIA.md).
 
-- Cloud Run: storage-backed trim/transcode only
-- Hetzner: YouTube-capable worker with `yt-dlp`, browser session access, and browser fallback support
+The historical image profile and wire protocol still use the name `hetzner`. The host and its deployment workflows are retired. The authenticated browser and cookie procedures below apply to local tests and historical deployments only.
 
-## YouTube Extraction Model
+## Historical YouTube extraction model
 
-The YouTube path now follows a strict access order:
+The original YouTube path follows a strict access order:
 
 1. `public_provider`
    Uses `yt-dlp` with the bgutil PO-token provider and no cookies.
