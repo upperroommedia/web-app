@@ -6,10 +6,11 @@ import type {
   MarkListOverflowLinkInputType,
   MarkListOverflowLinkOutputType,
 } from '../../packages/contracts/markListOverflowLink';
-import { getFullListRows, patchListRows } from './helpers/addToListHelpers';
+import { getFullListRows, getListDetails, patchListRows } from './helpers/addToListHelpers';
 import {
   buildOverflowListMetadata,
   buildOverflowListTitle,
+  buildOverflowListSubtitle,
   getOverflowChainState,
   syncOverflowChainMetadata,
 } from './helpers/listOverflowChain';
@@ -164,12 +165,36 @@ const marklistoverflowlink = onCall(
           );
         }
 
-        const targetRecord = await findListRecordBySubsplashId(linkedSubsplashListId);
-        if (targetRecord?.data.rootListId && targetRecord.data.rootListId !== rootListId) {
-          throw new HttpsError(
-            'failed-precondition',
-            `Subsplash list ${linkedSubsplashListId} already belongs to a different logical root in Firestore.`
-          );
+        const [targetRecord, parents] = await Promise.all([
+          findListRecordBySubsplashId(linkedSubsplashListId),
+          firestore.collection('lists').where('moreSermonsRef', '==', linkedSubsplashListId).limit(2).get(),
+        ]);
+        if (
+          linkedSubsplashListId === physicalSubsplashListId ||
+          linkedSubsplashListId === rootRecord.data.subsplashId ||
+          parents.docs.some((doc) => doc.id !== physicalFirestoreListId) ||
+          currentRows.filter((row) => row.type === 'list' && row._embedded.list?.id === linkedSubsplashListId).length !== 1 ||
+          (targetRecord &&
+            (targetRecord.data.isRootList === true ||
+              targetRecord.data.isMoreSermonsList !== true ||
+              targetRecord.data.rootListId !== rootListId ||
+              targetRecord.data.overflowDepth !== physicalNode.depth + 1))
+        ) {
+          throw new HttpsError('failed-precondition', 'The selected list is standalone or has conflicting overflow ownership.');
+        }
+        // A manual choice may reposition an owned page. It cannot convert an arbitrary remote series.
+        if (!targetRecord) {
+          const details = await getListDetails(linkedSubsplashListId, token);
+          const rootName = normalizeString(rootRecord.data.name) ?? normalizeString(rootRecord.data.title);
+          if (
+            !rootName ||
+            currentRows[currentRows.length - 1] !== currentRow ||
+            details.id !== linkedSubsplashListId ||
+            normalizeString(details.title) !== buildOverflowListTitle(rootName) ||
+            normalizeString(details.subtitle) !== buildOverflowListSubtitle(physicalNode.depth + 1)
+          ) {
+            throw new HttpsError('failed-precondition', 'The selected row is not a verified terminal overflow page.');
+          }
         }
 
         const reorderedRows =

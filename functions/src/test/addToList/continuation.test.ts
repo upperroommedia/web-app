@@ -2,6 +2,7 @@ import { OverflowBehavior } from '@upperroom/shared/types/List';
 import { subsplashMock, type AddToListHandler } from './mocks';
 import { clearFirestore, createListDocument, getListBySubsplashId } from './firestoreHelpers';
 import addToList from '../../addToList';
+import markOverflow from '../../markListOverflowLink';
 import { ensureCanPerformStrictPublishedMutation } from '../../helpers/publishedListDrift';
 import { getRemoteRowResourceId } from '../../helpers/remoteChainItems';
 import type { SubsplashListRow } from '../../types/Subsplash';
@@ -190,5 +191,22 @@ it('blocks a duplicate stored continuation even when one matching row is termina
     details: { issues: expect.arrayContaining([expect.objectContaining({ code: 'CONTINUATION_ROW_INVALID' })]) },
   });
   expect(await publish('media-1')).toMatchObject({ status: 'error', errorCode: 'failed-precondition' });
+  expect(subsplashMock.getHistory()).toEqual([]);
+});
+
+it.each(['stored', 'remote'])('refuses manual conversion of a %s standalone series', async (kind) => {
+  await seed(4, 'psalms');
+  subsplashMock.createList('psalms', 'Psalms');
+  if (kind === 'stored') await createListDocument({ subsplashId: 'psalms', title: 'Psalms', overflowBehavior });
+  const before = await read('psalms');
+  const request = {
+    auth: { token: { role: 'admin' } },
+    data: { rootListId: 'owner', physicalFirestoreListId: 'owner', rowId: 'row-speaker-4' },
+  };
+  await expect((markOverflow as unknown as (input: typeof request) => Promise<unknown>)(request)).rejects.toMatchObject(
+    { code: 'failed-precondition' }
+  );
+  expect(await read('psalms')).toEqual(before);
+  expect((await read(root))?.moreSermonsRef).toBeUndefined();
   expect(subsplashMock.getHistory()).toEqual([]);
 });
