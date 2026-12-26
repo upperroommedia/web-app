@@ -108,6 +108,7 @@ it('admits YouTube once without uploading bytes or claiming processing finished'
       payload: expect.objectContaining({ source: { type: 'youtube', url: 'https://www.youtube.com/watch?v=test' } }),
     })
   );
+  expect(jest.mocked(submitDurableIntent).mock.calls[0][0].payload).not.toHaveProperty('publishAfterProcessing');
   expect(uploadBytesResumable).not.toHaveBeenCalled();
   expect(progress).toHaveBeenLastCalledWith(
     expect.objectContaining({ message: 'Request saved. You can track audio processing on the sermon page.' })
@@ -498,4 +499,20 @@ it('rejected fresh source retry keeps the original receipt and source intact wit
   expect(onAdmission).not.toHaveBeenCalled();
   expect(forgetUploadAdmissionIdentity).not.toHaveBeenCalled();
   expect(uploadBytesResumable).not.toHaveBeenCalled();
+});
+
+it('binds opt-in to the upload identity without a browser-side publish or provider credentials', async () => {
+  await uploadFile({
+    audioSource: { type: 'YoutubeUrl', source: 'https://www.youtube.com/watch?v=test' },
+    sermon,
+    sermonList: [],
+    trimStart: 0,
+    setUploadProgress: jest.fn(),
+    publishAfterProcessing: true,
+  });
+  const [stable] = jest.mocked(getUploadAdmissionIdentity).mock.calls[0];
+  expect(stable.publishAfterProcessing).toBe(true);
+  expect(submitDurableIntent).toHaveBeenCalledTimes(1);
+  expect(submitDurableIntent).toHaveBeenCalledWith(expect.objectContaining({ kind: 'upload.create', payload: stable }));
+  expect(stable).not.toHaveProperty('providerExecution');
 });

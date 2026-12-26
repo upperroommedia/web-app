@@ -1,3 +1,4 @@
+import { useProviderEnvironment } from '../../context/provider/ProviderEnvironmentContext';
 import { useAdminDebug } from '../../context/user/AdminDebugContext';
 /**
  * Page for uploaders to use to upload, trim, and add intro/outro to audio file
@@ -176,6 +177,11 @@ const Uploader = (props: UploaderProps) => {
   const [invalidFormMessage, setInvalidFormMessage] = useState<string>();
   const [isUploading, setIsUploading] = useState(false);
   const sourceRetryInFlight = useRef(false);
+  const environment = useProviderEnvironment();
+  const [publishFor, setPublishFor] = useState<string>();
+  const canOfferPublishing = !props.existingSermon && props.user.canPublish();
+  const publishAfterProcessing = canOfferPublishing && Boolean(publishFor) && publishFor === props.user.uid;
+  const publishingReady = !environment.loading && !environment.error && environment.status?.ready === true;
   const [uploadReceipt, setUploadReceipt] = useState<AudioAdmissionReceipt>();
   const [isEditing, setIsEditing] = useState(false);
   const [soundcloudPolicy, setSoundcloudPolicy] = useState<'recreate_track' | 'keep_existing_audio'>('recreate_track');
@@ -724,6 +730,7 @@ const Uploader = (props: UploaderProps) => {
   }, [setAudioSource, setTrimStartTime, setAudioSourceError]);
 
   const clearForm = useCallback(() => {
+    setPublishFor(undefined);
     const latestListIds = new Set(emptyListWithLatest.map((list) => list.id));
     const nextDefaultLists = sermonList.filter((list) => latestListIds.has(list.id));
     setSermon(createEmptySermon(props.user.uid));
@@ -1508,6 +1515,33 @@ const Uploader = (props: UploaderProps) => {
                 >
                   {getErrorMessage(formErrors.durationSeconds)}
                 </Typography>
+                {canOfferPublishing && (
+                  <Box sx={{ textAlign: 'center', mb: 1 }}>
+                    <FormControlLabel
+                      sx={{ mr: 0 }}
+                      label="Publish automatically"
+                      control={
+                        <Switch
+                          checked={publishAfterProcessing}
+                          disabled={
+                            isUploading || Boolean(uploadReceipt) || (!publishingReady && !publishAfterProcessing)
+                          }
+                          onChange={(_, checked) => setPublishFor(checked ? props.user.uid : undefined)}
+                          slotProps={{
+                            input: { role: 'switch', 'aria-describedby': 'publish-after-processing-description' },
+                          }}
+                        />
+                      }
+                    />
+                    <Typography id="publish-after-processing-description" variant="body2" color="text.secondary">
+                      {!publishingReady
+                        ? 'Automatic publishing is unavailable until publishing mode is verified.'
+                        : environment.status?.mode === 'sandbox'
+                        ? 'After processing, simulate publishing to SoundCloud and the selected Subsplash destinations.'
+                        : 'After processing, publish to SoundCloud and the selected Subsplash lists and series.'}
+                    </Typography>
+                  </Box>
+                )}
                 <Box display="flex" justifyContent="center" flexWrap="wrap" gap={{ xs: 1, sm: 2 }}>
                   <Box
                     component="fieldset"
@@ -1519,18 +1553,21 @@ const Uploader = (props: UploaderProps) => {
                   >
                     <UploadButton
                       user={props.user}
+                      publishAfterProcessing={publishAfterProcessing}
                       sermon={sermon}
                       audioSource={audioSource}
                       trimStart={sermon.sourceStartTime}
                       sermonList={sermonList}
                       date={date}
                       validateForm={() =>
+                        (!publishAfterProcessing || publishingReady || Boolean(uploadReceipt)) &&
                         !catalogBlocksNewAdmission(
                           Boolean(uploadReceipt),
                           subtitlesLoading ||
                             latestListLoading ||
                             Boolean(catalogErrors.subtitles || catalogErrors.latest)
-                        ) && validateForm()
+                        ) &&
+                        validateForm()
                       }
                       setUploadProgress={setUploadProgress}
                       setInvalidFormMessage={setInvalidFormMessage}
@@ -1551,6 +1588,7 @@ const Uploader = (props: UploaderProps) => {
                   <Typography sx={{ textAlign: 'center', color: 'error.main' }}>{invalidFormMessage}</Typography>
                 )}
                 <UploadProgressComponent
+                  publishAfterProcessing={publishAfterProcessing}
                   audioSource={audioSource}
                   isUploading={isUploading}
                   uploadProgress={uploadProgress}

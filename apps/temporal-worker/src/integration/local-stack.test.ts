@@ -12,6 +12,7 @@ import {
   confirmUploadSource,
   getServerDurableJobReceipt,
 } from '../../../../functions/src/temporal/bridge';
+import { admitProcessedUpload } from '../../../../functions/src/temporal/publishProcessedUpload';
 import { createRuntimeActivities } from '../runtime/activities';
 import { OutboxDispatcher } from '../runtime/dispatcher';
 import { runMediaCommand } from '../../../process-audio/src/temporal/native';
@@ -19,7 +20,7 @@ import { getFFmpegPath, getFFprobePath } from '../../../process-audio/src/utils'
 
 const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-test('real admission, immutable upload, dispatcher and Temporal workers publish measured audio once', async () => {
+test('real upload, dispatcher and Temporal workers process measured audio and publish once', async () => {
   const db = firebaseAdmin.firestore(),
     bucket = firebaseAdmin.storage().bucket();
   const projectId = firebaseAdmin.app().options.projectId!;
@@ -40,14 +41,19 @@ test('real admission, immutable upload, dispatcher and Temporal workers publish 
   const workers: Worker[] = [],
     runs: Promise<void>[] = [];
   let sermonId: string | undefined;
+  const priorPublishing = process.env.TASK_ORCHESTRATOR_PUBLISHING;
   try {
+    process.env.TASK_ORCHESTRATOR_PUBLISHING = 'temporal';
     await firebaseAdmin.auth().createUser({ uid: actorUid });
     await firebaseAdmin.auth().setCustomUserClaims(actorUid, { role: 'admin' });
     await control.set({
       schemaVersion: 1,
       revision: 1,
       admission: 'open',
-      domains: { media: { owner: 'temporal', admission: 'open' } },
+      domains: {
+        media: { owner: 'temporal', admission: 'open' },
+        publishing: { owner: 'temporal', admission: 'open' },
+      },
       updatedAt: Date.now(),
       releaseId: fixture,
     });
@@ -99,13 +105,20 @@ test('real admission, immutable upload, dispatcher and Temporal workers publish 
       chunkBytes: 4194304,
       value: createHash('sha256').update(createHash('sha256').update(bytes).digest()).digest('hex'),
     };
+    await db
+      .collection('lists')
+      .doc(fixture)
+      .set({ name: 'Selected list', type: 'category-list', count: 0, images: [] });
+    await db.collection('series').doc(fixture).set({ name: 'Selected series', ownerId: actorUid, itemCount: 0 });
     const request = {
       actorUid,
       requestId,
       kind: 'upload.create' as const,
       entity: { type: 'sermon' as const, id: 'client-placeholder' },
       payload: {
-        sermon: { title: 'Full local stack integration', subtitle: fixture },
+        sermon: { title: 'Full local stack integration', subtitle: fixture, seriesId: fixture },
+        listIds: [fixture],
+        publishAfterProcessing: true,
         source: { type: 'file', name: 'source.wav', size: bytes.length, lastModified: 1000, fingerprint },
         trimStart: 0.5,
         duration: 1,
@@ -142,12 +155,27 @@ test('real admission, immutable upload, dispatcher and Temporal workers publish 
       ['urm-orchestration', 'urm-media', 'urm-controls'],
       environment.client
     );
+    // Keep real audio, plan loading and lifecycle controls. Register only test
+    // doubles on the mutation queue so no vendor transport can run.
+    const success = () => jest.fn(async () => ({ state: 'completed' as const }));
+    const destinations = {
+      ensurePublishingMedia: success(),
+      checkPublishingMediaReady: success(),
+      ensurePublishingSoundCloud: success(),
+      checkPublishingSoundCloudReady: success(),
+      applyPublishingLists: success(),
+      applyPublishingSeries: success(),
+      commitPublishingProjection: success(),
+      releasePublishingAudio: jest.fn(async () => ({ released: true })),
+    };
+    const handoff = db.collection('temporalUploadPublications').doc(child.jobId);
+    expect((await handoff.get()).exists).toBe(false);
     for (const queue of ['urm-orchestration', 'urm-media', 'urm-controls'] as const) {
       const worker = await Worker.create({
         connection: environment.nativeConnection,
         taskQueue: queue,
-        ...(queue === 'urm-orchestration' ? { workflowsPath: require.resolve('../workflows/media') } : {}),
-        activities: activities.queues[queue],
+        ...(queue === 'urm-orchestration' ? { workflowsPath: require.resolve('../workflows') } : {}),
+        activities: queue === 'urm-orchestration' ? destinations : activities.queues[queue],
         shutdownGraceTime: '5 seconds',
         shutdownForceTime: '20 seconds',
       });
@@ -201,7 +229,27 @@ test('real admission, immutable upload, dispatcher and Temporal workers publish 
     expect(await getServerDurableJobReceipt(actorUid, requestId)).toEqual(receipt);
     await dispatcher.tick();
     expect((await db.doc(`temporalMediaState/${sermonId}`).get()).get('ref.jobId')).toBe(child.jobId);
+
+    expect((await handoff.get()).get('state')).toBe('pending');
+    await Promise.all([admitProcessedUpload(child.jobId), admitProcessedUpload(child.jobId)]);
+    const publishId = (await handoff.get()).get('publicationJobId');
+    expect(publishId).toBeTruthy();
+    const publication = db.collection('durableJobs').doc(publishId);
+    expect((await db.collection('durableJobIntents').doc(publishId).get()).get('payload.destinations')).toEqual({
+      listIds: [fixture],
+      seriesId: fixture,
+      soundcloud: true,
+    });
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline && ['queued', 'running'].includes((await publication.get()).get('state')))
+      await sleep(100);
+    expect((await publication.get()).get('state')).toBe('succeeded');
+    await admitProcessedUpload(child.jobId);
+    expect((await handoff.get()).get('publicationJobId')).toBe(publishId);
+    for (const activity of Object.values(destinations)) expect(activity).toHaveBeenCalledTimes(1);
   } finally {
+    if (priorPublishing === undefined) delete process.env.TASK_ORCHESTRATOR_PUBLISHING;
+    else process.env.TASK_ORCHESTRATOR_PUBLISHING = priorPublishing;
     await dispatcher?.stop();
     for (const worker of workers) if (worker.getState() === 'RUNNING') worker.shutdown();
     await Promise.allSettled(runs);

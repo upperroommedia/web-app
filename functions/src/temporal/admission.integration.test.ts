@@ -7,6 +7,7 @@ import {
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { submitServerDurableJob, getServerDurableJobReceipt, temporalProjectId, confirmUploadSource } from './bridge';
 import { commandServerDurableJob } from './admission';
+import { admitProcessedUpload } from './publishProcessedUpload';
 import { normalizeUploadSource } from './sourceSessions';
 import { withLegacyAdmissionLease } from './legacyAdmissionLease';
 import { createDurableJobStore, durableEntityKey } from '@upperroom/orchestration/job-store';
@@ -37,6 +38,7 @@ const collections = [
   'durableJobEntities',
   'durableAdmissionReceipts',
   'durableUploadSessions',
+  'temporalUploadPublications',
   'durableJobCommands',
   'durableJobCancellationIntents',
   'durableJobCriticalSections',
@@ -57,7 +59,9 @@ beforeAll(async () => {
   for (const uid of ['durable-owner', 'durable-other', 'durable-disabled', 'durable-admin']) {
     try {
       await firebaseAdmin.auth().deleteUser(uid);
-    } catch {}
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'auth/user-not-found') throw error;
+    }
     await firebaseAdmin.auth().createUser({ uid, disabled: uid === 'durable-disabled' });
     await firebaseAdmin.auth().setCustomUserClaims(uid, { role: uid === 'durable-admin' ? 'admin' : 'uploader' });
   }
@@ -1031,4 +1035,203 @@ describe('authenticated durable admission transaction', () => {
       expect((await db.collection('durableJobOutbox').get()).size).toBe(1);
     }
   });
+});
+
+describe('automatic publication after upload', () => {
+  const projectId = temporalProjectId();
+  const owner = 'durable-owner';
+  beforeEach(async () => {
+    process.env.TASK_ORCHESTRATOR_PUBLISHING = 'temporal';
+    await db.doc('_control/temporalRelease').update({ 'domains.publishing': { owner: 'temporal', admission: 'open' } });
+  });
+  afterEach(async () => {
+    delete process.env.TASK_ORCHESTRATOR_PUBLISHING;
+    await firebaseAdmin.auth().setCustomUserClaims(owner, { role: 'uploader' });
+  });
+
+  async function start(role = 'publisher', enabled = true, fileUpload = false, withSeries = true) {
+    await firebaseAdmin.auth().setCustomUserClaims(owner, { role });
+    const listIds = withSeries ? ['selected'] : ['topic', 'speaker', 'latest'];
+    for (const id of listIds) {
+      await db.doc('lists/' + id).set({ name: id, count: 0, type: 'category-list', images: [] });
+    }
+    if (withSeries) await db.doc('series/selected').set({ ownerId: owner, name: 'Series', itemCount: 0 });
+    const request = {
+      ...makeRequest(owner, 'upload-auto'),
+      payload: {
+        ...payload,
+        sermon: withSeries ? { ...payload.sermon, seriesId: 'selected' } : payload.sermon,
+        listIds,
+        ...(fileUpload ? {} : { source: { type: 'youtube', url: 'https://www.youtube.com/watch?v=dummy123456' } }),
+        ...(enabled ? { publishAfterProcessing: true } : {}),
+      },
+    };
+    const receipt = await submitServerDurableJob(request);
+    if (receipt.sourceUpload) {
+      const file = firebaseAdmin.storage().bucket().file(receipt.sourceUpload.storagePath);
+      await file.save(Buffer.from('test'), {
+        metadata: {
+          contentType: 'audio/mpeg',
+          metadata: { durableJobId: receipt.jobId, fingerprint: JSON.stringify(fingerprint) },
+        },
+      });
+      const [metadata] = await file.getMetadata();
+      await confirmUploadSource(owner, receipt.jobId, {
+        storagePath: receipt.sourceUpload.storagePath,
+        generation: String(metadata.generation),
+      });
+    }
+    const session = await db.doc('durableUploadSessions/' + receipt.jobId).get();
+    const ref = session.get('mediaJobRef');
+    const sermon = db.doc('sermons/' + session.get('sermonId'));
+    const ticket = db.doc('temporalUploadPublications/' + ref.jobId);
+    const store = createDurableJobStore({ firestore: db, projectId });
+    expect((await ticket.get()).exists).toBe(false);
+    expect((await db.collection('durableJobs').where('kind', '==', 'sermon.publish').get()).empty).toBe(true);
+    const complete = async () => {
+      await sermon.update({
+        'status.audioStatus': 'PROCESSED',
+        audioArtifacts: { jobId: ref.jobId, finalPath: 'audio/final.mp3' },
+      });
+      await db.doc('temporalMediaState/' + sermon.id).update({ completedRef: ref });
+      await store.project(ref, { state: 'succeeded' });
+    };
+    return { ref, ticket, sermon, store, complete, receipt, request };
+  }
+  it.each([
+    ['admin', true],
+    ['publisher', false],
+  ] as const)(
+    'queues the ordinary publishing workflow exactly once for %s after verified audio (file=%s)',
+    async (role, file) => {
+      const { ref, ticket, sermon, store, complete } = await start(role, true, file);
+      await complete();
+      await store.project(ref, { state: 'succeeded' });
+      expect((await ticket.get()).get('state')).toBe('pending');
+      await Promise.all([admitProcessedUpload(ref.jobId), admitProcessedUpload(ref.jobId)]);
+      await admitProcessedUpload(ref.jobId);
+      const submitted = await ticket.get();
+      expect(submitted.get('state')).toBe('submitted');
+      const jobId = submitted.get('publicationJobId');
+      const published = await db.collection('durableJobs').where('kind', '==', 'sermon.publish').get();
+      expect(published.docs.map((doc) => doc.id)).toEqual([jobId]);
+      expect(published.docs[0].data()).toMatchObject({
+        requestedBy: owner,
+        state: 'queued',
+        entity: { id: sermon.id },
+      });
+      expect((await db.doc('durableJobIntents/' + jobId).get()).get('payload.destinations')).toEqual({
+        listIds: ['selected'],
+        seriesId: 'selected',
+        soundcloud: true,
+      });
+      expect((await db.doc('durableJobOutbox/' + jobId).get()).exists).toBe(true);
+      expect((await sermon.get()).get('automaticPublication')).toBeUndefined();
+    }
+  );
+  it('preserves every selected list and SoundCloud for a standalone sermon', async () => {
+    const { ref, ticket, complete } = await start('publisher', true, false, false);
+    await complete();
+    await admitProcessedUpload(ref.jobId);
+    const jobId = (await ticket.get()).get('publicationJobId');
+    expect((await db.doc('durableJobIntents/' + jobId).get()).get('payload.destinations')).toEqual({
+      listIds: ['latest', 'speaker', 'topic'],
+      soundcloud: true,
+    });
+  });
+  it('keeps ordinary uploads private and rejects a forged opt-in from an uploader', async () => {
+    await expect(start('uploader')).rejects.toMatchObject({ code: 'permission-denied' });
+    const { ticket, complete } = await start('uploader', false);
+    await complete();
+    expect((await ticket.get()).exists).toBe(false);
+  });
+  it.each(['failed', 'cancelled', 'superseded'] as const)('never hands off %s audio', async (state) => {
+    const { ref, ticket, store } = await start();
+    await store.project(ref, { state });
+    expect((await ticket.get()).exists).toBe(false);
+  });
+  it('leaves manual publishing available if saving audio wins a cancellation race', async () => {
+    const { ref, ticket, sermon, store, complete } = await start();
+    await store.project(ref, { state: 'cancel_requested' });
+    await complete();
+    await admitProcessedUpload(ref.jobId);
+    expect((await ticket.get()).get('state')).toBe('review');
+    expect((await sermon.get()).get('automaticPublication')).toBe('review');
+    expect((await db.collection('durableJobs').where('kind', '==', 'sermon.publish').get()).empty).toBe(true);
+  });
+  it('never duplicates a publish that won the race manually', async () => {
+    const { ref, ticket, sermon, complete } = await start();
+    await complete();
+    const manual = await submitServerDurableJob({
+      actorUid: owner,
+      requestId: 'explicit-publication',
+      kind: 'sermon.publish',
+      entity: { type: 'sermon', id: sermon.id },
+      payload: { destinations: { listIds: ['selected'], seriesId: 'selected', soundcloud: true } },
+    });
+    await admitProcessedUpload(ref.jobId);
+    expect((await ticket.get()).get('state')).toBe('review');
+    expect((await sermon.get()).get('automaticPublication')).toBeUndefined();
+    const published = await db.collection('durableJobs').where('kind', '==', 'sermon.publish').get();
+    expect(published.docs.map((doc) => doc.id)).toEqual([manual.jobId]);
+  });
+  it('preserves original destinations through a file retry and rejects a changed decision', async () => {
+    const original = await submitServerDurableJob({
+      ...makeRequest('durable-admin', 'file-first'),
+      payload: { ...payload, publishAfterProcessing: true },
+    });
+    await commandServerDurableJob('durable-admin', {
+      jobId: original.jobId,
+      requestId: 'cancel-transfer',
+      expectedRevision: 1,
+      action: 'cancel',
+    });
+    const retry = {
+      ...makeRequest('durable-admin', 'file-second'),
+      payload: { ...payload, retryOfJobId: original.jobId, listIds: ['unrelated-list'] },
+    };
+    await expect(
+      submitServerDurableJob({ ...retry, payload: { ...retry.payload, publishAfterProcessing: false } })
+    ).rejects.toMatchObject({ code: 'failed-precondition' });
+    const receipt = await submitServerDurableJob(retry);
+    const originalPlan = (await db.doc('durableUploadSessions/' + original.jobId).get()).get('payload.publication');
+    expect(originalPlan.listIds).toEqual([]);
+    expect((await db.doc('durableUploadSessions/' + receipt.jobId).get()).get('payload.publication')).toEqual(
+      originalPlan
+    );
+  });
+  it('requires a fresh review when delayed delivery arrives outside the handoff window', async () => {
+    const { ref, ticket, complete } = await start();
+    await complete();
+    await ticket.update({ createdAt: Date.now() - 31 * 60 * 1000 });
+    await admitProcessedUpload(ref.jobId);
+    expect((await ticket.get()).get('state')).toBe('review');
+    expect((await db.collection('durableJobs').where('kind', '==', 'sermon.publish').get()).empty).toBe(true);
+  });
+  it('leaves the ticket pending across a release pause and admits once after recovery', async () => {
+    const { ref, ticket, complete } = await start();
+    await complete();
+    await db.doc('_control/temporalRelease').update({ 'domains.publishing.admission': 'paused' });
+    await expect(admitProcessedUpload(ref.jobId)).rejects.toMatchObject({ code: 'unavailable' });
+    expect((await ticket.get()).get('state')).toBe('pending');
+    await db.doc('_control/temporalRelease').update({ 'domains.publishing.admission': 'open' });
+    await admitProcessedUpload(ref.jobId);
+    expect((await ticket.get()).get('state')).toBe('submitted');
+  });
+  it.each(['role', 'edit', 'audio', 'lists', 'ownership'])(
+    'requires manual review after a change to %s',
+    async (change) => {
+      const { ref, ticket, sermon, complete } = await start();
+      await complete();
+      if (change === 'role') await firebaseAdmin.auth().setCustomUserClaims(owner, { role: 'uploader' });
+      if (change === 'edit') await sermon.update({ editedAtMillis: 1 });
+      if (change === 'audio') await db.doc('temporalMediaState/' + sermon.id).update({ 'ref.jobId': 'replacement' });
+      if (change === 'lists') await sermon.collection('sermonLists').doc('selected').delete();
+      if (change === 'ownership') await db.doc('series/selected').update({ ownerId: 'another-publisher' });
+      await admitProcessedUpload(ref.jobId);
+      expect((await ticket.get()).get('state')).toBe('review');
+      expect((await sermon.get()).get('automaticPublication')).toBe('review');
+      expect((await db.collection('durableJobs').where('kind', '==', 'sermon.publish').get()).empty).toBe(true);
+    }
+  );
 });

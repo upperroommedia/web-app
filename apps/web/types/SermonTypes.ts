@@ -52,6 +52,7 @@ export interface Sermon {
   subsplashId?: string;
   subsplashUploadGeneration?: number;
   soundCloudPublication?: { streamable: boolean; sharing?: 'public' | 'private' };
+  automaticPublication?: 'waiting' | 'review';
   audioArtifacts?: {
     jobId: string;
     requestVersion: string;

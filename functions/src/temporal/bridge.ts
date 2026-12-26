@@ -243,16 +243,22 @@ async function resumeJoinedTagReadback(
   return receipt;
 }
 /** Only trusted server code calls this function. Client facade supplies verified auth UID. */
-export async function submitServerDurableJob(args: {
-  kind: DurableJobKind;
-  entity: DurableEntityRef;
-  actorUid: string;
-  requestId: string;
-  payload: Record<string, unknown>;
-  expectedGeneration?: number;
-  continuation?: boolean;
-  expectedReleaseControl?: { releaseId: string; revision: number };
-}): Promise<DurableAdmissionReceipt> {
+export async function submitServerDurableJob(
+  args: {
+    kind: DurableJobKind;
+    entity: DurableEntityRef;
+    actorUid: string;
+    requestId: string;
+    payload: Record<string, unknown>;
+    expectedGeneration?: number;
+    continuation?: boolean;
+    expectedReleaseControl?: { releaseId: string; revision: number };
+  },
+  prepareUploadPublication?: (tx: Transaction, ref: DurableJobRef) => Promise<() => void>
+): Promise<DurableAdmissionReceipt> {
+  // This second argument is server-only. A browser cannot attach a transaction callback.
+  if (typeof args.requestId === 'string' && args.requestId.startsWith('upload-publish:') && !prepareUploadPublication)
+    throw new HttpsError('invalid-argument', 'Reserved upload publication identity.');
   if (args.kind === 'provider.orphan_review')
     throw new HttpsError(
       'permission-denied',
@@ -515,6 +521,15 @@ export async function submitServerDurableJob(args: {
     args.payload.providerSimulationScenario
   );
   if (providerBinding) payload = { ...payload, providerExecution: providerBinding.execution };
+  const publishAfterProcessing = args.kind === 'upload.create' && Boolean(payload.publication);
+  if (publishAfterProcessing && !isDomainTemporalEnabled('publishing'))
+    throw new HttpsError(
+      'failed-precondition',
+      'Automatic publishing is not available yet. Upload without it instead.'
+    );
+  const uploadProvider = publishAfterProcessing
+    ? prepareProviderAdmission(projectId, 'sermon.publish', {}, role, undefined)
+    : undefined;
   const entityDoc = db().collection('durableJobEntities').doc(durableEntityKey(projectId, entity, args.kind));
   const receipt = await db().runTransaction(async (transaction) =>
     withProviderIndexedTransaction(
@@ -526,6 +541,10 @@ export async function submitServerDurableJob(args: {
         if (dedupe.exists) {
           if (dedupe.get('inputHash') !== hash) throw new HttpsError('already-exists', 'Request ID already used.');
           return dedupe.get('receipt') as DurableAdmissionReceipt;
+        }
+        if (publishAfterProcessing) {
+          await assertAdmissionReleaseInTransaction(tx, db(), 'sermon.publish');
+          await assertProviderAdmissionCatalog(tx, db(), uploadProvider);
         }
         await assertProviderAdmissionCatalog(tx, db(), providerBinding);
         await assertAdmissionReleaseInTransaction(tx, db(), args.kind, {
@@ -627,6 +646,7 @@ export async function submitServerDurableJob(args: {
             return complete;
           }
         }
+        let clearPublicationNotice = false;
         const generation = previousGeneration + 1;
         if (args.kind.startsWith('sermon.')) payload = { ...payload, generation };
         if (args.kind.startsWith('sermon.')) {
@@ -638,6 +658,7 @@ export async function submitServerDurableJob(args: {
               'This sermon changed while the request was being saved. Refresh and try again.'
             );
           if (args.kind === 'sermon.publish') {
+            clearPublicationNotice = Boolean(current.get('automaticPublication'));
             const selected = (payload.destinations as { seriesId?: string }).seriesId;
             if (selected) {
               const series = await tx.get(db().doc(`series/${selected}`));
@@ -653,7 +674,8 @@ export async function submitServerDurableJob(args: {
                 .filter((id): id is string => typeof id === 'string' && !!id);
               const expectedPublishedMembershipHash = [...new Set(ids)].sort().join('|') || 'empty';
               const frozen = payload.payload as Record<string, unknown>;
-              const { publishedItemOrder: _clientOrder, ...safeFrozen } = frozen;
+              const safeFrozen = { ...frozen };
+              delete safeFrozen.publishedItemOrder;
               payload = { ...payload, payload: { ...safeFrozen, expectedPublishedMembershipHash } };
             }
           }
@@ -744,7 +766,8 @@ export async function submitServerDurableJob(args: {
               previousSeriesId,
               previousSeriesPublished: previousSeriesRow?.get('publishedToSubsplash') === true,
             });
-            const { publishedItemOrder: _clientOrder, ...safePrivatePayload } = privatePayload;
+            const safePrivatePayload = { ...privatePayload };
+            delete safePrivatePayload.publishedItemOrder;
             payload = {
               ...payload,
               destinations: { ...destinations, listIds: selectedListIds },
@@ -791,8 +814,12 @@ export async function submitServerDurableJob(args: {
           initialState: args.kind === 'upload.create' ? ('awaiting_source' as const) : ('queued' as const),
           createdAt,
         };
+        const finishUploadPublication = await prepareUploadPublication?.(tx, ref);
         const writeUsage = await store.prepareCreateInTransaction(tx, admission);
         if (reserve) await reserve(tx, ref);
+        finishUploadPublication?.();
+        if (clearPublicationNotice)
+          tx.update(db().collection('sermons').doc(entity.id), { automaticPublication: FieldValue.delete() });
         if (previousActive && args.kind === 'bundle.regenerate')
           tx.update(db().collection('durableJobs').doc(previous.get('activeJobId')), {
             state: 'superseded',

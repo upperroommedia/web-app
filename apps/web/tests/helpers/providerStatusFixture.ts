@@ -1,7 +1,10 @@
 import type { Page } from '@playwright/test';
 
 /** Media-only CI fixture. Publishing-status authority is tested separately with the real handler. */
-export async function installMediaProviderStatusFixture(page: Page): Promise<void> {
+export async function installMediaProviderStatusFixture(
+  page: Page,
+  mode: 'blocked' | 'sandbox' = 'blocked'
+): Promise<void> {
   if (process.env.URM_MEDIA_BROWSER_STATUS_FIXTURE === undefined) return;
   if (
     process.env.URM_MEDIA_BROWSER_STATUS_FIXTURE !== 'true' ||
@@ -38,13 +41,23 @@ export async function installMediaProviderStatusFixture(page: Page): Promise<voi
         status: 200,
         headers,
         json: {
-          result: {
-            mode: 'blocked',
-            ready: false,
-            catalogReady: false,
-            scenarioSelectionAllowed: false,
-            reason: 'configuration-unavailable',
-          },
+          result:
+            mode === 'sandbox'
+              ? {
+                  mode: 'sandbox',
+                  ready: true,
+                  catalogReady: true,
+                  scenarioSelectionAllowed: false,
+                  profileId: 'urm-app-staging-publishing-v1',
+                  version: 1,
+                }
+              : {
+                  mode: 'blocked',
+                  ready: false,
+                  catalogReady: false,
+                  scenarioSelectionAllowed: false,
+                  reason: 'configuration-unavailable',
+                },
         },
       });
     }

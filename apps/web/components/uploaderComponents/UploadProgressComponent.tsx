@@ -62,6 +62,7 @@ interface UploadProgressComponentProps {
   onDismiss?: () => void;
   requesterUid?: string;
   onRetrySource?: (job: DurableJob) => void;
+  publishAfterProcessing?: boolean;
 }
 
 export default function UploadProgressComponent({
@@ -75,6 +76,7 @@ export default function UploadProgressComponent({
   onDismiss,
   requesterUid,
   onRetrySource,
+  publishAfterProcessing = false,
 }: UploadProgressComponentProps) {
   const theme = useTheme();
   const { user } = useAuth();
@@ -504,6 +506,11 @@ export default function UploadProgressComponent({
                 : sourceReceived
                 ? 'Source received. You can follow audio processing on the sermon page.'
                 : 'Your upload is saved. You can follow its progress on the sermon page.'}
+            </Typography>
+          )}
+          {publishAfterProcessing && sourceReceived && !isError && !stopped && !stale && (
+            <Typography variant="body2" sx={{ mt: 1, textAlign: 'center' }}>
+              Automatic publishing requested. You can close this page and check publishing status on the sermon later.
             </Typography>
           )}
           {canRetrySource && (

@@ -1324,8 +1324,16 @@ export function createDurableJobStore(options: {
         next.finishedAt ??= next.updatedAt;
       }
       let releaseIntentUsage: (() => void) | undefined;
+      let publishFromUpload: string | undefined;
       if (isDurableJobTerminal(next.state)) {
         const intent = (await tx.get(intentDoc(ref))).data();
+        if (
+          job.kind === 'audio.process' &&
+          next.state === 'succeeded' &&
+          typeof intent?.payload?.publishFromUpload === 'string'
+        ) {
+          publishFromUpload = intent.payload.publishFromUpload;
+        }
         if (extractProviderResources(projectId, intentDoc(ref).path, intent).length)
           releaseIntentUsage = await prepareProviderUsageChange(tx, firestore, {
             projectId,
@@ -1333,6 +1341,20 @@ export function createDurableJobStore(options: {
             before: intent,
             after: undefined,
           });
+      }
+      // Only the first success for an opted-in source can hand off. If saving the
+      // audio won a cancellation race, send it for review without publishing.
+      if (publishFromUpload) {
+        tx.create(firestore.collection('temporalUploadPublications').doc(ref.jobId), {
+          projectId,
+          mediaJobId: ref.jobId,
+          sourceJobId: publishFromUpload,
+          ...(job.state === 'cancel_requested' ? { cancelRequested: true } : {}),
+          sermonId: job.entity.id,
+          actorUid: job.requestedBy,
+          state: 'pending',
+          createdAt: next.updatedAt,
+        });
       }
       criticalAttentionCommit?.();
       releaseIntentUsage?.();

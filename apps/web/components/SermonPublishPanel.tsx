@@ -121,7 +121,10 @@ function SermonPublishPanel({
   const acceptedJob = acceptedExecution.job ?? jobs.find((job) => job.jobId === acceptedJobId);
   const acceptedRequestBusy = Boolean(acceptedJobId && (!acceptedJob || !isDurableJobTerminal(acceptedJob.state)));
   const busy = acceptedRequestBusy || jobs.some((job) => !isDurableJobTerminal(job.state));
+  const awaitingPublication =
+    sermon.automaticPublication === 'waiting' && sermon.status.audioStatus === sermonStatusType.PROCESSED;
   const unavailable =
+    awaitingPublication ||
     !user?.canPublish() ||
     modeUnavailable ||
     submitting ||
@@ -323,6 +326,12 @@ function SermonPublishPanel({
   return (
     <Stack spacing={2.5}>
       {notice ? <Alert severity={notice.severity}>{notice.message}</Alert> : null}
+      {awaitingPublication && <Alert severity="info">Audio is ready. Automatic publishing is being queued.</Alert>}
+      {sermon.automaticPublication === 'review' && (
+        <Alert severity="warning">
+          Automatic publishing could not start. Check the sermon and destinations before publishing manually.
+        </Alert>
+      )}
       {modeUnavailable && (
         <Alert severity="warning">Publishing is paused until the server confirms the publishing mode.</Alert>
       )}

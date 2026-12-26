@@ -8,6 +8,7 @@ import CloudUploadIcon from '@mui/icons-material/CloudUpload';
 
 interface UploadButtonProps {
   user: User;
+  publishAfterProcessing?: boolean;
   sermon: Sermon;
   audioSource: AudioSource | undefined;
   trimStart: number;
@@ -24,6 +25,7 @@ interface UploadButtonProps {
 
 export default function UploadButton({
   user,
+  publishAfterProcessing,
   sermon,
   audioSource,
   trimStart,
@@ -58,6 +60,7 @@ export default function UploadButton({
             const completedAdmission = await uploadFile({
               audioSource,
               setUploadProgress,
+              publishAfterProcessing,
               trimStart,
               sermon,
               sermonList,

@@ -324,6 +324,17 @@ describe('rendered durable job tracking', () => {
     }
   );
 
+  it('distinguishes waiting for automatic publication from a stopped request that needs manual review', () => {
+    const pending = renderToStaticMarkup(
+      <SermonPublishPanel sermon={{ ...sermon, automaticPublication: 'waiting' }} />
+    );
+    expect(pending).toContain('Automatic publishing is being queued');
+    expect(buttonMarkup(pending, 'Unpublish From Everywhere')[0]).toContain('disabled=""');
+    const review = renderToStaticMarkup(<SermonPublishPanel sermon={{ ...sermon, automaticPublication: 'review' }} />);
+    expect(review).toContain('Automatic publishing could not start');
+    expect(buttonMarkup(review, 'Unpublish From Everywhere')[0]).not.toContain('disabled=""');
+  });
+
   it('keeps the familiar upload dialog with one cancellation action and sermon link, without activity cards', () => {
     const upload = job({ result: { mediaJobId: 'audio' } });
     const audio = job({ jobId: 'audio', kind: 'audio.process', state: 'queued', actions: ['cancel'] });
@@ -336,6 +347,7 @@ describe('rendered durable job tracking', () => {
         audioSource={undefined}
         uploadProgress={{ phase: 'admitting', percent: 100, message: '', error: false }}
         receipt={receipt}
+        publishAfterProcessing
         sermon={sermon}
         onNavigateToSermon={() => undefined}
       />
@@ -346,6 +358,7 @@ describe('rendered durable job tracking', () => {
     expect(buttonMarkup(html, 'View Sermon')).toHaveLength(1);
     expect(html).not.toContain('>Open sermon<');
     expect(html).toContain('Source received');
+    expect(html).toContain('Automatic publishing requested');
     expect(html).toContain('Queued');
     expect(html).not.toMatch(/role="status"[^>]*>Complete</);
   });

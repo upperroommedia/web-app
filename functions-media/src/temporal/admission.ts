@@ -1,6 +1,6 @@
 import { entityLabel } from '../../../functions/src/temporal/displayLabel';
 import { createHash } from 'node:crypto';
-import type { Firestore, Transaction } from 'firebase-admin/firestore';
+import { FieldValue, type Firestore, type Transaction } from 'firebase-admin/firestore';
 import type { Bucket } from '@google-cloud/storage';
 import type { AddIntroOutroInputType } from '@upperroom/contracts/addIntroOutro/types';
 import type { DurableJobRef } from '@upperroom/contracts/temporal';
@@ -291,7 +291,14 @@ export function createMediaAdmission(dependencies: Dependencies) {
       transaction.create(dedupRef, { ref, inputHash, createdAt });
       sourceReferences.forEach((write) => write());
       releasePending.forEach((write) => write());
+      const publishFromUpload = sourceSession?.get('payload.publication') ? args.sourceUploadJobId : undefined;
       transaction.update(sermonRef, {
+        // A replacement or manual reprocess never inherits consent from a previous upload.
+        ...(publishFromUpload
+          ? { automaticPublication: 'waiting' }
+          : sermon.get('automaticPublication')
+          ? { automaticPublication: FieldValue.delete() }
+          : {}),
         'status.audioStatus': 'PENDING',
         'status.message': 'Queued for audio processing.',
       });
@@ -323,7 +330,10 @@ export function createMediaAdmission(dependencies: Dependencies) {
         kind: 'audio.process',
         entity: { type: 'sermon', id: payload.id, ...entityLabel(sermon.get('title')) },
         actorUid: args.actorUid,
-        payload: { mediaRequestId: ref.jobId },
+        payload: {
+          mediaRequestId: ref.jobId,
+          ...(publishFromUpload ? { publishFromUpload } : {}),
+        },
         requestId: args.requestId,
         generation: revision,
         createdAt,

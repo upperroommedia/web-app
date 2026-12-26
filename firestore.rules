@@ -33,7 +33,7 @@ service cloud.firestore {
     function sermonClientUpdateAllowed() {
       return releaseAllowsLegacy('publishing') && releaseAllowsLegacy('media') && !sermonIsProcessing()
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-          'uploaderId', 'activeDurableJobs', 'audioArtifacts'
+          'uploaderId', 'activeDurableJobs', 'audioArtifacts', 'automaticPublication'
         ]);
     }
 
@@ -107,6 +107,7 @@ service cloud.firestore {
     match /temporalYouTubeAcquisitions/{document=**} { allow read, write: if false; }
     match /temporalYouTubeRenderHosts/{document=**} { allow read, write: if false; }
     match /temporalMediaArtifacts/{document=**} { allow read, write: if false; }
+    match /temporalUploadPublications/{document} { allow read, write: if false; }
     match /temporalMediaCanonicalRefs/{document=**} { allow read, write: if false; }
     match /temporalMediaJobArtifacts/{document=**} { allow read, write: if false; }
     match /temporalMediaRecovery/{document=**} { allow read, write: if false; }
@@ -186,13 +187,14 @@ service cloud.firestore {
     // Sermon permissions: Admins have full access, uploaders/publishers can only access their own sermons
     match /sermons/{sermonId} {
       allow read: if isAdmin();
-      allow create: if releaseAllowsLegacy('media') && isAdmin();
+      allow create: if releaseAllowsLegacy('media') && isAdmin() && !('automaticPublication' in request.resource.data);
       allow delete: if releaseAllowsLegacy('publishing') && releaseAllowsLegacy('media') && isAdmin();
       allow update: if isAdmin() && sermonClientUpdateAllowed();
       allow read: if canUpload() && 'uploaderId' in resource.data && resource.data.uploaderId == request.auth.uid;
       allow update: if canUpload() && 'uploaderId' in resource.data && resource.data.uploaderId == request.auth.uid && sermonClientUpdateAllowed();
       allow delete: if releaseAllowsLegacy('publishing') && releaseAllowsLegacy('media') && canUpload() && 'uploaderId' in resource.data && resource.data.uploaderId == request.auth.uid && (resource.data.status.soundCloud != 'UPLOADED' && resource.data.status.subsplash != 'UPLOADED');
-      allow create: if releaseAllowsLegacy('media') && canUpload() && request.resource.data.uploaderId == request.auth.uid;
+      allow create: if releaseAllowsLegacy('media') && canUpload() && request.resource.data.uploaderId == request.auth.uid
+        && !('automaticPublication' in request.resource.data);
     }
 
     // Native operator execution evidence is private, including from browser admins.

@@ -137,4 +137,5 @@ export {
   getSandboxListCommitReviewStatus,
 } from '../../functions/src/temporal/admission';
 export { imageAcknowledgementCreated } from '../../functions/src/temporal/images/acknowledgementTrigger';
+export { publishProcessedUpload } from '../../functions/src/temporal/publishProcessedUpload';
 export { providerAcknowledgementCreated } from '../../functions/src/temporal/publishing/orphanReviewTrigger';
