@@ -19,7 +19,7 @@ outputFiles:
 env:
   - variable: NODE_ENV
     value: production
-    availability: [BUILD, RUNTIME]
+    availability: [RUNTIME]
   - variable: NEXT_PUBLIC_ALGOLIA_APP_ID
     secret: ALGOLIA_APP_ID
     availability: [BUILD]
