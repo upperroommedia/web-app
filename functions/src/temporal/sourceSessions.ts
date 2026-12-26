@@ -47,7 +47,18 @@ export async function normalizeUploadSourceRetry(
     canonical = (await canonicalRef.get()).data() as Sermon | undefined;
   if (!canonical || canonical.uploaderId !== actorUid)
     throw new HttpsError('failed-precondition', 'The admitted sermon is no longer available to this account.');
-  const fresh = normalizeUploadSource({ ...input, sermon: canonical, listIds: [] }, actorUid, jobId, db, options);
+  // A retry may replace the source transfer, never the original publishing decision.
+  if (input.publishAfterProcessing !== undefined && input.publishAfterProcessing !== Boolean(prior.publication))
+    throw new HttpsError('failed-precondition', 'A retry cannot change automatic publishing.');
+  if (prior.publication && !['admin', 'publisher'].includes(options.actorRole ?? ''))
+    throw new HttpsError('permission-denied', 'Publishing permission is required.');
+  const fresh = normalizeUploadSource(
+    { ...input, publishAfterProcessing: false, sermon: canonical, listIds: [] },
+    actorUid,
+    jobId,
+    db,
+    options
+  );
   const oldDescriptor = originalSession.get('sourceUpload') as UploadSourcePlan['sourceUpload'];
   const fileIdentity = (file: NonNullable<UploadSourcePlan['sourceUpload']>['expectedFile']) => [
     file.name,
@@ -68,7 +79,12 @@ export async function normalizeUploadSourceRetry(
         (fresh.payload.source as { url?: string }).url !== (prior.source as { url?: string })?.url)
   )
     throw new HttpsError('failed-precondition', 'A source retry must use the original file or URL and audio range.');
-  const payload = { ...fresh.payload, sermonId, retryOfJobId: originalId };
+  const payload = {
+    ...fresh.payload,
+    sermonId,
+    retryOfJobId: originalId,
+    ...(prior.publication ? { publication: prior.publication } : {}),
+  };
   const entity = { type: 'sermon' as const, id: sermonId };
   return {
     sermon: { ...canonical, id: sermonId },
@@ -184,6 +200,10 @@ export function normalizeUploadSource(
   db: Firestore,
   options: { actorRole?: string } = {}
 ): UploadSourcePlan {
+  if (input.publishAfterProcessing !== undefined && typeof input.publishAfterProcessing !== 'boolean')
+    invalid('Automatic publishing must be a boolean.');
+  if (input.publishAfterProcessing && !['admin', 'publisher'].includes(options.actorRole ?? ''))
+    throw new HttpsError('permission-denied', 'Publishing permission is required.');
   const raw = input.sermon as Partial<Sermon>;
   const source = input.source as Record<string, unknown> | undefined;
   if (!raw || typeof raw.title !== 'string' || !raw.title.trim() || raw.title.length > 500 || !source)
@@ -274,6 +294,15 @@ export function normalizeUploadSource(
     trimStart,
     duration,
     listIds: input.listIds ?? [],
+    ...(input.publishAfterProcessing === true
+      ? {
+          publication: {
+            editedAtMillis: now,
+            listIds: input.listIds ?? [],
+            ...(sermon.seriesId ? { seriesId: sermon.seriesId } : {}),
+          },
+        }
+      : {}),
     source: source!.type === 'youtube' ? { type: 'youtube', url: sermon.youtubeUrl } : { type: 'file' },
     ...(sourceUpload ? { sourceUpload } : {}),
   };

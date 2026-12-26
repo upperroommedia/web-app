@@ -79,6 +79,7 @@ describe('durable projection and immutable source rules', () => {
   });
   it('denies all new private execution and audit records even to browser admins', async () => {
     const collections = [
+      'temporalUploadPublications',
       'temporalYouTubeAcquisitions',
       'temporalYouTubeRenderHosts',
       'temporalWorkerReadiness',
@@ -214,7 +215,14 @@ describe('durable projection and immutable source rules', () => {
           },
         });
     });
+    await assertFails(
+      owner
+        .firestore()
+        .doc('sermons/forged')
+        .set({ ...sermon, automaticPublication: 'waiting' })
+    );
     await assertSucceeds(owner.firestore().doc('sermons/legacy').set(sermon));
+    await assertFails(owner.firestore().doc('sermons/legacy').update({ automaticPublication: 'waiting' }));
     await assertSucceeds(owner.firestore().doc('sermons/legacy').update({ subsplashId: 'legacy-provider' }));
     await environment.withSecurityRulesDisabled(async (context) => {
       await context.firestore().doc('_control/temporalRelease').update({ admission: 'paused', revision: 2 });

@@ -36,6 +36,12 @@ Audio playback reads the sermon’s current `audioArtifacts.finalPath`, falling 
 
 Editing metadata with new trim settings submits a single `sermon.update` intent with dependent `processAudio` settings. The server orders processing and provider/domain updates; the browser does not race independent jobs. Published audio can be edited when an original source remains available. Existing SoundCloud tracks require an explicit replacement-or-keep policy: replacement changes the public track link and retains the old track until the replacement is confirmed; keeping existing audio intentionally leaves that destination playing the old recording. The form makes that choice visible before saving.
 
+### Publish automatically
+
+Admins and publishers can opt in above **Upload** for a new file or YouTube URL. The switch starts off for each new upload and requires a verified publishing mode. It is independent of admin debug mode. A source retry retains the original choice. Staging simulates provider changes.
+
+Wait for **Source received** before leaving the page. After the matching audio finishes, the server queues the normal publishing workflow for SoundCloud and the selected Subsplash lists and series. Follow progress on the sermon page. If automatic publishing stops for review, check the audio and destinations before publishing manually.
+
 ## Publishing and entity changes
 
 The publish panel chooses destinations and submits canonical entity IDs. The server resolves provider IDs and owns upload, membership, ordering, rollback and recovery. The panel directly observes its accepted job even after that job leaves the latest 25 history entries: active or uncertain work keeps conflicting controls disabled, while a confirmed terminal outcome permits a fresh intent. Acceptance releases the prior request identity; an unresolved admission retains it for deduplication.

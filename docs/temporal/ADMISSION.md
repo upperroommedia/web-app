@@ -22,6 +22,16 @@ Media drain also counts canonical `PENDING` and `PROCESSING` admissions while me
 
 An explicit retry after a failed or cancelled source-only attempt submits a fresh `upload.create` request with `retryOfJobId`. The server derives the existing sermon from that user's original private admission, verifies the original source fingerprint and range, and creates a new immutable source path and upload generation. Canonical metadata, list and series selections are retained without duplicate mirrors or counters. A newer source owner, prior audio ownership, pending deletion, publication or unresolved publishing attempt blocks the retry. Already confirmed audio is followed through its audio job; factual completed audio returns private `clientResult.alreadyComplete` navigation instead of admitting another upload. An uncertain retry acknowledgement retains the same fresh request ID.
 
+## Automatic publishing after upload
+
+Only an admin or publisher can set `publishAfterProcessing: true` on a new upload. Both domains must accept Temporal work. The private upload session stores the original edit timestamp, list IDs and optional series ID. A source transfer retry preserves this choice. A separate audio reprocess cannot inherit it.
+
+On successful audio processing, the job store creates `temporalUploadPublications/{mediaJobId}` in the same transaction as the terminal projection. The scale-to-zero `publishProcessedUpload` trigger rechecks the actor, source session, current audio, cancellation state and exact destinations. It submits the regular `sermon.publish` request as the uploader with generation zero. The deterministic request ID, publish receipt, dispatch record and submitted ticket prevent duplicate delivery from publishing twice.
+
+Failed, cancelled and superseded audio never start a publish. A stale selection, permission loss, cancellation racing with success or earlier manual publication prevents automatic admission. Transient delivery failures can retry for 30 minutes from audio success. A later delivery requires manual review. This deadline does not apply while audio is queued or processing.
+
+Roll out the rules, core trigger, media admission and updated worker job store before exposing this switch. Verify a sandbox upload with an additional list, close the tab after source receipt and check that exactly one publication reaches all selected destinations. Check that a second upload without opt-in stays unpublished.
+
 ## Commands
 
 `commandDurableJob` validates the authenticated actor, advertised action, projection revision and domain ownership. Command IDs are immutable and scoped per caller. Cancellation remains `cancel_requested` until the worker confirms termination/cleanup; pending source uploads can be cancelled atomically without a workflow. Singleton media coordinators receive a targeted cancellation signal rather than cancellation of all processing for that sermon.

@@ -49,6 +49,7 @@ export interface Sermon {
   numberOfListsUploadedTo?: number;
   subsplashId?: string;
   audioSource?: 'gcp' | 'subsplash';
+  automaticPublication?: 'waiting' | 'review';
   /** Immutable published media references; legacy sermons use the conventional storage paths. */
   audioArtifacts?: {
     jobId: string;

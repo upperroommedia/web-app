@@ -30,6 +30,7 @@ type UploadFileProps = {
   receipt?: AudioAdmissionReceipt;
   /** Explicit source retry; the server reuses the original canonical sermon and settings. */
   retryOfJobId?: string;
+  publishAfterProcessing?: boolean;
   onAdmission?: (receipt: AudioAdmissionReceipt) => void;
 };
 
@@ -187,7 +188,14 @@ const uploadFile = async (props: UploadFileProps): Promise<AudioAdmissionReceipt
             }
           : { type: 'youtube', url: props.audioSource.source }
       );
-      const payload = { ...stablePayload, ...(props.retryOfJobId ? { retryOfJobId: props.retryOfJobId } : {}) };
+      const payload = {
+        ...stablePayload,
+        ...(props.retryOfJobId
+          ? { retryOfJobId: props.retryOfJobId }
+          : props.publishAfterProcessing
+          ? { publishAfterProcessing: true }
+          : {}),
+      };
       const requestId = await getUploadAdmissionIdentity(payload);
       receipt = await submitDurableIntent({
         requestId,

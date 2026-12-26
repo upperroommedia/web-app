@@ -1,3 +1,4 @@
+import { installMediaProviderStatusFixture } from './helpers/providerStatusFixture';
 import { routePlayableAudio } from './helpers/ownedAudioFixture';
 import { createMediaTest, expect, test } from './helpers/mediaTest';
 import type { DurableJob } from '@upperroom/contracts/temporal';
@@ -154,3 +155,21 @@ processingTest(
     await expect(progress.getByRole('progressbar', { name: 'Process audio' })).toHaveAttribute('aria-valuenow', '25');
   }
 );
+
+test('automatic publishing requires a verified mode and explicit consent on each upload', async ({
+  authenticatedMedia: { page },
+}) => {
+  const toggle = page.getByRole('switch', { name: 'Publish automatically', exact: true });
+  await expect(toggle).toBeVisible();
+  await expect(toggle).not.toBeChecked();
+  await expect(toggle).toBeDisabled();
+  await installMediaProviderStatusFixture(page, 'sandbox');
+  await page.reload();
+  await expect(toggle).toBeEnabled();
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await expect(page.getByText(/After processing, simulate publishing/)).toBeVisible();
+  await page.getByRole('button', { name: 'Clear Form', exact: true }).click();
+  await expect(toggle).not.toBeChecked();
+});

@@ -31,7 +31,10 @@ export function buildStableUploadPayload(
     source,
   };
 }
-export type StableUploadPayload = ReturnType<typeof buildStableUploadPayload> & { retryOfJobId?: string };
+export type StableUploadPayload = ReturnType<typeof buildStableUploadPayload> & {
+  retryOfJobId?: string;
+  publishAfterProcessing?: boolean;
+};
 const hash = async (text: string) =>
   Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))), (byte) =>
     byte.toString(16).padStart(2, '0')
@@ -65,6 +68,7 @@ export async function getUploadAdmissionIdentity(payload: StableUploadPayload): 
     metadata: {
       sermon: payload.sermon,
       listIds: payload.listIds,
+      ...(payload.publishAfterProcessing ? { publishAfterProcessing: true } : {}),
       trimStart: payload.trimStart,
       duration: payload.duration,
     },
