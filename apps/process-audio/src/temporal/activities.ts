@@ -508,7 +508,7 @@ export function createMediaActivities(dependencies: MediaActivityDependencies): 
       }
       if ('youtubeUrl' in payload && dependencies.requireRemoteYouTube && !dependencies.acquireYouTubeSource)
         throw ApplicationFailure.nonRetryable(
-          'The Cloud Run media worker requires the authorized Hetzner YouTube integration.',
+          'The Cloud Run media worker requires the authorized YouTube renderer.',
           'YOUTUBE_ACQUISITION_BINDING_REQUIRED'
         );
       try {

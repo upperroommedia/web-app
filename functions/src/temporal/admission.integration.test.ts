@@ -1,3 +1,9 @@
+import type { Transaction } from 'firebase-admin/firestore';
+import {
+  acquireProviderMutationSession,
+  executeProviderMutationOnce,
+  providerMutationFingerprint,
+} from './publishing/providerMutationGuard';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { submitServerDurableJob, getServerDurableJobReceipt, temporalProjectId, confirmUploadSource } from './bridge';
 import { commandServerDurableJob } from './admission';
@@ -87,8 +93,13 @@ afterAll(async () => {
 
 describe('authenticated durable admission transaction', () => {
   it('pins image callable admission to shared images bucket rather than the audio or legacy alias', async () => {
-    const keys = ['TASK_ORCHESTRATOR_IMAGES', 'FIREBASE_IMAGES_BUCKET', 'NEXT_PUBLIC_FIREBASE_IMAGES_BUCKET', 'IMAGES_BUCKET'] as const;
-    const prior = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+    const keys = [
+      'TASK_ORCHESTRATOR_IMAGES',
+      'FIREBASE_IMAGES_BUCKET',
+      'NEXT_PUBLIC_FIREBASE_IMAGES_BUCKET',
+      'IMAGES_BUCKET',
+    ] as const;
+    const prior = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
     const bucket = `${temporalProjectId()}-images`;
     const requestId = 'shared-image-bucket';
     const path = `durable-image-sources/durable-owner/${requestId}/source`;
@@ -99,14 +110,30 @@ describe('authenticated durable admission transaction', () => {
       process.env.NEXT_PUBLIC_FIREBASE_IMAGES_BUCKET = bucket;
       process.env.IMAGES_BUCKET = 'unapproved-legacy-alias';
       await db.doc('_control/temporalRelease').update({ 'domains.images': { owner: 'temporal', admission: 'open' } });
-      await file.save(Buffer.from('owned image fixture'), { metadata: { contentType: 'image/png',
-        metadata: { ownerUID: 'durable-owner', durableRequestId: requestId } } });
+      await file.save(Buffer.from('owned image fixture'), {
+        metadata: { contentType: 'image/png', metadata: { ownerUID: 'durable-owner', durableRequestId: requestId } },
+      });
       const [metadata] = await file.getMetadata();
-      const result = await submitServerDurableJob({ actorUid: 'durable-owner', requestId,
-        kind: 'image.ingest', entity: { type: 'image', id: 'image-placeholder' },
-        payload: { sourcePath: path, sourceGeneration: String(metadata.generation), contentType: 'image/png', type: 'wide', name: 'Owned image' } });
+      const result = await submitServerDurableJob({
+        actorUid: 'durable-owner',
+        requestId,
+        kind: 'image.ingest',
+        entity: { type: 'image', id: 'image-placeholder' },
+        payload: {
+          sourcePath: path,
+          sourceGeneration: String(metadata.generation),
+          contentType: 'image/png',
+          type: 'wide',
+          name: 'Owned image',
+        },
+      });
       const intent = await db.collection('durableJobIntents').doc(result.jobId).get();
-      expect(intent.get('payload.source')).toEqual({ bucket, path, generation: String(metadata.generation), contentType: 'image/png' });
+      expect(intent.get('payload.source')).toEqual({
+        bucket,
+        path,
+        generation: String(metadata.generation),
+        contentType: 'image/png',
+      });
     } finally {
       await file.delete({ ignoreNotFound: true });
       for (const key of keys) {
@@ -155,6 +182,109 @@ describe('authenticated durable admission transaction', () => {
       delete process.env.TASK_ORCHESTRATOR_PUBLISHING;
     }
   });
+  it.each(['acknowledged', 'unknown'])('a fresh click joins only the original %s tag readback owner', async (state) => {
+    process.env.TASK_ORCHESTRATOR_PUBLISHING = 'temporal';
+    try {
+      await db
+        .doc('_control/temporalRelease')
+        .update({ 'domains.publishing': { owner: 'temporal', admission: 'open' } });
+      const sermonId = 'tag-admission-' + state,
+        listId = 'tag-list-' + state,
+        mediaId = 'media-' + state;
+      await db.doc('sermons/' + sermonId).set({
+        id: sermonId,
+        title: 'Original',
+        uploaderId: 'durable-admin',
+        topics: ['One'],
+        speakers: [],
+        images: [],
+      });
+      await db.doc('lists/' + listId).set({ id: listId, title: 'Original list', ownerId: 'durable-admin' });
+      const request = {
+        actorUid: 'durable-admin',
+        kind: 'sermon.publish' as const,
+        entity: { type: 'sermon' as const, id: sermonId },
+        requestId: 'original-tag-publish-' + state,
+        payload: { listIds: [listId] },
+      };
+      const first = await submitServerDurableJob(request);
+      await db.doc('sermons/' + sermonId).update({ subsplashId: mediaId });
+      const ref = { projectId: first.projectId, jobId: first.jobId };
+      const operation = 'durable:' + ref.projectId + ':' + ref.jobId + ':' + sermonId + ':subsplash-create:tags';
+      const target = {
+        provider: 'subsplash' as const,
+        account: 'app:9XTSHD',
+        resourceType: 'media' as const,
+        resourceId: mediaId,
+      };
+      const job = await db.doc('durableJobs/' + ref.jobId).get();
+      const execution = {
+        workflowId: job.get('workflowId') as string,
+        runId: 'tag-readback-run-' + state,
+        activityId: '1',
+        activityType: 'ensurePublishingMedia',
+        scheduledAt: Date.now(),
+        attempt: 1,
+        runStartedAtNanos: '1000000000001',
+      };
+      const owner = createDurableJobStore({ firestore: db, projectId: ref.projectId, getExecution: () => execution });
+      const registered = await owner.registerActivityExecution(ref, execution, { stepIds: ['subsplash-media'] });
+      const assertCurrentInTransaction = async (tx: Transaction) => {
+        await owner.assertCurrentInTransaction(tx, ref);
+      };
+      const session = await acquireProviderMutationSession({
+        db,
+        scope: { ...ref, operation },
+        resources: [target],
+        assertCurrentInTransaction,
+      });
+      const payload = { target, body: { id: mediaId, app_key: '9XTSHD', tags: ['topic:One'] } };
+      const send = jest.fn(async () => {
+        if (state === 'unknown') throw new Error('lost response');
+        return { completion: 'acknowledged' as const, result: { updated: true } };
+      });
+      const attempted = executeProviderMutationOnce({
+        session,
+        step: 'upload-tags',
+        method: 'PATCH',
+        executionId: registered.executionId,
+        assertCurrentInTransaction,
+        payload,
+        send,
+      });
+      if (state === 'unknown') await expect(attempted).rejects.toThrow();
+      else await attempted;
+      await db.doc('durableJobIntents/' + ref.jobId + '/publishingCheckpoints/tagReadback').set({
+        jobId: ref.jobId,
+        operation,
+        step: 'upload-tags',
+        fingerprint: providerMutationFingerprint(['PATCH', payload]),
+        state: 'awaiting_readback',
+        mediaId,
+      });
+      const fresh = { ...request, requestId: 'new-tag-click-' + state };
+      if (state === 'unknown') await expect(submitServerDurableJob(fresh)).rejects.toMatchObject({ code: 'aborted' });
+      else {
+        const joined = await submitServerDurableJob(fresh);
+        expect(joined).toMatchObject({
+          jobId: first.jobId,
+          generation: first.generation,
+          clientResult: { joinedTagReadback: true },
+        });
+        expect(await submitServerDurableJob(fresh)).toEqual(joined);
+        await db.doc('sermons/' + sermonId).update({ topics: ['Changed'] });
+        await expect(submitServerDurableJob({ ...fresh, requestId: 'changed-tag-selection' })).rejects.toMatchObject({
+          code: 'aborted',
+          details: { code: 'PUBLISHING_TAG_READBACK_PENDING', blockingJobId: first.jobId },
+        });
+      }
+      expect((await db.collection('durableJobIntents').get()).size).toBe(1);
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      delete process.env.TASK_ORCHESTRATOR_PUBLISHING;
+    }
+  });
+
   it.each(['subsplash', 'soundcloud'] as const)(
     'fences sermon edits against independent %s allocations until canonical binding',
     async (provider) => {

@@ -232,11 +232,15 @@ it('uses actual staging Storage bytes for image allocation, transcode, playback 
     {
       title: 'fixture',
       auto_publish: true,
-      tags: ['speaker:Sandbox Speaker'],
       _embedded: { audio: { id: audio.data.id }, images: [{ id: image.data.id, type: 'square' }] },
     },
     id
   );
+  const mediaPath = '/media/v1/media-items/' + media.data.id;
+  const tags = ['speaker:Sandbox Speaker'];
+  expect((await request(mediaPath)).data.tags).toEqual([]);
+  await request(mediaPath, 'PATCH', { tags }, id);
+  expect((await request(mediaPath)).data.tags).toEqual(tags);
   const series = await request('/media/v1/media-series', 'POST', { title: 'fixture' }, id);
   await request(
     '/media/v1/media-items/' + media.data.id,

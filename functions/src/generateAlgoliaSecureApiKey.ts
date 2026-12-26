@@ -35,12 +35,11 @@ export const SHARED_SEARCH_INDICES = [
 const generateSecuredApiKey = onCall(
   { secrets: algoliaSecretsWithRuntimeAlerts },
   async (request: CallableRequest<GenerateSecuredApiKeyInputType>): Promise<GenerateSecuredApiKeyOutputType> => {
+    const authenticatedUid = request.auth?.uid;
+    if (!authenticatedUid) {
+      throw new HttpsError('unauthenticated', 'Sign in to generate a restricted Algolia key.');
+    }
     try {
-      const authenticatedUid = request.auth?.uid;
-      if (!authenticatedUid) {
-        throw new HttpsError('permission-denied', 'You are not allowed to generate a restricted Algolia key.');
-      }
-
       // Claims in an otherwise valid ID token can outlive a role change. Read
       // the current account before issuing new credentials, and honor revocation.
       const account = await firebaseAdmin.auth().getUser(authenticatedUid);
@@ -120,7 +119,7 @@ const generateSecuredApiKey = onCall(
         request,
         context: {
           functionName: 'generateSecuredApiKey',
-          userId: request.auth?.uid,
+          userId: authenticatedUid,
           hasAlgoliaAppId: Boolean(
             process.env.NEXT_PUBLIC_ALGOLIA_APP_ID?.trim() || process.env.ALGOLIA_APP_ID?.trim()
           ),

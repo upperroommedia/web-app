@@ -1,3 +1,4 @@
+import { ApplicationFailure, ActivityFailure } from '@temporalio/common';
 import {
   ActivityCancellationType,
   CancellationScope,
@@ -178,15 +179,43 @@ export async function SermonAudioCoordinator(input: MediaCoordinatorInput): Prom
             archiveProtocol && archiveDueAt !== undefined && archiveScheduledAt !== undefined
               ? { attempt: archiveAttempts, scheduledAt: archiveScheduledAt, dueAt: archiveDueAt }
               : undefined;
+          phase = 'acquiring';
+          try {
+            outcome =
+              authenticationProtocol && authenticatedGeneration !== undefined
+                ? await operations.acquireMedia(ref, archiveResume, authenticatedGeneration)
+                : archiveResume
+                ? await operations.acquireMedia(ref, archiveResume)
+                : await operations.acquireMedia(ref);
+          } catch (error) {
+            // This signal can only be emitted before a native reservation. Never
+            // repeat an ambiguous dispatch or use a timer to bypass admission.
+            if (
+              hostBound ||
+              !(error instanceof ActivityFailure) ||
+              !(error.cause instanceof ApplicationFailure) ||
+              error.cause.type !== 'MOSES_RENDER_OFFLINE' ||
+              !patched('media-wait-for-moses-v1')
+            )
+              throw error;
+            phase = 'waiting_moses';
+            await condition(() => superseded(ref) || workflowInfo().targetWorkerDeploymentVersionChanged, '5 minutes');
+            if (superseded(ref)) {
+              await obsolete();
+              return;
+            }
+            if (
+              ++waitCycles >= 100 ||
+              workflowInfo().continueAsNewSuggested ||
+              workflowInfo().targetWorkerDeploymentVersionChanged
+            ) {
+              continuation = resume();
+              return;
+            }
+            continue;
+          }
           archiveDueAt = undefined;
           archiveScheduledAt = undefined;
-          phase = 'acquiring';
-          outcome =
-            authenticationProtocol && authenticatedGeneration !== undefined
-              ? await operations.acquireMedia(ref, archiveResume, authenticatedGeneration)
-              : archiveResume
-              ? await operations.acquireMedia(ref, archiveResume)
-              : await operations.acquireMedia(ref);
           authenticatedGeneration = undefined;
           // The durable native episode binds recovery to this workflow run.
           // Only remote Activity results carry this field in recorded history.

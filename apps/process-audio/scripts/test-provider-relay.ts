@@ -6,6 +6,10 @@ import { createProviderRelayRouter } from '../src/providerRelay';
 const main = async (): Promise<void> => {
   const forwarded: Array<{ url: string; method: string; headers: Headers; body: string }> = [];
   const fakeFetch: typeof fetch = async (input, init) => {
+    if (String(input) === 'https://firebasestorage.googleapis.com/v0/b/urm-app.appspot.com/o/intro-outro-sermons%2Ftest-id?alt=media') {
+      assert.equal(init?.headers, undefined);
+      return new Response('audio', { headers: { 'content-length': '5' } });
+    }
     const chunks: Buffer[] = [];
     if (init?.body && Symbol.asyncIterator in Object(init.body)) {
       for await (const chunk of init.body as AsyncIterable<Uint8Array>) chunks.push(Buffer.from(chunk));
@@ -37,7 +41,7 @@ const main = async (): Promise<void> => {
   };
 
   const app = express();
-  app.use('/internal/provider-relay', createProviderRelayRouter('shared-test-token', fakeFetch));
+  app.use('/internal/provider-relay', createProviderRelayRouter('shared-test-token', fakeFetch, 'urm-app.appspot.com'));
   app.use(express.json());
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -155,6 +159,18 @@ const main = async (): Promise<void> => {
     });
     assert.equal(oversizedSubsplashList.status, 502);
     assert.deepEqual(await oversizedSubsplashList.json(), { error: 'Provider response exceeded the relay limit.' });
+    const uploadById = (id: string) => fetch(`${base}/soundcloud/tracks`, {
+      method: 'POST', body: '--test--\r\n',
+      headers: { 'x-provider-relay-token': 'shared-test-token', 'x-urm-sermon-id': id, 'x-urm-audio-bytes': '5',
+        'content-type': 'multipart/form-data; boundary=test' },
+    });
+    assert.equal((await uploadById('../invalid')).status, 400);
+    assert.equal((await uploadById('test-id')).status, 200);
+    const uploaded = forwarded.at(-1)!;
+    assert.ok(uploaded.body.includes('name="track[asset_data]"'));
+    assert.ok(uploaded.body.endsWith('\r\n\r\naudio\r\n--test--\r\n'));
+    assert.equal(uploaded.headers.get('content-length'), String(Buffer.byteLength(uploaded.body)));
+    assert.equal(uploaded.headers.get('x-urm-sermon-id'), null);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   }

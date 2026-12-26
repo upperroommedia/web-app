@@ -1,13 +1,20 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import youtubeAuth from '../pages/api/admin/youtube-auth';
 
+let mockProject = 'urm-app';
+const mockGetAll = jest.fn();
+const mockActivation = jest.fn();
 const verifyIdToken = jest.fn();
 const getUser = jest.fn();
 jest.mock('../firebase/firebaseAdmin', () => ({
   __esModule: true,
-  default: { auth: () => ({ verifyIdToken, getUser }) },
+  default: {
+    auth: () => ({ verifyIdToken, getUser }),
+    firestore: () => ({ getAll: mockGetAll, doc: () => ({ get: mockActivation }) }),
+    database: () => ({ ref: () => ({ get: async () => ({ numChildren: () => 2 }) }) }),
+  },
 }));
-jest.mock('../shared/firebaseProjectConfig', () => ({ getFirebaseProjectId: () => 'urm-app' }));
+jest.mock('../shared/firebaseProjectConfig', () => ({ getFirebaseProjectId: () => mockProject }));
 
 const invoke = async (method = 'POST', action = 'code', authorization?: string) => {
   const req = { method, body: { action }, headers: { authorization } } as NextApiRequest;
@@ -22,6 +29,7 @@ const invoke = async (method = 'POST', action = 'code', authorization?: string) 
 };
 
 beforeEach(() => {
+  mockProject = 'urm-app';
   verifyIdToken.mockReset().mockResolvedValue({ uid: 'admin' });
   getUser.mockReset().mockResolvedValue({ disabled: false, customClaims: { role: 'admin' } });
   process.env.YOUTUBE_LOGIN_EMAIL = 'shared-google@example.com';
@@ -47,73 +55,83 @@ it('requires authentication, checks revocation and uses current admin role', asy
   expect((await invoke('POST', 'code', 'Bearer revoked')).status).toBe(401);
 });
 
-it('returns only a temporary code, prevents caching, and keeps the secret out of configuration', async () => {
-  jest.spyOn(console, 'info').mockImplementation(() => {});
-  const config = await invoke('GET', '', 'Bearer valid');
-  expect(config.body).toEqual({
-    sessionUrl: 'https://yt-worker.upperroommedia.org/youtube-auth/session',
-    codeConfigured: true,
-    credentialsConfigured: true,
+it('returns only Moses health and outstanding count, including while offline', async () => {
+  const probe = jest
+    .spyOn(global, 'fetch')
+    .mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ service: 'moses-guest', ready: true, busy: false, youtube: { checkedAt: 'now' } }),
+    } as Response)
+    .mockRejectedValueOnce(new Error('offline'));
+  expect((await invoke('GET', '', 'Bearer valid')).body).toEqual({
+    ready: true,
+    busy: false,
+    checkedAt: 'now',
+    outstanding: 2,
   });
-  const result = await invoke('POST', 'code', 'Bearer valid');
-  expect(result.status).toBe(200);
-  expect(result.body.code).toMatch(/^\d{6}$/);
-  expect(result.body.expiresAtMs).toBeGreaterThan(result.body.serverTimeMs);
-  expect(JSON.stringify(result.body)).not.toContain(process.env.TWO_FACTOR_GOOGLE_LOGIN);
-  expect(result.headers).toContainEqual(['Cache-Control', 'no-store, private']);
-  // eslint-disable-next-line no-console
-  expect(console.info).toHaveBeenCalledWith('Admin generated Google login code', { uid: 'admin' });
+  expect(probe).toHaveBeenCalledWith('https://moses-guest.upperroommedia.org/readyz', expect.anything());
+  expect((await invoke('GET', '', 'Bearer valid')).body).toEqual({
+    ready: false,
+    busy: false,
+    checkedAt: null,
+    outstanding: 2,
+  });
 });
 
-it('fails safely for missing or invalid configuration and unknown actions', async () => {
-  delete process.env.TWO_FACTOR_GOOGLE_LOGIN;
-  expect((await invoke('POST', 'code', 'Bearer valid')).status).toBe(503);
-  process.env.TWO_FACTOR_GOOGLE_LOGIN = 'invalid-secret';
-  expect((await invoke('POST', 'code', 'Bearer valid')).status).toBe(503);
-  expect((await invoke('POST', 'unknown', 'Bearer valid')).status).toBe(400);
-  expect((await invoke('DELETE', 'code', 'Bearer valid')).status).toBe(405);
+it.each(['credentials', 'code', 'recover'])('retires the old %s action', async (action) => {
+  expect((await invoke('POST', action, 'Bearer valid')).status).toBe(410);
 });
 
-it('reveals credentials only after checking the current active admin and never logs them', async () => {
-  const audit = jest.spyOn(console, 'info').mockImplementation(() => {});
-  expect((await invoke('POST', 'credentials')).status).toBe(401);
-  for (const user of [
-    { disabled: false, customClaims: { role: 'publisher' } },
-    { disabled: false, customClaims: {} },
-    { disabled: true, customClaims: { role: 'admin' } },
-  ]) {
-    getUser.mockResolvedValue(user);
-    const denied = await invoke('POST', 'credentials', 'Bearer valid');
-    expect(denied.status).toBe(403);
-    expect(JSON.stringify(denied.body)).not.toContain('test-only-password');
-  }
-  verifyIdToken.mockRejectedValueOnce(new Error('revoked'));
-  expect((await invoke('POST', 'credentials', 'Bearer revoked')).status).toBe(401);
-  getUser.mockResolvedValue({ disabled: false, customClaims: { role: 'admin' } });
-  const result = await invoke('POST', 'credentials', 'Bearer valid');
-  expect(result.status).toBe(200);
-  expect(result.body).toEqual({ email: 'shared-google@example.com', password: 'test-only-password' });
-  expect(result.headers).toContainEqual(['Cache-Control', 'no-store, private']);
-  expect(audit).toHaveBeenCalledTimes(1);
-  expect(audit).toHaveBeenCalledWith('Admin accessed Google login details', { uid: 'admin' });
-  const config = await invoke('GET', '', 'Bearer valid');
-  expect(JSON.stringify(config.body)).not.toContain('test-only-password');
-  delete process.env.YOUTUBE_LOGIN_PASSWORD;
-  expect((await invoke('POST', 'credentials', 'Bearer valid')).status).toBe(503);
-});
-
-it('requests a recovery check with the verified admin token and handles an unavailable worker', async () => {
-  const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue(new Response('{"checking":true}', { status: 202 }));
-  const result = await invoke('POST', 'recover', 'Bearer valid');
-  expect(result.status).toBe(202);
-  expect(fetchMock).toHaveBeenCalledWith(
-    'https://yt-worker.upperroommedia.org/youtube-auth/recover',
-    expect.objectContaining({ method: 'POST', headers: { Authorization: 'Bearer valid' } })
+it('checks staging Temporal admission and the actual Moses renderer, without reporting the production queue', async () => {
+  mockProject = 'urm-app-staging';
+  const releaseId = '98f75345-abcd-4e11-8ecd-123456789abc';
+  const commit = 'a'.repeat(40);
+  const mockControl = {
+    releaseId,
+    revision: 5,
+    admission: 'paused',
+    domains: { media: { owner: 'temporal', admission: 'open' } },
+  };
+  const binding = { releaseId, compatibilityCommit: commit, workerBuildId: commit, youtubeRenderPolicy: 'moses-only' };
+  mockGetAll.mockResolvedValue([
+    { data: () => mockControl },
+    { data: () => ({ releaseId, phase: 'complete', controlRevision: 5, mediaRenderBinding: binding }) },
+  ]);
+  mockActivation.mockResolvedValue({
+    data: () => ({ releaseId, commit, target: 'moses', guestOnly: true, mode: 'enabled', runtimeId: 'active' }),
+  });
+  const probe = jest.spyOn(global, 'fetch').mockImplementation(async (input) => {
+    const url = new URL(String(input));
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        service: 'process-audio',
+        releaseChallenge: url.searchParams.get('releaseChallenge'),
+        temporalYouTubeRenderTarget: 'moses',
+        temporalYouTubeRenderMode: 'enabled',
+        temporalYouTubeRenderPinProtocol: 1,
+        temporalYouTubeRuntimeId: 'active',
+        temporalYouTubeGuestOnly: true,
+        sentryEnabled: true,
+        sentryEnvironment: 'staging',
+        sentryRelease: 'process-audio-hetzner@staging-' + commit,
+      }),
+    } as Response;
+  });
+  expect((await invoke('GET', '', 'Bearer valid')).body).toMatchObject({
+    paused: true,
+    outstanding: null,
+    ready: false,
+  });
+  expect(probe).not.toHaveBeenCalled();
+  mockControl.admission = 'open';
+  expect((await invoke('GET', '', 'Bearer valid')).body).toMatchObject({
+    source: 'temporal',
+    outstanding: null,
+    ready: true,
+  });
+  expect(String(probe.mock.calls[0][0])).toMatch(
+    /^https:\/\/yt-moses-staging\.upperroommedia\.org\/healthz\?releaseChallenge=[a-f0-9]{64}$/
   );
-  fetchMock.mockResolvedValue(new Response('{}', { status: 503 }));
-  expect((await invoke('POST', 'recover', 'Bearer valid')).status).toBe(502);
-  fetchMock.mockClear();
-  getUser.mockResolvedValue({ disabled: false, customClaims: { role: 'publisher' } });
-  expect((await invoke('POST', 'recover', 'Bearer valid')).status).toBe(403);
-  expect(fetchMock).not.toHaveBeenCalled();
 });

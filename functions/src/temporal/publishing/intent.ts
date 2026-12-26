@@ -1,3 +1,4 @@
+import { getSubsplashTagValidationError } from '@upperroom/shared/shared/subsplashTagValidation';
 import { capturePublishingAllocationSource } from './allocationBarrier';
 import { HttpsError } from 'firebase-functions/v2/https';
 import type { Sermon } from '@upperroom/shared/types/SermonTypes';
@@ -127,6 +128,13 @@ export function normalizePublishingIntent(
   )
     throw new HttpsError('invalid-argument', 'Series selection does not match the edited sermon.');
   if (action === 'update' && selectedSeries !== undefined) editable.seriesId = selectedSeries;
+  if (
+    (action === 'publish' && (destinations.listIds.length || destinations.seriesId)) ||
+    (action === 'update' && canonicalEntity.subsplashId)
+  ) {
+    const error = getSubsplashTagValidationError({ ...canonicalEntity, ...editable });
+    if (error) throw new HttpsError('invalid-argument', error);
+  }
   const processAudio = record(input.payload.processAudio);
   if (
     input.payload.processAudio !== undefined &&

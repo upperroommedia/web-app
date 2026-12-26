@@ -14,6 +14,15 @@ const sermon = {
   audioArtifacts: { finalPath: 'immutable/job/audio.mp3' },
 } as unknown as Sermon;
 describe('publishing admission snapshot', () => {
+  it('rejects invalid canonical Subsplash tags before any allocation, without blocking removal', () => {
+    const invalid = { ...sermon, topics: Array(11).fill('too many') };
+    const request = { generation: 1, payload: { destinations: { listIds: ['l1'] } } };
+    const actor = { uid: 'publisher', role: 'publisher' } as const;
+    expect(() => normalizePublishingIntent({ ...request, kind: 'sermon.publish' }, invalid, actor)).toThrow(
+      'at most 10'
+    );
+    expect(() => normalizePublishingIntent({ ...request, kind: 'sermon.unpublish' }, invalid, actor)).not.toThrow();
+  });
   it('ignores client provider IDs and uses canonical immutable audio artifact', () => {
     const intent = normalizePublishingIntent(
       {

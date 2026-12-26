@@ -18,6 +18,8 @@ import { getHtmlEdgeBlock } from './helpers/upstreamHttpErrors';
 import { HttpsError } from 'firebase-functions/v2/https';
 import { basename, extname } from 'node:path';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import { logger } from 'firebase-functions/v2';
 
 const SOUNDCLOUD_API_BASE = 'https://api.soundcloud.com';
 
@@ -251,6 +253,10 @@ export interface PreparedSoundCloudUpload {
   dispose(): void;
 }
 export async function prepareMultipartUpload(params: UploadTrackParams): Promise<PreparedSoundCloudUpload> {
+  return prepareUploadAttempt(params, true);
+}
+
+async function prepareUploadAttempt(params: UploadTrackParams, canRetry: boolean): Promise<PreparedSoundCloudUpload> {
   if (currentSandboxProfile()) {
     // Resolve exact source generations before the receipt-wrapped post; do not create
     // FormData or buffer/parse the audio. The engine reads the bounded Storage stream.
@@ -311,11 +317,20 @@ export async function prepareMultipartUpload(params: UploadTrackParams): Promise
     );
     streams.push(audioSource.stream);
     form.append('track[title]', params.title);
-    form.append('track[asset_data]', audioSource.stream, {
-      filename: audioSource.filename,
-      contentType: audioSource.contentType,
-      knownLength: audioSource.knownLength,
-    });
+    // A relay lookup by ID alone must never substitute a different object generation.
+    const sermonId = /^intro-outro-sermons\/([a-zA-Z0-9_-]{1,128})$/.exec(params.audioStoragePath)?.[1];
+    const relayAudio =
+      process.env.GCLOUD_PROJECT === 'urm-app' &&
+      process.env.PROVIDER_EGRESS_RELAY_TOKEN?.trim() &&
+      !params.audioGeneration &&
+      (audioSource.knownLength ?? 0) >= 80 * 1024 * 1024 &&
+      sermonId;
+    if (!relayAudio)
+      form.append('track[asset_data]', audioSource.stream, {
+        filename: audioSource.filename,
+        contentType: audioSource.contentType,
+        knownLength: audioSource.knownLength,
+      });
     form.append('track[tag_list]', formatTagList(params.tags));
     form.append('track[description]', params.description);
     const preservable = [
@@ -356,15 +371,47 @@ export async function prepareMultipartUpload(params: UploadTrackParams): Promise
         if (disposed || posted) throw new Error('A prepared SoundCloud upload can only be posted once.');
         posted = true;
         assertProviderMutationTransportAllowed('soundcloud');
-        const resp = await axios.post(`${SOUNDCLOUD_API_BASE}/tracks`, form, {
-          headers: {
-            ...authHeaders(accessToken),
-            ...form.getHeaders(),
-          },
-          maxBodyLength: Infinity,
-          maxContentLength: Infinity,
-          timeout: 540_000,
-        });
+        let resp;
+        try {
+          resp = await axios.post(`${SOUNDCLOUD_API_BASE}/tracks`, form, {
+            headers: {
+              ...authHeaders(accessToken),
+              ...form.getHeaders(),
+              ...(relayAudio
+                ? { 'x-urm-sermon-id': relayAudio, 'x-urm-audio-bytes': String(audioSource.knownLength) }
+                : {}),
+            },
+            maxRedirects: 0,
+            maxBodyLength: Infinity,
+            maxContentLength: Infinity,
+            timeout: 540_000,
+          });
+        } catch (error) {
+          // Only an explicit HTML rejection of this POST is replayable. Keep both
+          // attempts inside one provider receipt. Never retry an ambiguous outcome.
+          if (
+            !isAxiosError(error) ||
+            error.config?.method !== 'post' ||
+            error.response?.status !== 400 ||
+            typeof error.response.data !== 'string' ||
+            !/^\s*<(?:!doctype|html)\b/i.test(error.response.data)
+          )
+            throw error;
+          dispose();
+          if (!canRetry)
+            throw new HttpsError('unavailable', 'SoundCloud temporarily rejected the upload. Please retry shortly.', {
+              code: 'SOUNDCLOUD_UPLOAD_EDGE_REJECTED',
+              upstream_status: 400,
+            });
+          logger.warn('SoundCloud upload edge rejected the request; retrying once', { upstream_status: 400 });
+          await delay(250);
+          const next = await prepareUploadAttempt(params, false);
+          try {
+            return await next.post(accessToken);
+          } finally {
+            next.dispose();
+          }
+        }
 
         const trackIdentifier = getTrackIdentifier(resp.data);
         if (trackIdentifier == null) {

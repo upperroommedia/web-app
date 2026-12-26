@@ -135,6 +135,8 @@ export function createPublishingEntityActivities(store: PublishingEntityActivity
       ? 'PROVIDER_CREATE_AMBIGUOUS'
       : reason === 'PROVIDER_UPLOAD_SLOT_UNAVAILABLE'
       ? 'PUBLISHING_PROVIDER_REPAIR_REQUIRED'
+      : detailCode === 'PUBLISHING_TAG_READBACK_PENDING'
+      ? 'PUBLISHING_TAG_READBACK_PENDING'
       : detailCode === 'PUBLISHED_LIST_DRIFT_BLOCKED'
       ? 'PUBLISHING_DRIFT'
       : permissionChanged
@@ -156,6 +158,7 @@ export function createPublishingEntityActivities(store: PublishingEntityActivity
       state: ['PROVIDER_CREATE_AMBIGUOUS', 'PUBLISHING_DRIFT'].includes(code)
         ? 'needs_review'
         : [
+            'PUBLISHING_TAG_READBACK_PENDING',
             'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT',
             'PROVIDER_MUTATION_UNRESOLVED',
             'PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED',

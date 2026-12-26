@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { AuthData } from '../helpers/callableAuth';
 import { testCallableAuth } from '../helpers/callableAuth';
 import axios from 'axios';
@@ -49,25 +50,25 @@ const mockAuthenticateSubsplash = authenticateSubsplash as jest.MockedFunction<t
 const mockWithIdempotency = withIdempotency as jest.MockedFunction<typeof withIdempotency>;
 const mockWithSubsplashLocks = withSubsplashLocks as jest.MockedFunction<typeof withSubsplashLocks>;
 
+let editOperationKey: string;
 const buildValidPayload = () => ({
-  operationKey: 'edit-op-1',
+  operationKey: editOperationKey,
   subsplashId: 'media-item-123',
   title: 'Updated title',
   subtitle: 'Updated subtitle',
-  speakers: [],
-  topics: [],
   images: [],
   date: new Date(),
 });
 
 describe('editSubsplashSermon lock contract', () => {
   beforeEach(() => {
+    editOperationKey = 'edit-' + randomUUID();
     jest.restoreAllMocks();
     jest.clearAllMocks();
     jest.spyOn(sentryModule, 'captureFunctionsExceptionAndFlush').mockResolvedValue(undefined);
     process.env.SUBSPLASH_EMAIL = 'test@example.com';
     process.env.SUBSPLASH_PASSWORD = 'test-password';
-    mockAxios.mockResolvedValue({ data: { id: 'media-item-123' } } as never);
+    mockAxios.mockResolvedValue({ status: 200, data: { id: 'media-item-123' } } as never);
     mockAuthenticateSubsplash.mockResolvedValue('fake-token');
     mockWithIdempotency.mockImplementation(async (_operationKey, run) => run());
     mockWithSubsplashLocks.mockImplementation(async (_lockKeys, run) => run());
@@ -92,11 +93,11 @@ describe('editSubsplashSermon lock contract', () => {
       data: buildValidPayload(),
     });
 
-    expect(mockWithIdempotency).toHaveBeenCalledWith('edit-op-1', expect.any(Function));
+    expect(mockWithIdempotency).toHaveBeenCalledWith(editOperationKey, expect.any(Function));
     expect(mockWithSubsplashLocks).toHaveBeenCalledWith(
       ['media-item:media-item-123'],
       expect.any(Function),
-      expect.objectContaining({ operationKey: 'edit-op-1' })
+      expect.objectContaining({ operationKey: editOperationKey })
     );
   });
 
@@ -170,6 +171,61 @@ describe('editSubsplashSermon lock contract', () => {
     expect(requestData.summary).toBe('');
     expect(Object.prototype.hasOwnProperty.call(requestData._embedded ?? {}, 'audio')).toBe(false);
     expect(Object.prototype.hasOwnProperty.call(requestData._embedded ?? {}, 'media-series')).toBe(false);
+  });
+
+  it.each([
+    [{ speakers: [{ name: ' New ' }] }, ['custom:Keep', 'topic:Old', 'speaker:New']],
+    [{ topics: [] }, ['custom:Keep', 'speaker:Old']],
+    [{ speakers: [], topics: ['New'] }, ['custom:Keep', 'topic:New']],
+  ])('replaces only supplied categories and verifies persisted tags', async (edit, expected) => {
+    let stored = ['speaker:Old', 'topic:Old', 'custom:Keep'];
+    mockAxios.mockImplementation(async (config: any) => {
+      if (config.method === 'PATCH') stored = JSON.parse(config.data).tags;
+      return { status: 200, data: { id: 'media-item-123', tags: stored } } as never;
+    });
+    await editHandler({ auth: testCallableAuth('admin'), data: { ...buildValidPayload(), ...edit } });
+    expect(stored).toEqual(expected);
+    expect(mockAxios.mock.calls.map(([config]: any[]) => config.method)).toEqual(['GET', 'PATCH', 'GET']);
+  });
+
+  it('accepts a readback that omits tags after the last category was explicitly cleared', async () => {
+    mockAxios.mockResolvedValueOnce({ status: 200, data: { id: 'media-item-123', tags: ['topic:Old'] } } as never);
+    const readback = { id: 'media-item-123', title: 'Stored title', _embedded: { audio: { id: 'stored-audio' } } };
+    mockAxios.mockResolvedValueOnce({ status: 200, data: { id: 'media-item-123', tags: [] } } as never);
+    mockAxios.mockResolvedValue({ status: 200, data: readback } as never);
+    await expect(editHandler({ auth: testCallableAuth('admin'), data: { ...buildValidPayload(), topics: [] } }))
+      .resolves.toEqual(readback);
+    const payload = JSON.parse((mockAxios.mock.calls[1][0] as any).data);
+    expect(payload.tags).toEqual([]);
+    expect(mockAxios).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects a successful PATCH echo when a fresh read still has the old tags', async () => {
+    mockAxios.mockImplementation(async (config: any) => ({
+      status: 200, data: { id: 'media-item-123', tags: config.method === 'PATCH' ? JSON.parse(config.data).tags : ['topic:Old'] },
+    }) as never);
+    await expect(editHandler({ auth: testCallableAuth('admin'), data: { ...buildValidPayload(), topics: [] } }))
+      .rejects.toThrow('did not persist');
+  });
+
+  it('joins an acknowledged edit after stale reads without rebuilding the PATCH from a changed omitted category', async () => {
+    const data = { ...buildValidPayload(), topics: ['New'] }, auth = testCallableAuth('admin');
+    let reads = 0, patches = 0, original: string[] = [];
+    const readback = { id: data.subsplashId, status: 'draft', _links: { self: { href: '/media/verified' } } };
+    mockAxios.mockImplementation(async (input: any) => {
+      if (input.method === 'PATCH') {
+        patches++;
+        original = JSON.parse(input.data).tags;
+        return { status: 200, data: { id: data.subsplashId, tags: original } } as never;
+      } else reads++;
+      const tags = reads === 1 ? ['speaker:Original', 'topic:Old'] :
+        reads <= 5 ? ['speaker:Different', 'topic:Old'] : original;
+      return { status: 200, data: { ...readback, tags } } as never;
+    });
+    await expect(editHandler({ auth, data })).rejects.toThrow('did not persist');
+    await expect(editHandler({ auth, data })).resolves.toEqual({ ...readback, tags: original });
+    expect(original).toEqual(['speaker:Original', 'topic:New']);
+    expect(patches).toBe(1);
   });
 
   it('uses the remote image id when present and falls back to the local id otherwise', async () => {

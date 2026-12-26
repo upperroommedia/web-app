@@ -39,31 +39,23 @@ test('chooses the attested primary without contacting the backup', async () => {
   expect(request.mock.calls.map(([url]) => url.origin)).toEqual(['https://yt-moses-staging.upperroommedia.org']);
 });
 
-test('chooses the attested pin-aware backup when the home connector cannot reach the renderer', async () => {
-  const request = jest
-    .fn()
-    .mockResolvedValueOnce(new Response(null, { status: 502 }))
-    .mockImplementationOnce(async (url: URL) => activeRenderer(url, 'hetzner'));
+test.each([502, 503, 530])('parks a disconnected Moses without attempting a legacy handoff (%i)', async (status) => {
+  const request = jest.fn().mockResolvedValue(new Response(null, { status }));
   const select = createStagingYouTubeRenderSelector(load, request);
-  expect(await select(new AbortController().signal)).toEqual({
-    target: 'hetzner',
-    runtimeId: hetznerId,
-    commit: hetznerCommit,
-  });
-  expect(request.mock.calls.map(([url]) => url.origin)).toEqual([
-    'https://yt-moses-staging.upperroommedia.org',
-    'https://yt-worker-staging.upperroommedia.org',
-  ]);
+  const signal = new AbortController().signal;
+  await expect(select(signal)).rejects.toMatchObject({ type: 'MOSES_RENDER_OFFLINE', nonRetryable: true });
+  await expect(select(signal, true)).resolves.toBeUndefined();
+  expect(request.mock.calls.map(([url]) => url.origin)).toEqual(['https://yt-moses-staging.upperroommedia.org']);
 });
 
-test('does not send a pinned episode to a backup that only understands historical episodes', async () => {
+test('a network outage is distinguishable from a wrong runtime or rejected request', async () => {
   const request = jest
     .fn()
-    .mockResolvedValueOnce(new Response(null, { status: 502 }))
-    .mockImplementationOnce(async (url: URL) =>
-      activeRenderer(url, 'hetzner', { temporalYouTubeRenderPinProtocol: undefined })
-    );
-  await expect(createStagingYouTubeRenderSelector(load, request)(new AbortController().signal)).rejects.toHaveProperty(
+    .mockRejectedValueOnce(new TypeError('fetch failed'))
+    .mockResolvedValueOnce(new Response(null, { status: 403 }));
+  const select = createStagingYouTubeRenderSelector(load, request);
+  await expect(select(new AbortController().signal)).rejects.toHaveProperty('type', 'MOSES_RENDER_OFFLINE');
+  await expect(select(new AbortController().signal)).rejects.toHaveProperty(
     'type',
     'YOUTUBE_RENDER_TARGET_UNAVAILABLE'
   );
@@ -211,8 +203,8 @@ test('Moses-only fails a new reservation if Moses is down and leaves a guest cha
   const select = createStagingYouTubeRenderSelector(authority.load, request);
   const signal = new AbortController().signal;
   await expect(select(signal)).rejects.toMatchObject({
-    type: 'YOUTUBE_RENDER_TARGET_UNAVAILABLE',
-    nonRetryable: false,
+    type: 'MOSES_RENDER_OFFLINE',
+    nonRetryable: true,
   });
   await expect(select(signal, true)).resolves.toBeUndefined();
   expect(request.mock.calls.map(([url]) => url.origin)).toEqual(['https://yt-moses-staging.upperroommedia.org']);
