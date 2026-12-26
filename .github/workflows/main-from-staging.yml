@@ -2,36 +2,93 @@ name: main-from-staging
 
 on:
   pull_request:
-    branches:
-      - main
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review
-      - edited
+    branches: [main, staging]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   enforce-staging-source:
+    if: github.base_ref == 'main' || github.event.pull_request.user.id == 49699333
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      staged_head: ${{ steps.source.outputs.staged_head }}
     steps:
       - name: Validate pull request source branch
+        id: source
         env:
-          HEAD_REF: ${{ github.head_ref }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          BASE_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$PR_HEAD_REPO" != "$BASE_REPO" ]]; then
-            echo "::error::PRs to main must come from the same repository and use the staging branch."
+          set -euo pipefail
+          if jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .pull_request | .head.repo.full_name == $repo and .head.ref == "staging" and .base.ref == "main"
+          ' "$GITHUB_EVENT_PATH" >/dev/null; then
+            echo "PR source branch policy satisfied: staging -> main"
+            exit 0
+          fi
+
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .pull_request | .user.id == 49699333 and .user.login == "dependabot[bot]" and .user.type == "Bot" and
+            .head.repo.full_name == $repo and (.head.ref | startswith("dependabot/npm_and_yarn/"))
+          ' "$GITHUB_EVENT_PATH" >/dev/null; then
+            echo "::error::Only the same repository's staging branch can be promoted to main."
             exit 1
           fi
 
-          if [[ "$HEAD_REF" != "staging" ]]; then
-            echo "::error::Only PRs from 'staging' to 'main' are allowed. Current head branch: '$HEAD_REF'."
-            exit 1
-          fi
+          # A bot identity alone never passes the production gate. Wait for
+          # route-dependabot to move this exact PR off main before testing it.
+          number=$(jq -er '.pull_request.number | numbers' "$GITHUB_EVENT_PATH")
+          sha=$(jq -er '.pull_request.head.sha | select(test("^[0-9a-f]{40}$"))' "$GITHUB_EVENT_PATH")
+          for attempt in {1..30}; do
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
+            if jq -e --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '
+              .state == "open" and .base.ref == "staging" and .base.repo.full_name == $repo and
+              .head.sha == $sha and .head.repo.full_name == $repo
+            ' <<<"$pr" >/dev/null; then
+              echo "staged_head=$sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Could not confirm this update targets staging. Check Route Dependabot to staging."
+          exit 1
 
-          echo "PR source branch policy satisfied: staging -> main"
+  # A base edit made with GITHUB_TOKEN need not start another PR workflow.
+  # Test the original event's head against staging in a separate read-only job.
+  validate-dependency-update:
+    needs: enforce-staging-source
+    if: needs.enforce-staging-source.outputs.staged_head != ''
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: staging
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge the verified update into the staging checkout
+        env:
+          UPDATE_SHA: ${{ needs.enforce-staging-source.outputs.staged_head }}
+        run: |
+          git -c user.name=CI -c user.email=ci@localhost merge --no-commit --no-ff "$UPDATE_SHA"
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@v6.1.0
+      - name: Validate workspace lock, Functions builds and web tests
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run build:packages
+          pnpm run build-functions-codebases
+          pnpm --dir apps/web exec jest utils --config jest.config.js --runInBand --watchman=false --forceExit
+      - name: Validate independent npm kits
+        run: |
+          for kit in function-kits/{firestore-algolia-search,firestore-send-email,image-processing-api/source}; do
+            (cd "$kit" && npm ci --no-audit --no-fund && npm test)
+          done

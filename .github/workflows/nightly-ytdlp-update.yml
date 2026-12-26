@@ -4,13 +4,27 @@ on:
   schedule:
     - cron: '17 9 * * *'
   workflow_dispatch:
+  # Rebuild the rolling PR against staging when its generated files move.
+  push:
+    branches: [staging]
+    paths:
+      - .github/workflows/nightly-ytdlp-update.yml
+      - ops/process-audio-hetzner/media-runtime-versions.env
+      - apps/process-audio/Dockerfile
+      - apps/browser-fallback/Dockerfile
+      - Dockerfile.browser-fallback-cloudflare
+      - apps/process-audio/compose*.yaml
+      - ops/process-audio-hetzner/compose.yaml
+      - apps/browser-fallback/package.json
+      - apps/web/package.json
+      - pnpm-lock.yaml
 
 permissions:
   contents: write
   pull-requests: write
 
 concurrency:
-  group: process-audio-hetzner-host
+  group: nightly-media-tool-update
   cancel-in-progress: false
 
 jobs:
@@ -23,6 +37,23 @@ jobs:
         with:
           ref: staging
           fetch-depth: 0
+
+      - name: Identify the rolling automation PR
+        id: rolling
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch=automation/media-tool-update
+          pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base=staging \
+            -f head="$GITHUB_REPOSITORY_OWNER:$branch" --jq '.[0] // empty')
+          if [[ -n "$pr" ]]; then
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" '
+              .user.login == "github-actions[bot]" and .user.id == 41898282 and
+              .head.repo.full_name == $repo and .head.ref == $branch and .base.ref == "staging"
+            ' <<<"$pr" >/dev/null
+            echo "number=$(jq -r .number <<<"$pr")" >> "$GITHUB_OUTPUT"
+          fi
 
       - id: version-check
         name: Resolve latest stable media runtime versions
@@ -133,9 +164,12 @@ jobs:
         if: steps.version-check.outputs.should_update == 'true'
         uses: pnpm/action-setup@v6.1.0
 
-      - name: Exit when media tools are already current
-        if: steps.version-check.outputs.should_update != 'true'
-        run: echo "yt-dlp, ffmpeg, Deno, the PO-token provider, and Playwright are already current; no update needed."
+      - name: Retire a superseded rolling PR
+        if: steps.version-check.outputs.should_update != 'true' && steps.rolling.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.rolling.outputs.number }}
+        run: gh pr close "$PR_NUMBER"
 
       - name: Bump pinned media runtime versions
         if: steps.version-check.outputs.should_update == 'true'
@@ -208,7 +242,7 @@ jobs:
           assert ops_compose.count('image: ${PROCESS_AUDIO_BGUTIL_IMAGE:?PROCESS_AUDIO_BGUTIL_IMAGE is required}') == 2, 'Hetzner Compose must consume the shared provider image contract'
           assert changed, 'Pinned media runtime files did not change during version bump'
           PY
-          pnpm install --lockfile-only
+          pnpm install --lockfile-only --ignore-scripts
 
       - name: Commit and open version bump PR
         if: steps.version-check.outputs.should_update == 'true'
@@ -223,16 +257,22 @@ jobs:
         run: |
           set -euo pipefail
           branch_name="automation/media-tool-update"
+          existing_pr="${{ steps.rolling.outputs.number }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch_name"
           git add ops/process-audio-hetzner/media-runtime-versions.env apps/process-audio/Dockerfile apps/browser-fallback/Dockerfile Dockerfile.browser-fallback-cloudflare apps/process-audio/compose.dev.yaml apps/process-audio/compose.youtube-test.yaml ops/process-audio-hetzner/compose.yaml apps/browser-fallback/package.json apps/web/package.json pnpm-lock.yaml
+          remote="refs/remotes/origin/$branch_name"
+          if [[ -n "$existing_pr" ]] && git rev-parse --verify -q "$remote" >/dev/null &&
+             git merge-base --is-ancestor HEAD "$remote" && git diff --cached --quiet "$remote"; then
+            echo "The open update already contains this staging revision and the same runtime changes."
+            exit 0
+          fi
           git commit -m "Bump pinned media runtimes"
           git push --force-with-lease origin HEAD:"$branch_name"
 
           title="Bump pinned media runtimes"
           printf -v body 'Automated media-runtime update for the process-audio Hetzner worker and browser fallbacks.\n\n- yt-dlp: %s\n- ffmpeg: %s\n- Deno: %s\n- bgutil PO-token provider: %s@%s\n- Playwright: %s\n\nThis PR targets staging because the branch is protected and requires normal PR checks before deploy workflows can run.' "$LATEST_YTDLP_VERSION" "$LATEST_FFMPEG_VERSION" "$LATEST_DENO_VERSION" "$LATEST_POT_PROVIDER_VERSION" "$LATEST_POT_PROVIDER_DIGEST" "$LATEST_PLAYWRIGHT_VERSION"
-          existing_pr="$(gh pr list --base staging --head "$branch_name" --json number --jq '.[0].number // empty')"
           if [[ -n "$existing_pr" ]]; then
             gh pr edit "$existing_pr" --title "$title" --body "$body"
             gh pr view "$existing_pr" --json url --jq .url

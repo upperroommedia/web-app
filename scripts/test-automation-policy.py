@@ -1,0 +1,117 @@
+"""Offline policy tests. Run with python3 scripts/test-automation-policy.py (PyYAML, jq)."""
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1] / ".github"
+REPO = "example/repo"
+BOT = {
+    "number": 42,
+    "state": "open",
+    "user": {"id": 49699333, "login": "dependabot[bot]", "type": "Bot"},
+    "head": {"ref": "dependabot/npm_and_yarn/deps", "sha": "a" * 40, "repo": {"full_name": REPO}},
+    "base": {"ref": "main", "repo": {"full_name": REPO}},
+}
+
+
+def job(file, name):
+    return yaml.safe_load((ROOT / "workflows" / (file + ".yml")).read_text())["jobs"][name]
+
+
+ROUTE = job("route-dependabot", "route")
+GATE = job("main-from-staging", "enforce-staging-source")
+MEDIA = job("nightly-ytdlp-update", "update-media-tool-pr")
+
+
+def run_step(step, event, live):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory)
+        (path / "event").write_text(json.dumps({"pull_request": event}))
+        (path / "live").write_text(json.dumps(live))
+        (path / "out").touch()
+        # Execute the workflow's actual shell with local API responses. Reject
+        # any write except a base edit on the expected PR.
+        mock = """
+gh() {
+  if [[ "$*" == "api repos/example/repo/pulls/42" || "$*" == "api --method GET "* ]]; then
+    cat live
+  elif [[ "$*" == "api --method PATCH repos/example/repo/pulls/42 -f base=staging" ]]; then
+    echo retarget >> out
+    jq '.base.ref = "staging"' live
+  else
+    echo "Unexpected API request" >&2
+    return 1
+  fi
+}
+sleep() { exit 2; }
+"""
+        result = subprocess.run(
+            ["bash", "-c", mock + step["run"]], cwd=path, capture_output=True, text=True,
+            env={"PATH": os.environ["PATH"], "GITHUB_REPOSITORY": REPO, "GITHUB_REPOSITORY_OWNER": "example",
+                 "GITHUB_EVENT_PATH": "event", "GITHUB_OUTPUT": "out"},
+        )
+        return result.returncode, (path / "out").read_text().strip()
+
+
+class AutomationPolicy(unittest.TestCase):
+    def test_release_only_from_our_staging(self):
+        pr = copy.deepcopy(BOT)
+        pr["user"] = {"id": 1, "login": "author", "type": "User"}
+        for branch, repository, expected in [("staging", REPO, 0), ("feature", REPO, 1),
+                                              ("staging", "fork/repo", 1), (BOT["head"]["ref"], REPO, 1)]:
+            pr["head"].update(ref=branch, repo={"full_name": repository})
+            self.assertEqual(run_step(GATE["steps"][0], pr, pr), (expected, ""))
+
+    def test_verified_update_must_actually_leave_main(self):
+        self.assertEqual(ROUTE["permissions"], {"pull-requests": "write"})
+        self.assertEqual(len(ROUTE["steps"]), 1)
+        self.assertNotIn("uses", ROUTE["steps"][0])
+        self.assertEqual(run_step(ROUTE["steps"][0], BOT, BOT), (0, "retarget"))
+        self.assertNotEqual(run_step(GATE["steps"][0], BOT, BOT)[0], 0)
+        staged = copy.deepcopy(BOT)
+        staged["base"]["ref"] = "staging"
+        self.assertEqual(run_step(ROUTE["steps"][0], BOT, staged), (0, ""))
+        self.assertEqual(run_step(GATE["steps"][0], BOT, staged), (0, "staged_head=" + BOT["head"]["sha"]))
+        staged["head"]["sha"] = "b" * 40
+        self.assertNotEqual(run_step(GATE["steps"][0], BOT, staged)[0], 0)
+
+    def test_router_refuses_lookalikes_and_stale_events(self):
+        for field, value in [("user.id", 0), ("user.type", "User"), ("user.login", "fake"),
+                             ("head.repo.full_name", "fork/repo"), ("head.sha", "b" * 40),
+                             ("head.ref", "staging"), ("base.ref", "other"), ("state", "closed")]:
+            live = copy.deepcopy(BOT)
+            *keys, leaf = field.split(".")
+            obj = live
+            for key in keys:
+                obj = obj[key]
+            obj[leaf] = value
+            self.assertEqual(run_step(ROUTE["steps"][0], BOT, live), (0, ""), field)
+
+    def test_only_the_rolling_media_pr_is_eligible(self):
+        step = next(step for step in MEDIA["steps"] if step.get("id") == "rolling")
+        live = copy.deepcopy(BOT)
+        live["user"] = {"login": "github-actions[bot]", "id": 41898282}
+        live["head"]["ref"] = "automation/media-tool-update"
+        live["base"]["ref"] = "staging"
+        self.assertEqual(run_step(step, live, live), (0, "number=42"))
+        live["user"]["id"] = 1
+        self.assertNotEqual(run_step(step, live, live)[0], 0)
+
+    def test_security_updates_cover_all_locks(self):
+        config, = yaml.safe_load((ROOT / "dependabot.yml").read_text())["updates"]
+        self.assertNotIn("target-branch", config)
+        self.assertEqual(config["open-pull-requests-limit"], 0)
+        self.assertEqual(config["groups"]["npm-security"]["applies-to"], "security-updates")
+        self.assertEqual(set(config["directories"]), {"/", "/function-kits/firestore-algolia-search",
+                         "/function-kits/firestore-send-email", "/function-kits/image-processing-api/source"})
+
+
+if __name__ == "__main__":
+    unittest.main()
