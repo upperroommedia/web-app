@@ -882,7 +882,19 @@ export async function queueOrReplaceProcessAudioRequest(args: {
   });
 }
 
+function isFirstGuestRetry(entry: StoredDeferredYouTubeRequest): boolean {
+  const age = Date.now() - Date.parse(entry.deferredAt);
+  return age >= 120_000 && age <= 60 * 60_000 &&
+    entry.attemptCount === 1 && entry.dispatchGeneration === 0 &&
+    entry.disposition === PROCESS_AUDIO_DEFERRED_DISPOSITIONS.WAITING_FOR_YOUTUBE_AUTH &&
+    entry.dependencyScope === 'authenticated_session' && entry.probeMode === 'cookie_provider' &&
+    entry.lastFailureClass === 'cookie_session_stale_or_challenged' &&
+    !!entry.payload && entry.payload.id === entry.sermonId && 'youtubeUrl' in entry.payload &&
+    !entry.payload.skipTranscode && computeProcessAudioRequestVersion(entry.payload) === entry.requestVersion;
+}
+
 export async function beginYouTubeQueueProbe(args: {
+  guestRetry?: (payload: AddIntroOutroInputType) => Promise<boolean>;
   database: Database;
   targetUri: string;
   ownerId: string;
@@ -900,7 +912,10 @@ export async function beginYouTubeQueueProbe(args: {
       dependencyScope: entry.dependencyScope ?? 'authenticated_session',
     })
   );
-  const available = deferredEntries.filter(entry => !('mosesRecoveryReservation' in entry));
+  const eligible = (entry: StoredDeferredYouTubeRequest) =>
+    !('mosesRecoveryReservation' in entry) && (!args.guestRetry || isFirstGuestRetry(entry));
+  const available = deferredEntries.filter(eligible);
+  if (args.guestRetry && !available.length) return;
   if (deferredEntries.length && !available.length) return;
   const probeCandidate = available.sort(
     (left, right) => Date.parse(left.deferredAt) - Date.parse(right.deferredAt)
@@ -976,7 +991,7 @@ export async function beginYouTubeQueueProbe(args: {
         })
       )
       .sort((left, right) => Date.parse(left.deferredAt) - Date.parse(right.deferredAt));
-    const liveProbeCandidate = liveDeferredEntries.find(entry => !('mosesRecoveryReservation' in entry));
+    const liveProbeCandidate = liveDeferredEntries.find(eligible);
     if (
       liveProbeCandidate?.sermonId !== probeCandidate.sermonId ||
       liveProbeCandidate.requestVersion !== probeCandidate.requestVersion
@@ -991,11 +1006,29 @@ export async function beginYouTubeQueueProbe(args: {
     const taskId = computeProcessAudioTaskId(
       probeCandidate.sermonId,
       probeCandidate.requestVersion,
-      `${ownerId}:${now}`
+      args.guestRetry ? `guest-retry:${probeCandidate.deferredAt}` : `${ownerId}:${now}`
     );
     const sanitizedPayload = sanitizeProcessAudioPayload(probeCandidate.payload);
     if (queueState.probeStatus === 'probing' || !!queueState.probeDispatchReservationId) {
       return;
+    }
+
+    if (args.guestRetry) {
+      // Re-check the exact saved delivery under the sermon claim. Never replace
+      // active work, a pending edit, a reserved recovery, or a completed version.
+      if (!isDeepStrictEqual(liveProbeCandidate, probeCandidate) ||
+          queueState.probeStatus !== 'waiting_for_auth_required_request' ||
+          existingState.sermonId !== probeCandidate.sermonId || existingState.sourceType !== 'youtube' ||
+          existingState.deferredAt !== probeCandidate.deferredAt || existingState.authenticatedDeferralAttemptCount !== 1 ||
+          existingState.currentRequestVersion !== probeCandidate.requestVersion ||
+          !isDeepStrictEqual(existingState.currentPayload, probeCandidate.payload) ||
+          existingState.lastCompletedRequestVersion === probeCandidate.requestVersion ||
+          existingState.queuedTaskId || existingState.runningRequestId || existingState.runningTaskId ||
+          existingState.runningAt || existingState.runningRequestVersion || existingState.queuedAt ||
+          existingState.nextPayload || existingState.nextRequestVersion || existingState.mosesGuestPilot ||
+          existingState.mosesGuestPilotIntent ||
+          (await database.ref(`${PROCESS_AUDIO_LOCKS_PATH}/${probeCandidate.sermonId}`).get()).exists() ||
+          !(await args.guestRetry(sanitizedPayload))) return;
     }
 
     const reservationId = randomUUID();

@@ -5,6 +5,7 @@ import { functionsSentryDsnSecret, initFunctionsSentry } from '../../functions/s
 import addintrooutrotaskgenerator from './addIntroOutroTaskGenerator';
 import getyoutubecookiestatus from './getYouTubeCookieStatus';
 import { processaudiofiletask, processaudioyoutubetask } from './processAudioTask';
+import retryDeferredGuestAudio from './retryDeferredGuestAudio';
 import recoverDeferredMosesAudio from './recoverDeferredMosesAudio';
 import setyoutubecookies from './setYouTubeCookies';
 import sermonAudioCreateTrigger from './sermonAudioCreateTrigger';
@@ -22,3 +23,4 @@ exports.recoverdeferredmosesaudio = recoverDeferredMosesAudio;
 exports.getyoutubecookiestatus = getyoutubecookiestatus;
 exports.setyoutubecookies = setyoutubecookies;
 exports.sermonaudiocreatetrigger = sermonAudioCreateTrigger;
+exports.retrydeferredguestaudio = retryDeferredGuestAudio;
