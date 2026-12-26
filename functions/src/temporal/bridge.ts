@@ -208,6 +208,40 @@ export async function admitMedia(
     ...(parentJobRef ? { parentJobRef } : {}),
   });
 }
+async function resumeJoinedTagReadback(
+  actorUid: string,
+  receipt: DurableAdmissionReceipt
+): Promise<DurableAdmissionReceipt> {
+  if (!receipt.clientResult?.joinedTagReadback) return receipt;
+  const owner = await db().runTransaction(async (tx) => {
+    const job = await tx.get(db().doc('durableJobs/' + receipt.jobId));
+    if (
+      job.get('requestedBy') !== actorUid ||
+      !job.get('actions')?.includes('resume') ||
+      job.get('error.code') !== 'PUBLISHING_RETRY_EXHAUSTED'
+    )
+      return;
+    const { ownsAcknowledgedTagReadback } = await import('./publishing/tagReadbackAdmission');
+    const ownsReadback = await ownsAcknowledgedTagReadback(
+      tx,
+      db(),
+      { projectId: receipt.projectId, jobId: receipt.jobId },
+      job.get('entity.id'),
+      job.get('kind')
+    );
+    return ownsReadback ? (job.get('revision') as number) : undefined;
+  });
+  if (owner !== undefined) {
+    const { executeDurableJobCommand } = await import('./durableJobCommand');
+    await executeDurableJobCommand(actorUid, {
+      jobId: receipt.jobId,
+      action: 'resume',
+      expectedRevision: owner,
+      requestId: 'readback-' + admissionKey(actorUid, receipt.requestId),
+    });
+  }
+  return receipt;
+}
 /** Only trusted server code calls this function. Client facade supplies verified auth UID. */
 export async function submitServerDurableJob(args: {
   kind: DurableJobKind;
@@ -247,7 +281,7 @@ export async function submitServerDurableJob(args: {
   if (old.exists) {
     if (old.get('inputHash') !== hash)
       throw new HttpsError('already-exists', 'This request ID was already used for different input.');
-    return old.get('receipt') as DurableAdmissionReceipt;
+    return resumeJoinedTagReadback(args.actorUid, old.get('receipt') as DurableAdmissionReceipt);
   }
   if (!isDomainTemporalEnabled(domainForIntent(args.kind, args.payload)))
     throw new HttpsError('failed-precondition', 'This operation has not moved to Temporal yet.');
@@ -519,6 +553,52 @@ export async function submitServerDurableJob(args: {
         if (previous.exists) {
           const active = await tx.get(db().collection('durableJobs').doc(previous.get('activeJobId')));
           previousActive = active.exists && !isDurableJobTerminal(active.get('state'));
+          if (
+            previousActive &&
+            ['sermon.publish', 'sermon.update'].includes(args.kind) &&
+            active.get('kind') === args.kind &&
+            active.get('requestedBy') === args.actorUid &&
+            active.get('entity.id') === entity.id &&
+            active.get('entity.type') === 'sermon'
+          ) {
+            const ownerRef = { projectId, jobId: active.id };
+            const { ownsAcknowledgedTagReadback } = await import('./publishing/tagReadbackAdmission');
+            if (await ownsAcknowledgedTagReadback(tx, db(), ownerRef, entity.id, args.kind)) {
+              const originalId = active.get('requestId');
+              const [original, owner] = await Promise.all([
+                tx.get(db().collection('durableAdmissionReceipts').doc(admissionKey(args.actorUid, originalId))),
+                tx.get(db().doc('durableJobIntents/' + active.id)),
+              ]);
+              const source = (payload.payload as Record<string, unknown>).allocationSource;
+              if (
+                original.get('inputHash') !== requestHash({ ...request, requestId: originalId }) ||
+                !source ||
+                durableInputFingerprint(owner.get('payload.payload.allocationSource')) !==
+                  durableInputFingerprint(source)
+              )
+                throw new HttpsError(
+                  'aborted',
+                  'The prior tag update is being verified. Submit the changed selection after it settles.',
+                  { code: 'PUBLISHING_TAG_READBACK_PENDING', blockingJobId: active.id }
+                );
+              const joined: DurableAdmissionReceipt = {
+                ...ownerRef,
+                requestId: args.requestId,
+                admissionState: 'accepted',
+                generation: active.get('generation'),
+                revision: active.get('revision'),
+                clientResult: { joinedTagReadback: true },
+              };
+              tx.create(receiptDoc, {
+                actorUid: args.actorUid,
+                projectId,
+                inputHash: hash,
+                receipt: joined,
+                createdAt: Date.now(),
+              });
+              return joined;
+            }
+          }
           if (previousActive && args.kind !== 'bundle.regenerate')
             throw new HttpsError('aborted', 'An operation is already active for this entity.');
         }
@@ -742,7 +822,7 @@ export async function submitServerDurableJob(args: {
   );
   if (args.kind === 'upload.create' && !sourceUpload && receipt.clientResult?.alreadyComplete !== true)
     await confirmUploadSource(args.actorUid, receipt.jobId, {});
-  return receipt;
+  return resumeJoinedTagReadback(args.actorUid, receipt);
 }
 export async function confirmUploadSource(
   actorUid: string,

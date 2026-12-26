@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import { Transform } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import express, { type Router } from 'express';
 
 const RELAY_PREFIX = '/internal/provider-relay';
@@ -88,7 +88,8 @@ const readBoundedResponseBody = async (upstream: Response, maxBytes: number): Pr
 
 export const createProviderRelayRouter = (
   sharedToken: string | undefined,
-  fetchUpstream: typeof fetch = fetch
+  fetchUpstream: typeof fetch = fetch,
+  sermonBucket?: 'urm-app.appspot.com' | 'urm-app-staging.firebasestorage.app'
 ): Router => {
   const router = express.Router();
 
@@ -164,18 +165,50 @@ export const createProviderRelayRouter = (
     }
 
     try {
+      const signal = streamedTrackBody
+        ? AbortSignal.any([AbortSignal.timeout(SOUND_CLOUD_TRACK_TIMEOUT_MS), aborted.signal])
+        : AbortSignal.timeout(20_000);
+      const sermonId = request.header('x-urm-sermon-id');
+      let trackBody: Readable | undefined = bodyStream;
+      if (sermonId) {
+        const boundary = /^multipart\/form-data; boundary=([a-zA-Z0-9_-]{1,70})$/.exec(request.header('content-type') ?? '')?.[1];
+        if (!sermonBucket || !bodyStream || !boundary || !/^[a-zA-Z0-9_-]{1,128}$/.test(sermonId) ||
+            upstreamUrl.href !== 'https://api.soundcloud.com/tracks' || request.method !== 'POST') {
+          response.status(400).json({ error: 'Invalid sermon upload.' });
+          return;
+        }
+        const source = await fetchUpstream(
+          `https://firebasestorage.googleapis.com/v0/b/${sermonBucket}/o/intro-outro-sermons%2F${sermonId}?alt=media`,
+          { redirect: 'error', signal }
+        );
+        const bytes = Number(source.headers.get('content-length'));
+        const prefix = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="track[asset_data]"; filename="audio.mp3"\r\nContent-Type: audio/mpeg\r\n\r\n`);
+        const length = prefix.length + bytes + 2 + Number(declaredLength);
+        if (!source.ok || !source.body || !Number.isSafeInteger(length) || bytes <= 0 ||
+            bytes !== Number(request.header('x-urm-audio-bytes')) || length > MAX_SOUND_CLOUD_TRACK_BYTES) {
+          await source.body?.cancel();
+          throw new Error('Unavailable or changed sermon audio');
+        }
+        const audio = source.body;
+        const multipart = bodyStream;
+        headers.set('content-length', String(length));
+        trackBody = Readable.from((async function* () {
+          yield prefix;
+          yield* Readable.fromWeb(audio as Parameters<typeof Readable.fromWeb>[0]);
+          yield Buffer.from('\r\n');
+          yield* multipart;
+        })());
+      }
       const options: RequestInit & { duplex?: 'half' } = {
         method: request.method,
         headers,
         body: streamedTrackBody
-          ? (bodyStream as unknown as RequestInit['body'])
+          ? (trackBody as unknown as RequestInit['body'])
           : request.method === 'GET'
           ? undefined
           : new Uint8Array(request.body || Buffer.alloc(0)),
         redirect: 'manual',
-        signal: streamedTrackBody
-          ? AbortSignal.any([AbortSignal.timeout(SOUND_CLOUD_TRACK_TIMEOUT_MS), aborted.signal])
-          : AbortSignal.timeout(20_000),
+        signal,
       };
       if (streamedTrackBody) options.duplex = 'half';
       const upstream = await fetchUpstream(upstreamUrl, options);

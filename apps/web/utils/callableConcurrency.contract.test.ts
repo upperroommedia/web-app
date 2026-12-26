@@ -3,6 +3,12 @@ import path from 'path';
 const readFile = (relativePath: string) => fs.readFileSync(path.join(process.cwd(), relativePath), 'utf8');
 
 describe('durable browser mutation boundary', () => {
+  it('keeps the browser upload helper out of API routes and submits uploads via Temporal', () => {
+    const routes = fs.readdirSync(path.join(process.cwd(), 'pages/api')).map((name) => path.parse(name).name);
+    expect(routes).not.toContain('uploadFile');
+    expect(readFile('utils/uploadFile.ts')).toContain('submitDurableIntent(');
+  });
+
   it('publishing panels submit intents and never author provider outcomes', () => {
     const panel = readFile('components/SermonPublishPanel.tsx');
     expect(panel).toContain('submitDurableIntent(');

@@ -1,5 +1,4 @@
 import {
-  createRuntimeYouTubeAcquisition,
   createRuntimeYouTubeArchiveWaitRecorder,
   createRuntimeYouTubeRender,
   createRuntimeYouTubeRenderAuthentication,
@@ -446,12 +445,6 @@ export function createRuntimeActivities(
     await authorizeActor(intent, tx);
     return intent;
   };
-  const acquireYouTubeSource = createRuntimeYouTubeAcquisition({
-    projectId,
-    firestore: db,
-    witness,
-    assertCurrent: assertMediaActorInTransaction,
-  });
   const media = createMediaActivities({
     requireRemoteYouTube: witness?.cloudRun !== undefined,
     recordYouTubeArchiveWait: createRuntimeYouTubeArchiveWaitRecorder({
@@ -460,7 +453,6 @@ export function createRuntimeActivities(
       witness,
       assertCurrent: assertMediaActorInTransaction,
     }),
-    acquireYouTubeSource,
     renderYouTube: createRuntimeYouTubeRender({
       projectId,
       firestore: db,

@@ -70,8 +70,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { assertHetznerActivationReceipt, confirmLiveHetznerActivation, hetznerActivationPath } from './temporal-hetzner-activation.mjs';
-import { confirmLiveMosesActivation, mosesActivationGrantPath, mosesActivationPath, readMosesNativeReceipt, signMosesActivationGrant, verifyMosesActivation } from './temporal-moses-activation.mjs';
+import { mosesRenderBinding, confirmLiveMosesActivation, mosesActivationGrantPath, mosesActivationPath, readMosesNativeReceipt, signMosesActivationGrant, verifyMosesActivation } from './temporal-moses-activation.mjs';
 import { verifyTemporalCallableTransport } from './temporal-callable-access.mjs';
 import { verifyFirebaseRtdbReadiness, validateCloudEvidence } from './temporal-platform.mjs';
 import { resolve } from 'node:path';
@@ -884,7 +883,6 @@ await runWithCleanup(
           expectedAuthority = { control: nativeSnapshotProof(control), state: nativeSnapshotProof(state) };
           return { control: validatedControl, state: checkpoint, serverReadTime: control.readTime };
         }
-        let hetznerActivation;
         let mosesActivation;
         async function verifyYouTubeActivation(control, state) {
           if (config.environment !== 'staging' || !config.domains.includes('media')) return;
@@ -893,29 +891,21 @@ await runWithCleanup(
             if (config.mosesActivation) throw new Error('Moses requires serverless staging media workers');
             return;
           }
-          const ref = firestore.doc(hetznerActivationPath(config.releaseId));
-          const activation = await ref.get();
-          const receipt = assertHetznerActivationReceipt(activation, config,
-            state.phase === 'ownership-changed' ? { controlRevision: control.revision } : {});
-          if (state.phase !== 'ownership-changed') assertNativeSnapshot(state.hetznerActivation, activation);
-          await confirmLiveHetznerActivation(receipt, fetch, { requireRenderPin: Boolean(config.mosesActivation) });
-          hetznerActivation = { ref, proof: nativeSnapshotProof(activation) };
-          if (config.mosesActivation) {
-            const beforeBackend = state.phase === 'ownership-changed';
-            const { proof } = await verifyMosesActivation({
-              firestore,
-              release: config,
-              expected: {
-                candidateId: config.mosesActivation.candidateId,
-                imageId: config.mosesActivation.imageId,
-                operationId: config.mosesActivation.operationId,
-                ...(beforeBackend && { controlRevision: control.revision }),
-              },
-            });
-            if (!beforeBackend && proofDigest(state.mosesActivation) !== proofDigest(proof))
-              throw new Error('Moses activation checkpoint changed');
-            mosesActivation = { ref: firestore.doc(mosesActivationPath(config.releaseId)), proof };
-          }
+          if (!config.mosesActivation) throw new Error('Staging Media requires a pinned Moses activation');
+          const beforeBackend = state.phase === 'ownership-changed';
+          const { proof } = await verifyMosesActivation({
+            firestore,
+            release: config,
+            expected: {
+              candidateId: config.mosesActivation.candidateId,
+              imageId: config.mosesActivation.imageId,
+              operationId: config.mosesActivation.operationId,
+              ...(beforeBackend && { controlRevision: control.revision }),
+            },
+          });
+          if (!beforeBackend && proofDigest(state.mosesActivation) !== proofDigest(proof))
+            throw new Error('Moses activation checkpoint changed');
+          mosesActivation = { ref: firestore.doc(mosesActivationPath(config.releaseId)), proof };
         }
         async function transition(revision, phase, update = {}, controlUpdate) {
           let workerFence;
@@ -1065,25 +1055,13 @@ await runWithCleanup(
                 };
               }
             }
-            if (hetznerActivation) {
-              assertNativeSnapshot(hetznerActivation.proof, await tx.get(hetznerActivation.ref));
-              if (phase === 'backend-ready') update = { ...update, hetznerActivation: hetznerActivation.proof };
-            }
             if (mosesActivation) {
-              assertNativeSnapshot(mosesActivation.proof, await tx.get(mosesActivation.ref));
+              const snapshot = await tx.get(mosesActivation.ref);
+              const mediaRenderBinding = mosesRenderBinding(config, currentState.get('workerBuildId'), snapshot, mosesActivation.proof);
               if (phase === 'backend-ready') {
-                if (!hetznerActivation || !currentState.get('workerBuildId')) throw new Error('The renderer pair is incomplete');
-                update = {
-                  ...update,
-                  mosesActivation: mosesActivation.proof,
-                  mediaRenderBinding: {
-                    releaseId: config.releaseId,
-                    workerBuildId: currentState.get('workerBuildId'),
-                    compatibilityCommit: config.compatibilityCommit,
-                    mosesActivation: mosesActivation.proof,
-                    hetznerActivation: hetznerActivation.proof,
-                  },
-                };
+                update = { ...update, mosesActivation: mosesActivation.proof, mediaRenderBinding };
+              } else if (proofDigest(currentState.get('mediaRenderBinding')) !== proofDigest(mediaRenderBinding)) {
+                throw new Error('The staging Moses release binding changed');
               }
             }
             if (phase === 'bundles-ready') {
@@ -1109,7 +1087,6 @@ await runWithCleanup(
               runtimeSourceVerified: true,
               authority: expectedAuthority ?? null,
               bundleBootstrapProof: update.bundleBootstrapProof ?? null,
-              ...(hetznerActivation && { hetznerActivation: hetznerActivation.proof }),
               ...(mosesActivation && { mosesActivation: mosesActivation.proof }),
               uiRolloutIdentityMigration: update.uiRolloutIdentityMigration ?? null,
               ...(update.autoRolloutRestoreSHA256 && { autoRolloutRestoreSHA256: update.autoRolloutRestoreSHA256 }),
@@ -1849,7 +1826,9 @@ await runWithCleanup(
             await verifyPreparationEvidence({ ...preparationArguments, path: preparationArguments.proof,
               platform, binding, google: api });
             const settings = await readPreparationReceipt(preparationArguments.settings, preparationArguments.settingsDigest);
-            const rendererRelease = preparationArguments.role === 'media' && config.mosesActivation
+            if (preparationArguments.role === 'media' && !config.mosesActivation)
+              throw new Error('Staging Media pool preparation requires a pinned Moses activation');
+            const rendererRelease = preparationArguments.role === 'media'
               ? config.releaseId : undefined;
             if (settings.youtubeRendererReleaseId !== rendererRelease)
               throw new Error('Media pool renderer choice differs from the frozen release');

@@ -228,6 +228,36 @@ describe('native publishing workflows', () => {
       );
     });
   });
+  it('rechecks an acknowledged tag readback in its original workflow before publishing lists', async () => {
+    const activities = activityMocks();
+    activities.ensurePublishingMedia.mockResolvedValueOnce({
+      state: 'blocked',
+      code: 'PUBLISHING_TAG_READBACK_PENDING',
+    });
+    const replay = {
+      workflowsPath: require.resolve('./index'),
+      interceptors: { workflowModules: [require.resolve('./fastTimers.testFixture')] },
+    };
+    const worker = await Worker.create({
+      ...replay,
+      connection: environment.nativeConnection,
+      taskQueue: 'urm-orchestration',
+      activities,
+    });
+    await withControls(activities, worker, environment, async () => {
+      const handle = await environment.client.workflow.start(publishingWorkflow, {
+        workflowId: 'publish-after-tag-readback',
+        taskQueue: 'urm-orchestration',
+        args: [ref],
+      });
+      await expect(handle.result()).resolves.toEqual(complete());
+      expect(activities.applyPublishingLists).toHaveBeenCalledTimes(1);
+      expect(activities.ensurePublishingMedia).toHaveBeenCalledTimes(2);
+      expect(activities.ensurePublishingSoundCloud).toHaveBeenCalledTimes(1);
+      expect(activities.compilePublishingCriticalRepairEvidence).not.toHaveBeenCalled();
+      await Worker.runReplayHistory(replay, await handle.fetchHistory());
+    });
+  });
   it('rechecks foreign list ownership without replaying completed provider stages', async () => {
     const activities = activityMocks();
     activities.applyPublishingLists.mockResolvedValueOnce({

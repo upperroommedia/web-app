@@ -143,7 +143,9 @@ describe('authenticated search key scopes', () => {
     ).rejects.toThrow('revoked');
   });
   test('rejects anonymous callers and never falls back to public credentials', async () => {
-    await expect(generate({ data: { userId: 'admin' } })).rejects.toThrow('not allowed');
+    await expect(generate({ data: { userId: 'admin' } })).rejects.toMatchObject({
+      code: 'unauthenticated',
+    });
     expect(mockGetUser).not.toHaveBeenCalled();
     delete process.env.ALGOLIA_SEARCH_API_KEY;
     process.env.NEXT_PUBLIC_ALGOLIA_API_KEY = 'legacy-public-key';

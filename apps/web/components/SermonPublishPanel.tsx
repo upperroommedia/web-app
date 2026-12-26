@@ -1,3 +1,4 @@
+import { getSubsplashTagValidationError } from '@upperroom/shared/shared/subsplashTagValidation';
 import { useId, useMemo, useState } from 'react';
 import TextField from '@mui/material/TextField';
 import MenuItem from '@mui/material/MenuItem';
@@ -156,6 +157,10 @@ function SermonPublishPanel({
                 soundcloud: soundcloudPublished,
               },
             };
+      if (mode !== 'unpublish' && (payload.destinations.listIds.length || payload.destinations.seriesId)) {
+        const error = getSubsplashTagValidationError(sermon);
+        if (error) throw new Error(error);
+      }
       const intent = {
         kind: mode === 'unpublish' ? ('sermon.unpublish' as const) : ('sermon.publish' as const),
         entity,

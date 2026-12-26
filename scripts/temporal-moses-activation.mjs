@@ -316,6 +316,26 @@ export async function confirmLiveMosesActivation(receipt, request = fetch) {
 }
 
 /** Retain proof and recheck it in the transaction which authorizes deployment or admission. */
+// Construct the exact worker contract inside the backend-ready transaction.
+// No fallback origin may replace a missing, edited, or stale activation.
+export function mosesRenderBinding(release, workerBuildId, snapshot, proof) {
+  const policy = release.mosesActivation;
+  if (!policy || !matches(commit, workerBuildId) || workerBuildId !== release.compatibilityCommit) throw invalid();
+  assertMosesActivationReceipt(snapshot, release, {
+    candidateId: policy.candidateId,
+    imageId: policy.imageId,
+    operationId: policy.operationId,
+  });
+  assertNativeSnapshot(proof, snapshot);
+  return {
+    releaseId: release.releaseId,
+    workerBuildId,
+    compatibilityCommit: release.compatibilityCommit,
+    youtubeRenderPolicy: 'moses-only',
+    mosesActivation: proof,
+  };
+}
+
 export async function verifyMosesActivation({ firestore, release, expected, request = fetch }) {
   staging(firestore);
   const ref = firestore.doc(mosesActivationPath(release.releaseId));

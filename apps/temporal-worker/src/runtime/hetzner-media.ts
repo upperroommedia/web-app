@@ -1,7 +1,4 @@
-import {
-  readYouTubeRenderHeadTarget,
-  type YouTubeRenderTarget,
-} from '../../../process-audio/src/temporal/youtube-render-target';
+import { readYouTubeRenderHeadTarget } from '../../../process-audio/src/temporal/youtube-render-target';
 import {
   createStagingYouTubeRenderAuthority,
   createStagingYouTubeRenderSelector,
@@ -21,7 +18,6 @@ import type { Firestore, Transaction } from 'firebase-admin/firestore';
 import type { WorkerWitness } from './worker-witness';
 import type { MediaJobRef, MediaArchiveWait } from '../../../process-audio/src/temporal/types';
 import {
-  createHetznerAcquisitionClient,
   createHetznerAcquisitionTransport,
   youtubeAcquisitionId,
 } from '../../../process-audio/src/temporal/hetzner-acquisition';
@@ -33,11 +29,6 @@ import {
 } from '../../../process-audio/src/temporal/hetzner-acquisition-episode';
 import { waitForYouTubeRender } from '../../../process-audio/src/temporal/hetzner-render-client';
 import { adoptYouTubeRender } from '../../../process-audio/src/temporal/hetzner-render-receipt';
-import {
-  authorizeRenderAuthenticationDispatch,
-  prepareRenderAuthentication,
-  readReadyRenderAuthentication,
-} from '../../../process-audio/src/temporal/hetzner-render-authentication';
 const fail = (): never => {
   throw ApplicationFailure.nonRetryable(
     'YouTube acquisition binding is unavailable.',
@@ -51,62 +42,45 @@ interface RuntimeYouTubeBinding {
   assertCurrent: (tx: Transaction, ref: MediaJobRef) => Promise<unknown>;
 }
 
-function runtimeBinding(o: RuntimeYouTubeBinding, expected: 'hetzner-v1' | 'hetzner-render-v1') {
+function runtimeBinding(o: RuntimeYouTubeBinding) {
   const mode = process.env.TEMPORAL_MEDIA_YOUTUBE_ACQUISITION;
   if (mode === undefined) return undefined;
   if (
-    (mode !== 'hetzner-v1' && mode !== 'hetzner-render-v1') ||
+    mode !== 'hetzner-render-v1' ||
+    process.env.TEMPORAL_MEDIA_YOUTUBE_RENDER_TARGET !== 'moses' ||
     o.projectId !== 'urm-app-staging' ||
     process.env.TEMPORAL_WORKER_HOSTING !== 'cloud-run'
   )
     return fail();
-  if (mode !== expected) return undefined;
-  const authority =
-    expected === 'hetzner-render-v1' ? createStagingYouTubeRenderAuthority(process.env, o.firestore) : undefined;
-  const selectNewTarget = authority && createStagingYouTubeRenderSelector(authority.load);
+  const authority = createStagingYouTubeRenderAuthority(process.env, o.firestore);
+  if (!authority) return fail();
+  const selectNewTarget = createStagingYouTubeRenderSelector(authority.load);
   return async (
     ref: MediaJobRef,
     signal: AbortSignal,
     archiveResume?: MediaArchiveWait,
-    authenticationGeneration?: string,
-    guestFailoverFrom?: string
+    authenticationGeneration?: string
   ) => {
     signal.throwIfAborted();
     const { caller, invocation } = invocationBinding(o, 'acquireMedia');
-    let renderTarget: YouTubeRenderTarget = 'hetzner';
-    let choice: YouTubeRenderChoice | undefined;
-    if (expected === 'hetzner-render-v1') {
-      const existing = await o.firestore.collection(YOUTUBE_ACQUISITIONS).doc(youtubeAcquisitionId(ref)).get();
-      signal.throwIfAborted();
-      if (guestFailoverFrom) {
-        if (!existing.exists || !selectNewTarget || readYouTubeRenderHeadTarget(existing) !== 'moses') return fail();
-        choice = await selectNewTarget(signal, true);
-        if (!choice) return undefined;
-        renderTarget = choice.target;
-      } else if (existing.exists) renderTarget = readYouTubeRenderHeadTarget(existing);
-      else if (selectNewTarget) {
-        choice = await selectNewTarget(signal);
-        renderTarget = choice.target;
-      }
-      signal.throwIfAborted();
-    }
+    const renderTarget = 'moses' as const;
+    const existing = await o.firestore.collection(YOUTUBE_ACQUISITIONS).doc(youtubeAcquisitionId(ref)).get();
+    signal.throwIfAborted();
+    // Never move a previously claimed episode across hosts or dispatch to a retired origin.
+    if (existing.exists && readYouTubeRenderHeadTarget(existing) !== renderTarget) return fail();
+    const choice: YouTubeRenderChoice | undefined = existing.exists ? undefined : await selectNewTarget(signal);
+    if (choice && choice.target !== renderTarget) return fail();
+    signal.throwIfAborted();
     // The preparation transaction joins the saved episode and target again.
     // If admission raced this read, it cannot authorize a competing host.
     const episodeId = await prepareNativeYouTubeEpisode({
       archiveResume,
-      ...(expected === 'hetzner-render-v1'
-        ? {
-            render: true as const,
-            authenticationGeneration,
-            guestFailoverFrom,
-            renderTarget,
-            ...(choice
-              ? { renderRuntime: { runtimeId: choice.runtimeId, commit: choice.commit } }
-              : authority
-              ? { requireExistingRender: true }
-              : {}),
-          }
-        : {}),
+      render: true,
+      authenticationGeneration,
+      renderTarget,
+      ...(choice
+        ? { renderRuntime: { runtimeId: choice.runtimeId, commit: choice.commit } }
+        : { requireExistingRender: true }),
       invocation,
       firestore: o.firestore,
       ref,
@@ -114,7 +88,7 @@ function runtimeBinding(o: RuntimeYouTubeBinding, expected: 'hetzner-v1' | 'hetz
       assertCurrent: async (tx, bound) => {
         signal.throwIfAborted();
         await o.assertCurrent(tx, bound);
-        if (choice && authority) {
+        if (choice) {
           const selected = (await authority.read(tx))[choice.target];
           if (!selected || selected.commit !== choice.commit || selected.runtimeId !== choice.runtimeId) return fail();
         }
@@ -152,20 +126,6 @@ function invocationBinding(o: RuntimeYouTubeBinding, type: 'acquireMedia' | 'rec
   };
 }
 
-export function createRuntimeYouTubeAcquisition(o: RuntimeYouTubeBinding) {
-  const bind = runtimeBinding(o, 'hetzner-v1');
-  if (!bind) return undefined;
-  let client: ReturnType<typeof createHetznerAcquisitionClient> | undefined;
-  return async (ref: MediaJobRef, signal: AbortSignal, archiveResume?: MediaArchiveWait) => {
-    await bind(ref, signal, archiveResume);
-    client ??= createHetznerAcquisitionClient({
-      request: createHetznerAcquisitionTransport(o.projectId),
-      heartbeat: () => Context.current().heartbeat({ stage: 'youtube-acquisition' }),
-    });
-    return client.acquire(ref, signal);
-  };
-}
-
 async function observeRenderUntilCancelled<T>(
   o: RuntimeYouTubeBinding,
   ref: MediaJobRef,
@@ -189,7 +149,7 @@ async function observeRenderUntilCancelled<T>(
   }
 }
 export function createRuntimeYouTubeRender(o: RuntimeYouTubeBinding & { bucket: Bucket }) {
-  const bind = runtimeBinding(o, 'hetzner-render-v1');
+  const bind = runtimeBinding(o);
   if (!bind) return undefined;
   return async (
     ref: MediaJobRef,
@@ -245,11 +205,7 @@ export function createRuntimeYouTubeRender(o: RuntimeYouTubeBinding & { bucket: 
     };
     const original = await bind(ref, signal, archiveResume, authenticationGeneration);
     if (!original) return fail();
-    let result = await render(original);
-    if (original.renderTarget === 'moses' && result.kind === 'waiting_auth') {
-      const backup = await bind(ref, signal, undefined, undefined, original.episodeId);
-      if (backup) result = await render(backup);
-    }
+    const result = await render(original);
     if (result.kind === 'cancelled') return { kind: 'cancelled' } as const;
     if (result.kind === 'waiting_auth')
       return { kind: 'waiting_auth', recoveryGeneration: null, hostBound: true } as const;
@@ -261,45 +217,10 @@ export function createRuntimeYouTubeRender(o: RuntimeYouTubeBinding & { bucket: 
 }
 
 export function createRuntimeYouTubeRenderAuthentication(o: RuntimeYouTubeBinding) {
-  if (!runtimeBinding(o, 'hetzner-render-v1')) return undefined;
-  return async (ref: MediaJobRef) => {
-    const context = Context.current(),
-      signal = context.cancellationSignal;
-    const { caller, invocation } = invocationBinding(o, 'recoverMediaAuthentication');
-    const operation = await o.firestore.collection(YOUTUBE_ACQUISITIONS).doc(youtubeAcquisitionId(ref)).get();
-    if (!operation.exists) return fail();
-    const target = readYouTubeRenderHeadTarget(operation);
-    signal.throwIfAborted();
-    if (target === 'moses') return { ready: false, generation: null };
-    const id = await prepareRenderAuthentication({ ...o, ref, caller, invocation, signal });
-    const verifiedCallerEmail = caller.serviceAccount;
-    const request = createHetznerAcquisitionTransport(o.projectId, { authenticationId: id }, target);
-    const completed = await observeRenderUntilCancelled(o, ref, signal, () =>
-      waitForYouTubeRender({
-        ref,
-        signal,
-        request,
-        authentication: true,
-        maxPolls: 65,
-        heartbeat: () => context.heartbeat({ stage: 'youtube-authentication' }),
-        authorizeDispatch: () => authorizeRenderAuthenticationDispatch({ ...o, ref, id, signal, verifiedCallerEmail }),
-      })
-    );
-    if (completed === 'failed' || completed === 'busy') return { ready: false, generation: null };
-    if (completed !== 'ready') return fail();
-    const result = await o.firestore.runTransaction(
-      async (tx) => {
-        const ready = await readReadyRenderAuthentication(tx, { ...o, ref, verifiedCallerEmail });
-        await o.assertCurrent(tx, ref);
-        signal.throwIfAborted();
-        return ready;
-      },
-      { maxAttempts: 1 }
-    );
-    if (!result || result.generation !== id) return fail();
-    if (!result.retainedSlot) return { ready: false, generation: null };
-    return { ready: true, generation: result.generation };
-  };
+  if (!runtimeBinding(o)) return undefined;
+  // The only renderer is guest-only. Never start a browser login or contact
+  // the former authenticated host, even for an old authentication signal.
+  return async () => ({ ready: false, generation: null });
 }
 
 /** The existing projection Activity records archive intent before the native

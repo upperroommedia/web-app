@@ -1,7 +1,8 @@
+import { buildSubsplashTags } from '../../helpers/subsplashTags';
 import { createHash } from 'node:crypto';
 import type { Firestore, Transaction, QueryDocumentSnapshot } from 'firebase-admin/firestore';
 import type { PublishingJobRef } from './types';
-import { providerReceiptId, providerPayloadFingerprint } from './providerReceipts';
+import { PROVIDER_RECEIPTS_COLLECTION, providerReceiptId, providerPayloadFingerprint } from './providerReceipts';
 export const PUBLISHING_ALLOCATIONS = 'temporalPublishingAllocations';
 export interface PublishingAllocationSource {
   editedAtMillis: number;
@@ -201,6 +202,67 @@ export async function settleCancelledPublishingAllocations(
 }
 
 /** Caller must have a fixed-ID provider absence checkpoint before atomically clearing canonical ownership. */
+/** Reconstruct only from the existing fenced, confirmed allocation. A missing checkpoint is not proof of tag success. */
+export async function restoreRequiredUploadTags(
+  tx: Transaction,
+  db: Firestore,
+  ref: PublishingJobRef,
+  sermonId: string,
+  mediaId: string,
+  desiredTags: string[]
+): Promise<void> {
+  const unresolved = (): never => {
+    throw Object.assign(new Error('PUBLISHING_PROVIDER_REPAIR_REQUIRED'), {
+      code: 'PUBLISHING_PROVIDER_REPAIR_REQUIRED',
+    });
+  };
+  const checkpoint = db.collection('subsplashPendingUploadTags').doc(sermonId);
+  const [saved, allocation, sermon] = await Promise.all([
+    tx.get(checkpoint),
+    tx.get(marker(db, { ref, sermonId, provider: 'subsplash' })),
+    tx.get(db.collection('sermons').doc(sermonId)),
+  ]);
+  if (saved.exists && saved.get('state') !== 'retired') return;
+  if (
+    saved.get('mediaItemId') === mediaId ||
+    sermon.get('subsplashId') !== mediaId ||
+    allocation.get('state') !== 'bound' ||
+    allocation.get('provider') !== 'subsplash' ||
+    allocation.get('remoteId') !== mediaId ||
+    allocation.get('projectId') !== ref.projectId ||
+    allocation.get('sermonId') !== sermonId ||
+    typeof allocation.get('ownerJobId') !== 'string' ||
+    allocation.get('source.audioFingerprint') !==
+      capturePublishingAllocationSource(sermon.data() ?? {}).audioFingerprint
+  )
+    return unresolved();
+  const owner = allocation.get('ownerJobId'),
+    operation = `durable:${ref.projectId}:${owner}:${sermonId}:subsplash-create`;
+  const step = 'subsplash-media-item',
+    receiptId = providerReceiptId(operation, step);
+  const receipt = await tx.get(db.collection(PROVIDER_RECEIPTS_COLLECTION).doc(receiptId));
+  if (
+    allocation.get('operationKey') !== operation ||
+    !allocation.get('receiptIds')?.includes(receiptId) ||
+    receipt.get('state') !== 'confirmed' ||
+    receipt.get('projectId') !== ref.projectId ||
+    receipt.get('jobId') !== owner ||
+    receipt.get('step') !== step ||
+    receipt.get('operationKey') !== operation ||
+    receipt.get('result.id') !== mediaId ||
+    receipt.get('providerAccount.provider') !== 'subsplash' ||
+    receipt.get('providerAccount.account') !== 'app:9XTSHD' ||
+    receipt.get('fingerprint') !== providerPayloadFingerprint(receipt.get('intentPayload'))
+  )
+    return unresolved();
+  tx.set(checkpoint, {
+    mediaItemId: mediaId,
+    durable: true,
+    state: 'pending',
+    desiredTags,
+    requestedTags: buildSubsplashTags(receipt.get('intentPayload') ?? {}),
+  });
+}
 export async function preparePublishingAllocationRetirement(
   tx: Transaction,
   db: Firestore,
@@ -209,7 +271,18 @@ export async function preparePublishingAllocationRetirement(
 ): Promise<() => void> {
   const target = marker(db, input),
     snapshot = await tx.get(target);
-  if (!snapshot.exists || snapshot.get('state') === 'cancelled') return () => {};
+  const uploadRef =
+    input.provider === 'subsplash' ? db.collection('subsplashPendingUploadTags').doc(input.sermonId) : undefined;
+  const upload = uploadRef ? await tx.get(uploadRef) : undefined;
+  const retireTags = () => {
+    if (uploadRef && upload?.exists && upload.get('mediaItemId') === remoteId && upload.get('state') !== 'retired')
+      tx.update(uploadRef, {
+        state: 'retired',
+        retiredByJobId: input.ref.jobId,
+        settlement: 'verified_provider_absence',
+      });
+  };
+  if (!snapshot.exists || snapshot.get('state') === 'cancelled') return retireTags;
   if (
     snapshot.get('projectId') !== input.ref.projectId ||
     snapshot.get('sermonId') !== input.sermonId ||
@@ -218,13 +291,15 @@ export async function preparePublishingAllocationRetirement(
     snapshot.get('remoteId') !== remoteId
   )
     throw new Error('PUBLISHING_ALLOCATION_RETIREMENT_MISMATCH');
-  return () =>
+  return () => {
+    retireTags();
     tx.update(target, {
       state: 'cancelled',
       settlement: 'verified_provider_absence',
       retiredByJobId: input.ref.jobId,
       settledAtMillis: Date.now(),
     });
+  };
 }
 /** A confirmed explicit replacement advances the shared identity along with the canonical pointer. */
 export async function preparePublishingAllocationReplacement(

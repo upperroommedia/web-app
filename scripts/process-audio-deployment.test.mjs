@@ -105,20 +105,28 @@ test('Hetzner SSH trusts only the independently pinned Ed25519 host key', () => 
     assert.match(config, /^hostkeyalgorithms ssh-ed25519$/m);
     assert.match(config, /^globalknownhostsfile \/dev\/null$/m);
     assert.match(config, /^userknownhostsfile .*hetzner_known_hosts$/m);
-    for (const branch of ['main', 'staging']) {
-      const workflow = readFileSync(join(root, `.github/workflows/${branch}-process-audio-hetzner-deploy.yml`), 'utf8');
-      assert.ok(workflow.includes('bash scripts/pin-hetzner-ssh-host.sh "${SSH_TARGET##*@}"'));
-      assert.equal(workflow.includes('ssh-keyscan'), false);
-    }
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
 });
 
-for (const branch of ['main', 'staging'])
-  for (const target of ['deploy', 'hetzner-deploy']) {
-    test(`${branch} audio ${target} authenticates and installs before guarding the actual deployment`, () => {
-      const workflow = readFileSync(join(root, `.github/workflows/${branch}-process-audio-${target}.yml`), 'utf8');
+test('retired Hetzner deployments stay disabled and the Moses runtime matches the wheel lock', () => {
+  for (const branch of ['main', 'staging']) {
+    assert.equal(existsSync(join(root, '.github/workflows/' + branch + '-process-audio-hetzner-deploy.yml')), false);
+  }
+  const lock = readFileSync(join(root, 'apps/process-audio/yt-dlp.lock'), 'utf8');
+  const version = lock.match(/^yt-dlp==([0-9.]+) /m)[1];
+  for (const file of ['renderer.py', 'inspect-renderer.cjs']) {
+    assert.ok(readFileSync(join(root, 'ops/process-audio-moses-staging', file), 'utf8').includes("'" + version + "'"));
+  }
+  const release = readFileSync(join(root, 'scripts/temporal-release.mjs'), 'utf8');
+  assert.ok(release.includes('mosesRenderBinding(config,'));
+  assert.doesNotMatch(release, /confirmLiveHetznerActivation|hetznerActivationPath/);
+});
+
+for (const branch of ['main', 'staging']) {
+    test(branch + ' audio deploy authenticates and installs before guarding the actual deployment', () => {
+      const workflow = readFileSync(join(root, '.github/workflows/' + branch + '-process-audio-deploy.yml'), 'utf8');
       const guard =
         'node scripts/temporal-deploy-guard.mjs --project "$GCP_PROJECT" -- bash scripts/deploy-process-audio';
       const position = workflow.indexOf(guard);
@@ -140,7 +148,7 @@ for (const branch of ['main', 'staging'])
       );
       for (const path of ['packages/orchestration/**', 'patches/**', 'scripts/temporal-deploy-guard.mjs'])
         assert.ok(workflow.includes(`- '${path}'`));
-      if (target === 'deploy') {
+      {
         const pattern = workflow.match(/if contains_path '(\^\(.*packages\/orchestration.*)'/)[1];
         for (const file of [
           'packages/orchestration/src/job-store.ts',

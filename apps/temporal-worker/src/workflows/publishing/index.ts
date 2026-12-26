@@ -82,12 +82,14 @@ const criticalRepair = proxyActivities<{
   repairPublishingCritical(
     ref: PublishingJobRef,
     certificateId: string
-  ): Promise<PublishingStepResult & {
-    mode?: string;
-    providerEffects?: string;
-    contentPreserved?: boolean;
-    nativeCancellationRequired?: true;
-  }>;
+  ): Promise<
+    PublishingStepResult & {
+      mode?: string;
+      providerEffects?: string;
+      contentPreserved?: boolean;
+      nativeCancellationRequired?: true;
+    }
+  >;
 }>({
   startToCloseTimeout: '20 minutes',
   heartbeatTimeout: '30 seconds',
@@ -225,6 +227,11 @@ async function executePublishingWorkflow(
         return;
       }
       status = { state: result.state, step, ...(result.code ? { code: result.code } : {}) };
+      if (result.code === 'PUBLISHING_TAG_READBACK_PENDING' && encodingChecks < 120) {
+        encodingChecks++;
+        await sleep('30 seconds');
+        continue;
+      }
       if (
         [
           'PUBLISHING_AUDIO_PROCESSING',
@@ -244,6 +251,7 @@ async function executePublishingWorkflow(
         continue;
       }
       if (
+        result.code === 'PUBLISHING_TAG_READBACK_PENDING' ||
         result.code === 'PUBLISHING_AUDIO_PROCESSING' ||
         result.code === 'PUBLISHING_TRANSIENT' ||
         result.code === 'PUBLISHING_PROVIDER_ALLOCATION_PENDING' ||

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   assertMosesActivationReceipt,
+  mosesRenderBinding,
   confirmLiveMosesActivation,
   mosesActivationPath,
   verifyMosesActivation,
@@ -297,4 +298,19 @@ test('the journal must join exact signed verification, one guard and the enabled
       data.controlRevision
     )
   );
+});
+
+test('backend-ready binds only the verified Moses runtime to the exact Media worker build', async () => {
+  const { nativeSnapshotProof } = await import('./temporal-release-runtime.mjs');
+  const config = { ...release, mosesActivation: { ...expected, operationId: data.operationId } };
+  const proof = nativeSnapshotProof(snap());
+  const build = release.compatibilityCommit;
+  assert.deepEqual(mosesRenderBinding(config, build, snap(), proof), {
+    releaseId: release.releaseId, compatibilityCommit: build, workerBuildId: build,
+    youtubeRenderPolicy: 'moses-only', mosesActivation: proof,
+  });
+  assert.throws(() => mosesRenderBinding(release, build, snap(), proof));
+  assert.throws(() => mosesRenderBinding(config, 'b'.repeat(40), snap(), proof));
+  assert.throws(() => mosesRenderBinding(config, build, snap({ guestOnly: false }), proof));
+  assert.throws(() => mosesRenderBinding(config, build, snap({}, 7), proof));
 });

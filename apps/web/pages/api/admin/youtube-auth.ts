@@ -1,7 +1,58 @@
+import { randomBytes } from 'node:crypto';
+import { matchesMosesRendererHealth } from '@upperroom/shared/shared/mosesRenderer';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import firebaseAdmin from '../../../firebase/firebaseAdmin';
 import { getFirebaseProjectId } from '../../../shared/firebaseProjectConfig';
-import { generateGoogleTotp } from '../../../utils/googleTotp';
+
+async function temporalStatus() {
+  const status = { source: 'temporal', ready: false, busy: false, checkedAt: null, outstanding: null };
+  const db = firebaseAdmin.firestore();
+  const [control, state] = await db.getAll(db.doc('_control/temporalRelease'), db.doc('_control/temporalReleaseState'));
+  const current = control.data();
+  const checkpoint = state.data();
+  const binding = checkpoint?.mediaRenderBinding;
+  if (
+    !current ||
+    current.admission !== 'open' ||
+    current.domains?.media?.admission !== 'open' ||
+    current.domains.media.owner !== 'temporal' ||
+    !checkpoint ||
+    checkpoint.releaseId !== current.releaseId ||
+    checkpoint.controlRevision !== current.revision ||
+    !['open', 'complete'].includes(checkpoint.phase) ||
+    !binding ||
+    !/^[a-f0-9-]{36}$/.test(binding.releaseId) ||
+    !/^[a-f0-9]{40}$/.test(binding.compatibilityCommit) ||
+    binding.youtubeRenderPolicy !== 'moses-only' ||
+    binding.workerBuildId !== binding.compatibilityCommit
+  ) {
+    return { ...status, paused: true };
+  }
+  const activation = (await db.doc('_control/temporalMosesYouTubeActivation-' + binding.releaseId).get()).data();
+  if (
+    !activation ||
+    activation.releaseId !== binding.releaseId ||
+    activation.commit !== binding.compatibilityCommit ||
+    activation.target !== 'moses' ||
+    activation.mode !== 'enabled' ||
+    activation.guestOnly !== true ||
+    typeof activation.runtimeId !== 'string' ||
+    !activation.runtimeId
+  )
+    return status;
+  const challenge = randomBytes(32).toString('hex');
+  const url = new URL('https://yt-moses-staging.upperroommedia.org/healthz');
+  url.searchParams.set('releaseChallenge', challenge);
+  const response = await fetch(url, { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000) });
+  if (!response.ok) return status;
+  const ready = matchesMosesRendererHealth(
+    await response.json(),
+    challenge,
+    activation.runtimeId,
+    'process-audio-hetzner@staging-' + binding.compatibilityCommit
+  );
+  return { ...status, ready, checkedAt: new Date().toISOString() };
+}
 
 export default async function youtubeAuth(req: NextApiRequest, res: NextApiResponse) {
   res.setHeader('Cache-Control', 'no-store, private');
@@ -13,10 +64,8 @@ export default async function youtubeAuth(req: NextApiRequest, res: NextApiRespo
   }
   const bearer = req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
   if (!bearer) return res.status(401).json({ error: 'Sign in to continue.' });
-  let adminUid: string;
   try {
     const claims = await firebaseAdmin.auth().verifyIdToken(bearer, true);
-    adminUid = claims.uid;
     const currentUser = await firebaseAdmin.auth().getUser(claims.uid);
     if (currentUser.disabled || currentUser.customClaims?.role !== 'admin') {
       return res.status(403).json({ error: 'Admin access required.' });
@@ -24,68 +73,26 @@ export default async function youtubeAuth(req: NextApiRequest, res: NextApiRespo
   } catch {
     return res.status(401).json({ error: 'Your session expired. Sign in again.' });
   }
-  const workerOrigin =
-    getFirebaseProjectId() === 'urm-app-staging'
-      ? 'https://yt-worker-staging.upperroommedia.org'
-      : 'https://yt-worker.upperroommedia.org';
-  const desktopOrigin = process.env.YOUTUBE_AUTH_WORKER_ORIGIN || workerOrigin;
-  if (req.method === 'GET') {
-    return res.status(200).json({
-      sessionUrl: `${desktopOrigin}/youtube-auth/session`,
-      codeConfigured: Boolean(process.env.TWO_FACTOR_GOOGLE_LOGIN),
-      credentialsConfigured: Boolean(process.env.YOUTUBE_LOGIN_EMAIL && process.env.YOUTUBE_LOGIN_PASSWORD),
-    });
-  }
-  if (req.body?.action === 'credentials') {
-    const email = process.env.YOUTUBE_LOGIN_EMAIL;
-    const password = process.env.YOUTUBE_LOGIN_PASSWORD;
-    if (!email || !password) {
-      return res
-        .status(503)
-        .json({ error: 'Google login details have not been configured. Contact the system administrator.' });
-    }
-    // Record access without recording credentials or the request token.
-    // eslint-disable-next-line no-console
-    console.info('Admin accessed Google login details', { uid: adminUid });
-    return res.status(200).json({ email, password });
-  }
-  if (req.body?.action === 'recover') {
+  if (req.method !== 'GET') return res.status(410).json({ error: 'Remote YouTube login has been retired.' });
+  if (getFirebaseProjectId() === 'urm-app-staging') {
     try {
-      const response = await fetch(`${desktopOrigin}/youtube-auth/recover`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${bearer}` },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!response.ok)
-        return res
-          .status(response.status === 401 || response.status === 403 ? response.status : 502)
-          .json({ error: 'Could not start the YouTube recovery check. Please try again.' });
-      return res.status(202).json({ checking: true });
+      return res.status(200).json(await temporalStatus());
     } catch {
-      return res.status(502).json({ error: 'Could not start the YouTube recovery check. Please try again.' });
+      return res.status(503).json({ error: 'Could not check the staging renderer.' });
     }
   }
-  if (req.body?.action === 'status') {
-    try {
-      const response = await fetch(`${desktopOrigin}/readyz`, { signal: AbortSignal.timeout(10_000) });
-      if (!response.ok && response.status !== 503) throw new Error('Worker unavailable');
-      const readiness = await response.json();
-      return res.status(200).json({ authenticated: readiness.capabilities?.authenticated ?? null });
-    } catch {
-      return res.status(502).json({ error: 'Could not check YouTube. Please try again.' });
-    }
-  }
-  if (req.body?.action !== 'code') return res.status(400).json({ error: 'Unknown action.' });
-  if (!process.env.TWO_FACTOR_GOOGLE_LOGIN) {
-    return res.status(503).json({ error: 'The Google authenticator secret has not been configured.' });
-  }
-  try {
-    const result = generateGoogleTotp(process.env.TWO_FACTOR_GOOGLE_LOGIN);
-    // Audit the administrator only; never log the generated code or secret.
-    // eslint-disable-next-line no-console
-    console.info('Admin generated Google login code', { uid: adminUid });
-    return res.status(200).json(result);
-  } catch {
-    return res.status(503).json({ error: 'Google code generation is unavailable. Contact the system administrator.' });
-  }
+  const host = 'moses-guest';
+  const [response, pending] = await Promise.all([
+    fetch(`https://${host}.upperroommedia.org/readyz`, { redirect: 'error', signal: AbortSignal.timeout(5000) })
+      .then(async (response) => (response.ok ? response.json() : null))
+      .catch(() => null),
+    firebaseAdmin.database().ref('processAudioQueues/youtube/mosesPending').get(),
+  ]);
+  const connected = response?.service === 'moses-guest';
+  return res.status(200).json({
+    ready: connected && response.ready === true,
+    busy: connected && response.busy === true,
+    checkedAt: connected ? response.youtube?.checkedAt ?? null : null,
+    outstanding: pending.numChildren(),
+  });
 }

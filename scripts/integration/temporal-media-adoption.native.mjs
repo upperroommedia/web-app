@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { nativeSnapshotProof } from '../temporal-release-runtime.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -64,7 +65,7 @@ function launch(address, holdAck, remoteCase) {
         waiter.reject(
           new Error(
             `Owned media child failed / ${
-              ['start', 'firebase', 'connection', 'worker', 'acquire'].includes(value.stage) ? value.stage : 'unknown'
+              ['start', 'firebase', 'connection', 'renderer-binding', 'activity-factory', 'worker', 'acquire'].includes(value.stage) ? value.stage : 'unknown'
             }`
           )
         );
@@ -579,6 +580,19 @@ for (const mode of process.env.URM_MEDIA_REMOTE_ONLY === '1'
           domains: { media: { owner: 'temporal', admission: 'open' } },
           releaseId: id,
         });
+        if (remoteRender) {
+          const releaseId = id.slice('adoption-'.length);
+          const commit = 'a'.repeat(40);
+          const activation = db.doc('_control/temporalMosesYouTubeActivation-' + releaseId);
+          await activation.create({ releaseId, commit, mode: 'enabled', target: 'moses', guestOnly: true, runtimeId: randomUUID() });
+          await db.doc('_control/temporalReleaseState').create({
+            releaseId: id, controlRevision: 1, phase: 'complete',
+            mediaRenderBinding: {
+              releaseId, workerBuildId: commit, compatibilityCommit: commit, youtubeRenderPolicy: 'moses-only',
+              mosesActivation: nativeSnapshotProof(await activation.get()),
+            },
+          });
+        }
       }
       const ref = {
         projectId,
@@ -789,6 +803,7 @@ for (const mode of process.env.URM_MEDIA_REMOTE_ONLY === '1'
         const host = await db.doc(`temporalYouTubeAcquisitions/${youtubeAcquisitionId(ref)}`).get();
         assert.equal(host.get('ref.jobId'), id);
         if (remoteRender) {
+          assert.equal(host.get('renderTarget'), 'moses');
           const episode = persisted.get('youtubeRenderEpisode');
           assert.equal(host.get('renderClaim'), episode);
           const facts = await host.ref.collection('render').get();
@@ -878,7 +893,14 @@ for (const mode of process.env.URM_MEDIA_REMOTE_ONLY === '1'
             const db = getFirestore(app),
               control = db.doc('_control/temporalRelease'),
               value = await bounded(control.get());
-            if (value.get('releaseId') === id) await bounded(control.delete());
+            if (value.get('releaseId') === id) {
+              if (mode === 'remote-render-adopt') {
+                const checkpoint = db.doc('_control/temporalReleaseState');
+                if ((await checkpoint.get()).get('releaseId') === id) await bounded(checkpoint.delete());
+                await bounded(db.doc('_control/temporalMosesYouTubeActivation-' + id.slice('adoption-'.length)).delete());
+              }
+              await bounded(control.delete());
+            }
             const records = await bounded(
               db.collection('temporalYouTubeAcquisitions').where('ref.jobId', '==', id).get()
             );

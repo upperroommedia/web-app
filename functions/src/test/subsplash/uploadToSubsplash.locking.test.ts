@@ -1,3 +1,6 @@
+import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
+import { readPublishingAudioUrl } from '../../storageDownloadUrl';
+jest.mock('../../storageDownloadUrl', () => ({ readPublishingAudioUrl: jest.fn() }));
 jest.mock('../../temporal/legacyAdmissionLease', () => ({
   withLegacyAdmissionLease: async (
     _db: unknown,
@@ -5,6 +8,7 @@ jest.mock('../../temporal/legacyAdmissionLease', () => ({
     run: (lease: { markEffectsStarted: () => Promise<void> }) => Promise<unknown>
   ) => run({ markEffectsStarted: async () => undefined }),
 }));
+import { randomUUID } from 'node:crypto';
 import type { AuthData } from '../helpers/callableAuth';
 import { testCallableAuth } from '../helpers/callableAuth';
 import axios from 'axios';
@@ -186,7 +190,7 @@ describe('uploadToSubsplash lock contract', () => {
       if (method === 'PUT' && request.url === 'https://upload.test/wide-repaired') {
         return Promise.resolve({ data: null, status: 200 } as never);
       }
-      if (method === 'POST' && request.url === ' https://core.subsplash.com/files/v1/audios') {
+      if (method === 'POST' && request.url === 'https://core.subsplash.com/files/v1/audios') {
         return Promise.resolve({ data: { id: 'audio-1' } } as never);
       }
       if (method === 'POST' && request.url === 'https://core.subsplash.com/transcoder/v1/jobs') {
@@ -222,6 +226,108 @@ describe('uploadToSubsplash lock contract', () => {
     const requestData = JSON.parse(String(requestConfig.data));
     expect(requestData._embedded.images).toEqual([{ id: 'wide-repaired', type: 'wide' }]);
   });
+  it('reuses the confirmed item with changed selections after stale readbacks and preserves unrelated tags', async () => {
+    const localId = 'tag-retry-' + randomUUID();
+    const id = 'media-tag-retry';
+    let stored = ['custom:Independent'];
+    let patches = 0;
+    let staleReads = 0;
+    const details = { status: 'draft', title: 'Verified title', _links: { self: { href: '/media/' + id } } };
+    mockAxios.mockImplementation(async (input: any) => {
+      if (input.method === 'GET') {
+        if (staleReads > 0) {
+          staleReads--;
+          return { status: 200, data: { id, tags: ['topic:Original'] } } as never;
+        }
+        return { status: 200, data: { id, ...details, tags: stored } } as never;
+      }
+      if (input.method === 'PATCH') {
+        patches++;
+        stored = input.data.tags;
+        staleReads = patches === 1 ? 3 : 1;
+      }
+      return { status: 200, data: { id } } as never;
+    });
+    const data = { ...buildValidPayload(), lockKey: localId, topics: ['Original'] };
+    const auth = testCallableAuth('admin');
+    await expect(uploadHandler({ auth, data })).rejects.toThrow('did not persist');
+    expect(patches).toBe(1);
+    stored.push('speaker:Added independently');
+    const changed = { ...data, operationKey: 'new-click', topics: ['Changed'] };
+    staleReads = 3;
+    await expect(uploadHandler({ auth, data: changed })).rejects.toThrow('did not persist');
+    expect(patches).toBe(1);
+    const expected = { id, ...details, tags: ['custom:Independent', 'speaker:Added independently', 'topic:Changed'] };
+    await expect(uploadHandler({ auth, data: changed })).resolves.toEqual(expected);
+    await expect(uploadHandler({ auth, data: { ...changed, operationKey: 'verified-click' } })).resolves.toEqual(expected);
+    expect(patches).toBe(2);
+    const posts = mockAxios.mock.calls.map(([call]: any[]) => call).filter((call) => call.method === 'POST');
+    expect(posts).toHaveLength(3);
+    expect(JSON.parse(posts[2].data)).not.toHaveProperty('tags');
+    expect(mockCreate).toHaveBeenCalledTimes(3);
+  });
+
+  it('binds the original provider audio ID to the canonical generation actually supplied to the transcoder', async () => {
+    const sermonId = 'pinned-tags-' + randomUUID(), bucket = firebaseAdmin.storage().bucket().name;
+    const path = 'audio/' + sermonId, generation = '90071992547409931';
+    await firebaseAdmin.firestore().collection('sermons').doc(sermonId).set({ audioArtifacts: { finalPath: path, finalGeneration: generation } });
+    const audioUrl = 'https://firebasestorage.googleapis.com/v0/b/' + bucket + '/o/' + encodeURIComponent(path) + '?alt=media&token=legacy';
+    const pinnedUrl = 'https://storage.googleapis.com/' + bucket + '/' + path + '?generation=' + generation;
+    jest.mocked(readPublishingAudioUrl).mockResolvedValueOnce(pinnedUrl);
+    let tags: string[] = [];
+    mockAxios.mockImplementation(async (input: any) => {
+      if (input.method === 'PATCH') tags = input.data.tags;
+      const id = input.url.endsWith('/audios') ? 'pinned-provider-audio' : 'pinned-provider-media';
+      return { status: 200, data: { id, tags } } as never;
+    });
+    await uploadHandler({ auth: testCallableAuth('admin'), data: { ...buildValidPayload(), lockKey: sermonId, audioUrl, topics: ['One'] } });
+    const checkpoint = await firebaseAdmin.firestore().collection('subsplashPendingUploadTags').doc(sermonId).get();
+    expect(checkpoint.data()).toMatchObject({ mediaItemId: 'pinned-provider-media', providerAudioId: 'pinned-provider-audio',
+      audioSource: { bucket, path, generation }, state: 'verified',
+      editorialFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+      providerMetadataFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    const transcode = mockAxios.mock.calls.map(([c]: any[]) => c).find((c) => c.url.includes('/transcoder/'));
+    expect(transcode.data.file_name).toBe(pinnedUrl);
+    expect(mockCreate.mock.calls.map(([call]) => call.payload.pinnedAudio)).toEqual(Array(3).fill({ bucket, path, generation }));
+  });
+
+  it('keeps verified media ownership across a 404 and never allocates on that read', async () => {
+    const data = { ...buildValidPayload(), lockKey: 'tag-404-' + randomUUID(), topics: ['One'] };
+    const id = 'confirmed-media';
+    const auth = testCallableAuth('admin');
+    let tags: string[] = [];
+    mockAxios.mockImplementation(async (input: any) => {
+      if (input.method === 'PATCH') tags = input.data.tags;
+      return { status: 200, data: { id, tags } } as never;
+    });
+    await uploadHandler({ auth, data });
+    mockAxios.mockRejectedValueOnce(Object.assign(new Error('readback unavailable'), { isAxiosError: true, response: { status: 404 } }));
+    await expect(uploadHandler({ auth, data: { ...data, operationKey: 'new-click-404' } })).rejects.toThrow();
+    expect(await uploadHandler({ auth, data: { ...data, operationKey: 'later-click' } })).toMatchObject({ id });
+    expect(mockCreate).toHaveBeenCalledTimes(3);
+  });
+
+  it('reads back a lost legacy PATCH response across different publish clicks without resending', async () => {
+    const data = { ...buildValidPayload(), lockKey: 'tag-lost-' + randomUUID(), topics: ['One'] };
+    const id = 'confirmed-media', auth = testCallableAuth('admin');
+    let stored: string[] = [], patches = 0;
+    mockAxios.mockImplementation(async (input: any) => {
+      if (input.method === 'PATCH') {
+        patches++;
+        throw new Error('Response lost');
+      }
+      return { status: 200, data: { id, tags: stored } } as never;
+    });
+    await expect(uploadHandler({ auth, data })).rejects.toThrow();
+    await expect(uploadHandler({ auth, data: { ...data, operationKey: 'fresh' } })).rejects.toThrow('did not persist');
+    expect(patches).toBe(1);
+    stored = ['topic:One'];
+    await expect(uploadHandler({ auth, data: { ...data, operationKey: 'fresh-again' } })).resolves.toMatchObject({ id, tags: stored });
+    expect(patches).toBe(1);
+    expect(mockCreate).toHaveBeenCalledTimes(3);
+  });
+
   it('commits canonical media inside the lock so distinct publishing jobs reuse one provider allocation', async () => {
     let canonicalId: string | undefined;
     let held = false;

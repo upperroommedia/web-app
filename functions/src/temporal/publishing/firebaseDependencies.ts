@@ -21,6 +21,7 @@ import {
   prepareDesiredProviderDeletionSettlement,
 } from '../../../../packages/orchestration/src/provider-usage';
 import { assertSynchronousProviderMutationCompleted } from './providerMutationCompletion';
+import { readFrozenSubsplashMetadata } from './criticalAcknowledgedRepair';
 import type { FrozenProjectionRequest, FrozenProviderVerification } from './criticalAcknowledgedRepair';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildPublishingMutationResourcePlan, assertMutationResourcePlanCurrent } from './mutationResourcePlan';
@@ -35,6 +36,7 @@ import { reconcilePublishingDeletionCheckpoints } from './providerDeletion';
 import { deletePublishingSubsplashMedia, deletePublishingSoundCloudTrack } from './providerDeletion';
 import {
   claimPublishingAllocation,
+  restoreRequiredUploadTags,
   capturePublishingAllocationSource,
   assertPublishingContentUpdateAllocationsSettled,
   assertPublishingDeletionAllocationsSettled,
@@ -61,6 +63,15 @@ import { HttpsError } from 'firebase-functions/v2/https';
 import type { CallableRequest } from 'firebase-functions/v2/https';
 import type { Sermon } from '@upperroom/shared/types/SermonTypes';
 import { uploadStatus } from '@upperroom/shared/types/SermonTypes';
+import { isAxiosError } from 'axios';
+import { uploadEditorialFingerprint, uploadProviderMetadataFingerprint } from '../../helpers/subsplashUploadMetadata';
+import { exactUploadAudioSource, sameUploadAudioSource } from '../../helpers/subsplashUploadAudioSource';
+import { buildSubsplashTags, sameSubsplashTags, uploadTagVerification } from '../../helpers/subsplashTags';
+import {
+  completeSubsplashUploadTags,
+  confirmedLegacyUploadId,
+  uploadTagCheckpoint,
+} from '../../helpers/subsplashUploadTags';
 import { uploadToSubsplashDomain } from '../../uploadToSubsplash';
 import { uploadToSoundCloudDomain } from '../../uploadToSoundCloud';
 import { createNewSubsplashList } from '../../createNewSubsplashList';
@@ -239,14 +250,136 @@ async function beginMembershipMutation(
   }
   return { operation: plan.operation, ownsSettlement: true };
 }
+/** The production callable's private pending record is original evidence of a confirmed media POST.
+ * Recover its exact ID across the cutover without creating receipts for a POST this job never made. */
+async function recoverLegacyUpload(
+  store: Store,
+  ref: PublishingJobRef,
+  intent: PrivatePublishingIntent
+): Promise<string | undefined> {
+  if (ref.projectId !== 'urm-app') return;
+  const marker = uploadTagCheckpoint(intent.sermonId);
+  const saved = (await marker.get()).data();
+  if (!saved || saved.state === 'retired') return;
+  if (
+    saved.durable ||
+    typeof saved.providerMetadataFingerprint !== 'string' ||
+    typeof saved.editorialFingerprint !== 'string' ||
+    !exactUploadAudioSource(saved.audioSource) ||
+    saved.audioSource.bucket !== firebaseAdmin.storage().bucket().name ||
+    typeof saved.providerAudioId !== 'string' ||
+    !/^[a-zA-Z0-9_-]{1,256}$/.test(saved.providerAudioId)
+  )
+    fail('PUBLISHING_PROVIDER_REPAIR_REQUIRED');
+  const admitted = content(intent);
+  if (saved.editorialFingerprint !== uploadEditorialFingerprint(admitted, new Date(admitted.dateMillis)))
+    fail('PUBLISHING_ALLOCATION_SOURCE_CHANGED');
+  const id =
+    saved.mediaItemId ??
+    (saved.createOperationKey && (await confirmedLegacyUploadId(intent.sermonId, saved.createOperationKey)));
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(id)) fail('PUBLISHING_PROVIDER_REPAIR_REQUIRED');
+  const token = await authenticateSubsplash();
+  const config = createAxiosConfig('https://core.subsplash.com/media/v1/media-items/' + id, token, 'GET');
+  const media = (
+    await axios(config).catch((error: unknown) => {
+      if (isAxiosError(error) && error.response?.status === 404) fail('PUBLISHING_PROVIDER_REPAIR_REQUIRED');
+      throw error;
+    })
+  ).data;
+  if (
+    media?.id !== id ||
+    media.app_key !== '9XTSHD' ||
+    media._embedded?.audio?.id !== saved.providerAudioId ||
+    uploadProviderMetadataFingerprint(media) !== saved.providerMetadataFingerprint ||
+    (saved.state === 'verified' &&
+      (!Array.isArray(saved.verifiedTags) ||
+        !Array.isArray(media.tags ?? []) ||
+        !sameSubsplashTags(media.tags ?? [], saved.verifiedTags)))
+  )
+    fail('PUBLISHING_PROVIDER_REPAIR_REQUIRED');
+  await store.commitCurrent(ref, async (tx) => {
+    const [pending, current, mediaState] = await Promise.all([
+      tx.get(marker),
+      tx.get(sermonRef(intent)),
+      tx.get(db().collection('temporalMediaState').doc(intent.sermonId)),
+    ]);
+    const expected = intent.payload.allocationSource as
+      | ReturnType<typeof capturePublishingAllocationSource>
+      | undefined;
+    const currentSermon = current.data() as Sermon | undefined;
+    const actual = capturePublishingAllocationSource(current.data() ?? {});
+    if (
+      (pending.get('mediaItemId') !== id &&
+        !(
+          saved.state === 'allocating' &&
+          pending.get('state') === 'allocating' &&
+          !pending.get('mediaItemId') &&
+          pending.get('createOperationKey') === saved.createOperationKey
+        )) ||
+      pending.get('verificationRevision') !== saved.verificationRevision ||
+      pending.get('state') !== saved.state ||
+      pending.get('createOperationKey') !== saved.createOperationKey ||
+      pending.get('durable') ||
+      pending.get('state') === 'retired' ||
+      pending.get('providerAudioId') !== saved.providerAudioId ||
+      pending.get('editorialFingerprint') !== saved.editorialFingerprint ||
+      pending.get('providerMetadataFingerprint') !== saved.providerMetadataFingerprint ||
+      !sameUploadAudioSource(pending.get('audioSource'), saved.audioSource) ||
+      current.get('audioArtifacts.finalPath') !== saved.audioSource.path ||
+      current.get('audioArtifacts.finalGeneration') !== saved.audioSource.generation ||
+      !currentSermon ||
+      uploadEditorialFingerprint(currentSermon, new Date(currentSermon.dateMillis)) !== saved.editorialFingerprint ||
+      (current.get('subsplashId') && current.get('subsplashId') !== id) ||
+      mediaState.get('deletionParentRef') ||
+      !expected ||
+      expected.editedAtMillis !== actual.editedAtMillis ||
+      expected.audioFingerprint !== actual.audioFingerprint ||
+      expected.contentFingerprint !== actual.contentFingerprint
+    )
+      fail('PUBLISHING_ALLOCATION_SOURCE_CHANGED');
+    await assertPublishingContentUpdateAllocationsSettled(tx, db(), { ref, sermonId: intent.sermonId });
+    tx.update(marker, {
+      mediaItemId: id,
+      durable: true,
+      adoptedByJobId: ref.jobId,
+      ...(saved.state === 'allocating' ? { state: 'pending' } : {}),
+    });
+    tx.update(sermonRef(intent), { subsplashId: id, approverId: intent.actorUid });
+  });
+  return id;
+}
 /** All provider responses stay in private activity memory/receipts, never in workflow results. */
 export function createFirebasePublishingDependencies(store: Store): PublishingDomainDependencies {
   const dependencies: PublishingDomainDependencies = {
     ...store,
     async ensureSubsplashMedia(ref, intent) {
       const sermon = await canonical(intent);
-      if (sermon.subsplashId) return;
+      const operationKey = key(ref, `${intent.sermonId}:subsplash-create`);
+      if (sermon.subsplashId) {
+        const marker = uploadTagCheckpoint(intent.sermonId);
+        const pending = await marker.get();
+        const desired = buildSubsplashTags(content(intent));
+        if (
+          uploadTagVerification(pending.data(), sermon.subsplashId, content(intent).subsplashId, desired) === 'pending'
+        ) {
+          await authorizedRequest(intent, {});
+          if (!pending.exists || pending.get('state') === 'retired') {
+            await store.commitCurrent(ref, (tx) =>
+              restoreRequiredUploadTags(tx, db(), ref, intent.sermonId, sermon.subsplashId!, desired)
+            );
+          } else if (!pending.get('durable') && !(await recoverLegacyUpload(store, ref, intent)))
+            fail('PUBLISHING_PROVIDER_REPAIR_REQUIRED');
+          await completeSubsplashUploadTags(intent.sermonId, sermon.subsplashId, operationKey, desired);
+        }
+        return;
+      }
+      const desiredTags = buildSubsplashTags(content(intent));
       await authorizedRequest(intent, {});
+      const recovered = await recoverLegacyUpload(store, ref, intent);
+      if (recovered) {
+        await completeSubsplashUploadTags(intent.sermonId, recovered, operationKey, desiredTags);
+        return;
+      }
       const {
         source: allocationSource,
         audioPath,
@@ -276,6 +409,7 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
           autoPublish: false,
         },
         {
+          atomicUploadTagCheckpoint: true,
           ...(audioGeneration === undefined ? {} : { pinnedAudio: { path: audioPath, generation: audioGeneration } }),
           readExistingMedia: async () => {
             await store.assertCurrent(ref, intent);
@@ -304,6 +438,9 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
                 },
                 created.id
               );
+              const tagMarker = uploadTagCheckpoint(intent.sermonId);
+              if (desiredTags.length)
+                tx.set(tagMarker, { mediaItemId: created.id, desiredTags, state: 'pending', durable: true });
               tx.update(sermonRef(intent), { subsplashId: created.id, approverId: intent.actorUid });
               settle();
             });
@@ -382,10 +519,25 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
     async awaitSubsplashReady(ref, intent) {
       const sermon = await canonical(intent);
       if (!sermon.subsplashId) fail('PUBLISHING_MEDIA_MISSING');
+      const marker = uploadTagCheckpoint(intent.sermonId);
+      const readyTags = async (tx?: Transaction) => {
+        const saved = tx ? await tx.get(marker) : await marker.get();
+        if (
+          uploadTagVerification(
+            saved.data(),
+            sermon.subsplashId!,
+            content(intent).subsplashId,
+            buildSubsplashTags(content(intent))
+          ) === 'pending'
+        )
+          fail('PUBLISHING_PROVIDER_REPAIR_REQUIRED');
+      };
+      await readyTags();
       if (!(await isSubsplashMediaPlayable(sermon.subsplashId))) fail('PUBLISHING_AUDIO_PROCESSING');
       if (ref.projectId === 'urm-app')
         await withSubsplashLocks([`media-item:${sermon.subsplashId}`], async () => {
           await store.assertCurrent(ref, intent);
+          await readyTags();
           const publication = db().collection('temporalPublishingPublications').doc(`${ref.jobId}-${intent.sermonId}`);
           let publishedAt = (await publication.get()).get('publishedAt');
           if (typeof publishedAt !== 'string') {
@@ -407,6 +559,7 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
           if (current.status !== 'published') {
             const payload = { app_key: '9XTSHD', status: 'published', auto_publish: true, published_at: publishedAt };
             await store.commitCurrent(ref, async (tx) => {
+              await readyTags(tx);
               const freeze = await prepareAcknowledgedProjectionPlan(tx, {
                 operation,
                 uiStepIds: ['subsplash-media'],
@@ -491,6 +644,7 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
           const confirmed = (await axios(createAxiosConfig(url, token, 'GET'))).data;
           if (confirmed.status !== 'published') fail('PUBLISHING_PROVIDER_REPAIR_REQUIRED');
           await store.commitCurrent(ref, async (tx) => {
+            await readyTags(tx);
             const settle = await prepareProviderMutationPlanCommit(tx, { operation });
             if (settle.alreadyCommitted) return;
             tx.set(publication, { remoteId: sermon.subsplashId, status: 'confirmed', publishedAt }, { merge: true });
@@ -942,12 +1096,31 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
             title: content(intent).title,
             subtitle: content(intent).subtitle,
             description: content(intent).description,
-            speakers: content(intent).speakers,
-            topics: content(intent).topics,
+            ...(Object.hasOwn(intent.payload.patch as object, 'speakers')
+              ? { speakers: content(intent).speakers }
+              : {}),
+            ...(Object.hasOwn(intent.payload.patch as object, 'topics') ? { topics: content(intent).topics } : {}),
             images: content(intent).images,
             date: new Date(content(intent).dateMillis),
           }),
-          { providerMutationOperation: operation, onPrepared: freezeMetadata }
+          {
+            providerMutationOperation: operation,
+            onPrepared: freezeMetadata,
+            readPrepared: async () => {
+              let prepared: Awaited<ReturnType<typeof readFrozenSubsplashMetadata>>;
+              await store.commitCurrent(ref, async (tx) => {
+                prepared = await readFrozenSubsplashMetadata(
+                  tx,
+                  db(),
+                  ref,
+                  operation,
+                  intent.sermonId,
+                  sermon.subsplashId!
+                );
+              });
+              return prepared;
+            },
+          }
         );
       if (sermon.soundCloudTrackId) {
         const result = await editSoundCloudSermonDomain(await authorizedRequest(intent, scData), {

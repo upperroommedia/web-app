@@ -42,7 +42,7 @@ async function inspect() {
   assert.ok(disk.bavail * disk.bsize >= 80n * 1024n ** 3n);
   fs.accessSync('/tmp', fs.constants.W_OK);
   const version = (command, arg) => execFileSync(command, [arg], { encoding: 'utf8', timeout: 4000 }).split('\n')[0];
-  assert.equal(version('yt-dlp', '--version'), '2026.10.26');
+  assert.equal(version('yt-dlp', '--version'), '2026.11.23');
   assert.match(version('deno', '--version'), /^deno 2\.9\.5\b/);
   const ffmpeg = version('ffmpeg', '-version');
   const ffprobe = version('ffprobe', '-version');
@@ -61,7 +61,7 @@ async function inspect() {
   assert.equal(h.sentryRelease, 'process-audio-hetzner@staging-' + commit);
   assert.equal(h.sentryEnabled, !isolated);
   assert.equal(h.ytDlpJsRuntime, 'deno');
-  assert.equal(h.ytDlpVersion, '2026.10.26');
+  assert.equal(h.ytDlpVersion, '2026.11.23');
   assert.equal(h.ytDlpUseCookiesForPublicVideos, 'false');
   assert.equal(h.localBrowserProfileDir, null);
   assert.equal(h.youtubeBrowserAuthHealth.profileDirConfigured, false);

@@ -141,7 +141,7 @@ const providerField = (value: unknown): value is string =>
   !value.split('.').some((part) => ['__proto__', 'prototype', 'constructor'].includes(part));
 const path = (value: unknown): value is string =>
   typeof value === 'string' &&
-  /^(?:(?:sermons|lists|series|speakers)\/[^/]+(?:\/(?:sermonLists|listItems|seriesItems)\/[^/]+)?|temporalPublishingPublications\/[^/]+|temporalPublishingAudioReplacements\/[^/]+)$/.test(
+  /^(?:(?:sermons|lists|series|speakers)\/[^/]+(?:\/(?:sermonLists|listItems|seriesItems)\/[^/]+)?|temporalPublishingPublications\/[^/]+|temporalPublishingAudioReplacements\/[^/]+|subsplashPendingUploadTags\/[^/]+)$/.test(
     value
   ) &&
   value.length <= 1000;
@@ -167,6 +167,18 @@ export function validateWrite(write: FrozenProjectionWrite): void {
     !path(write.path) ||
     !plain(write.expectedFields) ||
     !plain(write.patch) ||
+    (write.path.startsWith('subsplashPendingUploadTags/') &&
+      ((write.mode !== undefined && write.mode !== 'update') ||
+        write.deleteFields?.length ||
+        write.listRowBindings?.length ||
+        typeof write.expectedFields.mediaItemId !== 'string' ||
+        typeof write.expectedFields.patchOperation !== 'string' ||
+        write.patch.state !== 'verified' ||
+        !Array.isArray(write.patch.requestedTags) ||
+        !write.patch.requestedTags.every((tag) => typeof tag === 'string') ||
+        !Array.isArray(write.patch.verifiedTags) ||
+        !write.patch.verifiedTags.every((tag) => typeof tag === 'string') ||
+        Object.keys(write.patch).some((key) => !['state', 'requestedTags', 'verifiedTags'].includes(key)))) ||
     (write.mode !== undefined && !['update', 'set', 'delete'].includes(write.mode)) ||
     (write.expectedExists !== undefined && typeof write.expectedExists !== 'boolean') ||
     (write.expectedDocumentDigest !== undefined && !sha(write.expectedDocumentDigest))
@@ -464,6 +476,33 @@ async function materializePlan(
   };
   for (const page of pages) validatePlan(page, ref, id, requests);
   return result;
+}
+/** Recover exact original metadata bytes before any fresh provider read can change their fingerprint. */
+export async function readFrozenSubsplashMetadata(
+  tx: Transaction,
+  db: Firestore,
+  ref: DurableJobRef,
+  operation: string,
+  sermonId: string,
+  mediaId: string
+): Promise<{ requestData: string; images?: unknown[] } | undefined> {
+  const sessionId = providerMutationFingerprint({ projectId: ref.projectId, jobId: ref.jobId, operation });
+  const snapshot = await tx.get(db.collection(ACKNOWLEDGED_PROJECTION_PLANS).doc(sessionId));
+  if (!snapshot.exists) return;
+  const plan = await materializePlan(tx, db, ref, sessionId, snapshot.data());
+  const request = plan.requests.find((r) => r.step === 'subsplash-metadata');
+  if (
+    plan.operation !== operation ||
+    request?.method !== 'PATCH' ||
+    typeof request.payload !== 'string' ||
+    request.target?.provider !== 'subsplash' ||
+    request.target.account !== 'app:9XTSHD' ||
+    request.target.resourceType !== 'media' ||
+    request.target.resourceId !== mediaId
+  )
+    return fail();
+  const images = plan.writes.find((write) => write.path === 'sermons/' + sermonId)?.patch.images;
+  return { requestData: request.payload, ...(Array.isArray(images) ? { images } : {}) };
 }
 interface ReplaySnapshots {
   intent: DocumentSnapshot;
@@ -1552,15 +1591,20 @@ export function verifyAcknowledgedProviderObservations(
     if (
       verification.expectedState !== 'absent' &&
       (!observed?.body ||
-        !Object.entries(verification.expectedProviderFields).every(([key, value]) =>
-          matchesAcknowledgedProviderValue(
-            value,
-            key
-              .split('.')
-              .reduce<unknown>((current, part) => (plain(current) ? current[part] : undefined), observed.body),
-            key
+        !Object.entries(verification.expectedProviderFields).every(([key, value]) => {
+          const actual = key
+            .split('.')
+            .reduce<unknown>((current, part) => (plain(current) ? current[part] : undefined), observed.body);
+          // Subsplash omits the tags field when the last tag has been removed.
+          if (
+            verification.provider === 'subsplash' &&
+            verification.resourceType === 'media' &&
+            key === 'tags' &&
+            actual === undefined
           )
-        ))
+            return Array.isArray(value) && value.length === 0;
+          return matchesAcknowledgedProviderValue(value, actual, key);
+        }))
     )
       fail();
   }

@@ -6,6 +6,7 @@ import {
   validateWrite,
   reduceVerificationPrograms,
   verifyAcknowledgedProviderObservations,
+  readFrozenSubsplashMetadata,
   prepareAcknowledgedProjectionPlan,
   prepareAcknowledgedProjectionSeal,
   prepareAcknowledgedRepair as prepareSourceRepair,
@@ -1359,6 +1360,32 @@ describe('external provider JSON field paths', () => {
     resourceType: 'media' as const,
     resourceId: 'media',
   };
+  test('recovers exact persisted metadata request bytes and original repaired images for replay', async () => {
+    const f = fixture();
+    const requestData = JSON.stringify({ app_key: '9XTSHD', tags: ['speaker:Original', 'topic:New'] });
+    const images = [{ id: 'stored-image', type: 'wide' }];
+    const request = {
+      ...f.request,
+      step: 'subsplash-metadata',
+      method: 'PATCH' as const,
+      target: base,
+      payload: requestData,
+      fingerprint: providerMutationFingerprint(['PATCH', { target: base, body: requestData }]),
+    };
+    const frozen = await prepareAcknowledgedProjectionPlan(f.tx, f.session, {
+      requests: [request],
+      writes: [{ path: 'sermons/sermon', expectedFields: { subsplashId: 'media' }, patch: { images } }],
+      verifications: [{ ...base, expectedProviderFields: JSON.parse(requestData) }],
+    });
+    frozen.commit();
+    f.flush();
+    await expect(
+      readFrozenSubsplashMetadata(f.tx, f.db, f.ref, f.session.scope.operation, 'sermon', 'media')
+    ).resolves.toEqual({ requestData, images });
+    await expect(
+      readFrozenSubsplashMetadata(f.tx, f.db, f.ref, f.session.scope.operation, 'sermon', 'other')
+    ).rejects.toThrow();
+  });
   test('freezes and repairs the original acknowledged series unlink through the real bounded candidate path', async () => {
     const f = fixture(),
       payload = { app_key: '9XTSHD', _embedded: { 'media-series': null } };
@@ -1386,6 +1413,16 @@ describe('external provider JSON field paths', () => {
     ]);
     f.flush();
     expect(f.rows.get('sermons/sermon')).toMatchObject({ seriesId: null, subsplashId: 'media' });
+  });
+
+  test('accepts omitted Subsplash media tags only for a proved empty tag set', () => {
+    const observed = [{ ...base, state: 'present' as const, body: { id: 'media' } }];
+    expect(() =>
+      verifyAcknowledgedProviderObservations([{ ...base, expectedProviderFields: { tags: [] } }], observed)
+    ).not.toThrow();
+    expect(() =>
+      verifyAcknowledgedProviderObservations([{ ...base, expectedProviderFields: { tags: ['topic:Lost'] } }], observed)
+    ).toThrow();
   });
 
   test('validates the frozen series-unlink HAL path and requires its exact fresh value', () => {

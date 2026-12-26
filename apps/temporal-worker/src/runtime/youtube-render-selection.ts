@@ -1,3 +1,4 @@
+import { matchesMosesRendererHealth } from '@upperroom/shared/shared/mosesRenderer';
 import { createHash, randomBytes } from 'node:crypto';
 import type { DocumentSnapshot, Firestore, Transaction } from 'firebase-admin/firestore';
 import { ApplicationFailure } from '@temporalio/common';
@@ -107,19 +108,27 @@ export function createStagingYouTubeRenderAuthority(env: NodeJS.ProcessEnv, fire
     return { moses: primary, hetzner: backup };
   };
   return {
-    load: (backupOnly = false) => firestore.runTransaction(tx => read(tx, backupOnly), { readOnly: true }),
+    load: (backupOnly = false) => firestore.runTransaction((tx) => read(tx, backupOnly), { readOnly: true }),
     read,
   };
 }
 
-/** Probe before a first reservation or an expressly authorized guest handoff. */
-export function createStagingYouTubeRenderSelector(load: (backupOnly?: boolean) => Promise<AuthorizedRenderers>, request = fetch) {
+// Only lack of connectivity before reservation may be parked on a Workflow timer.
+// A malformed proof, paused admission, or wrong release remains a configuration error.
+const offline = () => ApplicationFailure.nonRetryable('Moses renderer is unreachable.', 'MOSES_RENDER_OFFLINE');
+
+/** Probe before a first reservation. Older dual-host receipts still require both pins. */
+export function createStagingYouTubeRenderSelector(
+  load: (backupOnly?: boolean) => Promise<AuthorizedRenderers>,
+  request = fetch
+) {
   function expected({ runtimeId, commit }: RendererIdentity): ExpectedRenderer {
     if (!uuid.test(runtimeId) || !/^[a-f0-9]{40}$/.test(commit)) throw unavailable();
     return { runtimeId, sentryRelease: `process-audio-hetzner@staging-${commit}` };
   }
 
-  async function ready(target: YouTubeRenderTarget, renderer: ExpectedRenderer, signal: AbortSignal) {
+  async function ready(renderer: ExpectedRenderer, signal: AbortSignal) {
+    const target = 'moses';
     signal.throwIfAborted();
     const releaseChallenge = randomBytes(32).toString('hex');
     const url = new URL('/healthz', stagingYouTubeRenderOrigins[target]);
@@ -132,23 +141,18 @@ export function createStagingYouTubeRenderSelector(load: (backupOnly?: boolean) 
       });
       if (!response.ok) {
         await response.body?.cancel();
+        if (response.status >= 500 || response.status === 429) throw offline();
         return false;
       }
-      const health = await response.json();
-      return (
-        health?.ok === true &&
-        health.service === 'process-audio' &&
-        health.releaseChallenge === releaseChallenge &&
-        health.temporalYouTubeRenderMode === 'enabled' &&
-        health.temporalYouTubeRenderTarget === target &&
-        health.temporalYouTubeRenderPinProtocol === 1 &&
-        (target !== 'moses' || health.temporalYouTubeGuestOnly === true) &&
-        health.temporalYouTubeRuntimeId === renderer.runtimeId &&
-        health.sentryEnabled === true &&
-        health.sentryEnvironment === 'staging' &&
-        health.sentryRelease === renderer.sentryRelease
+      return matchesMosesRendererHealth(
+        await response.json(),
+        releaseChallenge,
+        renderer.runtimeId,
+        renderer.sentryRelease
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof ApplicationFailure) throw error;
+      if (error instanceof TypeError || (error instanceof Error && error.name === 'TimeoutError')) throw offline();
       return false;
     } finally {
       signal.throwIfAborted();
@@ -161,15 +165,9 @@ export function createStagingYouTubeRenderSelector(load: (backupOnly?: boolean) 
     signal.throwIfAborted();
     const renderers = await load(backupOnly);
     signal.throwIfAborted();
-    if (renderers.youtubeRenderPolicy === 'moses-only') {
-      if (backupOnly) return undefined;
-      if (await ready('moses', expected(renderers.moses), signal)) return { target: 'moses', ...renderers.moses };
-      throw unavailable();
-    }
-    const moses = expected(renderers.moses);
-    const hetzner = expected(renderers.hetzner);
-    if (!backupOnly && (await ready('moses', moses, signal))) return { target: 'moses', ...renderers.moses };
-    if (await ready('hetzner', hetzner, signal)) return { target: 'hetzner', ...renderers.hetzner };
+    if (backupOnly) return undefined;
+    if (renderers.youtubeRenderPolicy !== 'moses-only') expected(renderers.hetzner);
+    if (await ready(expected(renderers.moses), signal)) return { target: 'moses', ...renderers.moses };
     throw unavailable();
   }
   return select;

@@ -1,3 +1,5 @@
+import { downloadMosesGuestFile } from './temporal/moses-download';
+import { isMosesYouTubeRenderHost } from './temporal/youtube-render-target';
 import { uploadYouTubeRenderStream } from './temporal/hetzner-render-output';
 import { CancelToken } from './CancelToken';
 import { Bucket, File } from '@google-cloud/storage';
@@ -255,7 +257,7 @@ const trimAndTranscode = async (
 
   try {
     if (audioSource.type === 'YouTubeUrl') {
-      const youtubeSourceFileBase = createTempFile(`youtube-${audioSource.id}`, tempFiles);
+      let youtubeSourceFileBase = createTempFile(`youtube-${audioSource.id}`, tempFiles);
       log.info('Processing YouTube URL with yt-dlp local download', {
         url: audioSource.source,
         startTime,
@@ -293,15 +295,16 @@ const trimAndTranscode = async (
       );
       let downloadedFile: string;
       try {
-        downloadedFile = await downloadYouTubeAudioToFile(
-          ytdlpPath,
-          audioSource.source,
-          youtubeSourceFileBase,
-          cancelToken,
-          updateDownloadProgress,
-          realtimeDB,
-          ctx
-        );
+        const download = (attempt: 1 | 2) => {
+          if (attempt === 2) youtubeSourceFileBase = createTempFile(`youtube-${audioSource.id}-retry`, tempFiles);
+          return downloadYouTubeAudioToFile(
+            ytdlpPath, audioSource.source, youtubeSourceFileBase, cancelToken, updateDownloadProgress, realtimeDB, ctx
+          );
+        };
+        downloadedFile = isMosesYouTubeRenderHost()
+          ? await downloadMosesGuestFile(download, cancelToken.signal, details =>
+              log.warn('Moses guest download received an upstream HTTP error', details))
+          : await download(1);
       } catch (error) {
         if (!cancelToken.signal.aborted) onYouTubeProviderFailure?.(error);
         throw error;

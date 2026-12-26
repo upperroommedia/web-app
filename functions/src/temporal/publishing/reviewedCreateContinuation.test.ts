@@ -214,6 +214,52 @@ describe('reviewed create continuation source authority', () => {
     f.review();
     expect(await f.load(cp!.checkpointId)).toMatchObject({ completedStages: ['ensurePublishingMedia'] });
   });
+  test.each(['admitted', 'created'])(
+    'a %s ID cannot certify unfinished tags, and readback evidence is revalidated',
+    async (route) => {
+      const f = fixture(),
+        remote = route === 'created' ? 'new-media' : 'existing-media';
+      Object.assign(f.intent.payload.payload.sermon, {
+        subsplashId: route === 'created' ? undefined : remote,
+        topics: ['One'],
+      });
+      f.rows.set('sermons/sermon-1', { subsplashId: remote });
+      f.stage('ensurePublishingMedia', 'subsplash-media');
+      if (route === 'created') {
+        f.review();
+        const markerId = createHash('sha256')
+          .update(JSON.stringify([ref.projectId, 'sermon-1', 'subsplash']))
+          .digest('hex');
+        f.rows.set('temporalPublishingAllocations/' + markerId, {
+          state: 'bound',
+          projectId: ref.projectId,
+          ownerJobId: ref.jobId,
+          operationKey: f.receipt.operationKey,
+          remoteId: remote,
+          receiptIds: [f.receiptId],
+        });
+        expect(await f.saveMain(['ensurePublishingMedia'])).toBeUndefined();
+      }
+      const marker = 'subsplashPendingUploadTags/sermon-1';
+      f.rows.set(marker, { state: 'acknowledged', mediaItemId: remote, desiredTags: ['topic:One'] });
+      expect(await f.saveMain(['ensurePublishingMedia'])).toBeUndefined();
+      f.rows.set(marker, {
+        state: 'verified',
+        mediaItemId: remote,
+        desiredTags: ['topic:One'],
+        requestedTags: ['topic:One'],
+        verifiedTags: ['topic:One'],
+      });
+      expect(await f.saveMain(['ensurePublishingMedia'])).toBeUndefined();
+      f.rows.get(marker).durable = true;
+      const cp = await f.saveMain(['ensurePublishingMedia']);
+      expect(cp).toBeDefined();
+      if (route === 'admitted') f.review();
+      expect(await f.load(cp!.checkpointId)).toMatchObject({ completedStages: ['ensurePublishingMedia'] });
+      f.rows.get(marker).state = 'sending';
+      expect(await f.load(cp!.checkpointId)).toBeUndefined();
+    }
+  );
   test('a green readiness stage without publication evidence is not skipped', async () => {
     const f = fixture();
     f.rows.set('sermons/sermon-1', { subsplashId: 'existing-media' });

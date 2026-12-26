@@ -46,23 +46,11 @@ Audio updates modify `status.audioStatus`, `status.message` and audio metadata o
 
 ## YouTube recovery
 
-A real authenticated media-byte canary must succeed before authenticated requests resume. Saving cookies or reporting a browser login is insufficient. The worker coalesces concurrent probes and persists safe evidence. Auth-required requests remain separate from public-provider acquisition; protected content cannot block unrelated sermons. Authentication attempts are bounded at six. Post-live archive retries preserve delays of 30 minutes, one hour, two hours, four hours, then six hours, up to twelve attempts.
+New staging YouTube renders use [the guest-only Moses renderer](MOSES_YOUTUBE_STAGING.md). The release authority verifies the signed activation and live runtime at backend readiness and before opening admission. The worker rechecks that binding for each new reservation. The historical protocol name `hetzner-render-v1` still identifies the wire format. The only permitted target is `moses`.
 
-Interactive browser login continues through its existing authenticated desktop interface. Signals contain recovery generations only. Native browser-profile leases and storage-generation safeguards remain necessary independently of Temporal orchestration.
+If Moses is unreachable before reservation, a five-minute Temporal timer waits without running an Activity. The coordinator accepts cancellation or a newer edit during this wait and rotates its history every 100 waits. Once a native episode has been reserved, observe its original owner and reconcile its receipts. A lost response never authorizes a second download.
 
-### Staging Hetzner activation
-
-During the controlled staging release at `ownership-changed`, deploy the committed candidate under the existing release lock.
-
-```bash
-node scripts/temporal-deploy-guard.mjs --project urm-app-staging \
-  --release /private/release.json --phase ownership-changed --hetzner-youtube-render -- \
-  bash scripts/deploy-process-audio-hetzner.sh staging
-```
-
-The candidate starts in verification mode. Only the loopback deployment canaries run in that mode. They check media bytes through the existing extractor and authenticated cookie-provider path. The worker verifies the owned release lock, the paused Temporal media boundary, and the empty host slot before replacing the staging container with the same exact image in render mode. Readback checks the image, staging Sentry configuration and route registration.
-
-An unresolved activation retains the remote deployment metadata and the release operation lock. An active Temporal YouTube host requires a native drain and reviewed handoff before any subsequent replacement. The guarded browser and Workflow smoke remains required for staging readiness.
+The public renderer has no browser credentials. A sign-in challenge cannot authorize an authenticated handoff. Private or age-restricted material may require an authorized local audio upload. Post-live archive retries keep their existing bounded schedule. Use the admin YouTube status page to check admission and renderer identity, then inspect the individual job in Activity.
 
 ## Verification
 

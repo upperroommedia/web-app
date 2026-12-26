@@ -1,5 +1,6 @@
 import { TestWorkflowEnvironment } from '@temporalio/testing';
 import { Worker, type WorkerOptions } from '@temporalio/worker';
+import { ApplicationFailure } from '@temporalio/common';
 import { Context } from '@temporalio/activity';
 import type { WorkflowHandle } from '@temporalio/client';
 import { AwaitSermonAudio, MediaArtifactCleanup, SermonAudioCoordinator } from './index';
@@ -112,6 +113,88 @@ describe('durable media coordinator', () => {
         await Worker.runReplayHistory({ workflowsPath: workflowPath }, await handle.fetchHistory());
       })
     );
+  }, 120_000);
+
+  test('waits through a Moses outage beyond the Activity retry limit and publishes once on recovery', async () => {
+    let probes = 0;
+    const published: number[] = [];
+    const failures: string[] = [];
+    const worker = await createWorker({
+      connection: environment.nativeConnection,
+      taskQueue: queue,
+      workflowsPath: workflowPath,
+      activities: activities({
+        acquireMedia: async () => {
+          if (++probes <= 6) throw ApplicationFailure.nonRetryable('offline', 'MOSES_RENDER_OFFLINE');
+          return { kind: 'ready', hostBound: true };
+        },
+        publishMedia: async (request) => {
+          published.push(request.revision);
+          return { kind: 'ready' };
+        },
+        projectMediaFailure: async (_, code) => {
+          failures.push(code);
+        },
+      }),
+    });
+    await runWorker(worker, async () => {
+      const handle = await environment.client.workflow.start(SermonAudioCoordinator, {
+        workflowId: 'media-moses-offline',
+        taskQueue: queue,
+        args: [{ initial: ref(1), mediaTaskQueue: queue, controlTaskQueue: queue }],
+      });
+      await waitFor(handle, (state) => state.phase === 'waiting_moses');
+      await handle.result();
+      expect(probes).toBe(7);
+      expect(published).toEqual([1]);
+      expect(failures).toEqual([]);
+      const history = await handle.fetchHistory();
+      expect(
+        history.events?.filter(
+          (event) => event.timerStartedEventAttributes?.startToFireTimeout?.seconds?.toString() === '300'
+        )
+      ).toHaveLength(6);
+      await Worker.runReplayHistory({ workflowsPath: workflowPath }, history);
+    });
+  }, 120_000);
+
+  test('a superseding edit cancels the offline timer without dispatching the stale request', async () => {
+    const acquired: number[] = [];
+    const failures: string[] = [];
+    const published: number[] = [];
+    const worker = await createWorker({
+      connection: environment.nativeConnection,
+      taskQueue: queue,
+      workflowsPath: workflowPath,
+      activities: activities({
+        acquireMedia: async (request) => {
+          acquired.push(request.revision);
+          if (request.revision === 1) throw ApplicationFailure.nonRetryable('offline', 'MOSES_RENDER_OFFLINE');
+          return { kind: 'ready', hostBound: true };
+        },
+        publishMedia: async (request) => {
+          published.push(request.revision);
+          return { kind: 'ready' };
+        },
+        projectMediaFailure: async (_, code) => {
+          failures.push(code);
+        },
+      }),
+    });
+    await runWorker(worker, async () => {
+      const handle = await environment.client.workflow.start(SermonAudioCoordinator, {
+        workflowId: 'media-moses-superseded',
+        taskQueue: queue,
+        args: [{ initial: ref(1), mediaTaskQueue: queue, controlTaskQueue: queue }],
+      });
+      await waitFor(handle, (state) => state.phase === 'waiting_moses');
+      await handle.signal('media.request', ref(2));
+      await handle.result();
+      expect(acquired).toEqual([1, 2]);
+      expect(published).toEqual([2]);
+      expect(failures).toEqual(['SUPERSEDED']);
+      await Worker.runReplayHistory({ workflowsPath: workflowPath }, await handle.fetchHistory());
+    });
   }, 120_000);
 
   test('coalesces edits while processing and replays recorded history', async () => {
