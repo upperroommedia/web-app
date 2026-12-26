@@ -50,5 +50,11 @@ export default function firebaseAppHostingImageLoader({ src, width, quality }) {
     { operation: "output", format: "webp", quality: quality || 75 },
   ];
 
-  return `/_fah/image/process?operations=${encodeURIComponent(JSON.stringify(operations))}`;
+  // Use only the two first-party public endpoints. Never interpolate a
+  // configurable origin into a URL that can carry a Storage download token.
+  const project = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID;
+  const base = project === "urm-app" || project === "urm-app-staging"
+    ? `https://us-central1-${project}.cloudfunctions.net/kit-image-processing-api-handler`
+    : "/_fah/image";
+  return `${base}/process?operations=${encodeURIComponent(JSON.stringify(operations))}`;
 }

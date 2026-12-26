@@ -61,6 +61,12 @@ describe('createFunction helpers', () => {
     });
   });
 
+  it('allows the server to finish waiting for a shared list and publish before the client times out', async () => {
+    const { createFunctionV2 } = await import('../../utils/createFunction');
+    createFunctionV2('addtolist');
+    expect(httpsCallableMock).toHaveBeenCalledWith({ app: 'functions-instance' }, 'addtolist', { timeout: 195_000 });
+  });
+
   it('leaves primitive payloads unchanged when metadata is provided', async () => {
     const callable = jest.fn().mockResolvedValue({ data: 'ok' });
     httpsCallableMock.mockReturnValue(callable);

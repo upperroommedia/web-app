@@ -169,6 +169,14 @@ test('sibling ownership, committed projections and original unknown requests sur
         }),
       }
     );
+  jest.mocked(withSubsplashLocks).mockRejectedValueOnce({ details: { code: 'SUBSPLASH_LOCK_BUSY' } });
+  await expect(run()).rejects.toMatchObject({ code: 'PUBLISHING_LIST_RESOURCE_BUSY' });
+  expect(writes).toEqual([]);
+  expect(jest.mocked(withSubsplashLocks)).toHaveBeenCalledWith(
+    ['media-item:media'],
+    expect.any(Function),
+    expect.objectContaining({ waitTimeoutMs: 0 })
+  );
   await expect(run()).rejects.toMatchObject({ code: 'PROVIDER_MUTATION_UNRESOLVED' });
   expect(writes.sort()).toEqual(['remote-a', 'remote-b', 'remote-c']);
   expect(records.get(sessionPath(operationFor('a')))?.state).toBe('active');

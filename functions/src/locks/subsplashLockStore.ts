@@ -145,6 +145,14 @@ export const acquireWithWait = async (
   }
 };
 
+// This is only a hint for retry pacing. Ownership always requires another
+// transaction, even if this read observes a free or expired lease.
+export const isSubsplashLockActive = async (lockKey: string): Promise<boolean> => {
+  const snapshot = await getLockRef(lockKey).get();
+  const record = parseLockRecord(lockKey, snapshot.val());
+  return !!record && record.leaseExpiresAtMs > Date.now();
+};
+
 export interface HeartbeatOptions {
   ownerToken: string;
   leaseTtlMs?: number;
