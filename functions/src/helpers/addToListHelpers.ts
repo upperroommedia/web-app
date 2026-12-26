@@ -126,10 +126,14 @@ export async function freezeListMutationProjection(options: {
     if (!root.exists) throw new Error('PUBLISHING_LIST_CANONICAL_ROOT_MISSING');
     const rootData = root.data()!,
       projection = await tx.get(root.ref.collection('listItems'));
-    const content = options.rows.filter(
-      (row) =>
-        !(row.type === 'list' && row._embedded.list?.id === (options.continuationListId ?? physicalData.moreSermonsRef))
-    );
+    const continuation = options.continuationListId ?? physicalData.moreSermonsRef;
+    const links = continuation
+      ? options.rows.filter((row) => row.type === 'list' && row._embedded.list?.id === continuation)
+      : [];
+    // Deleting a collapsed page can remove its link. Any remaining link must be unique and last.
+    if (links.length > 1 || (links.length === 1 && links[0] !== options.rows[options.rows.length - 1]))
+      throw new Error('PUBLISHING_LIST_CONTINUATION_INVALID');
+    const content = links.length ? options.rows.slice(0, -1) : options.rows;
     const contentCount = content.length,
       rootMembershipData = { ...rootData };
     delete rootMembershipData.count;
@@ -316,7 +320,11 @@ export async function freezeListMutationProjection(options: {
         (pending.path !== physical.ref.path &&
           (pending.data.rootListId !== rootId ||
             (pending.data.subsplashId ?? snapshot.get('subsplashId')) !== options.continuationListId ||
-            (snapshot.exists && snapshot.get('rootListId') !== undefined && snapshot.get('rootListId') !== rootId))) ||
+            (snapshot.exists &&
+              (snapshot.get('isMoreSermonsList') !== true ||
+                snapshot.get('isRootList') === true ||
+                snapshot.get('rootListId') !== rootId ||
+                snapshot.get('overflowDepth') !== pending.data.overflowDepth)))) ||
         (pending.path === physical.ref.path && pending.data.moreSermonsRef !== options.continuationListId)
       )
         throw new Error('PUBLISHING_LIST_PENDING_SCOPE_INVALID');
