@@ -182,7 +182,7 @@ export const createFunctionV2 = <T = unknown, R = unknown, M extends object = Ca
   const callable = httpsCallable<T, R>(
     functions,
     name,
-    name === 'uploadtosoundcloud' ? { timeout: 600_000 } : undefined
+    name === 'uploadtosoundcloud' ? { timeout: 600_000 } : name === 'addtolist' ? { timeout: 195_000 } : undefined
   );
   return async (data: T, options?: CallableCallOptions<M>) => {
     const payload = mergeCallableDataWithMetadata(data, options);

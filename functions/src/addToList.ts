@@ -17,7 +17,7 @@ import { Timestamp, type DocumentReference, type QueryDocumentSnapshot } from 'f
 import { canUserRolePublish } from '@upperroom/shared/types/User';
 import { OverflowBehavior } from '@upperroom/shared/types/List';
 import handleError from './handleError';
-import { withSubsplashLocks } from './locks/withSubsplashLocks';
+import { withListPublishLocks } from './locks/withListPublishLocks';
 import { withIdempotency } from './locks/withIdempotency';
 import { subsplashSecretsWithRuntimeAlerts } from './subsplashSecrets';
 import {
@@ -606,12 +606,14 @@ const applyRemoveOldestMutation = async ({
   currentRows,
   finalRows,
   token,
+  refreshVisibleCount = false,
 }: {
   listId: string;
   itemId: string;
   currentRows: SubsplashListRow[];
   finalRows: SubsplashListRow[];
   token: string;
+  refreshVisibleCount?: boolean;
 }): Promise<SubsplashListRow[]> => {
   const finalRowIds = new Set(
     finalRows
@@ -634,6 +636,12 @@ const applyRemoveOldestMutation = async ({
 
   try {
     await deleteExistingRowsMissingFromTarget(listId, currentRows, finalRows, token);
+    // Some full lists still count hidden rows after DELETE. Reconcile only
+    // the surviving IDs before asking Subsplash to create the new row. This
+    // avoids a rejected create and keeps the full intended visible capacity.
+    if (refreshVisibleCount && rowsToDelete.length === 1 && visibleRowsAfterDelete.length > 0) {
+      await patchListRows(listId, visibleRowsAfterDelete, token);
+    }
     let finalRowsSnapshot: SubsplashListRow[];
     try {
       finalRowsSnapshot = await patchListRows(listId, finalRows, token);
@@ -1369,6 +1377,7 @@ async function processListStepOnce(
           currentRows,
           finalRows,
           token,
+          refreshVisibleCount: phantomRowCount > 0 && enforcedRowCount >= physicalMaxRowCount,
         });
       } else {
         throw new HttpsError('failed-precondition', 'List overflowed and no valid behavior set');
@@ -1631,7 +1640,7 @@ const recoverPlacementAfterFailedMutation = async ({
 };
 
 const addToList = onCall(
-  { secrets: subsplashSecretsWithRuntimeAlerts, memory: '512MiB' },
+  { secrets: subsplashSecretsWithRuntimeAlerts, memory: '512MiB', timeoutSeconds: 180 },
   async (request: CallableRequest<AddtoListInputType>): Promise<AddToListOutputType> => {
     listDebugLog('addToList.callable.start', {
       uid: request.auth?.uid,
@@ -1753,9 +1762,7 @@ const addToList = onCall(
       };
 
       const executeLockedMutation = async (): Promise<AddToListOutputType> => {
-        return withSubsplashLocks(lockKeys, runMutation, {
-          ...(operationKey ? { operationKey } : {}),
-        });
+        return withListPublishLocks(lockKeys, runMutation, operationKey);
       };
 
       const output = operationKey

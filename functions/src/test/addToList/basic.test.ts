@@ -1876,6 +1876,7 @@ describe('addToList - Basic Functionality (Real Firestore Emulator)', () => {
       const listId = 'removeoldest-desynced-200-199';
       subsplashMock.createList(listId, 'Latest List Desynced', 200, 200);
       subsplashMock.failPatchWhenAtCapacityWithNewRows(listId);
+      subsplashMock.failPatchWhenHiddenCapacityIsFull(listId);
 
       const initialRows: SubsplashListRow[] = Array.from({ length: 199 }, (_, index) => ({
         id: `row-${index + 1}`,
@@ -1920,6 +1921,7 @@ describe('addToList - Basic Functionality (Real Firestore Emulator)', () => {
       const patchEvents = subsplashMock
         .getHistory()
         .filter((entry) => entry.event === 'patch' && entry.listId === listId);
+      expect(patchEvents.at(-2)?.rows).toHaveLength(198);
       expect(patchEvents.at(-1)?.rows).toHaveLength(199);
     });
 

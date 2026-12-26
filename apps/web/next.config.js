@@ -157,6 +157,9 @@ if (sentryDsn) {
 
 const nextConfig = {
   output: 'standalone',
+  // A scale-from-zero instance should load only the requested route. Preloading
+  // every admin/API entry competes with the first page for the single CPU.
+  experimental: { preloadEntriesOnStart: false },
   outputFileTracingRoot: repoRoot,
   reactStrictMode: true,
   env: {
