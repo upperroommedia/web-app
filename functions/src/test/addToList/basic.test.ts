@@ -435,12 +435,12 @@ describe('addToList - Basic Functionality (Real Firestore Emulator)', () => {
     expect(updatedOverflowRows[0]._embedded['media-item']?.id).toBe('root-item-197');
   });
 
-  it('adopts an existing nested list as the overflow list when its title matches the root list', async () => {
+  it('recovers a remote-only terminal page from its exact generated title and page number', async () => {
     const rootListId = 'root-adopt-overflow';
     const existingOverflowListId = 'existing-overflow-list';
 
     subsplashMock.createList(rootListId, 'Fr. Anthony Messeh', 5);
-    subsplashMock.createList(existingOverflowListId, 'More Fr Anthony sermons archive', 0);
+    subsplashMock.createList(existingOverflowListId, 'More Fr. Anthony Messeh sermons', 0, 5, 'Page 1');
     subsplashMock.listRows.set(rootListId, [
       {
         id: 'row-0',
@@ -494,7 +494,7 @@ describe('addToList - Basic Functionality (Real Firestore Emulator)', () => {
         type: 'list',
         _embedded: {
           'source-list': { id: rootListId },
-          'list': { id: existingOverflowListId, title: 'More Fr Anthony sermons archive' },
+          'list': { id: existingOverflowListId, title: 'More Fr. Anthony Messeh sermons' },
         },
       },
     ]);
@@ -763,6 +763,7 @@ describe('addToList - Basic Functionality (Real Firestore Emulator)', () => {
     
     // Create Firestore documents
     await createListDocument({
+      id: listA,
       subsplashId: listA,
       title: 'List A',
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
@@ -770,6 +771,9 @@ describe('addToList - Basic Functionality (Real Firestore Emulator)', () => {
     });
     await createListDocument({
       subsplashId: listB,
+      isMoreSermonsList: true,
+      rootListId: listA,
+      overflowDepth: 1,
       title: 'List B',
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
     });
@@ -841,6 +845,7 @@ describe('addToList - Basic Functionality (Real Firestore Emulator)', () => {
       type: 'media-item',
       _embedded: { 'source-list': { id: listB }, 'media-item': { id: `b-item-${i}` } }
     }));
+    subsplashMock.createList('list-c-placeholder', 'Standalone series');
     rowsB.push({
       id: 'b-link',
       app_key: '9XTSHD',
@@ -853,6 +858,7 @@ describe('addToList - Basic Functionality (Real Firestore Emulator)', () => {
     
     // Create Firestore documents
     await createListDocument({
+      id: listA,
       subsplashId: listA,
       title: 'List A',
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
@@ -860,6 +866,9 @@ describe('addToList - Basic Functionality (Real Firestore Emulator)', () => {
     });
     await createListDocument({
       subsplashId: listB,
+      isMoreSermonsList: true,
+      rootListId: listA,
+      overflowDepth: 1,
       title: 'List B',
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
     });
@@ -995,6 +1004,7 @@ describe('addToList - Basic Functionality (Real Firestore Emulator)', () => {
     
     // Create Firestore documents
     await createListDocument({
+      id: listA,
       subsplashId: listA,
       title: 'List A',
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
@@ -1002,12 +1012,18 @@ describe('addToList - Basic Functionality (Real Firestore Emulator)', () => {
     });
     await createListDocument({
       subsplashId: listB,
+      isMoreSermonsList: true,
+      rootListId: listA,
+      overflowDepth: 1,
       title: 'List B',
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
       moreSermonsRef: listC,
     });
     await createListDocument({
       subsplashId: listC,
+      isMoreSermonsList: true,
+      rootListId: listA,
+      overflowDepth: 2,
       title: 'List C',
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
     });

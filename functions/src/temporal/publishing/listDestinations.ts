@@ -1,4 +1,6 @@
 import { type Firestore, type Transaction } from 'firebase-admin/firestore';
+import { OverflowBehavior } from '@upperroom/shared/types/List';
+import { preparePublishingContinuation } from '../../helpers/publishContinuation';
 import { uploadStatus } from '@upperroom/shared/types/SermonTypes';
 import type { SubsplashMediaItem } from '@upperroom/contracts/types/Subsplash';
 import { runWithPublishingListDestinationProjection } from '../../helpers/addToListHelpers';
@@ -160,6 +162,15 @@ export async function publishListDestinations({
           const list = (await listRef.get()).data();
           if (!list || (list.rootListId || listId) !== rootId || list.subsplashId !== remoteId)
             return changedBeforeSend();
+          if (!original.exists && !list.moreSermonsRef && list.overflowBehavior === OverflowBehavior.CREATENEWLIST) {
+            try {
+              await preparePublishingContinuation(remoteId, rootId, token, authorize);
+            } catch (error) {
+              if ((error as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)
+                throw failure('PUBLISHING_LIST_RESOURCE_BUSY');
+              throw error;
+            }
+          }
           const rebuild = () =>
             buildPublishingListDestinationPlan({ db, ref, intent, listId, rootId, remoteId, mediaId, operation });
           const plan = await rebuild().catch((error: unknown) => {

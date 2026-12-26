@@ -414,6 +414,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
 
     // Create Firestore documents
     await createListDocument({
+      id: listA,
       subsplashId: listA,
       title: 'List A',
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
@@ -421,6 +422,9 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     });
     await createListDocument({
       subsplashId: listB,
+      isMoreSermonsList: true,
+      rootListId: listA,
+      overflowDepth: 1,
       title: 'List B',
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
     });
@@ -495,6 +499,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     const rootFirestoreId = await createListDocument({
       subsplashId: rootListId,
       title: 'Recover Root',
+      id: rootListId,
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
       moreSermonsRef: overflowListId,
       count: 10,
@@ -875,6 +880,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     await createListDocument({
       subsplashId: listId,
       title: 'Stale Preflight Root',
+      id: listId,
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
       moreSermonsRef: overflowListId,
       count: 3,
@@ -882,6 +888,9 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     await createListDocument({
       subsplashId: overflowListId,
       title: 'More Stale Preflight Root',
+      isMoreSermonsList: true,
+      rootListId: listId,
+      overflowDepth: 1,
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
       count: 0,
     });
@@ -961,6 +970,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     await createListDocument({
       subsplashId: listId,
       title: 'Persistent Stale Root',
+      id: listId,
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
       moreSermonsRef: overflowListId,
       count: 3,
@@ -968,6 +978,9 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     await createListDocument({
       subsplashId: overflowListId,
       title: 'More Persistent Stale Root',
+      isMoreSermonsList: true,
+      rootListId: listId,
+      overflowDepth: 1,
       overflowBehavior: OverflowBehavior.CREATENEWLIST,
       count: 0,
     });
