@@ -186,7 +186,7 @@ const ImageSelector = (props: {
       .catch(() => {
         if (!cancelled)
           setUploadError(
-            'The image finished processing, but its details could not be refreshed. Find it in the image library or Activity.'
+            'The image finished processing, but its details could not be refreshed. Find it in the image library.'
           );
       });
     return () => {

@@ -110,7 +110,7 @@ it('admits YouTube once without uploading bytes or claiming processing finished'
   );
   expect(uploadBytesResumable).not.toHaveBeenCalled();
   expect(progress).toHaveBeenLastCalledWith(
-    expect.objectContaining({ message: 'Request saved. Follow audio processing in Activity.' })
+    expect.objectContaining({ message: 'Request saved. You can track audio processing on the sermon page.' })
   );
 });
 

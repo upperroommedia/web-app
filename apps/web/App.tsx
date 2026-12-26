@@ -1,6 +1,7 @@
 import './styles/globals.css';
 import { Outlet, useMatches } from 'react-router';
 import { ProviderEnvironmentProvider } from './context/provider/ProviderEnvironmentContext';
+import AdminDebugProvider from './context/user/AdminDebugProvider';
 import { UserProvider } from './context/user/UserContext';
 import { ThemeProvider as MuiThemeProvider } from '@mui/material/styles';
 import CssBaseline from '@mui/material/CssBaseline';
@@ -71,13 +72,15 @@ function App() {
         <link rel="preconnect" href={`https://${algoliaAppId}-dsn.algolia.net`} crossOrigin="anonymous" />
       )}
       <UserProvider>
-        <ProviderEnvironmentProvider>
-          <NextThemesProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
-            <AlgoliaSearchProvider>
-              <AppContent />
-            </AlgoliaSearchProvider>
-          </NextThemesProvider>
-        </ProviderEnvironmentProvider>
+        <AdminDebugProvider>
+          <ProviderEnvironmentProvider>
+            <NextThemesProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
+              <AlgoliaSearchProvider>
+                <AppContent />
+              </AlgoliaSearchProvider>
+            </NextThemesProvider>
+          </ProviderEnvironmentProvider>
+        </AdminDebugProvider>
       </UserProvider>
     </>
   );

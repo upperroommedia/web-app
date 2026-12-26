@@ -1,3 +1,4 @@
+import { useAdminDebug } from '../../context/user/AdminDebugContext';
 import {
   SIMULATION_SCENARIO_LABELS,
   hasConfirmedCapturedEmail,
@@ -49,7 +50,7 @@ interface Props {
 export default function JobStatusPanel({ job, compact = false, stale = false, showEntityLink = true }: Props) {
   const { user } = useAuth();
   const canCommand = Boolean(user && (user.isAdmin() || user.uid === job.requestedBy));
-  const canReview = Boolean(user?.isAdmin());
+  const canReview = useAdminDebug().enabled && Boolean(user?.isAdmin());
   const [submitting, setSubmitting] = useState<DurableAction | null>(null);
   const [notice, setNotice] = useState<{ error: boolean; message: string; scope: string } | null>(null);
   const [remoteId, setRemoteId] = useState('');
@@ -266,10 +267,12 @@ export default function JobStatusPanel({ job, compact = false, stale = false, sh
                 Inspect simulated destinations
               </Button>
             )}
-            <Typography variant="caption" color="text.secondary">
-              Scenario: {SIMULATION_SCENARIO_LABELS[job.providerExecution.scenario]}. Retries retain this scenario.{' '}
-              Profile: {job.providerExecution.profileId} · version {job.providerExecution.version}.
-            </Typography>
+            {canReview && (
+              <Typography variant="caption" color="text.secondary">
+                Scenario: {SIMULATION_SCENARIO_LABELS[job.providerExecution.scenario]}. Retries retain this scenario.{' '}
+                Profile: {job.providerExecution.profileId} · version {job.providerExecution.version}.
+              </Typography>
+            )}
           </Stack>
         )}
         {job.entity.label && (
@@ -321,7 +324,7 @@ export default function JobStatusPanel({ job, compact = false, stale = false, sh
                     />
                   )}
                   {percent !== undefined && <Typography variant="caption">{percent}% of this step</Typography>}
-                  {step.attempt > 1 && (
+                  {canReview && step.attempt > 1 && (
                     <Typography variant="caption" display="block">
                       Attempt {step.attempt}
                     </Typography>
@@ -461,7 +464,8 @@ export default function JobStatusPanel({ job, compact = false, stale = false, sh
           <Stack spacing={1}>
             <Typography variant="subtitle2">Stop remaining simulated list work</Typography>
             <Typography variant="body2">
-              Review the committed list change first. The stop keeps that simulated change and ends the remaining list work.
+              Review the committed list change first. The stop keeps that simulated change and ends the remaining list
+              work.
             </Typography>
             {currentReview?.state === 'pending' && (
               <Alert severity="info">Waiting for the staging worker to verify the committed change.</Alert>
@@ -989,16 +993,18 @@ export default function JobStatusPanel({ job, compact = false, stale = false, sh
                 Resume source upload
               </Button>
             )}
-          {job.attention?.kind === 'reconnect_provider' && job.attention.provider === 'youtube' && (
+          {canReview && job.attention?.kind === 'reconnect_provider' && job.attention.provider === 'youtube' && (
             <Button component={Link} href="/admin/youtube-auth" size="small">
               Reconnect YouTube
             </Button>
           )}
-          {job.attention?.kind === 'reconnect_provider' && job.attention.provider === 'soundcloud' && canReview && (
-            <Button component={Link} href="/admin/advanced" size="small">
-              Reconnect SoundCloud
-            </Button>
-          )}
+          {job.attention?.kind === 'reconnect_provider' &&
+            job.attention.provider === 'soundcloud' &&
+            user?.isAdmin() && (
+              <Button component={Link} href="/admin/advanced" size="small">
+                Reconnect SoundCloud
+              </Button>
+            )}
           {sourceJobId && canReview && (
             <Button component={Link} href={`/admin/activity/${encodeURIComponent(sourceJobId)}`} size="small">
               Related task

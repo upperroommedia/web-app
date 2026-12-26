@@ -1,3 +1,4 @@
+import { useAdminDebug } from '../../context/user/AdminDebugContext';
 import type { DurableEntityRef, DurableJobRef } from '@upperroom/contracts/temporal';
 import Alert from '@mui/material/Alert';
 import Stack from '@mui/material/Stack';
@@ -5,13 +6,17 @@ import Typography from '@mui/material/Typography';
 import { useEntityJobs } from '../../hooks/useDurableJobs';
 import JobStatusPanel from './JobStatusPanel';
 
-export default function EntityJobHistory({
-  entity,
-  activeRefs,
-}: {
+interface Props {
   entity: DurableEntityRef;
   activeRefs?: Record<string, DurableJobRef | undefined>;
-}) {
+}
+
+export default function EntityJobHistory(props: Props) {
+  const { enabled } = useAdminDebug();
+  return enabled ? <History {...props} /> : null;
+}
+
+function History({ entity, activeRefs }: Props) {
   const { jobs, loading, error, stale } = useEntityJobs(entity, activeRefs);
   return (
     <Stack spacing={1.5} component="section" aria-label="Recent activity">

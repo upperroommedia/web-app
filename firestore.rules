@@ -118,6 +118,13 @@ service cloud.firestore {
 
     match /_durableAccountClaimResources/{document=**} { allow read, write: if false; }
 
+    match /adminPreferences/{userId} {
+      allow get: if isAdmin() && request.auth.uid == userId;
+      allow create, update: if isAdmin() && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(['debugMode'])
+        && request.resource.data.debugMode is bool;
+    }
+
     match /users/{userId} {
       // Account records and durable job links are server-authored.
       allow read: if isAdmin() || (isAuthorized() && request.auth.uid == userId);

@@ -1,6 +1,10 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
+let debugMode = true;
+jest.mock('../context/user/AdminDebugContext', () => ({
+  useAdminDebug: () => ({ enabled: debugMode, loading: false }),
+}));
 let isAdmin = false;
 let authenticated = true;
 jest.mock('../context/user/UserContext', () => ({
@@ -26,6 +30,7 @@ function renderPage() {
   );
 }
 beforeEach(() => {
+  debugMode = true;
   authenticated = true;
   isAdmin = false;
   mountOperationalPage.mockClear();
@@ -39,7 +44,13 @@ it('does not mount operational content while identity is unavailable', () => {
   expect(renderPage()).not.toContain('Operational task details');
   expect(mountOperationalPage).not.toHaveBeenCalled();
 });
-it('mounts the operational page for an administrator', () => {
+it('keeps bookmarked tools unmounted for an admin without debug mode', () => {
+  isAdmin = true;
+  debugMode = false;
+  expect(renderPage()).toContain('turn on debug mode');
+  expect(mountOperationalPage).not.toHaveBeenCalled();
+});
+it('mounts the operational page for an administrator who opted in', () => {
   isAdmin = true;
   expect(renderPage()).toContain('Operational task details');
   expect(mountOperationalPage).toHaveBeenCalledTimes(1);

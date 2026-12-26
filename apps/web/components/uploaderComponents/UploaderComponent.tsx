@@ -1,3 +1,4 @@
+import { useAdminDebug } from '../../context/user/AdminDebugContext';
 /**
  * Page for uploaders to use to upload, trim, and add intro/outro to audio file
  */
@@ -126,6 +127,7 @@ type FormErrors = {
 const emptySermon = createEmptySermon();
 
 const Uploader = (props: UploaderProps) => {
+  const { enabled: debugMode } = useAdminDebug();
   const getFormErrorInitialState = useCallback(
     (): FormErrors =>
       !props.existingSermon
@@ -370,8 +372,12 @@ const Uploader = (props: UploaderProps) => {
   }, []);
 
   const unsaved = Boolean(isUploading || (sermonEdited && !uploadReceipt && !resumeJobId));
-  useBlocker(() => unsaved && !isIntentionalNavigation() &&
-    !window.confirm('You have unsaved changes - are you sure you wish to leave this page?'));
+  useBlocker(
+    () =>
+      unsaved &&
+      !isIntentionalNavigation() &&
+      !window.confirm('You have unsaved changes - are you sure you wish to leave this page?')
+  );
 
   useEffect(() => {
     if (!unsaved) return;
@@ -1039,7 +1045,7 @@ const Uploader = (props: UploaderProps) => {
             View Sermon
           </Button>
         )}
-        {props.user.isAdmin() && (
+        {debugMode && props.user.isAdmin() && (
           <Button sx={{ mt: 2 }} onClick={() => void router.push('/admin/activity')}>
             Open Activity
           </Button>
@@ -1060,13 +1066,18 @@ const Uploader = (props: UploaderProps) => {
           display: 'grid',
           gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'minmax(0, 4fr) minmax(200px, 1fr)' },
           width: '100%',
-          maxWidth: 1080,
-          gap: { xs: 2, md: '12px 32px' },
+          maxWidth: { xs: '100%', lg: '80%' },
+          gap: { xs: 2, md: '12px 32px', lg: '12px 100px' },
           mx: 'auto',
           alignItems: 'start',
         }}
       >
-        <Typography component="h1" variant="h4" sx={{ gridColumn: '1/-1', mb: 1 }}>
+        <Typography
+          component="h1"
+          variant="h4"
+          align="center"
+          sx={{ fontWeight: 700, fontSize: 32, gridColumn: '1/-1', mt: { xs: 0, md: 3 }, mb: { xs: 1, md: 2.5 } }}
+        >
           {props.existingSermon ? 'Edit Sermon' : 'Uploader'}
         </Typography>
         {(catalogErrors.subtitles || catalogErrors.latest) && (
@@ -1291,7 +1302,7 @@ const Uploader = (props: UploaderProps) => {
             </div>
           )}
         </Box>
-        <Box sx={{ mx: 'auto', minWidth: 0, width: '100%', maxWidth: 300 }}>
+        <Box sx={{ alignSelf: 'center', mx: 'auto', minWidth: 0, width: '100%', maxWidth: 300 }}>
           <ImageViewer
             images={sermon.images}
             speaker={sermon.speakers[0]}

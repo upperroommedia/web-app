@@ -25,6 +25,7 @@ import IconButton from '@mui/material/IconButton';
 import CloseIcon from '@mui/icons-material/Close';
 import UserTable from '../../components/UserTable';
 import useAuth from '../../context/user/UserContext';
+import { useAdminDebug } from '../../context/user/AdminDebugContext';
 import {
   CreateInviteResultData,
   INVITE_ROLES,
@@ -89,6 +90,7 @@ const fetchUsersWithDedupe = async (): Promise<DirectoryUserWithLoading[]> => {
 };
 
 const AdminUsers = () => {
+  const { enabled: debugMode } = useAdminDebug();
   const isMountedRef = useRef(true);
   const { jobs, stale: jobsStale } = useVisibleJobs();
   const accountJobs = jobs.filter((job) =>
@@ -100,7 +102,9 @@ const AdminUsers = () => {
     .join(',');
   const [usersWithLoading, setUsersWithLoading] = useState<DirectoryUserWithLoading[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
-  const [pageNotice, setPageNotice] = useState<{ severity: NoticeSeverity; text: string } | null>(null);
+  const [pageNotice, setPageNotice] = useState<{ severity: NoticeSeverity; text: string; detail?: string } | null>(
+    null
+  );
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<InviteRoleType>('uploader');
@@ -131,9 +135,12 @@ const AdminUsers = () => {
         setUsersWithLoading(users);
       }
     } catch (error) {
-      const text = error instanceof Error ? error.message : 'Failed to load users';
       if (isMountedRef.current) {
-        setPageNotice({ severity: 'error', text });
+        setPageNotice({
+          severity: 'error',
+          text: 'Could not load users. Refresh to try again.',
+          detail: error instanceof Error ? error.message : undefined,
+        });
       }
     } finally {
       if (isMountedRef.current) {
@@ -156,9 +163,12 @@ const AdminUsers = () => {
         setInvites(response.data.invites);
       }
     } catch (error) {
-      const text = error instanceof Error ? error.message : 'Failed to load invites';
       if (isMountedRef.current) {
-        setPageNotice({ severity: 'error', text });
+        setPageNotice({
+          severity: 'error',
+          text: 'Could not load invites. Refresh to try again.',
+          detail: error instanceof Error ? error.message : undefined,
+        });
       }
     } finally {
       if (isMountedRef.current) {
@@ -183,9 +193,12 @@ const AdminUsers = () => {
         setRoleRequests(response.data.roleRequests.filter((roleRequest) => roleRequest.status === 'pending'));
       }
     } catch (error) {
-      const text = error instanceof Error ? error.message : 'Failed to load role requests';
       if (isMountedRef.current) {
-        setPageNotice({ severity: 'error', text });
+        setPageNotice({
+          severity: 'error',
+          text: 'Could not load role requests. Refresh to try again.',
+          detail: error instanceof Error ? error.message : undefined,
+        });
       }
     } finally {
       if (isMountedRef.current) {
@@ -262,7 +275,7 @@ const AdminUsers = () => {
       if (typeof result?.expiresAtMs === 'number') setInviteExpiresAtMs(result.expiresAtMs);
       setInviteNotice({
         severity: 'info',
-        text: 'Invite created. Email delivery is tracked in Activity; you can close this dialog.',
+        text: 'Invite created. You can close this dialog while the email is being sent.',
       });
       await fetchInvites();
     } catch (error) {
@@ -337,7 +350,7 @@ const AdminUsers = () => {
         setInviteRole(result!.invitedRole as InviteRoleType);
       setInviteDeliveryStatus(null);
       setInviteEmailError(null);
-      setInviteNotice({ severity: 'info', text: 'Replacement invite created. Email delivery is tracked in Activity.' });
+      setInviteNotice({ severity: 'info', text: 'Replacement invite created. Email delivery is pending.' });
       await fetchInvites();
     } catch (error) {
       setPageNotice({
@@ -355,7 +368,7 @@ const AdminUsers = () => {
       await submitDurableIntent({ kind: 'role.assign', entity: { type: 'user', id: uid }, payload: { uid, role } });
       setPageNotice({
         severity: 'info',
-        text: 'Role update accepted. Updated access and session changes are tracked in Activity.',
+        text: 'Role update accepted. Access changes may take a moment.',
       });
     } catch (error) {
       let message = '';
@@ -400,7 +413,7 @@ const AdminUsers = () => {
       });
       setPageNotice({
         severity: 'info',
-        text: 'Request resolution accepted. Role changes and the outcome email are tracked in Activity.',
+        text: 'Request received. Role changes and email delivery may take a moment.',
       });
       setSelectedRoleRequest(null);
     } catch (error) {
@@ -461,6 +474,7 @@ const AdminUsers = () => {
       {pageNotice && (
         <Alert sx={{ mb: 2 }} severity={pageNotice.severity} onClose={() => setPageNotice(null)}>
           {pageNotice.text}
+          {debugMode && pageNotice.detail && <div>{pageNotice.detail}</div>}
         </Alert>
       )}
       {accountJobs.length > 0 && (
@@ -754,7 +768,7 @@ const AdminUsers = () => {
               <Alert severity={inviteDeliveryStatus === 'QUEUED' ? 'success' : 'info'}>
                 {inviteDeliveryStatus === 'QUEUED'
                   ? 'Email queued for delivery.'
-                  : 'Invite link is available. See Activity for email delivery status.'}
+                  : 'Invite link is available. Email delivery has not been confirmed.'}
                 {inviteExpiresAtMs ? ` Expires ${new Date(inviteExpiresAtMs).toLocaleString()}.` : ''}
               </Alert>
               <TextField fullWidth value={generatedInviteUrl} InputProps={{ readOnly: true }} />

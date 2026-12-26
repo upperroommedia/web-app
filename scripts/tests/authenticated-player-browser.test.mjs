@@ -111,6 +111,7 @@ test('runs owned checks serially through unchanged dedicated emulator config', (
     'tests/audio-player.spec.ts',
     'tests/audio-trimmer.spec.ts',
     'tests/player-clear-on-upload.spec.ts',
+    'tests/admin-debug.spec.ts',
   ]);
 });
 
@@ -208,7 +209,7 @@ test('real TypeScript media fixture limits routes and rejects foreign or malform
   }
 });
 test('every media case consumes guarded worker authentication and bounded per-case setup', () => {
-  const casesPerSpec = [4, 9, 4];
+  const casesPerSpec = [4, 9, 4, 1];
   for (const [index, spec] of SPECS.entries()) {
     const source = readFileSync(new URL(`../../apps/web/${spec}`, import.meta.url), 'utf8');
     assert.match(source, /import \{[^}]*createMediaTest[^}]*\} from '\.\/helpers\/mediaTest'/);

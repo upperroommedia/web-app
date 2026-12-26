@@ -56,6 +56,27 @@ describe('durable projection and immutable source rules', () => {
     await assertFails(owner.firestore().doc('durableJobs/job-1').update({ state: 'succeeded' }));
     await assertFails(admin.firestore().doc('durableJobIntents/job-1').get());
   });
+  it('limits debug preferences to the signed-in admin and a single boolean', async () => {
+    const db = environment.authenticatedContext('owner', { role: 'admin' }).firestore();
+    const ref = db.doc('adminPreferences/owner');
+    await assertSucceeds(ref.get());
+    await assertSucceeds(ref.set({ debugMode: true }));
+    await assertSucceeds(ref.update({ debugMode: false }));
+    await assertFails(ref.set({ debugMode: 'true' }));
+    await assertFails(ref.set({ debugMode: true, role: 'admin' }));
+    await assertFails(ref.delete());
+    await assertFails(db.collection('adminPreferences').get());
+    for (const context of [
+      environment.unauthenticatedContext(),
+      environment.authenticatedContext('other', { role: 'admin' }),
+      environment.authenticatedContext('owner', { role: 'publisher' }),
+      environment.authenticatedContext('owner', { role: 'uploader' }),
+    ]) {
+      const restricted = context.firestore().doc('adminPreferences/owner');
+      await assertFails(restricted.get());
+      await assertFails(restricted.set({ debugMode: true }));
+    }
+  });
   it('denies all new private execution and audit records even to browser admins', async () => {
     const collections = [
       'temporalYouTubeAcquisitions',

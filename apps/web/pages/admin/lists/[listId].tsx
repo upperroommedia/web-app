@@ -1,3 +1,4 @@
+import { useAdminDebug } from '../../../context/user/AdminDebugContext';
 import { useProviderEnvironment } from '../../../context/provider/ProviderEnvironmentContext';
 import Link from '../../../routing/Link';
 import { useRouter } from '../../../routing/useRouter';
@@ -670,7 +671,9 @@ const ListDetailsPage = () => {
   const [isSaving, setIsSaving] = useState(false);
   const [markingOverflowRowId, setMarkingOverflowRowId] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
-  const [isAdvancedDebugOpen, setIsAdvancedDebugOpen] = useState(false);
+  const { enabled: debugMode } = useAdminDebug();
+  const [debugExpanded, setIsAdvancedDebugOpen] = useState(false);
+  const isAdvancedDebugOpen = debugMode && debugExpanded;
   const [isPublishedDriftExpanded, setIsPublishedDriftExpanded] = useState(false);
   const [isPublishedDriftLoading, setIsPublishedDriftLoading] = useState(false);
   const [visibleItemsCount, setVisibleItemsCount] = useState(200);
@@ -1374,7 +1377,7 @@ const ListDetailsPage = () => {
               </Alert>
             ) : null}
 
-            {chainView ? (
+            {debugMode && chainView ? (
               <Accordion
                 disableGutters
                 expanded={isAdvancedDebugOpen}

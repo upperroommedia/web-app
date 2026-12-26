@@ -4,6 +4,15 @@ import { renderToStaticMarkup } from 'react-dom/server';
 let pathname = '/admin/activity';
 let count = 0;
 let admin = true;
+let debugMode = false;
+const watchActivity = jest.fn();
+beforeEach(() => {
+  debugMode = false;
+  watchActivity.mockClear();
+});
+jest.mock('../context/user/AdminDebugContext', () => ({
+  useAdminDebug: () => ({ enabled: debugMode }),
+}));
 jest.mock('../routing/useRouter', () => ({ useRouter: () => ({ pathname }) }));
 // Preserve forwarded anchor semantics; the browser suite verifies real React Router navigation.
 jest.mock('../routing/Link', () => ({
@@ -24,7 +33,10 @@ jest.mock('../context/user/UserContext', () => ({
   default: () => ({ user: { role: 'publisher', isAdmin: () => admin }, logoutUser: jest.fn() }),
 }));
 jest.mock('../hooks/useDurableJobs', () => ({
-  useVisibleJobs: () => ({ jobs: Array.from({ length: count }), stale: false, error: null }),
+  useVisibleJobs: () => {
+    watchActivity();
+    return { jobs: Array.from({ length: count }), stale: false, error: null };
+  },
 }));
 import SidebarLayout from '../layout/SidebarLayout';
 function anchors() {
@@ -40,6 +52,7 @@ function namedLink(links: string[], name: string, href: string) {
   return link;
 }
 it.each([0, 1, 100])('keeps Activity a single named link with %i active jobs', (activeJobs) => {
+  debugMode = true;
   count = activeJobs;
   admin = true;
   pathname = '/admin/activity';
@@ -63,6 +76,8 @@ it('renders admin destinations as named anchors without nested interactive butto
   admin = true;
   pathname = '/admin/users';
   const links = anchors();
+  expect(links.some((link) => link.includes('href="/admin/activity"'))).toBe(false);
+  expect(watchActivity).not.toHaveBeenCalled();
   for (const [name, path] of [
     ['Users', 'users'],
     ['Speakers', 'speakers'],
@@ -76,6 +91,7 @@ it('renders admin destinations as named anchors without nested interactive butto
 
 it('places Activity in Administration before the other admin destinations', () => {
   admin = true;
+  debugMode = true;
   const html = renderToStaticMarkup(<SidebarLayout>Page content</SidebarLayout>);
   const administration = html.indexOf('Administration');
   const activityLink = html.indexOf('aria-label="Activity"');
