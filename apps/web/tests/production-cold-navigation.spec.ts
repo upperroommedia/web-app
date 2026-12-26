@@ -15,7 +15,7 @@ test('production cold navigation loads protected page dependencies before redire
   const detailChunks: number[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('response', (response) => {
-    if (/\/_next\/static\/chunks\/pages\/admin\/sermons\//.test(response.url())) {
+    if (/\/assets\/_sermonId_-[^/]+\.js(?:\?|$)/.test(response.url())) {
       detailChunks.push(response.status());
     }
   });
@@ -27,17 +27,12 @@ test('production cold navigation loads protected page dependencies before redire
   await page.goto('/login');
   await expect(page.getByRole('button', { name: /google/i }).first()).toBeVisible();
   await expect(page.getByRole('button', { name: /dev login/i })).toHaveCount(0);
-  await page.evaluate(() => {
-    const next = 'next' in window ? window.next : undefined;
-    if (!next || typeof next !== 'object' || !('router' in next))
-      throw new Error('The production client router is unavailable');
-    const router = next.router;
-    if (!router || typeof router !== 'object' || !('push' in router) || typeof router.push !== 'function')
-      throw new Error('The production client router cannot navigate');
-    return router.push('/admin/sermons/pw-production-cold-navigation');
-  });
+  detailChunks.length = 0;
+  const response = await page.goto('/admin/sermons/pw-production-cold-navigation');
+  expect(response?.status()).toBe(200);
   await expect(page).toHaveURL(/\/login(?:\?|$)/);
   await expect(page.getByRole('button', { name: /google/i }).first()).toBeVisible();
+  expect(new URL(page.url()).searchParams.get('callbackurl')).toBe('/admin/sermons/pw-production-cold-navigation');
   expect(detailChunks).toContain(200);
   expect(errors).toEqual([]);
 });

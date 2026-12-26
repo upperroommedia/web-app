@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
@@ -138,12 +138,23 @@ function fixture(
   };
   return { env, calls, load, context, recreate };
 }
-const bases = ['apps/web/firebase', 'packages/shared/firebase'];
-const initializers = bases.flatMap((base) =>
-  ['firebase', 'firebaseAdmin', 'auth', 'firestore', 'storage', 'database', 'functions'].map(
-    (name) => `${base}/${name}.ts`
-  )
-);
+const shared = 'packages/shared/firebase';
+const bases = ['apps/web/firebase', shared];
+const clients = ['firebase', 'auth', 'firestore', 'storage', 'database', 'functions'];
+const initializers = [
+  ...bases.flatMap((base) => clients.map((name) => `${base}/${name}.ts`)),
+  `${shared}/firebaseAdmin.ts`,
+];
+
+test('the Vite app has no server Admin wrapper or API routes', () => {
+  assert.equal(existsSync(resolve(root, 'apps/web/firebase/firebaseAdmin.ts')), false);
+  const pages = readdirSync(resolve(root, 'apps/web/pages'), { recursive: true, withFileTypes: true });
+  assert.deepEqual(
+    pages.filter((entry) => entry.isFile() && entry.parentPath.includes('/pages/api')),
+    []
+  );
+});
+
 function rejectsBeforeSdk(overrides, options) {
   for (const path of initializers) {
     const f = fixture(overrides, options);
@@ -328,7 +339,7 @@ test('browser origin is an exact allowlist for media and the same-artifact cold-
 });
 test('actual selected existing client and Admin apps must have exact demo binding', () => {
   for (const base of bases) {
-    for (const kind of ['firebase', 'firebaseAdmin']) {
+    for (const kind of base === shared ? ['firebase', 'firebaseAdmin'] : ['firebase']) {
       for (const key of kind === 'firebase'
         ? Object.keys(expectedOptions)
         : ['projectId', 'storageBucket', 'databaseURL']) {
@@ -348,22 +359,20 @@ test('actual selected existing client and Admin apps must have exact demo bindin
     }
   }
 });
-test('source Admin wrappers initialize configured demo options without directly reading credential files', () => {
-  for (const base of bases) {
-    const f = fixture({
-      STORAGE_EMULATOR_HOST: 'http://127.0.0.1:19199',
-      FIREBASE_CONFIG: JSON.stringify({
-        projectId: project,
-        storageBucket: expectedOptions.storageBucket,
-        databaseURL: expectedOptions.databaseURL,
-      }),
-    });
-    f.load(`${base}/firebaseAdmin.ts`);
-    const options = f.calls.find((c) => c.name === 'initializeApp').args[0];
-    assert.equal(options.projectId, project);
-    assert.equal(options.databaseURL, expectedOptions.databaseURL);
-    assert.equal(options.storageBucket, expectedOptions.storageBucket);
-  }
+test('the shared Admin wrapper initializes configured demo options without directly reading credential files', () => {
+  const f = fixture({
+    STORAGE_EMULATOR_HOST: 'http://127.0.0.1:19199',
+    FIREBASE_CONFIG: JSON.stringify({
+      projectId: project,
+      storageBucket: expectedOptions.storageBucket,
+      databaseURL: expectedOptions.databaseURL,
+    }),
+  });
+  f.load(`${shared}/firebaseAdmin.ts`);
+  const options = f.calls.find((c) => c.name === 'initializeApp').args[0];
+  assert.equal(options.projectId, project);
+  assert.equal(options.databaseURL, expectedOptions.databaseURL);
+  assert.equal(options.storageBucket, expectedOptions.storageBucket);
 });
 test('flag-absent production keeps real project config and does not connect any emulator', () => {
   for (const base of bases) {

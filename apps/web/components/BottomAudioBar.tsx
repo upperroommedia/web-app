@@ -2,7 +2,7 @@
  * BottomAudioBar - A floating audio player with glassmorphism effect
  * Inspired by modern music players like Spotify
  */
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Audio, usePlayer } from '@videojs/react/audio';
 import { Container } from '@videojs/react';
 import { connectAudioMediaSession } from '../utils/audioMediaSession';
@@ -189,38 +189,45 @@ function PlaybackMedia({ source, sourceError }: { source: string; sourceError?: 
   const { setReady, setError, getSource } = usePlaybackFeedback();
   const attemptedSource = useRef('');
   const generation = useRef(0);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const whenPlayable = useCallback(
+    (media: HTMLAudioElement) => {
+      if (!source || media.currentSrc !== source || media.readyState < media.HAVE_FUTURE_DATA) return;
+      setReady(true);
+      if (attemptedSource.current === source) return;
+      attemptedSource.current = source;
+      if (!media.paused) return;
+      const current = generation.current;
+      const sourceKey = getSource();
+      void media.play().catch((error: unknown) => {
+        if (generation.current !== current || getSource() !== sourceKey) return;
+        if (error instanceof Error && error.name === 'AbortError') return;
+        setError('Select Play to start audio.');
+      });
+    },
+    [source, setReady, setError, getSource]
+  );
+
   useEffect(() => {
     setReady(false);
     setError(sourceError);
-    attemptedSource.current = '';
-    const current = ++generation.current;
+    // Suspense can prepare a detached audio element. Cached media can fire
+    // canplay before React commits the player and attaches the event handlers.
+    const media = audioRef.current;
+    if (media && !sourceError) whenPlayable(media);
     return () => {
-      if (generation.current === current) generation.current++;
+      generation.current++;
+      attemptedSource.current = '';
     };
-  }, [source, sourceError, setReady, setError]);
+  }, [whenPlayable, sourceError, setReady, setError]);
   return (
     <Audio
+      ref={audioRef}
       src={source || undefined}
       preload="auto"
       onLoadStart={() => setReady(false)}
       onEmptied={() => setReady(false)}
-      onCanPlay={(event) => {
-        setReady(true);
-        if (!source || attemptedSource.current === source) return;
-        attemptedSource.current = source;
-        // Capture blocked autoplay rather than leaving the player spinning forever.
-        const current = generation.current;
-        const sourceKey = getSource();
-        const media = event.currentTarget;
-        if (!media.paused) return;
-        void Promise.resolve()
-          .then(() => media.play())
-          .catch((error: unknown) => {
-            if (generation.current !== current || getSource() !== sourceKey) return;
-            if (error instanceof Error && error.name === 'AbortError') return;
-            setError('Select Play to start audio.');
-          });
-      }}
+      onCanPlay={(event) => whenPlayable(event.currentTarget)}
       onError={(event) => {
         if (event.currentTarget.currentSrc && event.currentTarget.currentSrc !== source) return;
         setReady(false);

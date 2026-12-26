@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 
 /**
  * YouTube trimmer E2E tests. Run with PLAYWRIGHT_BASE_URL=http://localhost:3004 when using
- * next dev -p 3004. Tap-to-load on iOS is not exercised here (tests run in Chrome); manual
+ * vite --port 3004. Tap-to-load on iOS is not exercised here (tests run in Chrome); manual
  * verification on iOS Simulator or device is required for that flow.
  */
 

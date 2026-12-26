@@ -21,7 +21,7 @@ import AddIcon from '@mui/icons-material/Add';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import { Series, seriesConverter } from '../types/Series';
 import useAuth from '../context/user/UserContext';
-import Link from 'next/link';
+import Link from '../routing/Link';
 
 interface SeriesSelectorProps {
   selectedSeries: Series | null;
@@ -158,7 +158,7 @@ const SeriesSelector: FunctionComponent<SeriesSelectorProps> = (props) => {
         {/* Link to series details page if a series is selected */}
         {props.selectedSeries && (
           <Tooltip title="View series details">
-            <Link href={`/admin/series/${props.selectedSeries.id}`} passHref target="_blank">
+            <Link href={`/admin/series/${props.selectedSeries.id}`} target="_blank">
               <IconButton size="small" sx={{ flexShrink: 0 }}>
                 <OpenInNewIcon />
               </IconButton>

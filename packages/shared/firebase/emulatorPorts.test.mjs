@@ -124,24 +124,11 @@ for (const base of ['apps/web/firebase', 'packages/shared/firebase']) {
       'http://127.0.0.1:19000/?ns=demo-urm-default-rtdb'
     );
   });
-  test(`${base}: Admin preserves emulator exec endpoints and supplies configured dev default only when absent`, () => {
-    const f = fixture({
-      ...publicEnv,
-      FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9100',
-      FIRESTORE_EMULATOR_HOST: '127.0.0.1:18081',
-    });
-    f.load(`${base}/firebaseAdmin.ts`);
-    assert.equal(f.env.FIREBASE_AUTH_EMULATOR_HOST, '127.0.0.1:9100');
-    assert.equal(f.env.FIRESTORE_EMULATOR_HOST, '127.0.0.1:18081');
-    const defaults = fixture(publicEnv);
-    defaults.load(`${base}/firebaseAdmin.ts`);
-    assert.equal(defaults.env.FIREBASE_AUTH_EMULATOR_HOST, '127.0.0.1:9100');
-  });
   test(`${base}: production ignores emulator port overrides and preserves real database config`, () => {
     const f = fixture({ NEXT_PUBLIC_FIREBASE_AUTH_EMULATOR_PORT: 'invalid' }, false);
     for (const service of Object.keys(services)) f.load(`${base}/${service}.ts`);
     f.load(`${base}/firebase.ts`);
-    f.load(`${base}/firebaseAdmin.ts`);
+    if (base === 'packages/shared/firebase') f.load(`${base}/firebaseAdmin.ts`);
     assert.equal(f.calls.filter((call) => String(call.name).startsWith('connect')).length, 0);
     assert.equal(
       f.calls
@@ -152,3 +139,17 @@ for (const base of ['apps/web/firebase', 'packages/shared/firebase']) {
     assert.equal(f.env.FIREBASE_AUTH_EMULATOR_HOST, undefined);
   });
 }
+
+test('shared Admin preserves emulator exec endpoints and supplies configured dev default only when absent', () => {
+  const f = fixture({
+    ...publicEnv,
+    FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9100',
+    FIRESTORE_EMULATOR_HOST: '127.0.0.1:18081',
+  });
+  f.load('packages/shared/firebase/firebaseAdmin.ts');
+  assert.equal(f.env.FIREBASE_AUTH_EMULATOR_HOST, '127.0.0.1:9100');
+  assert.equal(f.env.FIRESTORE_EMULATOR_HOST, '127.0.0.1:18081');
+  const defaults = fixture(publicEnv);
+  defaults.load('packages/shared/firebase/firebaseAdmin.ts');
+  assert.equal(defaults.env.FIREBASE_AUTH_EMULATOR_HOST, '127.0.0.1:9100');
+});

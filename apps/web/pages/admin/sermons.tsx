@@ -6,7 +6,7 @@ import Alert from '@mui/material/Alert';
 import Slide from '@mui/material/Slide';
 import Snackbar from '@mui/material/Snackbar';
 import AddIcon from '@mui/icons-material/Add';
-import { useRouter } from 'next/router';
+import { useRouter } from '../../routing/useRouter';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import AppLayout from '../../layout/AppLayout';
 import { formatLockBusyRetryMessage, parseLockBusyDetails } from '../../utils/callableConcurrency';
@@ -71,7 +71,6 @@ const AdminSermons = () => {
   const router = useRouter();
   const { clearCache } = useAlgoliaSearch();
   const processedDeleteIntentRef = useRef<string | null>(null);
-  const [hiddenSermonIds, setHiddenSermonIds] = useState<string[]>([]);
   const [deleteToast, setDeleteToast] = useState<DeleteToastState>({
     open: false,
     severity: 'info',
@@ -97,24 +96,17 @@ const AdminSermons = () => {
       {
         pathname: '/admin/sermons',
         query: remainingQuery,
-      },
-      undefined,
-      { shallow: true }
+      }
     );
   }, [router]);
 
   const deleteIntentPayload = useMemo(() => {
     return getDeleteIntentPayloadFromRoute(router.query, router.asPath);
   }, [router.asPath, router.query]);
-  const effectiveHiddenSermonIds = useMemo(() => {
-    if (!deleteIntentPayload) {
-      return hiddenSermonIds;
-    }
-
-    return hiddenSermonIds.includes(deleteIntentPayload.sermonId)
-      ? hiddenSermonIds
-      : [deleteIntentPayload.sermonId, ...hiddenSermonIds];
-  }, [deleteIntentPayload, hiddenSermonIds]);
+  const effectiveHiddenSermonIds = useMemo(
+    () => deleteIntentPayload ? [deleteIntentPayload.sermonId] : [],
+    [deleteIntentPayload]
+  );
 
   useEffect(() => {
     if (!deleteIntentPayload) {

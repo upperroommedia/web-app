@@ -9,9 +9,9 @@
  * - Click to navigate to details page
  */
 import React, { FunctionComponent, useEffect, useMemo, useState } from 'react';
-import { useRouter } from 'next/router';
-import dynamic from 'next/dynamic';
-import Link from 'next/link';
+import { useRouter } from '../routing/useRouter';
+import deferred from './deferred';
+import Link from '../routing/Link';
 import type { GetUsersByIdsInputType, GetUsersByIdsOutputType } from '@upperroom/contracts/getUsersByIds';
 import Card from '@mui/material/Card';
 import Typography from '@mui/material/Typography';
@@ -50,7 +50,7 @@ import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
 import { jobStateLabel, stoppedRepairMessage } from '../utils/durableJobPresentation';
 import { getSermonProcessing } from '../utils/sermonProcessing';
 
-const ManagePublishingPopup = dynamic(() => import('./ManagePublishingPopup'), { ssr: false });
+const ManagePublishingPopup = deferred(() => import('./ManagePublishingPopup'));
 
 const uploaderCache = new Map<string, DirectoryUser | User>();
 const pendingUploaderIds = new Set<string>();

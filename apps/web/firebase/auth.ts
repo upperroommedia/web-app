@@ -28,7 +28,7 @@ const initializeBrowserAuth = (): Auth => {
       ...(typeof window !== 'undefined' ? { popupRedirectResolver: browserPopupRedirectResolver } : {}),
     });
   } catch (error) {
-    // Next.js hot reload can re-evaluate this module while the Firebase app and
+    // Vite hot reload can re-evaluate this module while the Firebase app and
     // its explicitly configured Auth instance are still alive.
     if (isAlreadyInitializedError(error)) {
       return getAuth(firebase);

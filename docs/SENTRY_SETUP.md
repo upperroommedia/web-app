@@ -20,7 +20,7 @@ Use environment-prefixed commit releases so staging and production never share t
 Current implementation details:
 
 - Hetzner deploys set `SENTRY_RELEASE` from [scripts/deploy-process-audio-hetzner.sh](/Users/yasaad/Projects/upper-room-media/web-app/scripts/deploy-process-audio-hetzner.sh).
-- `apps/web` derives `SENTRY_RELEASE` and `NEXT_PUBLIC_SENTRY_RELEASE` in [apps/web/next.config.js](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/next.config.js).
+- [Vite](../apps/web/vite.config.mts) uses `NEXT_PUBLIC_SENTRY_RELEASE` or derives the web release from the environment and commit SHA.
 - Firebase Functions derive release names in [functions/src/sentry.ts](/Users/yasaad/Projects/upper-room-media/web-app/functions/src/sentry.ts), using the git SHA written by [scripts/write-sentry-build-info.mjs](/Users/yasaad/Projects/upper-room-media/web-app/scripts/write-sentry-build-info.mjs).
 
 ## GitHub Actions release tracking
@@ -42,29 +42,13 @@ The workflows use the official `getsentry/action-release@v3` action with:
 - `set_commits=auto`
 - environment-specific release names
 
-## App Hosting and source maps
+## Web source maps
 
-`apps/web` uses `@sentry/nextjs` and `withSentryConfig(...)`.
+[Browser monitoring](../apps/web/instrumentation-client.ts) initializes once with `@sentry/react`. Browser tracing and error capture start immediately. Session Replay loads separately with all text masked and all media blocked.
 
-Browser monitoring initializes once in `apps/web/instrumentation-client.ts`, including masked Session Replay and router-transition tracing. Do not restore a separate `sentry.client.config.ts`: the webpack SDK injects that legacy entry in addition to Next.js's instrumentation entry, causing duplicate Replay initialization. The instrumentation entry also works with Turbopack.
+Both [Hosting builds](WEB_HOSTING.md) use `WEB_APP_SENTRY_DSN` for the public DSN. Provide `WEB_APP_SENTRY_AUTH_TOKEN` to the build process as `SENTRY_AUTH_TOKEN`. The Vite plugin uploads hidden source maps for the web release and removes them from the published files. The token is never a public environment variable.
 
-For event capture, only `WEB_APP_SENTRY_DSN` is required.
-
-For source map upload during App Hosting builds, also provide `SENTRY_AUTH_TOKEN` to the App Hosting build environment. Without it, browser stack traces will remain minified even if release tracking works.
-
-Current App Hosting setup expects:
-
-- secret: `WEB_APP_SENTRY_AUTH_TOKEN`
-- env var: `SENTRY_AUTH_TOKEN`
-- availability: `BUILD`
-
-This works with the existing [apps/web/next.config.js](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/next.config.js) `withSentryConfig(...)` wrapper, which already passes `authToken: process.env.SENTRY_AUTH_TOKEN`.
-
-Verification target for `web-app`:
-
-- a production `next build` should upload source maps automatically
-- Sentry should show the release and deploy
-- browser frames should resolve by Debug ID instead of showing minified `_next/static/chunks/*.js` output
+Verify the release and deploy in Sentry. Browser frames should resolve by debug ID to the original TypeScript source.
 
 ## GitHub code mappings
 
@@ -161,4 +145,4 @@ If you want a repo link fallback for server-side frames, use:
 - Stack Trace Root: `apps/web/`
 - Source Code Root: `apps/web/`
 
-Do not expect GitHub code mappings alone to replace Next.js source map upload for browser bundles.
+Do not expect GitHub code mappings alone to replace Vite source map upload for browser bundles.

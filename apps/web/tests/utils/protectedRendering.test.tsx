@@ -4,7 +4,7 @@ import AppLayout from '../../layout/AppLayout';
 const replace = jest.fn();
 const push = jest.fn();
 const auth = { user: undefined, loading: true, logoutUser: jest.fn() };
-jest.mock('next/router', () => ({ useRouter: () => ({ replace, push, asPath: '/admin/sermons' }) }));
+jest.mock('../../routing/useRouter', () => ({ useRouter: () => ({ replace, push, asPath: '/admin/sermons' }) }));
 jest.mock('../../context/user/UserContext', () => ({ __esModule: true, default: () => auth }));
 jest.mock('../../layout/SidebarLayout', () => ({
   __esModule: true,

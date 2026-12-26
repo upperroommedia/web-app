@@ -1,0 +1,17 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    # The root pnpm workspace has one lockfile. The deployable kits use npm.
+    directories:
+      - /
+      - /function-kits/firestore-algolia-search
+      - /function-kits/firestore-send-email
+      - /function-kits/image-processing-api/source
+    schedule:
+      interval: weekly
+    # Preserve security-only updates. target-branch cannot route security PRs.
+    open-pull-requests-limit: 0
+    groups:
+      npm-security:
+        applies-to: security-updates
+        patterns: ['*']

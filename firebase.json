@@ -136,7 +136,7 @@
       ".git",
       "firebase-debug.log",
       "firebase-debug.*.log",
-      ".next",
+      "dist",
       "output",
       "test-results"
     ],

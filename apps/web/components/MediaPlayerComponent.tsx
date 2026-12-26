@@ -4,11 +4,11 @@ import functions, { httpsCallable } from '../firebase/functions';
 import { getDownloadURL, getStorage, ref } from '../firebase/storage';
 import { AudioPlayer } from '@videojs/react/audio';
 import { PlaybackFeedbackProvider } from '../context/audio/audioPlayback';
-import dynamic from 'next/dynamic';
-import { useRouter } from 'next/router';
+import deferred from './deferred';
+import { useRouter } from '../routing/useRouter';
 import firestore, { doc, onSnapshot } from '../firebase/firestore';
 
-const DynamicBottomAudioBar = dynamic(() => import('./BottomAudioBar'));
+const DynamicBottomAudioBar = deferred(() => import('./BottomAudioBar'));
 
 const storage = getStorage();
 const getPinnedAudioPlayback = httpsCallable<{ sermonId: string; generation: string }, { url: string }>(

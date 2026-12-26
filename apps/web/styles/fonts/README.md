@@ -9,4 +9,4 @@ SHA-256:
 - `InterVariable.woff2`: `693b77d4f32ee9b8bfc995589b5fad5e99adf2832738661f5402f9978429a8e3`
 - `LICENSE.txt`: `262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a`
 
-`styles/fonts.ts` uses `next/font/local`; Next generates same-origin hashed font/CSS assets and an adjusted Arial fallback. The custom app declares the resulting family in the global root CSS variable, shared by body styles and MUI typography, so body-mounted dialogs/menus inherit the same font. There is no Google Fonts stylesheet, preconnect or font fetch in the application.
+Vite hashes the self-hosted Inter font referenced by `styles/globals.css` and the preload in `index.html`. MUI and body styles share the same font stack.

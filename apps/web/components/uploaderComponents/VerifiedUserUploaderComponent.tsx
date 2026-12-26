@@ -1,17 +1,16 @@
 import { type Dispatch, type SetStateAction, useEffect, useRef } from 'react';
 import useAuth from '../../context/user/UserContext';
-import Router from 'next/router';
+import { useRouter } from '../../routing/useRouter';
 import Stack from '@mui/material/Stack';
 import CircularProgress from '@mui/material/CircularProgress';
 import Typography from '@mui/material/Typography';
 import RequestRoleChange from '../RequestUploadPrivalige';
-import dynamic from 'next/dynamic';
+import deferred from '../deferred';
 import type { SermonURL } from '../EditSermonForm';
 import type { Sermon } from '../../types/SermonTypes';
 import type { List } from '../../types/List';
 
-const Uploader = dynamic(() => import('./UploaderComponent'), {
-  ssr: false,
+const Uploader = deferred(() => import('./UploaderComponent'), {
   loading: () => (
     <Stack sx={{ justifyContent: 'center', alignItems: 'center', margin: 8 }}>
       <CircularProgress />
@@ -28,6 +27,7 @@ export interface VerifiedUserUploaderProps {
 
 export default function VerifiedUserUploaderComponent(props: VerifiedUserUploaderProps) {
   const { user, loading } = useAuth();
+  const router = useRouter();
   const redirectingRef = useRef(false);
   const isAuthenticated = user != null;
 
@@ -47,8 +47,8 @@ export default function VerifiedUserUploaderComponent(props: VerifiedUserUploade
         ? `${window.location.pathname}${window.location.search}`
         : '/';
 
-    Router.replace(`/login?callbackurl=${encodeURIComponent(callbackPath)}`);
-  }, [loading, isAuthenticated]);
+    void router.replace(`/login?callbackurl=${encodeURIComponent(callbackPath)}`);
+  }, [loading, isAuthenticated, router]);
 
   if (loading || !user) {
     return (

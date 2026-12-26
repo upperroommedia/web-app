@@ -1,0 +1,41 @@
+name: Route Dependabot to staging
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+# Only use the trusted base workflow and API metadata here. Never check out a
+# PR, download its artifacts, or run its code with this token.
+permissions: {}
+
+jobs:
+  route:
+    if: >-
+      github.event.pull_request.user.id == 49699333 &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.user.type == 'Bot' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'dependabot/npm_and_yarn/')
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Change only the base of a verified open security PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          number=$(jq -er '.pull_request.number | numbers' "$GITHUB_EVENT_PATH")
+          endpoint="repos/$GITHUB_REPOSITORY/pulls/$number"
+          pr=$(gh api "$endpoint")
+          # The event may have queued before a rebase, manual edit or close.
+          jq -e --slurpfile event "$GITHUB_EVENT_PATH" --arg repo "$GITHUB_REPOSITORY" '
+            .state == "open" and .base.ref == "main" and .base.repo.full_name == $repo and
+            .user.id == 49699333 and .user.login == "dependabot[bot]" and .user.type == "Bot" and
+            .head.repo.full_name == $repo and (.head.ref | startswith("dependabot/npm_and_yarn/")) and
+            .head.ref == $event[0].pull_request.head.ref and .head.sha == $event[0].pull_request.head.sha
+          ' <<<"$pr" >/dev/null || { echo "PR changed or is ineligible. No edit."; exit 0; }
+          gh api --method PATCH "$endpoint" -f base=staging |
+            jq -e '.base.ref == "staging"' >/dev/null

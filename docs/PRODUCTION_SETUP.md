@@ -30,41 +30,13 @@ After the backend is created, open the backend settings in Firebase Console and 
 
 With environment name `prod`, App Hosting will merge [`apphosting.yaml`](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/apphosting.yaml) with [`apphosting.prod.yaml`](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/apphosting.prod.yaml) for production rollouts.
 
-## 2b. Keep automatic App Hosting rollouts enabled
+## 2b. Web rollout
 
-Production App Hosting should keep rolling out from Firebase Console whenever `main` changes:
+Follow [Web builds and Hosting](WEB_HOSTING.md) for classic Firebase Hosting. While the current domain is on App Hosting, keep the existing branch connection for `web-prod`. Leave automatic rollouts paused during a controlled release.
 
-- Open App Hosting backend settings for `web-prod`.
-- Confirm the backend is connected to the `main` branch.
-- Confirm automatic rollouts remain enabled.
+## 3. Configure browser build inputs
 
-## 3. Configure App Hosting secrets for production
-
-Create the same secret names in `urm-app` that staging already uses:
-
-```bash
-firebase apphosting:secrets:set ADMIN_REQUEST_RECIPIENTS --project urm-app
-firebase apphosting:secrets:set RUNTIME_ALERT_RECIPIENTS --project urm-app
-firebase apphosting:secrets:set ADMIN_BASE_URL --project urm-app
-firebase apphosting:secrets:set SUBSPLASH_EMAIL --project urm-app
-firebase apphosting:secrets:set SUBSPLASH_PASSWORD --project urm-app
-firebase apphosting:secrets:set ALGOLIA_SEARCH_API_KEY --project urm-app
-firebase apphosting:secrets:set WEB_APP_SENTRY_DSN --project urm-app
-firebase apphosting:secrets:set IMAGE_PROCESSING_FUNCTION_URL --project urm-app
-```
-
-Grant those same secret names to backend `web-prod`:
-
-```bash
-firebase apphosting:secrets:grantaccess ADMIN_REQUEST_RECIPIENTS --project urm-app --backend web-prod
-firebase apphosting:secrets:grantaccess RUNTIME_ALERT_RECIPIENTS --project urm-app --backend web-prod
-firebase apphosting:secrets:grantaccess ADMIN_BASE_URL --project urm-app --backend web-prod
-firebase apphosting:secrets:grantaccess SUBSPLASH_EMAIL --project urm-app --backend web-prod
-firebase apphosting:secrets:grantaccess SUBSPLASH_PASSWORD --project urm-app --backend web-prod
-firebase apphosting:secrets:grantaccess ALGOLIA_SEARCH_API_KEY --project urm-app --backend web-prod
-firebase apphosting:secrets:grantaccess WEB_APP_SENTRY_DSN --project urm-app --backend web-prod
-firebase apphosting:secrets:grantaccess IMAGE_PROCESSING_FUNCTION_URL --project urm-app --backend web-prod
-```
+Grant `web-prod` build access to `ALGOLIA_APP_ID`, `WEB_APP_SENTRY_DSN` and `WEB_APP_SENTRY_AUTH_TOKEN` in `urm-app`. Keep private service credentials in their backend codebases.
 
 ## 3b. Configure Cloud Functions secrets/env (production)
 
@@ -106,7 +78,7 @@ Before merging `staging` into `main`, confirm:
 1. `web-prod` exists and points at `apps/web`.
 2. `web-prod` live branch is `main`.
 3. `web-prod` environment name is `prod`.
-4. The required App Hosting secret names exist in `urm-app`, including `IMAGE_PROCESSING_FUNCTION_URL`.
+4. The required App Hosting secret names exist in `urm-app`, including `WEB_APP_SENTRY_AUTH_TOKEN`.
 5. `WEB_APP_SENTRY_DSN` also exists in `urm-app`.
 6. Each App Hosting secret is granted to `web-prod`.
 7. The required Functions secrets, including `FUNCTIONS_SENTRY_DSN`, exist in `urm-app`.
@@ -188,11 +160,7 @@ The new production handler is:
 https://us-central1-urm-app.cloudfunctions.net/kit-image-processing-api-handler
 ```
 
-Set App Hosting's `IMAGE_PROCESSING_FUNCTION_URL` secret to this URL and grant it to `web-prod`. The shared App Hosting configuration exposes it at both BUILD and RUNTIME because Next.js resolves the `/_fah/image/process` rewrite during the build. Changing the secret requires a new App Hosting rollout from the promoted `main` source; it does not change the routing in an already-built release.
-
-Backend console overrides take precedence over YAML. Remove any stale literal `IMAGE_PROCESSING_FUNCTION_URL` override before rebuilding; the managed secret is the canonical setting.
-
-Verify transformed dimensions/content type directly and through the hosted `/_fah/image/process` route after rollout. Keep the old image extension installed until that hosted route reaches the new handler successfully. Local `firebase.json` targets App Hosting backend `web-staging`; production web promotion must use the configured `main`/`web-prod` branch wiring, rather than a generic local App Hosting deploy command.
+The browser calls the project-specific handler directly for responsive images. Local files bypass the handler. Verify transformed dimensions, private token handling and content type after rollout.
 
 ### Live migration verification (October 11, 2026)
 
@@ -202,7 +170,7 @@ All five search kits processed live updates successfully. Backfills for images (
 
 ### Tooling and verification
 
-The workspace uses pnpm 11.28.2 after its official CLI migration, Next.js 16.4, React 19.3, Firebase SDK 12.19, Admin SDK 13.10, and Functions SDK 7.4. The runtime remains Node 22. Further major upgrades requiring incompatible caller changes are deferred; dependency updates should use available migration CLIs before manual edits and preserve the deployed request contracts.
+The workspace pins pnpm in the root manifest and uses Node 22. See [Web builds and Hosting](WEB_HOSTING.md) for frontend verification.
 
 The audited `8f519c6` checkout used for the staging candidate has three moderate production-dependency advisories through Node Vibrant/file-type, fast-xml-parser, and UUID. This is a lockfile audit, not a scan of live production; `main` and production have not been promoted to this candidate. The default-main Dependabot snapshot had 21 alerts, 15 of which were already fixed in the `8f519c6` checkout. The isolated dependency follow-up removes the obsolete image parser, updates compatible runtime dependencies, and tests narrowly scoped transitive fixes; its workspace production audit, four split Functions npm lock audits, and three unchanged kit production npm lock audits report zero advisories. This follow-up has not yet been promoted or deployed, so its audit results do not describe the live runtime. Google Auth Library 11 is migrated in the candidate with real loopback request/response contract tests. Five development-only advisory IDs remain, including one high advisory without an available stable patch; see [dependency security maintenance](DEPENDENCY_SECURITY.md) for the exact scope and limitations. Recheck audits at release time.
 

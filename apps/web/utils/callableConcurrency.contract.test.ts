@@ -4,7 +4,10 @@ const readFile = (relativePath: string) => fs.readFileSync(path.join(process.cwd
 
 describe('durable browser mutation boundary', () => {
   it('keeps the browser upload helper out of API routes and submits uploads via Temporal', () => {
-    const routes = fs.readdirSync(path.join(process.cwd(), 'pages/api')).map((name) => path.parse(name).name);
+    const pages = fs.readdirSync(path.join(process.cwd(), 'pages'), { recursive: true, encoding: 'utf8' });
+    expect(pages.map((name) => path.parse(name).name)).not.toContain('uploadFile');
+    const routes = readFile('routing/routes.ts');
+    expect(routes).not.toContain('/api/');
     expect(routes).not.toContain('uploadFile');
     expect(readFile('utils/uploadFile.ts')).toContain('submitDurableIntent(');
   });

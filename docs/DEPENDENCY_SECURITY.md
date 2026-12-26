@@ -6,7 +6,7 @@ The dependency follow-up based on release `8f519c6` has a clean production works
 
 The production changes are:
 
-- Storage's supported `fast-xml-parser` 5.11.2 replaces the obsolete global 4.5.7 constraint. The real Storage multipart implementation is tested with its XML requests captured at a fake transport boundary.
+- Storage uses the exact `fast-xml-parser` override from `pnpm-workspace.yaml`. The regression test requires a compatible 5.x release at or above 5.12.2. The real Storage multipart implementation is tested with its XML requests captured at a fake transport boundary.
 - Palette extraction uses bounded Sharp RGBA samples and the official Vibrant quantizer and generator. Jimp and its vulnerable file-type parser are removed. Existing image decoding limits remain. Original solid-color, mixed-color, and gradient fixtures match; Sharp and Jimp can interpolate other image edges slightly differently.
 - Audio logging uses LoggingWinston 7.3.0 on Node 22. Its actual production logger construction, severity, labels, context, error stack, and completion are tested without network access. Both asynchronous transport errors and SDK diagnostic-write failures reach a shared nonrecursive fallback. It writes a fixed notice to stderr at most once per minute with at most one outstanding write, excludes provider error payloads, and tolerates stderr failure. A real application subprocess verifies that failed remote delivery preserves the original console error severity and lets business processing continue without an unhandled error or rejection.
 - CloudEvents uses a narrowly scoped UUID 11.1.1 override, which retains CommonJS support. A global upgrade to an ESM-only UUID major would break unrelated CommonJS consumers.

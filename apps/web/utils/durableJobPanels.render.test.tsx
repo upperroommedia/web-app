@@ -47,7 +47,7 @@ jest.mock('react-firebase-hooks/firestore', () => ({
   useCollectionData: () => collectionDataMock(),
   useDocumentData: () => documentDataMock(),
 }));
-jest.mock('next/link', () => ({
+jest.mock('../routing/Link', () => ({
   __esModule: true,
   default: ({ href, children }: { href: string; children: React.ReactNode }) => <a href={href}>{children}</a>,
 }));

@@ -3,7 +3,7 @@ import AppLayout from '../layout/AppLayout';
 
 jest.mock('../components/RequestUploadPrivalige', () => ({ __esModule: true, default: () => null }));
 jest.mock('../components/UserAvatar', () => ({ __esModule: true, default: () => null }));
-jest.mock('next/router', () => ({ useRouter: () => ({ asPath: '/admin/sermons', replace: jest.fn() }) }));
+jest.mock('../routing/useRouter', () => ({ useRouter: () => ({ asPath: '/admin/sermons', replace: jest.fn() }) }));
 jest.mock('../context/user/UserContext', () => ({
   __esModule: true,
   default: () => ({ user: { canUpload: () => true }, loading: false, logoutUser: jest.fn() }),

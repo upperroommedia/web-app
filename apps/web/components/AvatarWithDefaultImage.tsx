@@ -1,5 +1,5 @@
 import { ImageType } from '../types/Image';
-import Image from 'next/image';
+import Image from './Image';
 import Box from '@mui/material/Box';
 import { BoxProps } from '@mui/system';
 import { memo } from 'react';

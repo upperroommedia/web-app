@@ -1,4 +1,4 @@
-import { useRouter } from 'next/router';
+import { useRouter } from '../../../routing/useRouter';
 import Alert from '@mui/material/Alert';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';

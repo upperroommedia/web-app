@@ -2,8 +2,8 @@ import { AspectRatio, ImageSizeType, ImageSizes, ImageType } from '../types/Imag
 
 import ImageSelector from './ImageSelector';
 import { KeyboardEvent, memo, useCallback, useState } from 'react';
-import dynamic from 'next/dynamic';
-import Image from 'next/image';
+import deferred from './deferred';
+import Image from './Image';
 import styles from '../styles/ImageViewer.module.css';
 import { ISpeaker } from '../types/Speaker';
 import Button from '@mui/material/Button';
@@ -13,7 +13,7 @@ import IconButton from '@mui/material/IconButton';
 import { useTheme } from '@mui/material/styles';
 import useMediaQuery from '@mui/material/useMediaQuery';
 
-const DynamicPopUp = dynamic(() => import('./PopUp'), { ssr: false });
+const DynamicPopUp = deferred(() => import('./PopUp'));
 interface propsType {
   images: ImageType[];
   newImageCallback: (image: ImageType | ImageSizeType) => void;

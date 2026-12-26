@@ -3,7 +3,12 @@ import firebase, { isEmulatorMode } from './firebase';
 import { getFirebaseEmulatorPort } from '../../../packages/shared/firebase/emulatorPorts';
 /* eslint-disable no-console */
 
-import { connectDatabaseEmulator, getDatabase } from 'firebase/database';
+import { connectDatabaseEmulator, forceWebSockets, getDatabase } from 'firebase/database';
+
+// The RTDB emulator's cross-origin long-poll iframe registers a blocked
+// unload listener in Chromium. Only the isolated demo uses this transport.
+if (isDemoEmulatorMode && typeof window !== 'undefined') forceWebSockets();
+
 const database = getDatabase(firebase);
 if (isDemoEmulatorMode) {
   connectDemoFirebaseEmulator('database', database, () =>

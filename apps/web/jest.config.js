@@ -10,5 +10,5 @@ module.exports = {
       },
     ],
   },
-  modulePathIgnorePatterns: ['<rootDir>/.next/', '<rootDir>/.vercel/'],
+  modulePathIgnorePatterns: ['<rootDir>/dist/', '<rootDir>/output/'],
 };

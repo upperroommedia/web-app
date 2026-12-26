@@ -1,12 +1,13 @@
-import type { NextApiRequest, NextApiResponse } from 'next';
-import youtubeAuth from '../pages/api/admin/youtube-auth';
+import type { Request } from 'firebase-functions/v2/https';
+import type { Response as ExpressResponse } from 'express';
+import { youtubeAuth } from '../../youtubeAuthStatus';
 
 let mockProject = 'urm-app';
 const mockGetAll = jest.fn();
 const mockActivation = jest.fn();
 const verifyIdToken = jest.fn();
 const getUser = jest.fn();
-jest.mock('../firebase/firebaseAdmin', () => ({
+jest.mock('@upperroom/shared/firebase/firebaseAdmin', () => ({
   __esModule: true,
   default: {
     auth: () => ({ verifyIdToken, getUser }),
@@ -14,13 +15,13 @@ jest.mock('../firebase/firebaseAdmin', () => ({
     database: () => ({ ref: () => ({ get: async () => ({ numChildren: () => 2 }) }) }),
   },
 }));
-jest.mock('../shared/firebaseProjectConfig', () => ({ getFirebaseProjectId: () => mockProject }));
+jest.mock('@upperroom/shared/shared/firebaseProjectConfig', () => ({ getFirebaseProjectId: () => mockProject }));
 
 const invoke = async (method = 'POST', action = 'code', authorization?: string) => {
-  const req = { method, body: { action }, headers: { authorization } } as NextApiRequest;
+  const req = { method, body: { action }, headers: { authorization } } as unknown as Request;
   const response = { setHeader: jest.fn(), status: jest.fn(), json: jest.fn() };
   response.status.mockReturnValue(response);
-  await youtubeAuth(req, response as unknown as NextApiResponse);
+  await youtubeAuth(req, response as unknown as ExpressResponse);
   return {
     status: response.status.mock.calls[0][0],
     body: response.json.mock.calls[0][0],

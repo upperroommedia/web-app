@@ -1,6 +1,6 @@
 import { ChangeEvent, MouseEvent } from 'react';
-import Link from 'next/link';
-import Image from 'next/image';
+import Link from '../routing/Link';
+import Image from './Image';
 import Box from '@mui/material/Box';
 import Card from '@mui/material/Card';
 import InputAdornment from '@mui/material/InputAdornment';

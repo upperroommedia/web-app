@@ -2,7 +2,7 @@ import { stagingPasswordResetMessage } from '../utils/providerSimulation';
 import { getFirebaseProjectId } from '../shared/firebaseProjectConfig';
 // import Button from '@mui/material/Button';
 // import TextField from '@mui/material/TextField';
-import { useRouter } from 'next/router';
+import { useRouter } from '../routing/useRouter';
 import { useEffect, useState } from 'react';
 import useAuth from '../context/user/UserContext';
 import PopUp from './PopUp';

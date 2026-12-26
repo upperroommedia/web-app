@@ -53,8 +53,8 @@ export const mediaAuthenticatedTest = base.extend<{}, { mediaWorkerStorageState:
     { scope: 'worker', timeout: 30_000 },
   ],
   // Playwright creates a fresh context for every test from this in-memory state.
-  storageState: async ({ mediaWorkerStorageState }, use) => {
+  storageState: async ({ mediaWorkerStorageState }, provide) => {
     assertMediaBrowserLoginEnvironment(process.env, '/');
-    await use(mediaWorkerStorageState);
+    await provide(mediaWorkerStorageState);
   },
 });

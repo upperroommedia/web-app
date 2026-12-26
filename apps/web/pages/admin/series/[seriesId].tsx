@@ -5,8 +5,7 @@ import { useProviderEnvironment } from '../../../context/provider/ProviderEnviro
  * - Manage items in the series (add, remove, reorder)
  * - Show publish status for each item
  */
-import { useRouter } from 'next/router';
-import Head from 'next/head';
+import { useRouter } from '../../../routing/useRouter';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
@@ -43,8 +42,8 @@ import NavigateNextIcon from '@mui/icons-material/NavigateNext';
 import CollectionsIcon from '@mui/icons-material/Collections';
 import CloudUploadIcon from '@mui/icons-material/CloudUpload';
 import CloudOffIcon from '@mui/icons-material/CloudOff';
-import Link from 'next/link';
-import Image from 'next/image';
+import Link from '../../../routing/Link';
+import Image from '../../../components/Image';
 import { alpha, useTheme } from '@mui/material/styles';
 import {
   DndContext,
@@ -1392,10 +1391,8 @@ const SeriesDetailsPage = () => {
 
   return (
     <>
-      <Head>
-        <title>{title} | Upper Room Media</title>
-        <meta property="og:title" content={title} key="title" />
-      </Head>
+      <title>{title} | Upper Room Media</title>
+      <meta property="og:title" content={title} key="title" />
 
       <Box sx={{ maxWidth: 1200, mx: 'auto', width: '100%' }}>
         <EntityJobHistory entity={{ type: 'series', id: seriesId }} />
@@ -1413,7 +1410,7 @@ const SeriesDetailsPage = () => {
             },
           }}
         >
-          <Link href="/admin/series" passHref>
+          <Link href="/admin/series">
             <Typography
               component="span"
               sx={{

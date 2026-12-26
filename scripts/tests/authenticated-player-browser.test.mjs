@@ -474,23 +474,22 @@ test('production artifact binds actual built bytes, BUILD_ID and exact compile/r
   const env = isolatedEnvironment({}, ports);
   try {
     for (const path of [
-      'apps/web/.next/static/chunk.js',
-      'apps/web/.next/server/pages-manifest.json',
-      'apps/web/.next/standalone/apps/web/server.js',
-      'apps/web/.next/standalone/apps/web/.next/BUILD_ID',
-      'apps/web/.next/standalone/apps/web/.next/server/pages-manifest.json',
-      'apps/web/.next/standalone/apps/web/.next/static/chunk.js',
-      'apps/web/.next/standalone/apps/web/public/icon.png',
-      'apps/web/.next/required-server-files.json',
-      'apps/web/.next/BUILD_ID',
+      'apps/web/dist/assets/chunk.js',
+      'apps/web/output/vite-manifest.json',
+      'apps/web/dist/index.html',
+      'apps/web/serve.mjs',
     ]) {
       await mkdir(dirname(join(root, path)), { recursive: true });
       await writeFile(
         join(root, path),
-        path.endsWith('BUILD_ID') ? 'test-build' : path.endsWith('.json') ? '{}' : 'built-content'
+        path.endsWith('.json') ? JSON.stringify({ 'index.html': { isEntry: true } }) : 'built-content'
       );
     }
     await assert.rejects(verifyProductionBuild(root, env), /ENOENT/);
+    const manifest = join(root, 'apps/web/output/vite-manifest.json');
+    await writeFile(manifest, JSON.stringify({ 'index.html': { isEntry: true }, 'pages/api/uploadFile.ts': {} }));
+    await assert.rejects(recordProductionBuild(root, env), /API handler exposed in browser build/);
+    await writeFile(manifest, JSON.stringify({ 'index.html': { isEntry: true } }));
     await recordProductionBuild(root, env);
     await verifyProductionBuild(root, env);
     for (const patch of [
@@ -503,10 +502,10 @@ test('production artifact binds actual built bytes, BUILD_ID and exact compile/r
       assert.throws(() => productionConfiguration({ ...env, ...patch }));
       await assert.rejects(verifyProductionBuild(root, { ...env, ...patch }));
     }
-    await writeFile(join(root, 'apps/web/.next/static/chunk.js'), 'tampered');
+    await writeFile(join(root, 'apps/web/dist/assets/chunk.js'), 'tampered');
     await assert.rejects(verifyProductionBuild(root, env), /output changed/);
-    await writeFile(join(root, 'apps/web/.next/static/chunk.js'), 'built-content');
-    await writeFile(join(root, 'apps/web/.next/BUILD_ID'), 'other-build');
+    await writeFile(join(root, 'apps/web/dist/assets/chunk.js'), 'built-content');
+    await writeFile(join(root, 'apps/web/dist/index.html'), 'other-build');
     await assert.rejects(verifyProductionBuild(root, env), /BUILD_ID changed/);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -526,8 +525,12 @@ test('CI checks the actual producer/parser contract once before the browser buil
   );
   assert(stages.indexOf(contract) > stages.findIndex((stage) => stage.id === 'kits-native'));
   assert(stages.indexOf(contract) < stages.findIndex((stage) => stage.id === 'functions'));
-  assert.deepEqual(groupStages('browser').map(stage => stage.id).slice(2),
-    ['media-contracts', 'build-web', 'media-browser', 'cold-navigation']);
+  assert.deepEqual(
+    groupStages('browser')
+      .map((stage) => stage.id)
+      .slice(2),
+    ['media-contracts', 'build-web', 'media-browser', 'cold-navigation']
+  );
   assert.equal(workflow.split('run: node scripts/validate-application-parallel.mjs run').length - 1, 1);
   assert.match(workflow, /failure\(\) && steps\.application_validation\.outputs\.media_failed == 'true'/);
 });
@@ -551,7 +554,6 @@ test('CI builds once before real media checks and reuses production artifact for
     stages.findIndex((stage) => stage.id === 'build-web') < stages.findIndex((stage) => stage.id === 'media-browser')
   );
   assert.doesNotMatch(source, /run', 'dev'|prewarmMediaRoutes|DEV_ADMIN_PASSWORD/);
-  assert.match(source, /Browser helper exposed as HTTP route/);
 });
 
 test('owned production command preserves failures and settles detached children on interrupt', async () => {
@@ -580,20 +582,20 @@ test('failed production compilation leaves no completed artifact receipt and is 
   const root = await mkdtemp(join(tmpdir(), 'urm-media-build-failure-'));
   const env = isolatedEnvironment({}, ports);
   try {
-    await mkdir(join(root, 'apps/web/.next'), { recursive: true });
-    await writeFile(join(root, 'apps/web/.next/media-browser-build.json'), 'stale-success');
+    await mkdir(join(root, 'apps/web/output'), { recursive: true });
+    await writeFile(join(root, 'apps/web/output/media-browser-build.json'), 'stale-success');
     const error = new Error('real compilation failed');
     await assert.rejects(
       buildProduction(env, root, async () => {
-        await mkdir(join(root, 'apps/web/.next'), { recursive: true });
-        await writeFile(join(root, 'apps/web/.next/partial-chunk.js'), 'partial');
+        await mkdir(join(root, 'apps/web/dist'), { recursive: true });
+        await writeFile(join(root, 'apps/web/dist/partial-chunk.js'), 'partial');
         throw error;
       }),
       (e) => e === error
     );
-    await assert.rejects(readFile(join(root, 'apps/web/.next/media-browser-build.json')), /ENOENT/);
+    await assert.rejects(readFile(join(root, 'apps/web/output/media-browser-build.json')), /ENOENT/);
     await assert.rejects(verifyProductionBuild(root, env), /ENOENT/);
-    assert.equal(await readFile(join(root, 'apps/web/.next/partial-chunk.js'), 'utf8'), 'partial');
+    assert.equal(await readFile(join(root, 'apps/web/dist/partial-chunk.js'), 'utf8'), 'partial');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

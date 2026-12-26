@@ -16,10 +16,10 @@ import styles from '../styles/Cropper.module.css';
 import { ImageSizeType } from '../types/Image';
 import OutlinedInput from '@mui/material/OutlinedInput';
 import InputAdornment from '@mui/material/InputAdornment';
-import dynamic from 'next/dynamic';
+import deferred from './deferred';
 import ColorizeIcon from '@mui/icons-material/Colorize';
 
-const DynamicPopUp = dynamic(() => import('./PopUp'), { ssr: false });
+const DynamicPopUp = deferred(() => import('./PopUp'));
 
 const inferImageExtension = (value?: string): string => {
   if (!value) {

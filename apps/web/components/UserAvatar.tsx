@@ -1,6 +1,6 @@
 import Typography from '@mui/material/Typography';
 import Avatar, { AvatarProps } from '@mui/material/Avatar';
-import Image from 'next/image';
+import Image from './Image';
 import { DirectoryUser, User } from '../types/User';
 import Skeleton from '@mui/material/Skeleton';
 import { useTheme } from '@mui/material/styles';

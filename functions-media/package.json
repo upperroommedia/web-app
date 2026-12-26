@@ -17,7 +17,7 @@
     "@temporalio/activity": "1.24.0",
     "@temporalio/common": "1.24.0",
     "@ts-ffmpeg/fluent-ffmpeg": "^2.0.4",
-    "axios": "^1.19.0",
+    "axios": "^1.22.0",
     "ffmpeg-static": "^5.2.0",
     "ffprobe-static": "^3.1.0",
     "firebase-admin": "^14.5.0",

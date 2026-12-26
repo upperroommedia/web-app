@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import Link from 'next/link';
+import Link from '../../../routing/Link';
 import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
 import Alert from '@mui/material/Alert';
 import Button from '@mui/material/Button';

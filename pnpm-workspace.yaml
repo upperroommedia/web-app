@@ -16,7 +16,7 @@ catalog:
   '@typescript-eslint/eslint-plugin': ^8.71.1
   '@typescript-eslint/parser': ^8.71.1
   algoliasearch: ^5.59.0
-  axios: ^1.20.0
+  axios: ^1.22.0
   eslint: ^9.28.0
   eslint-plugin-import: ^2.29.1
   fast-average-color-node: ^3.1.0
@@ -46,11 +46,11 @@ overrides:
   algoliasearch: 5.59.0
   '@tootallnate/once': 3.0.1
   cookie: 0.7.0
-  fast-xml-parser: 5.11.2
+  fast-xml-parser: 5.12.2
   cloudevents>uuid: 11.1.1
   get-uri>basic-ftp: 6.2.3
   preact: 10.28.4
-  qs: 6.16.0
+  qs: 6.17.2
   serialize-javascript: 7.1.2
   tar: 7.5.22
   undici: 6.29.0

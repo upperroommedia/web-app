@@ -1,5 +1,5 @@
 import { ChangeEvent, ReactNode, memo, useState } from 'react';
-import Image from 'next/image';
+import Image from './Image';
 import Box from '@mui/material/Box';
 import Card from '@mui/material/Card';
 import CircularProgress from '@mui/material/CircularProgress';

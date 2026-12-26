@@ -7,6 +7,8 @@ const { tmpdir } = require('node:os');
 const { createServer } = require('node:net');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
+const { satisfies } = require('semver');
+const { npmWorkspaceOverrides } = require('../materialize-catalog-for-firebase.mjs');
 const root = resolve(__dirname, '../..');
 const rootRequire = createRequire(join(root, 'package.json'));
 const packageVersion = (loader, name) => {
@@ -22,10 +24,19 @@ const packageVersion = (loader, name) => {
   }
 };
 
+// Check the exact deployed pin and retain independent security floors. A
+// compatible patch should only need to change the reviewed workspace policy.
+const overrides = npmWorkspaceOverrides(require('node:fs').readFileSync(join(root, 'pnpm-workspace.yaml'), 'utf8'));
+function assertReviewedVersion(loader, name, floor, parent) {
+  const installed = packageVersion(loader, name);
+  assert.equal(installed, parent ? overrides[parent][name] : overrides[name]);
+  assert.ok(satisfies(installed, '^' + floor), `Unexpected ${name} ${installed}, expected ^${floor}`);
+}
+
 test('CloudEvents uses patched CommonJS UUID and preserves structured HTTP round trips', () => {
   const { CloudEvent, HTTP } = rootRequire('cloudevents');
   const loader = createRequire(rootRequire.resolve('cloudevents'));
-  assert.equal(packageVersion(loader, 'uuid'), '11.1.1');
+  assertReviewedVersion(loader, 'uuid', '11.1.1', 'cloudevents');
   const uuid = loader('uuid');
   const event = new CloudEvent({ type: 'local.dependency.contract', source: '/fixture', data: { retained: true } });
   assert.equal(uuid.validate(event.id), true);
@@ -42,7 +53,7 @@ test('CloudEvents uses patched CommonJS UUID and preserves structured HTTP round
 test('actual Storage multipart implementation round trips XML through scoped patched FXP with a fake transport', async () => {
   const { TransferManager } = rootRequire('@google-cloud/storage');
   const loader = createRequire(rootRequire.resolve('@google-cloud/storage'));
-  assert.equal(packageVersion(loader, 'fast-xml-parser'), '5.11.2');
+  assertReviewedVersion(loader, 'fast-xml-parser', '5.12.2');
   const { XMLParser, XMLBuilder } = loader('fast-xml-parser');
   const parser = new XMLParser();
   const escaped = new XMLBuilder({ commentPropName: '#comment', cdataPropName: '#cdata' }).build({
@@ -110,7 +121,7 @@ test(
   { timeout: 10000 },
   async () => {
     const loader = createRequire(rootRequire.resolve('get-uri'));
-    assert.equal(packageVersion(loader, 'basic-ftp'), '6.2.3');
+    assertReviewedVersion(loader, 'basic-ftp', '6.2.3', 'get-uri');
     const { Client } = loader('basic-ftp');
     const client = new Client();
     assert.equal(client.options.allowSeparateTransferHost, false);

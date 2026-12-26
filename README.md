@@ -13,9 +13,9 @@ nvm use 22
 pnpm install
 ```
 
-Use the pinned pnpm version for lockfile consistency. pnpm 10 → 11 configuration was migrated with the official CLI codemod; installation settings and overrides now live in `pnpm-workspace.yaml`. Node 22 remains the supported runtime for Firebase and the audio containers. The web app uses Next.js 16.4 and React 19.3. Major upgrades with incompatible transport changes remain deferred until their callers can be migrated and verified.
+Use the pinned pnpm version and Node 22. Workspace settings and overrides live in `pnpm-workspace.yaml`.
 
-The Next.js app now lives in `apps/web`. The repo root is the workspace orchestrator for local tooling, Firebase functions, and deployment metadata.
+The full React app lives in `apps/web`. Vite builds the browser assets and React Router loads pages on demand. See [Web builds and Hosting](docs/WEB_HOSTING.md) for local checks and deployment.
 
 ## Local Development
 
@@ -43,7 +43,7 @@ pnpm dev
 
 This starts the frontend, Firebase emulators, function build watchers, and the local audio services:
 
-- `next dev` for the frontend in `apps/web`
+- Vite for the frontend in `apps/web`
 - `firebase emulators:start` for `auth,functions,firestore,database,storage,tasks`
 - Turbo-driven `build-watch` tasks for each Firebase functions codebase
 - Docker Compose audio services on ports 8080 and 8082
@@ -159,6 +159,16 @@ Kit unit tests run independently with `npm test` from each kit source directory 
 - Feature work merges into `staging`.
 - Production promotion must happen via PR from `staging` into `main`.
 - PRs into `main` from any non-`staging` branch are blocked by CI (`main-from-staging`).
+
+### Automated pull requests
+
+GitHub opens [Dependabot security updates](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference#target-branch) against the default branch. The npm configuration groups security fixes and keeps routine version updates off. The API-only `route-dependabot` workflow moves verified same-repository npm updates to `staging`. It never checks out code or approves or merges PRs.
+
+The read-only `main-from-staging` workflow verifies the new target and tests the exact update merged locally with staging. This also covers base edits that generate no follow-up Actions event. If routing fails, check the router run and retarget the verified update to staging. Resolve genuine lockfile conflicts there, then use the normal release process. Security alerts can stay open until the fix reaches `main`.
+
+The nightly media updater refreshes its single rolling PR when its input files change on staging. It skips unchanged revisions and closes its own PR once staging has all the current pins.
+
+Run `python3 scripts/test-automation-policy.py` with PyYAML and jq to exercise the routing rules offline.
 
 ## Staging Deployment Pipeline
 

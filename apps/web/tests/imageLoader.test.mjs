@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import imageLoader from '../loader.js';
+import imageLoader from '../loader.ts';
 
 const previousNodeEnv = process.env.NODE_ENV;
 process.env.NODE_ENV = 'production';

@@ -11,7 +11,7 @@ import firestore, {
 } from '../firebase/firestore';
 import { useEffect, useRef, useState } from 'react';
 import { AlgoliaImage, AspectRatio, ImageType } from '../types/Image';
-import Image from 'next/image';
+import Image from './Image';
 // import ImageList from '@mui/material/ImageList';
 // import ImageListItem from '@mui/material/ImageListItem';
 import { ISpeaker } from '../types/Speaker';

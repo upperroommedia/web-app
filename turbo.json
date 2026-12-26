@@ -48,8 +48,7 @@
         "^build"
       ],
       "outputs": [
-        ".next/**",
-        "!.next/cache/**",
+        "dist/**",
         "lib/**"
       ]
     },
@@ -58,8 +57,7 @@
         "^build:ci"
       ],
       "outputs": [
-        ".next/**",
-        "!.next/cache/**",
+        "dist/**",
         "lib/**"
       ]
     },

@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { NextPage } from 'next';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -8,7 +7,7 @@ import CardContent from '@mui/material/CardContent';
 import CircularProgress from '@mui/material/CircularProgress';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
-import { useRouter } from 'next/router';
+import { useRouter } from '../../../routing/useRouter';
 import AppLayout from '../../../layout/AppLayout';
 import { createFunctionV2 } from '../../../utils/createFunction';
 import type {
@@ -16,7 +15,7 @@ import type {
   ExchangeSoundCloudAuthCodeReturnType,
 } from '@upperroom/contracts/exchangeSoundCloudAuthCode';
 
-const SoundCloudCallbackPage: NextPage & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
+const SoundCloudCallbackPage: React.FC & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
   const router = useRouter();
   const [statusText, setStatusText] = useState('Finalizing SoundCloud authorization...');
   const [errorText, setErrorText] = useState<string | null>(null);

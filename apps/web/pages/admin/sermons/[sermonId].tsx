@@ -7,8 +7,7 @@
  * - Edit and Delete actions
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useRouter } from 'next/router';
-import Head from 'next/head';
+import { useRouter } from '../../../routing/useRouter';
 import Box from '@mui/material/Box';
 import Accordion from '@mui/material/Accordion';
 import AccordionSummary from '@mui/material/AccordionSummary';
@@ -43,7 +42,7 @@ import CalendarTodayIcon from '@mui/icons-material/CalendarToday';
 import UploadIcon from '@mui/icons-material/Upload';
 import AddIcon from '@mui/icons-material/Add';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
-import Link from 'next/link';
+import Link from '../../../routing/Link';
 import { alpha, useTheme } from '@mui/material/styles';
 
 import AppLayout from '../../../layout/AppLayout';
@@ -414,9 +413,7 @@ const SermonDetailsPage = () => {
 
   return (
     <>
-      <Head>
-        <title>{sermon.title} | Admin | Upper Room Media</title>
-      </Head>
+      <title>{sermon.title} | Admin | Upper Room Media</title>
 
       <Box sx={pageContainerSx}>
         {/* Breadcrumbs */}
