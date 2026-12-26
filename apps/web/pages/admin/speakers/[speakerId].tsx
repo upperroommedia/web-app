@@ -1,8 +1,7 @@
 import { useProviderEnvironment } from '../../../context/provider/ProviderEnvironmentContext';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import Head from 'next/head';
-import Link from 'next/link';
-import { useRouter } from 'next/router';
+import Link from '../../../routing/Link';
+import { useRouter } from '../../../routing/useRouter';
 import { useDocumentData } from 'react-firebase-hooks/firestore';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
@@ -83,7 +82,6 @@ const SpeakerImageSummary = ({ images }: { images: ImageType[] }) => {
                     }}
                   >
                     {image ? (
-                      // eslint-disable-next-line @next/next/no-img-element
                       <img
                         src={image.downloadLink}
                         alt={image.name}
@@ -284,9 +282,7 @@ const SpeakerDetailsPage = () => {
 
   return (
     <>
-      <Head>
-        <title>{speaker.name}</title>
-      </Head>
+      <title>{speaker.name}</title>
       <Box sx={{ maxWidth: 1280, mx: 'auto', width: '100%', px: { xs: 1, sm: 2, md: 3 }, py: 3 }}>
         <Stack spacing={3}>
           <EntityJobHistory entity={{ type: 'speaker', id: speaker.id }} />

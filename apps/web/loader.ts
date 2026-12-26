@@ -1,6 +1,4 @@
-"use client";
-
-function normalizeFirebaseStorageUrl(src) {
+function normalizeFirebaseStorageUrl(src: string) {
   try {
     const url = new URL(src);
 
@@ -23,7 +21,7 @@ function normalizeFirebaseStorageUrl(src) {
   }
 }
 
-export default function firebaseAppHostingImageLoader({ src, width, quality }) {
+export default function resizeImage({ src, width, quality }: { src: string; width: number; quality?: number }) {
   if (process.env.NODE_ENV === "development") {
     return src;
   }

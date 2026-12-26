@@ -1,4 +1,3 @@
-import Head from 'next/head';
 import { useCallback, useEffect, useState } from 'react';
 import Alert from '@mui/material/Alert';
 import Button from '@mui/material/Button';
@@ -48,9 +47,9 @@ const YouTubeAuthPage = () => {
   if (!isAdmin) return <Alert severity="warning">Sign in as an administrator to check audio processing.</Alert>;
   return (
     <Stack spacing={3} sx={{ maxWidth: 680, mx: 'auto', p: 3 }}>
-      <Head>
+      <>
         <title>YouTube processing</title>
-      </Head>
+      </>
       <Typography variant="h4" component="h1">
         YouTube processing
       </Typography>

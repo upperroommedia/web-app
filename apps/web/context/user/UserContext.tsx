@@ -1,5 +1,5 @@
 import { useContext, createContext, useEffect, useRef, useState } from 'react';
-import * as Sentry from '@sentry/nextjs';
+import * as Sentry from '@sentry/react';
 import {
   createUserWithEmailAndPassword,
   // FacebookAuthProvider,
@@ -15,7 +15,6 @@ import {
 } from 'firebase/auth';
 import auth from '../../firebase/auth';
 import { SignupForm, userCredentials } from '../types';
-import nookies from 'nookies';
 import { canUserRolePublish, canUserRoleUpload, isUserRoleAdmin, User, UserRoleType } from '../../types/User';
 import { stagingPasswordResetMessage } from '../../utils/providerSimulation';
 import { getFirebaseAuthDomain, getFirebaseProjectId } from '../../shared/firebaseProjectConfig';
@@ -48,9 +47,8 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
   const authRevisionRef = useRef(0);
 
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      (window as Window & { nookies?: typeof nookies }).nookies = nookies;
-    }
+    // Clear the previous server-rendered app's cookie. Auth stays with the Firebase SDK.
+    document.cookie = 'token=; Max-Age=0; Path=/';
     const unsubscribe = onIdTokenChanged(auth, async (user) => {
       const revision = ++authRevisionRef.current;
       if (!authHydratedRef.current) {
@@ -61,8 +59,6 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
         Sentry.setUser(null);
         Sentry.setTag('role', 'anonymous');
         Sentry.setContext('auth', null);
-        nookies.destroy(null, 'token');
-        nookies.set(null, 'token', '', { path: '/' });
       } else {
         try {
           const tokenResult = await user.getIdTokenResult();
@@ -90,14 +86,9 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
             canUpload: () => canUserRoleUpload(role),
             canPublish: () => canUserRolePublish(role),
           });
-          nookies.destroy(null, 'token');
-          nookies.set(null, 'token', tokenResult.token, { path: '/' });
-          // router.reload();
         } catch (e) {
           if (revision !== authRevisionRef.current) return;
           setUser(undefined);
-          nookies.destroy(null, 'token');
-          nookies.set(null, 'token', '', { path: '/' });
           console.error('Failed to hydrate auth user state', e);
         }
       }

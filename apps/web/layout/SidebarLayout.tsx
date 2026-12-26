@@ -6,9 +6,9 @@
  * - Light/Dark mode toggle
  */
 import { useState, ReactNode, useCallback, memo } from 'react';
-import { useRouter } from 'next/router';
-import Link from 'next/link';
-import Image from 'next/image';
+import { useRouter } from '../routing/useRouter';
+import Link from '../routing/Link';
+import Image from '../components/Image';
 import Box from '@mui/material/Box';
 import Drawer from '@mui/material/Drawer';
 import AppBar from '@mui/material/AppBar';
@@ -188,7 +188,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
       }}
     >
       {/* Logo Section - Clickable to navigate to sermons */}
-      <Link href="/admin/sermons" passHref onClick={closeDrawerIfMobile} style={{ textDecoration: 'none' }}>
+      <Link href="/admin/sermons" onClick={closeDrawerIfMobile} style={{ textDecoration: 'none' }}>
         <Box
           sx={{
             px: 1.5,
@@ -485,7 +485,6 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
             </IconButton>
             <Link
               href="/admin/sermons"
-              passHref
               style={{ display: 'flex', alignItems: 'center', gap: 8, textDecoration: 'none', flex: 1, minWidth: 0 }}
             >
               <Avatar

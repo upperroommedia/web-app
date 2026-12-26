@@ -38,7 +38,6 @@ import Tooltip from '@mui/material/Tooltip';
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
 import YouTubeTrimmer from '../YouTubeTrimmer';
 import Typography from '@mui/material/Typography';
-import Head from 'next/head';
 import {
   type HolyWeekDayList,
   type HolyWeekYearList,
@@ -67,8 +66,9 @@ import BibleChapterSelector from './BibleChapterSelector';
 import HolyWeekSelector from './HolyWeekSelector';
 import UploadButton from './UploadButton';
 import UploadProgressComponent from './UploadProgressComponent';
-import dynamic from 'next/dynamic';
-import { useRouter } from 'next/router';
+import deferred from '../deferred';
+import { useBlocker } from 'react-router';
+import { useRouter } from '../../routing/useRouter';
 import uploadFile, {
   AudioAdmissionReceipt,
   AudioTransferProgress,
@@ -98,7 +98,7 @@ import {
 } from '../../utils/intentionalNavigation';
 import { removeCategoryScopedLists } from '../../utils/categoryScopedLists';
 
-const AudioTrimmerComponent = dynamic(() => import('../audioTrimmerComponents/AudioTrimmerComponent'));
+const AudioTrimmerComponent = deferred(() => import('../audioTrimmerComponents/AudioTrimmerComponent'));
 
 interface UploaderProps extends VerifiedUserUploaderProps {
   user: User;
@@ -369,30 +369,20 @@ const Uploader = (props: UploaderProps) => {
     clearIntentionalNavigation();
   }, []);
 
+  const unsaved = Boolean(isUploading || (sermonEdited && !uploadReceipt && !resumeJobId));
+  useBlocker(() => unsaved && !isIntentionalNavigation() &&
+    !window.confirm('You have unsaved changes - are you sure you wish to leave this page?'));
+
   useEffect(() => {
-    const warningText = 'You have unsaved changes - are you sure you wish to leave this page?';
-    const handleWindowClose = (e: BeforeUnloadEvent) => {
-      if ((!sermonEdited || uploadReceipt || resumeJobId) && !isUploading) return;
+    if (!unsaved) return;
+    const handleWindowClose = (event: BeforeUnloadEvent) => {
       if (isIntentionalNavigation()) return;
-      e.preventDefault();
-      return (e.returnValue = warningText);
-    };
-    const handleBrowseAway = () => {
-      // Skip warning if this is an intentional navigation (after successful save)
-      if (isIntentionalNavigation()) return;
-      if ((!sermonEdited || uploadReceipt || resumeJobId) && !isUploading) return;
-      if (window.confirm(warningText)) return;
-      router.events.emit('routeChangeError');
-      const routeAbortError = Object.assign(new Error('routeChange aborted.'), { cancelled: true });
-      throw routeAbortError;
+      event.preventDefault();
+      event.returnValue = true;
     };
     window.addEventListener('beforeunload', handleWindowClose);
-    router.events.on('routeChangeStart', handleBrowseAway);
-    return () => {
-      window.removeEventListener('beforeunload', handleWindowClose);
-      router.events.off('routeChangeStart', handleBrowseAway);
-    };
-  }, [router.events, sermonEdited, isUploading, uploadReceipt, resumeJobId]);
+    return () => window.removeEventListener('beforeunload', handleWindowClose);
+  }, [unsaved]);
 
   // ======================== START OF ERROR HANDLING ========================
 
@@ -752,11 +742,10 @@ const Uploader = (props: UploaderProps) => {
 
   useEffect(() => {
     if (!uploadedSermon) return;
-    const targetUrl = `/admin/sermons/${uploadedSermon.id}`;
-    router.prefetch(targetUrl).catch((error) => {
+    import('../../pages/admin/sermons/[sermonId]').catch((error) => {
       console.error('Failed to prefetch sermon details page:', error);
     });
-  }, [uploadedSermon, router]);
+  }, [uploadedSermon]);
 
   // Navigate to sermon details when user clicks "View Sermon"
   const navigateToSermon = useCallback(
@@ -971,9 +960,7 @@ const Uploader = (props: UploaderProps) => {
   if (resumeJobId) {
     return (
       <Box sx={{ maxWidth: 720, mx: 'auto', p: 3 }}>
-        <Head>
-          <title>Resume audio upload</title>
-        </Head>
+        <title>Resume audio upload</title>
         <Typography variant="h4" sx={{ mb: 2 }}>
           Resume audio upload
         </Typography>
@@ -1063,11 +1050,11 @@ const Uploader = (props: UploaderProps) => {
 
   return (
     <>
-      <Head>
+      <>
         <title>Uploader</title>
         <meta property="og:title" content="Uploader" key="title" />
-        <meta name="description" content="Upload christian sermons to Upper Room Meida" key="description" />
-      </Head>
+        <meta name="description" content="Upload Christian sermons to Upper Room Media" key="description" />
+      </>
       <FormControl
         sx={{
           display: 'grid',

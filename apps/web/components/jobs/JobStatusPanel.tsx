@@ -4,7 +4,7 @@ import {
   hasStagingEmailCaptureProfile,
 } from '../../utils/providerSimulation';
 import { useEffect, useState } from 'react';
-import Link from 'next/link';
+import Link from '../../routing/Link';
 import firebase from '../../firebase/firebase';
 import type { DurableAction, DurableJob } from '@upperroom/contracts/temporal';
 import Alert from '@mui/material/Alert';

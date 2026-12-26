@@ -1,0 +1,33 @@
+{
+  "hosting": {
+    "public": "apps/web/dist",
+    "ignore": ["**/.*", "**/.*/**", "**/*.map", "**/node_modules/**"],
+    "headers": [
+      {
+        "source": "**",
+        "headers": [
+          { "key": "X-Content-Type-Options", "value": "nosniff" },
+          { "key": "X-Robots-Tag", "value": "noindex, nofollow, noarchive, nosnippet, noimageindex" },
+          { "key": "Referrer-Policy", "value": "no-referrer" }
+        ]
+      },
+      {
+        "source": "/assets/**",
+        "headers": [{ "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }]
+      },
+      {
+        "source": "/{,index.html,admin/**,auth/**,invite/**,login,profile,uploader}",
+        "headers": [{ "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" }]
+      }
+    ],
+    "redirects": [{ "source": "/admin", "destination": "/admin/sermons", "type": 301 }],
+    "rewrites": [
+      {
+        "source": "/api/admin/youtube-auth",
+        "function": { "functionId": "youtubeauthstatus", "region": "us-central1" }
+      },
+      { "source": "/{admin/**,auth/soundcloud/**,invite/**,login,profile,uploader}", "destination": "/index.html" }
+    ]
+  },
+  "emulators": { "hosting": { "host": "127.0.0.1", "port": 5502 }, "ui": { "enabled": false } }
+}

@@ -1,5 +1,5 @@
-import * as Sentry from '@sentry/nextjs';
-import type { SeverityLevel } from '@sentry/nextjs';
+import * as Sentry from '@sentry/react';
+import type { SeverityLevel } from '@sentry/react';
 
 const CONSOLE_ERROR_CAPTURE_FLAG = '__urmConsoleErrorCaptureInstalled';
 const FIREBASE_LOGGER_PATTERN = /@firebase\/[a-z0-9-]+:/i;

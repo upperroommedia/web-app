@@ -1,3 +1,4 @@
+# Compatibility for existing App Hosting domains during the Hosting cutover.
 runConfig:
   cpu: 1
   memoryMiB: 512
@@ -6,86 +7,25 @@ runConfig:
   concurrency: 80
 
 scripts:
-  runCommand: node apps/web/.next/standalone/apps/web/server.js
+  buildCommand: pnpm --dir apps/web run build
+  runCommand: node apps/web/serve.mjs
 
 outputFiles:
   serverApp:
     include:
-      - apps/web/.next/standalone
-      - apps/web/.next/static
-      - apps/web/public
+      - apps/web/dist
+      - apps/web/serve.mjs
 
 env:
   - variable: NODE_ENV
     value: production
-    availability:
-      - BUILD
-      - RUNTIME
-
+    availability: [BUILD, RUNTIME]
   - variable: NEXT_PUBLIC_ALGOLIA_APP_ID
     secret: ALGOLIA_APP_ID
-    availability:
-      - BUILD
-      - RUNTIME
-
+    availability: [BUILD]
   - variable: NEXT_PUBLIC_SENTRY_DSN
     secret: WEB_APP_SENTRY_DSN
-    availability:
-      - BUILD
-      - RUNTIME
-  - variable: SENTRY_DSN
-    secret: WEB_APP_SENTRY_DSN
-    availability:
-      - BUILD
-      - RUNTIME
+    availability: [BUILD]
   - variable: SENTRY_AUTH_TOKEN
     secret: WEB_APP_SENTRY_AUTH_TOKEN
-    availability:
-      - BUILD
-
-  - variable: FIREBASE_FUNCTIONS_REGION
-    value: us-central1
-    availability:
-      - RUNTIME
-
-  - variable: IMAGE_PROCESSING_FUNCTION_URL
-    secret: IMAGE_PROCESSING_FUNCTION_URL
-    availability:
-      - BUILD
-      - RUNTIME
-
-  - variable: ADMIN_REQUEST_RECIPIENTS
-    secret: ADMIN_REQUEST_RECIPIENTS
-    availability:
-      - RUNTIME
-  - variable: RUNTIME_ALERT_RECIPIENTS
-    secret: RUNTIME_ALERT_RECIPIENTS
-    availability:
-      - RUNTIME
-  - variable: ADMIN_BASE_URL
-    secret: ADMIN_BASE_URL
-    availability:
-      - RUNTIME
-  - variable: SUBSPLASH_EMAIL
-    secret: SUBSPLASH_EMAIL
-    availability:
-      - RUNTIME
-  - variable: SUBSPLASH_PASSWORD
-    secret: SUBSPLASH_PASSWORD
-    availability:
-      - RUNTIME
-  - variable: ALGOLIA_SEARCH_API_KEY
-    secret: ALGOLIA_SEARCH_API_KEY
-
-  - variable: TWO_FACTOR_GOOGLE_LOGIN
-    secret: TWO_FACTOR_GOOGLE_LOGIN
-    availability:
-      - RUNTIME
-  - variable: YOUTUBE_LOGIN_EMAIL
-    secret: YOUTUBE_LOGIN_EMAIL
-    availability:
-      - RUNTIME
-  - variable: YOUTUBE_LOGIN_PASSWORD
-    secret: YOUTUBE_LOGIN_PASSWORD
-    availability:
-      - RUNTIME
+    availability: [BUILD]

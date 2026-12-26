@@ -1,7 +1,6 @@
 import { useProviderEnvironment } from '../../../context/provider/ProviderEnvironmentContext';
-import Head from 'next/head';
-import Link from 'next/link';
-import { useRouter } from 'next/router';
+import Link from '../../../routing/Link';
+import { useRouter } from '../../../routing/useRouter';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Accordion from '@mui/material/Accordion';
 import AccordionDetails from '@mui/material/AccordionDetails';
@@ -1148,11 +1147,9 @@ const ListDetailsPage = () => {
 
   return (
     <>
-      <Head>
-        <title>{title}</title>
-        <meta property="og:title" content={title} key="title" />
-        <meta name="description" content={`Manage sermons in the ${title} list.`} key="description" />
-      </Head>
+      <title>{title}</title>
+      <meta property="og:title" content={title} key="title" />
+      <meta name="description" content={`Manage sermons in the ${title} list.`} key="description" />
 
       <Box sx={{ maxWidth: 1200, mx: 'auto', px: { xs: 2, sm: 3 }, py: { xs: 3, sm: 4 } }}>
         <EntityJobHistory entity={{ type: 'list', id: chainView?.rootListId ?? listId }} />

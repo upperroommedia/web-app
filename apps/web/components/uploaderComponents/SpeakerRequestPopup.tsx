@@ -6,7 +6,7 @@ import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
-import Image from 'next/image';
+import Image from '../Image';
 import { ChangeEvent, useEffect, useMemo, useState } from 'react';
 import { CreateSpeakerRequestInputType, CreateSpeakerRequestOutputType } from '@upperroom/contracts/speakerRequests/speakerRequestTypes';
 import { createFunctionV2 } from '../../utils/createFunction';

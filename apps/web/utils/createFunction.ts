@@ -1,4 +1,4 @@
-import * as Sentry from '@sentry/nextjs';
+import * as Sentry from '@sentry/react';
 import functions, { httpsCallable } from '../firebase/functions';
 import { SUBSPLASH_MEDIA_ITEM_NOT_FOUND_CODE } from '@upperroom/contracts/addToList';
 import { parseLockBusyDetails } from './callableConcurrency';

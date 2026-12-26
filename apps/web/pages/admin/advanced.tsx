@@ -1,7 +1,6 @@
 import { SANDBOX_SOUNDCLOUD_ORIGIN, SOUNDCLOUD_ADVANCED_PATH } from '@upperroom/shared/shared/soundcloudAuth';
 import { useProviderEnvironment } from '../../context/provider/ProviderEnvironmentContext';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { NextPage } from 'next';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -13,7 +12,7 @@ import Divider from '@mui/material/Divider';
 import LaunchIcon from '@mui/icons-material/Launch';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
-import { useRouter } from 'next/router';
+import { useRouter } from '../../routing/useRouter';
 import AppLayout from '../../layout/AppLayout';
 import useAuth from '../../context/user/UserContext';
 import { createFunctionV2 } from '../../utils/createFunction';
@@ -103,7 +102,7 @@ const formatTimestamp = (value?: number): string => {
   }).format(new Date(value));
 };
 
-const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
+const AdvancedAdminPage: React.FC & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
   const router = useRouter();
   const { user } = useAuth();
   const [status, setStatus] = useState<GetSoundCloudAuthStatusReturnType | null>(null);
@@ -168,7 +167,7 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
     const soundCloudStatus = typeof router.query.soundcloud === 'string' ? router.query.soundcloud : null;
     if (soundCloudStatus === 'connected') {
       setNotice({ severity: 'success', text: 'SoundCloud was connected successfully.' });
-      router.replace('/admin/advanced', undefined, { shallow: true });
+      router.replace('/admin/advanced');
       loadStatus();
       return;
     }
@@ -177,7 +176,7 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
       const message =
         typeof router.query.message === 'string' ? router.query.message : 'SoundCloud authorization did not complete.';
       setNotice({ severity: 'error', text: message });
-      router.replace('/admin/advanced', undefined, { shallow: true });
+      router.replace('/admin/advanced');
     }
   }, [loadStatus, router, router.isReady, router.query.message, router.query.soundcloud]);
 

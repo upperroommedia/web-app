@@ -1,9 +1,10 @@
+import { verifyStaticHosting } from './static-web-smoke.mjs';
 // CI-only authenticated UI checks. Never loads a real project or credential file.
 import assert from 'node:assert/strict';
 import { MEDIA_FIXTURE_ADMIN, MEDIA_FIXTURE_UPLOADER } from '../../apps/web/tests/helpers/mediaFixtureIdentity.ts';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { readFile, readdir, mkdtemp, writeFile, rm, cp } from 'node:fs/promises';
+import { readFile, readdir, mkdtemp, writeFile, rm, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import net from 'node:net';
@@ -144,7 +145,7 @@ export function emulatorPorts(config) {
     ports[name] = entry.port;
   }
   assert.equal(new Set(Object.values(ports)).size, Object.values(ports).length, 'Duplicate emulator ports');
-  assert(!Object.values(ports).includes(3004), 'Next port conflicts with emulator');
+  assert(!Object.values(ports).includes(3004), 'Static server port conflicts with emulator');
   return ports;
 }
 
@@ -187,18 +188,8 @@ export function isolatedEnvironment(inherited, ports) {
   return env;
 }
 
-const BUILD_RECEIPT = 'apps/web/.next/media-browser-build.json';
-const BUILD_ROOTS = [
-  'apps/web/.next/BUILD_ID',
-  'apps/web/.next/required-server-files.json',
-  'apps/web/.next/static',
-  'apps/web/.next/server',
-  'apps/web/.next/standalone/apps/web/server.js',
-  'apps/web/.next/standalone/apps/web/.next/BUILD_ID',
-  'apps/web/.next/standalone/apps/web/.next/server',
-  'apps/web/.next/standalone/apps/web/.next/static',
-  'apps/web/.next/standalone/apps/web/public',
-];
+const BUILD_RECEIPT = 'apps/web/output/media-browser-build.json';
+const BUILD_ROOTS = ['apps/web/dist', 'apps/web/serve.mjs', 'apps/web/output/vite-manifest.json'];
 export function productionConfiguration(env) {
   assert.equal(env.NODE_ENV, 'production');
   assert.equal(env.NEXT_PUBLIC_FIREBASE_DEMO_EMULATORS, 'true');
@@ -236,11 +227,13 @@ async function buildFileHashes(root) {
 }
 export async function recordProductionBuild(root, env) {
   const configuration = productionConfiguration(env);
-  const buildId = (await readFile(resolve(root, 'apps/web/.next/BUILD_ID'), 'utf8')).trim();
-  assert(/^[A-Za-z0-9_-]{1,128}$/.test(buildId), 'Invalid production BUILD_ID');
-  const pages = JSON.parse(await readFile(resolve(root, 'apps/web/.next/server/pages-manifest.json'), 'utf8'));
-  for (const route of ['/api/uploadFile', '/api/editSermon'])
-    assert(!(route in pages), `Browser helper exposed as HTTP route: ${route}`);
+  const buildId = createHash('sha256')
+    .update(await readFile(resolve(root, 'apps/web/dist/index.html')))
+    .digest('hex');
+  const manifest = JSON.parse(await readFile(resolve(root, 'apps/web/output/vite-manifest.json'), 'utf8'));
+  assert.ok(manifest['index.html']?.isEntry, 'Missing browser entry');
+  assert(!Object.keys(manifest).some((path) => path.includes('pages/api/')), 'API handler exposed in browser build');
+  await mkdir(resolve(root, 'apps/web/output'), { recursive: true });
   const receipt = { schemaVersion: 1, buildId, configuration, files: await buildFileHashes(root) };
   await writeFile(resolve(root, BUILD_RECEIPT), JSON.stringify(receipt), { mode: 0o600, flag: 'wx' });
   return receipt;
@@ -250,7 +243,9 @@ export async function verifyProductionBuild(root, env) {
   assert.equal(receipt.schemaVersion, 1, 'Invalid production build receipt');
   assert.deepEqual(receipt.configuration, productionConfiguration(env), 'Compiled/runtime configuration differs');
   assert.equal(
-    (await readFile(resolve(root, 'apps/web/.next/BUILD_ID'), 'utf8')).trim(),
+    createHash('sha256')
+      .update(await readFile(resolve(root, 'apps/web/dist/index.html')))
+      .digest('hex'),
     receipt.buildId,
     'Production BUILD_ID changed'
   );
@@ -283,20 +278,10 @@ export async function runOwnedBuild(env, args = ['--dir', 'apps/web', 'build'], 
 }
 export async function buildProduction(env, root = ROOT, runBuild = runOwnedBuild) {
   productionConfiguration(env);
-  await rm(resolve(root, 'apps/web/.next'), { recursive: true, force: true });
+  await rm(resolve(root, BUILD_RECEIPT), { force: true });
+  await rm(resolve(root, 'apps/web/dist'), { recursive: true, force: true });
   try {
     await runBuild(env);
-    const output = resolve(root, 'apps/web/.next/standalone/apps/web');
-    await cp(resolve(root, 'apps/web/public'), resolve(output, 'public'), {
-      recursive: true,
-      errorOnExist: true,
-      force: false,
-    });
-    await cp(resolve(root, 'apps/web/.next/static'), resolve(output, '.next/static'), {
-      recursive: true,
-      errorOnExist: true,
-      force: false,
-    });
     await recordProductionBuild(root, env);
     await verifyProductionBuild(root, env);
   } catch (error) {
@@ -399,7 +384,7 @@ async function coldNavigation(env) {
   process.on('SIGINT', abort);
   try {
     server = start(
-      [resolve(ROOT, 'apps/web/.next/standalone/apps/web/server.js')],
+      [resolve(ROOT, 'apps/web/serve.mjs')],
       { ...env, PORT: '3002', HOSTNAME: '127.0.0.1' },
       process.execPath
     );
@@ -417,6 +402,7 @@ async function coldNavigation(env) {
       await delay(250);
     }
     assert(ready, 'Production cold-navigation server did not become ready');
+    await verifyStaticHosting('http://127.0.0.1:3002');
     browser = start(
       [
         '--dir',
@@ -460,7 +446,7 @@ async function coldNavigation(env) {
 async function main() {
   assert.notEqual(process.platform, 'win32', 'POSIX-owned process groups required');
   const ports = emulatorPorts(JSON.parse(await readFile(resolve(ROOT, 'firebase.test.json'), 'utf8')));
-  // Next loads local dotenv files itself. Refuse them instead of silently importing credentials.
+  // Vite loads local dotenv files itself. Refuse them instead of silently importing credentials.
   for (const folder of [ROOT, resolve(ROOT, 'apps/web')]) {
     assert(!(await readdir(folder)).some(isLoadedDotenv), 'Clean CI checkout without dotenv files required');
   }
@@ -522,7 +508,7 @@ async function main() {
       }
       await verifyProductionBuild(ROOT, env);
       child = start(
-        [resolve(ROOT, 'apps/web/.next/standalone/apps/web/server.js')],
+        [resolve(ROOT, 'apps/web/serve.mjs')],
         { ...env, PORT: '3004', HOSTNAME: '127.0.0.1' },
         process.execPath
       );
@@ -537,12 +523,12 @@ async function main() {
           } catch {}
           await delay(500);
         }
-        throw new Error('Owned Next login did not become ready');
+        throw new Error('Static login page did not become ready');
       };
       await Promise.race([
         ready(),
         child.result.then(() => {
-          throw new Error('Next exited before tests');
+          throw new Error('Static server exited before tests');
         }),
       ]);
       const browser = start(
@@ -563,7 +549,7 @@ async function main() {
         await Promise.race([
           browser.result,
           child.result.then(() => {
-            throw new Error('Next exited during tests');
+            throw new Error('Static server exited during tests');
           }),
         ]);
       } finally {

@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { matchesMosesRendererHealth } from '@upperroom/shared/shared/mosesRenderer';
-import type { NextApiRequest, NextApiResponse } from 'next';
-import firebaseAdmin from '../../../firebase/firebaseAdmin';
-import { getFirebaseProjectId } from '../../../shared/firebaseProjectConfig';
+import { onRequest, type Request } from 'firebase-functions/v2/https';
+import type { Response } from 'express';
+import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
+import { getFirebaseProjectId } from '@upperroom/shared/shared/firebaseProjectConfig';
 
 async function temporalStatus() {
   const status = { source: 'temporal', ready: false, busy: false, checkedAt: null, outstanding: null };
@@ -54,7 +55,7 @@ async function temporalStatus() {
   return { ...status, ready, checkedAt: new Date().toISOString() };
 }
 
-export default async function youtubeAuth(req: NextApiRequest, res: NextApiResponse) {
+export async function youtubeAuth(req: Request, res: Response) {
   res.setHeader('Cache-Control', 'no-store, private');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -81,6 +82,9 @@ export default async function youtubeAuth(req: NextApiRequest, res: NextApiRespo
       return res.status(503).json({ error: 'Could not check the staging renderer.' });
     }
   }
+  if (getFirebaseProjectId() !== 'urm-app') {
+    return res.status(503).json({ error: 'No renderer configured for this project.' });
+  }
   const host = 'moses-guest';
   const [response, pending] = await Promise.all([
     fetch(`https://${host}.upperroommedia.org/readyz`, { redirect: 'error', signal: AbortSignal.timeout(5000) })
@@ -96,3 +100,10 @@ export default async function youtubeAuth(req: NextApiRequest, res: NextApiRespo
     outstanding: pending.numChildren(),
   });
 }
+
+export const youtubeauthstatus = onRequest(
+  { region: 'us-central1', minInstances: 0, timeoutSeconds: 30 },
+  async (req, res) => {
+    await youtubeAuth(req, res);
+  }
+);

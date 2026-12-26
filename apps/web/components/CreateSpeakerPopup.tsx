@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ImageSizeType, ImageType, isImageType } from '../types/Image';
 import ImageViewer from './ImageViewer';
 import PopUp from './PopUp';
-import Image from 'next/image';
+import Image from './Image';
 import ImageUploader from './ImageUploader';
 import firestore, { doc, getDoc } from '../firebase/firestore';
 import { ingestDurableImage } from '../utils/durableImages';

@@ -1,7 +1,6 @@
 import { isProviderSandboxJobInspection } from '../../../utils/providerSimulation';
 import { useEffect, useState } from 'react';
-import { useRouter } from 'next/router';
-import type { NextPage } from 'next';
+import { useRouter } from '../../../routing/useRouter';
 import type { ProviderSandboxJobInspection } from '@upperroom/contracts/providerSandbox';
 import Alert from '@mui/material/Alert';
 import Button from '@mui/material/Button';
@@ -12,7 +11,7 @@ import useAuth from '../../../context/user/UserContext';
 import { createFunctionV2 } from '../../../utils/createFunction';
 import ProviderSandboxInspection from '../../../components/jobs/ProviderSandboxInspection';
 
-const InspectionPage: NextPage & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
+const InspectionPage: React.FC & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
   const router = useRouter();
   const { user } = useAuth();
   const jobId = typeof router.query.jobId === 'string' ? router.query.jobId : undefined;

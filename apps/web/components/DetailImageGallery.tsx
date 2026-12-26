@@ -6,7 +6,7 @@ import Typography from '@mui/material/Typography';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { useTheme } from '@mui/material/styles';
 import CloseIcon from '@mui/icons-material/Close';
-import Image from 'next/image';
+import Image from './Image';
 import { AspectRatio, ImageSizes, ImageType } from '../types/Image';
 
 interface DetailImageGalleryProps {

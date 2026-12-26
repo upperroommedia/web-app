@@ -10,7 +10,7 @@ Use the release controller for admission changes. During a controlled migration,
 
 ### Local verification
 
-Emulator-backed tests use the unchanged `firebase.test.json` configuration. Browser test helpers derive their emulator endpoints from that file and pass these development-only overrides to Next.js:
+Emulator-backed tests use the unchanged `firebase.test.json` configuration. Browser test helpers derive their emulator endpoints from that file and pass these development-only overrides to Vite.
 
 | Service | Public port override | Normal dev default |
 | --- | --- | --- |
@@ -61,34 +61,13 @@ With environment name `staging`, App Hosting will merge [`apphosting.yaml`](/Use
 
 If the backend already exists with the old repository-root setting, update the App Hosting backend root directory to `apps/web` before the next rollout.
 
-## 2b. Leave automatic App Hosting rollouts enabled
+## 2b. Web rollout
 
-App Hosting should continue rolling out from Firebase Console on pushes to the `staging` branch:
+Follow [Web builds and Hosting](WEB_HOSTING.md) for classic Firebase Hosting. While the current domain is on App Hosting, keep the existing branch connection for `web-staging`. Leave automatic rollouts paused during a controlled release.
 
-- Open App Hosting backend settings for `web-staging`.
-- Confirm the backend is connected to the `staging` branch.
-- Confirm automatic rollouts remain enabled.
+## 3. Configure browser build inputs
 
-## 3. Configure App Hosting secrets for staging
-
-Create/grant each secret in `urm-app-staging`:
-
-```bash
-firebase apphosting:secrets:set ADMIN_REQUEST_RECIPIENTS --project urm-app-staging
-firebase apphosting:secrets:set RUNTIME_ALERT_RECIPIENTS --project urm-app-staging
-firebase apphosting:secrets:set ADMIN_BASE_URL --project urm-app-staging
-firebase apphosting:secrets:set SUBSPLASH_EMAIL --project urm-app-staging
-firebase apphosting:secrets:set SUBSPLASH_PASSWORD --project urm-app-staging
-firebase apphosting:secrets:set ALGOLIA_SEARCH_API_KEY --project urm-app-staging
-firebase apphosting:secrets:set WEB_APP_SENTRY_DSN --project urm-app-staging
-firebase apphosting:secrets:set IMAGE_PROCESSING_FUNCTION_URL --project urm-app-staging
-```
-
-If access is not auto-granted:
-
-```bash
-firebase apphosting:secrets:grantaccess <SECRET_NAME> --project urm-app-staging --backend web-staging
-```
+Grant `web-staging` build access to `ALGOLIA_APP_ID`, `WEB_APP_SENTRY_DSN` and `WEB_APP_SENTRY_AUTH_TOKEN` in `urm-app-staging`. Keep private service credentials in their backend codebases.
 
 ## 3b. Configure Cloud Functions secrets/env (staging)
 
@@ -230,6 +209,6 @@ When staging search is restored:
 
 Email authentication was verified in both projects without sending real messages. Continue to use local/mocked delivery for package tests and avoid creating email queue messages merely to smoke-test deployment. Preserve the delivery lease and configured Firestore TTL.
 
-For the image API, set the project-specific `IMAGE_PROCESSING_FUNCTION_URL` App Hosting secret to the deployed staging kit handler and grant it to `web-staging`. The secret must be available at BUILD and RUNTIME; a new App Hosting rollout is required to update the compiled rewrite. Keep the original image extension until the hosted `/_fah/image/process` route has been verified against its replacement.
+The browser calls the staging image kit directly for responsive images. Verify the generated dimensions and content type after deployment.
 
 The CLI version, isolated kit lockfiles, deployment separation, and dedicated-emulator testing requirements are shared with production. Default `pnpm dev` excludes extensions/kits; use `pnpm dev:mail` only after building the email kit as described in the root README.

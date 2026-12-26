@@ -43,7 +43,7 @@ describe('Firebase browser Auth persistence', () => {
     expect(auth).toBe(explicitlyConfiguredAuth);
   });
 
-  it('reuses the configured Auth instance when Next.js hot reload re-evaluates the module', async () => {
+  it('reuses the configured Auth instance when Vite hot reload re-evaluates the module', async () => {
     const firebaseApp = { name: 'test-app' };
     const browserLocalPersistence = { type: 'LOCAL' };
     const browserPopupRedirectResolver = { type: 'BROWSER_POPUP_REDIRECT' };

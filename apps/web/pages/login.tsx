@@ -3,20 +3,17 @@
  */
 import Box from '@mui/material/Box';
 import Login from '../components/Login';
-import Head from 'next/head';
 import Typography from '@mui/material/Typography';
 import Avatar from '@mui/material/Avatar';
-import Image from 'next/image';
+import Image from '../components/Image';
 import Stack from '@mui/material/Stack';
 import Paper from '@mui/material/Paper';
 
 export default function LoginPage() {
   return (
     <>
-      <Head>
-        <title>Login | Upper Room Media</title>
-        <meta property="og:title" content="Login | Upper Room Media" key="title" />
-      </Head>
+      <title>Login | Upper Room Media</title>
+      <meta property="og:title" content="Login | Upper Room Media" key="title" />
 
       <Box
         sx={{

@@ -2,16 +2,14 @@
  * User profile page
  * Uses SidebarLayout for consistent navigation
  */
-import type { NextPage } from 'next';
 import useAuth from '../context/user/UserContext';
 import Button, { ButtonProps } from '@mui/material/Button';
 import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
 import UserAvatar from '../components/UserAvatar';
-import Head from 'next/head';
 import SidebarLayout from '../layout/SidebarLayout';
 import Stack from '@mui/material/Stack';
-import Link from 'next/link';
+import Link from '../routing/Link';
 import LoginIcon from '@mui/icons-material/Login';
 
 function MediumButton({ children, ...props }: ButtonProps) {
@@ -22,7 +20,7 @@ function MediumButton({ children, ...props }: ButtonProps) {
   );
 }
 
-const Profile: NextPage & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
+const Profile: React.FC & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
   const { user, logoutUser, loading } = useAuth();
   if (loading)
     return (
@@ -57,7 +55,7 @@ const Profile: NextPage & { PageLayout?: React.ComponentType<{ children: React.R
           <Typography color="text.secondary">
             Please log in to view your profile and access your account settings.
           </Typography>
-          <Link href="/login?callbackUrl=profile" passHref>
+          <Link href="/login?callbackUrl=profile">
             <Button variant="contained" size="large" startIcon={<LoginIcon />} sx={{ mt: 2 }}>
               Log In
             </Button>
@@ -69,11 +67,9 @@ const Profile: NextPage & { PageLayout?: React.ComponentType<{ children: React.R
 
   return (
     <>
-      <Head>
-        <title>Profile | Upper Room Media</title>
-        <meta property="og:title" content="Profile | Upper Room Media" key="title" />
-        <meta name="description" content="Your Upper Room Media profile and account settings." key="description" />
-      </Head>
+      <title>Profile | Upper Room Media</title>
+      <meta property="og:title" content="Profile | Upper Room Media" key="title" />
+      <meta name="description" content="Your Upper Room Media profile and account settings." key="description" />
       <Box display="flex" flexDirection="column" alignItems="center" gap="20px" py={4}>
         <Typography align="center" variant="h4" color="text.primary">
           Profile
