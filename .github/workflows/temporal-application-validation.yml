@@ -67,11 +67,17 @@ jobs:
           npm install --global --fetch-retries=2 --fetch-timeout=45000 pnpm@12.11.2
           test "$(pnpm --version)" = '12.11.2'
       - name: Set up FFmpeg
-        timeout-minutes: 4
+        # Every group checks the toolchain. A slow Ubuntu mirror can take over
+        # four minutes for a healthy download alone, before package unpacking.
+        timeout-minutes: 12
         run: |
-          # Use distro FFmpeg as in ops/local-validation/Dockerfile.
-          sudo apt-get -o Acquire::Retries=2 update
-          sudo apt-get -o Acquire::Retries=2 install --yes --no-install-recommends ffmpeg
+          # Use working distro tools when present. Keep individual stalled
+          # connections bounded while allowing a progressing download to finish.
+          if ! /usr/bin/ffmpeg -version >/dev/null 2>&1 || ! /usr/bin/ffprobe -version >/dev/null 2>&1; then
+            apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+            sudo apt-get "${apt_options[@]}" update
+            sudo apt-get "${apt_options[@]}" install --yes --no-install-recommends ffmpeg
+          fi
           # Media code resolves these absolute paths.
           # The native canary requires regular, root-owned executables at the image paths.
           sudo install -o root -g root -m 0755 /usr/bin/ffmpeg /usr/local/bin/ffmpeg
