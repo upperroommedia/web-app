@@ -85,6 +85,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm run build:packages
+          node scripts/functions-npm-locks.mjs check
           pnpm run build-functions-codebases
           pnpm --dir apps/web exec jest utils --config jest.config.js --runInBand --watchman=false --forceExit
       - name: Validate independent npm kits
