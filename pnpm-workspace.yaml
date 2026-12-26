@@ -15,7 +15,7 @@ catalog:
   '@typescript-eslint/eslint-plugin': ^8.71.1
   '@typescript-eslint/parser': ^8.71.1
   algoliasearch: ^5.59.0
-  axios: ^1.20.0
+  axios: ^1.22.0
   eslint: ^9.28.0
   eslint-plugin-import: ^2.29.1
   fast-average-color-node: ^3.1.0
@@ -48,7 +48,7 @@ overrides:
   cookie: 0.7.0
   fast-xml-parser: 4.5.7
   preact: 10.28.4
-  qs: 6.16.0
+  qs: 6.17.2
   tar: 7.5.10
   undici: 6.23.0
 nodeLinker: hoisted
