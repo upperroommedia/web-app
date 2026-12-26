@@ -16,12 +16,12 @@ import {
   getReconciledListState,
   patchListRows,
   createNewList,
-  getListDetails,
   deleteListRow,
 } from './helpers/addToListHelpers';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
-import { Timestamp, type DocumentReference, type QueryDocumentSnapshot } from 'firebase-admin/firestore';
+import { Timestamp, type DocumentReference } from 'firebase-admin/firestore';
 import { canUserRolePublish } from '@upperroom/shared/types/User';
+import { continuationConflict, resolvePublishContinuation } from './helpers/publishContinuation';
 import { OverflowBehavior } from '@upperroom/shared/types/List';
 import handleError from './handleError';
 import { withSubsplashLocks } from './locks/withSubsplashLocks';
@@ -42,7 +42,7 @@ import {
 } from './helpers/publishedListDrift';
 import { listDebugError, listDebugLog, listDebugWarn, summarizeSubsplashRows } from './helpers/listDebugLogger';
 import { getConfiguredMaxListSize } from './helpers/listCapacity';
-import { canReconstructRemoteRow, getRemoteRowResourceId, getRemoteRowTitle } from './helpers/remoteChainItems';
+import { canReconstructRemoteRow, getRemoteRowResourceId } from './helpers/remoteChainItems';
 import { getSubsplashMediaItemDetails, getSubsplashMediaItemDiagnostics } from './helpers/subsplashMediaItems';
 import { rebalanceOverflowChainAfterRemoval } from './removeFromList';
 import { captureFunctionsExceptionAndFlush } from './sentry';
@@ -146,126 +146,6 @@ const isMissingSubsplashMediaItemError = (error: unknown): boolean =>
   error.details !== null &&
   'code' in error.details &&
   error.details.code === SUBSPLASH_MEDIA_ITEM_NOT_FOUND_CODE;
-
-const normalizeMatchWords = (value: string): string[] =>
-  value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-
-const buildFlexibleWordPattern = (words: string[]): RegExp | null => {
-  if (words.length === 0) {
-    return null;
-  }
-
-  return new RegExp(words.map((word) => `\\b${word}\\b`).join('[\\s\\S]*'), 'i');
-};
-
-const MORE_SERMONS_PATTERN = /\bmore\b[\s\S]*\bsermons?\b/i;
-
-const looksLikeOverflowListName = ({
-  rootListName,
-  candidateTitle,
-}: {
-  rootListName: string;
-  candidateTitle: string;
-}): boolean => {
-  const normalizedCandidate = candidateTitle.trim();
-  if (!normalizedCandidate) {
-    return false;
-  }
-
-  if (MORE_SERMONS_PATTERN.test(normalizedCandidate)) {
-    return true;
-  }
-
-  const rootWords = normalizeMatchWords(rootListName);
-  const candidateWords = normalizeMatchWords(normalizedCandidate);
-  if (rootWords.length === 0 || candidateWords.length === 0) {
-    return false;
-  }
-
-  const rootPattern = buildFlexibleWordPattern(rootWords);
-  const candidatePattern = buildFlexibleWordPattern(candidateWords);
-  if (rootPattern?.test(normalizedCandidate) || candidatePattern?.test(rootListName)) {
-    return true;
-  }
-
-  const rootWordSet = new Set(rootWords);
-  const overlapCount = candidateWords.filter((word) => rootWordSet.has(word)).length;
-  const minimumOverlap = Math.max(2, Math.ceil(rootWords.length * 0.6));
-  return overlapCount >= minimumOverlap;
-};
-
-const findAdoptableOverflowListCandidate = async ({
-  rows,
-  rootListName,
-  token,
-}: {
-  rows: SubsplashListRow[];
-  rootListName: string;
-  token: string;
-}): Promise<{ listId: string; title: string }> => {
-  for (const row of rows) {
-    if (row.type !== 'list') {
-      continue;
-    }
-
-    const linkedListId = getRemoteRowResourceId(row);
-    if (!linkedListId) {
-      continue;
-    }
-
-    let linkedListTitle = getRemoteRowTitle(row);
-    if (!linkedListTitle) {
-      try {
-        const listDetails = await getListDetails(linkedListId, token);
-        linkedListTitle = normalizeString(listDetails.title);
-      } catch (error) {
-        listDebugWarn('addToList.findAdoptableOverflowListCandidate.skipUnresolvableList', {
-          linkedListId,
-          rootListName,
-          error,
-        });
-        continue;
-      }
-    }
-
-    if (!linkedListTitle || !looksLikeOverflowListName({ rootListName, candidateTitle: linkedListTitle })) {
-      continue;
-    }
-
-    return {
-      listId: linkedListId,
-      title: linkedListTitle,
-    };
-  }
-
-  throw new Error('NO_MATCHING_OVERFLOW_CANDIDATE');
-};
-
-const canReuseExistingOverflowDoc = ({
-  existingData,
-  rootListId,
-}: {
-  existingData: Record<string, unknown>;
-  rootListId: string;
-}): boolean => {
-  const existingRootListId = normalizeString(existingData.rootListId);
-  const isOverflowList = existingData.isMoreSermonsList === true;
-
-  if (!isOverflowList) {
-    return false;
-  }
-
-  if (!existingRootListId) {
-    return true;
-  }
-
-  return existingRootListId === rootListId;
-};
 
 const resolveListItemIdWithRetry = async (
   listId: string,
@@ -374,10 +254,9 @@ const findItemInOverflowChain = async (
 const findItemInOverflowChainWithRetry = async (
   rootSubsplashListId: string,
   itemToAdd: SubsplashMediaItem,
-  token: string
+  token: string,
+  retryDelaysMs = [0, 50, 150, 300, 500]
 ): Promise<{ listId: string; listItemId: string } | null> => {
-  const retryDelaysMs = [0, 50, 150, 300, 500];
-
   for (const delayMs of retryDelaysMs) {
     if (delayMs > 0) {
       await sleep(delayMs);
@@ -524,18 +403,17 @@ const shouldOverflowAfterInsert = ({
   enforcedRowCount,
   maxListSize,
   physicalMaxRowCount,
-  currentRows,
+  hasContinuationLink,
 }: {
   enforcedRowCount: number;
   maxListSize: number;
   physicalMaxRowCount: number;
-  currentRows: SubsplashListRow[];
+  hasContinuationLink: boolean;
 }): boolean => {
   if (enforcedRowCount >= maxListSize) {
     return true;
   }
 
-  const hasContinuationLink = currentRows.some((row) => row.type === 'list');
   if (!hasContinuationLink || physicalMaxRowCount < 200) {
     return false;
   }
@@ -738,97 +616,6 @@ const applyRemoveOldestMutation = async ({
   }
 };
 
-const ensureImmediateOverflowListLinkInFirestore = async ({
-  listDoc,
-  listData,
-  currentRows,
-  token,
-  totalRowCount,
-  maxListSize,
-}: {
-  listDoc: QueryDocumentSnapshot;
-  listData: Record<string, unknown>;
-  currentRows: SubsplashListRow[];
-  token: string;
-  totalRowCount: number;
-  maxListSize: number;
-}): Promise<boolean> => {
-  if (listData.overflowBehavior !== OverflowBehavior.CREATENEWLIST) {
-    return false;
-  }
-
-  const linkRow = currentRows.find((row) => row.type === 'list' && row._embedded.list?.id);
-  const overflowListId = linkRow?._embedded.list?.id;
-  if (!overflowListId) {
-    return false;
-  }
-
-  const hasStoredLink =
-    typeof listData.moreSermonsRef === 'string' && listData.moreSermonsRef.trim() === overflowListId;
-  const existingOverflowSnapshot = await firestoreDB
-    .collection('lists')
-    .where('subsplashId', '==', overflowListId)
-    .limit(1)
-    .get();
-
-  if (hasStoredLink && !existingOverflowSnapshot.empty) {
-    return false;
-  }
-
-  const explicitRootListId =
-    typeof listData.rootListId === 'string' && listData.rootListId.trim() ? listData.rootListId.trim() : undefined;
-  const isOverflowList = listData.isMoreSermonsList === true;
-  const parentDepth = typeof listData.overflowDepth === 'number' ? listData.overflowDepth : isOverflowList ? 1 : 0;
-  const rootListId = explicitRootListId ?? listDoc.id;
-  const overflowListDetails = await getListDetails(overflowListId, token);
-  const now = Date.now();
-
-  const batch = createDurableWriteBatch(firestoreDB);
-  batch.set(
-    listDoc.ref,
-    {
-      moreSermonsRef: overflowListId,
-      maxListSize,
-      updatedAtMillis: now,
-      ...(isOverflowList
-        ? buildOverflowListMetadata({
-            rootListId,
-            overflowDepth: parentDepth,
-          })
-        : buildRootListMetadata({
-            rootListId: listDoc.id,
-            logicalCount: typeof listData.logicalCount === 'number' ? listData.logicalCount : totalRowCount,
-            hasOverflowPages: true,
-          })),
-    },
-    { merge: true }
-  );
-
-  if (existingOverflowSnapshot.empty) {
-    const newListRef = firestoreDB.collection('lists').doc();
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { id, ...dataToCopy } = listData;
-    batch.set(newListRef, {
-      ...dataToCopy,
-      id: newListRef.id,
-      subsplashId: overflowListId,
-      name: overflowListDetails.title,
-      createdAtMillis: now,
-      updatedAtMillis: now,
-      count: 0,
-      maxListSize,
-      images: [],
-      ...buildOverflowListMetadata({
-        rootListId,
-        overflowDepth: parentDepth + 1,
-      }),
-    });
-  }
-
-  await batch.commit();
-  return true;
-};
-
 // Helper to handle a single list processing step recursively
 // Returns listItemId if item was added, undefined if item already existed
 async function processListStepOnce(
@@ -858,7 +645,7 @@ async function processListStepOnce(
     shouldSearchLogicalChain,
     shouldEnforceStrictPreflight,
   });
-  const listQuery = firestoreDB.collection('lists').where('subsplashId', '==', listId).limit(1);
+  const listQuery = firestoreDB.collection('lists').where('subsplashId', '==', listId).limit(2);
   let itemsToPropagateAfterCommit: Array<{ listId: string; item: SubsplashMediaItem }> = [];
   let itemExisted = false;
   let existingListItemId: string | undefined;
@@ -868,6 +655,7 @@ async function processListStepOnce(
     throw new HttpsError('not-found', `List ${listId} not found in Firestore`);
   }
 
+  if (querySnapshot.size !== 1) continuationConflict(listId, 'Ambiguous physical list identity.');
   const listDoc = querySnapshot.docs[0];
   const listData = listDoc.data() as Record<string, unknown>;
   const listName =
@@ -878,13 +666,6 @@ async function processListStepOnce(
     typeof listData.rootListId === 'string' && listData.rootListId.trim() ? listData.rootListId.trim() : undefined;
   const isOverflowList = listData.isMoreSermonsList === true;
 
-  let existingPlacementInChain: { listId: string; listItemId: string } | null = null;
-  let existingPlacementsInChain: Array<{ listId: string; listItemId: string }> = [];
-  if (shouldSearchLogicalChain) {
-    existingPlacementInChain = await findItemInOverflowChain(listId, itemToAdd, token);
-    existingPlacementsInChain = await findAllItemPlacementsInOverflowChain(listId, itemToAdd, token);
-  }
-
   listDebugLog('addToList.processListStep.loadedList', {
     listId,
     firestoreListId: listDoc.id,
@@ -892,7 +673,6 @@ async function processListStepOnce(
     isOverflowList,
     overflowBehavior: listData.overflowBehavior,
     moreSermonsRef: listData.moreSermonsRef,
-    existingPlacementInChain,
   });
 
   if (shouldEnforceStrictPreflight) {
@@ -909,13 +689,19 @@ async function processListStepOnce(
     });
   }
 
+  let existingPlacementsInChain = shouldSearchLogicalChain
+    ? await findAllItemPlacementsInOverflowChain(listId, itemToAdd, token)
+    : [];
+
   let {
     rows: currentRows,
     enforcedRowCount,
     phantomRowCount,
     maxItemCount: physicalMaxRowCount,
   } = await getReconciledListState(listId, token);
-  let exists = currentRows.some((row) => getRemoteRowResourceId(row) === itemToAdd.id);
+  const matchesItem = (row: SubsplashListRow) =>
+    row.type === itemToAdd.type && getRemoteRowResourceId(row) === itemToAdd.id;
+  let exists = currentRows.some(matchesItem);
   listDebugLog('addToList.processListStep.remoteState', {
     listId,
     enforcedRowCount,
@@ -930,6 +716,16 @@ async function processListStepOnce(
     enforcedRowCount,
     maxListSize,
   });
+
+  // Validate before deleting duplicates, promoting a row, or deciding how many rows fit.
+  let continuationId = await resolvePublishContinuation(listDoc, currentRows, token, maxListSize);
+  if (continuationId && !normalizeString(listData.moreSermonsRef)) {
+    // The repaired chain now includes another page. Audit it before any provider mutation.
+    await ensureCanPerformStrictPublishedMutation(explicitRootListId ?? listDoc.id, token, 'publish');
+    if (shouldSearchLogicalChain) {
+      existingPlacementsInChain = await findAllItemPlacementsInOverflowChain(listId, itemToAdd, token);
+    }
+  }
 
   const touchedAt = Timestamp.now().toMillis();
   await commitDurableProjection(
@@ -972,13 +768,12 @@ async function processListStepOnce(
         phantomRowCount,
         maxItemCount: physicalMaxRowCount,
       } = await getReconciledListState(listId, token));
-      exists = currentRows.some((row) => getRemoteRowResourceId(row) === itemToAdd.id);
-      existingPlacementInChain = exists
-        ? {
-            listId,
-            listItemId: currentRows.find((row) => getRemoteRowResourceId(row) === itemToAdd.id)?.id ?? '',
-          }
-        : null;
+      exists = currentRows.some(matchesItem);
+      // Rebalancing can collapse the last page and remove its pointer.
+      const refreshed = await listQuery.get();
+      if (refreshed.size !== 1 || refreshed.docs[0].id !== listDoc.id)
+        continuationConflict(listDoc.id, 'The list identity changed while rebalancing.');
+      continuationId = await resolvePublishContinuation(refreshed.docs[0], currentRows, token, maxListSize);
       listDebugLog('addToList.processListStep.removeExistingPlacements.complete', {
         listId,
         itemId: itemToAdd.id,
@@ -993,7 +788,7 @@ async function processListStepOnce(
       itemId: itemToAdd.id,
     });
     itemExisted = true;
-    const existingRow = currentRows.find((row) => getRemoteRowResourceId(row) === itemToAdd.id);
+    const existingRow = currentRows.find(matchesItem);
     existingListItemId = existingRow?.id;
     if (existingRow && existingRow.position !== 1) {
       const reorderedRows = [existingRow, ...currentRows.filter((row) => row.id !== existingRow.id)];
@@ -1007,23 +802,8 @@ async function processListStepOnce(
       });
     }
 
-    const repairedOverflowMetadata = await ensureImmediateOverflowListLinkInFirestore({
-      listDoc,
-      listData,
-      currentRows,
-      token,
-      totalRowCount: enforcedRowCount,
-      maxListSize,
-    });
-
     if (!finalRowsSnapshot) {
       finalRowsSnapshot = currentRows;
-    }
-
-    if (repairedOverflowMetadata && existingListItemId && existingRow?.position === 1) {
-      return {
-        listItemId: existingListItemId,
-      };
     }
   } else {
     const newRow = createListRow(itemToAdd, listId, 1);
@@ -1032,7 +812,7 @@ async function processListStepOnce(
       enforcedRowCount,
       maxListSize,
       physicalMaxRowCount,
-      currentRows,
+      hasContinuationLink: Boolean(continuationId),
     });
     listDebugLog('addToList.processListStep.prePatchDecision', {
       listId,
@@ -1055,10 +835,7 @@ async function processListStepOnce(
         maxListSize,
       });
       if (listData.overflowBehavior === OverflowBehavior.CREATENEWLIST) {
-        let nextListId =
-          typeof listData.moreSermonsRef === 'string' && listData.moreSermonsRef.trim()
-            ? listData.moreSermonsRef.trim()
-            : undefined;
+        let nextListId = continuationId;
         let rootListId = explicitRootListId ?? listDoc.id;
         let rootListName = listName;
         const explicitOverflowDepth = typeof listData.overflowDepth === 'number' ? listData.overflowDepth : undefined;
@@ -1069,23 +846,24 @@ async function processListStepOnce(
               ref: DocumentReference;
               data: Record<string, unknown>;
               parentUpdate: Record<string, unknown>;
-              merge?: boolean;
             }
           | undefined;
 
         if (!nextListId) {
           if (isOverflowList) {
             let currentSubsplashId = listId;
-
+            const visited = new Set<string>();
             while (true) {
+              if (visited.has(currentSubsplashId)) continuationConflict(rootListId, 'Cycle in overflow ancestry.');
+              visited.add(currentSubsplashId);
               const parentQuery = await firestoreDB
                 .collection('lists')
                 .where('moreSermonsRef', '==', currentSubsplashId)
-                .limit(1)
+                .limit(2)
                 .get();
 
-              if (parentQuery.empty) {
-                break;
+              if (parentQuery.size !== 1) {
+                continuationConflict(rootListId, 'Expected exactly one overflow parent.');
               }
 
               const parentDoc = parentQuery.docs[0];
@@ -1115,173 +893,84 @@ async function processListStepOnce(
           }
 
           const newOverflowDepth = currentDepth + 1;
-          let adoptedOverflowCandidate = await findAdoptableOverflowListCandidate({
-            rows: currentRows,
-            rootListName,
-            token,
-          }).catch((error) => {
-            if (error instanceof Error && error.message === 'NO_MATCHING_OVERFLOW_CANDIDATE') {
-              return null;
-            }
-            throw error;
-          });
           const newTitle = buildOverflowListTitle(rootListName);
           const subtitle = buildOverflowListSubtitle(newOverflowDepth);
           const now = Date.now();
 
-          let existingOverflowSnapshot = await firestoreDB
-            .collection('lists')
-            .where('subsplashId', '==', adoptedOverflowCandidate?.listId ?? '__missing__')
-            .limit(2)
-            .get();
+          listDebugLog('addToList.processListStep.createOverflowList.start', {
+            listId,
+            rootListId,
+            rootListName,
+            currentDepth,
+            newOverflowDepth,
+            newTitle,
+            subtitle,
+          });
 
-          if (existingOverflowSnapshot.docs.length > 1 && adoptedOverflowCandidate) {
-            throw new HttpsError(
-              'failed-precondition',
-              `Multiple Firestore lists already exist for Subsplash list ${adoptedOverflowCandidate.listId}.`
-            );
+          const newList = await createNewList(
+            newTitle,
+            token,
+            subtitle,
+            operationKey ? `${operationKey}:overflow:${rootListId}:${newOverflowDepth}` : undefined
+          );
+          nextListId = newList.id;
+          listDebugLog('addToList.processListStep.createOverflowList.success', {
+            listId,
+            nextListId,
+            rootListId,
+            newOverflowDepth,
+          });
+
+          const collision = await firestoreDB.collection('lists').where('subsplashId', '==', nextListId).limit(1).get();
+          if (!collision.empty || nextListId === listId) {
+            continuationConflict(rootListId, 'The newly created page already belongs to a list.');
           }
-
-          if (adoptedOverflowCandidate && existingOverflowSnapshot.docs[0]) {
-            const existingOverflowData = existingOverflowSnapshot.docs[0].data() as Record<string, unknown>;
-            if (!canReuseExistingOverflowDoc({ existingData: existingOverflowData, rootListId })) {
-              listDebugWarn('addToList.processListStep.adoptOverflowList.skipExistingStandaloneFirestoreDoc', {
-                listId,
-                candidateListId: adoptedOverflowCandidate.listId,
+          const newListRef = firestoreDB.collection('lists').doc();
+          const dataToCopy = { ...listData };
+          delete dataToCopy.moreSermonsRef;
+          delete dataToCopy.manualOverflowTargetSubsplashId;
+          delete dataToCopy.manualOverflowRowId;
+          delete dataToCopy.logicalCount;
+          delete dataToCopy.hasOverflowPages;
+          pendingOverflowDoc = {
+            ref: newListRef,
+            data: {
+              ...dataToCopy,
+              id: newListRef.id,
+              subsplashId: nextListId,
+              name: newTitle,
+              title: newTitle,
+              createdAtMillis: now,
+              updatedAtMillis: now,
+              count: 0,
+              maxListSize,
+              images: [],
+              ...buildOverflowListMetadata({
                 rootListId,
-                existingFirestoreListId: existingOverflowSnapshot.docs[0].id,
-                existingRootListId: normalizeString(existingOverflowData.rootListId),
-                isMoreSermonsList: existingOverflowData.isMoreSermonsList === true,
-                type: normalizeString(existingOverflowData.type),
-              });
-              adoptedOverflowCandidate = null;
-              existingOverflowSnapshot = await firestoreDB
-                .collection('lists')
-                .where('subsplashId', '==', '__missing__')
-                .limit(1)
-                .get();
-            }
-          }
-
-          if (adoptedOverflowCandidate) {
-            nextListId = adoptedOverflowCandidate.listId;
-            listDebugLog('addToList.processListStep.adoptOverflowList.success', {
-              listId,
-              nextListId,
-              rootListId,
-              newOverflowDepth,
-              adoptedOverflowTitle: adoptedOverflowCandidate.title,
-            });
-          } else {
-            listDebugLog('addToList.processListStep.createOverflowList.start', {
-              listId,
-              rootListId,
-              rootListName,
-              currentDepth,
-              newOverflowDepth,
-              newTitle,
-              subtitle,
-            });
-
-            const newList = await createNewList(
-              newTitle,
-              token,
-              subtitle,
-              operationKey ? `${operationKey}:overflow:${rootListId}:${newOverflowDepth}` : undefined
-            );
-            nextListId = newList.id;
-            listDebugLog('addToList.processListStep.createOverflowList.success', {
-              listId,
-              nextListId,
-              rootListId,
-              newOverflowDepth,
-            });
-
-            existingOverflowSnapshot = await firestoreDB
-              .collection('lists')
-              .where('subsplashId', '==', nextListId)
-              .limit(2)
-              .get();
-            if (existingOverflowSnapshot.docs.length > 1) {
-              throw new HttpsError(
-                'failed-precondition',
-                `Multiple Firestore lists already exist for Subsplash list ${nextListId}.`
-              );
-            }
-          }
-          const existingOverflowDoc = existingOverflowSnapshot.docs[0];
-          const overflowListName = adoptedOverflowCandidate?.title ?? newTitle;
-
-          if (existingOverflowDoc) {
-            pendingOverflowDoc = {
-              ref: existingOverflowDoc.ref,
-              data: {
-                updatedAtMillis: now,
-                maxListSize,
-                name: overflowListName,
-                ...buildOverflowListMetadata({
-                  rootListId,
-                  overflowDepth: newOverflowDepth,
-                }),
-              },
-              parentUpdate: {
-                moreSermonsRef: nextListId,
-                maxListSize,
-                ...(isOverflowList
-                  ? buildOverflowListMetadata({
-                      rootListId,
-                      overflowDepth: currentDepth,
-                    })
-                  : buildRootListMetadata({
-                      rootListId: listDoc.id,
-                      logicalCount:
-                        typeof listData.logicalCount === 'number' ? listData.logicalCount : enforcedRowCount,
-                      hasOverflowPages: true,
-                    })),
-              },
-              merge: true,
-            };
-          } else {
-            const newListRef = firestoreDB.collection('lists').doc();
-            // eslint-disable-next-line @typescript-eslint/no-unused-vars
-            const { id, ...dataToCopy } = listData;
-            pendingOverflowDoc = {
-              ref: newListRef,
-              data: {
-                ...dataToCopy,
-                id: newListRef.id,
-                subsplashId: nextListId,
-                name: overflowListName,
-                createdAtMillis: now,
-                updatedAtMillis: now,
-                count: 0,
-                maxListSize,
-                images: [],
-                ...buildOverflowListMetadata({
-                  rootListId,
-                  overflowDepth: newOverflowDepth,
-                }),
-              },
-              parentUpdate: {
-                moreSermonsRef: nextListId,
-                maxListSize,
-                ...(isOverflowList
-                  ? buildOverflowListMetadata({
-                      rootListId,
-                      overflowDepth: currentDepth,
-                    })
-                  : buildRootListMetadata({
-                      rootListId: listDoc.id,
-                      logicalCount:
-                        typeof listData.logicalCount === 'number' ? listData.logicalCount : enforcedRowCount,
-                      hasOverflowPages: true,
-                    })),
-              },
-            };
-          }
+                overflowDepth: newOverflowDepth,
+              }),
+            },
+            parentUpdate: {
+              moreSermonsRef: nextListId,
+              maxListSize,
+              ...(isOverflowList
+                ? buildOverflowListMetadata({
+                    rootListId,
+                    overflowDepth: currentDepth,
+                  })
+                : buildRootListMetadata({
+                    rootListId: listDoc.id,
+                    logicalCount:
+                      typeof listData.logicalCount === 'number' ? listData.logicalCount : enforcedRowCount,
+                    hasOverflowPages: true,
+                  })),
+            },
+          };
         }
 
-        const contentRows = updatedRows.filter((r) => !(r.type === 'list' && r._embedded.list?.id === nextListId));
+        // The resolver proved uniqueness and terminal position before any mutation.
+        const existingLinkRow = continuationId ? currentRows[currentRows.length - 1] : undefined;
+        const contentRows = existingLinkRow ? updatedRows.slice(0, -1) : updatedRows;
         const contentKeepLimit = computeOverflowContentKeepLimit({
           listId,
           maxListSize,
@@ -1341,7 +1030,6 @@ async function processListStepOnce(
           });
         }
 
-        const existingLinkRow = currentRows.find((r) => r.type === 'list' && r._embedded.list?.id === nextListId);
         const rowsToPatchAfterDelete = itemsToKeep.filter((r) => r.id);
         if (existingLinkRow) {
           rowsToPatchAfterDelete.push(existingLinkRow);
@@ -1358,7 +1046,7 @@ async function processListStepOnce(
           continuationListId: nextListId,
           pendingCanonicalWrites: pendingOverflowDoc
             ? [
-                { path: pendingOverflowDoc.ref.path, data: pendingOverflowDoc.data, merge: pendingOverflowDoc.merge },
+                { path: pendingOverflowDoc.ref.path, data: pendingOverflowDoc.data, merge: false },
                 { path: listDoc.ref.path, data: pendingOverflowDoc.parentUpdate, merge: true },
               ]
             : undefined,
@@ -1371,11 +1059,7 @@ async function processListStepOnce(
 
         if (pendingOverflowDoc && !isDurablePublishingOperation()) {
           const batch = createDurableWriteBatch(firestoreDB);
-          if (pendingOverflowDoc.merge) {
-            batch.set(pendingOverflowDoc.ref, pendingOverflowDoc.data, { merge: true });
-          } else {
-            batch.set(pendingOverflowDoc.ref, pendingOverflowDoc.data);
-          }
+          batch.set(pendingOverflowDoc.ref, pendingOverflowDoc.data);
           batch.update(listDoc.ref, pendingOverflowDoc.parentUpdate);
           await batch.commit();
           listDebugLog('addToList.processListStep.overflowFirestoreMetadata.created', {
@@ -1508,7 +1192,11 @@ async function processListStepOnce(
       }
     | undefined;
 
-  const resolvedPlacement = await findItemInOverflowChain(listId, itemToAdd, token);
+  // A successful PATCH can be visible in its acknowledgement before list reads catch up.
+  // Keep the one-second retry budget and verify placement before synchronizing counts.
+  const resolvedPlacement = await findItemInOverflowChainWithRetry(
+    listId, itemToAdd, token, [0, 25, 50, 100, 150, 250, 425]
+  );
   if (resolvedPlacement) {
     const physicalListQuery = await firestoreDB
       .collection('lists')
@@ -1542,7 +1230,7 @@ async function processListStepOnce(
       listId,
       itemId: itemToAdd.id,
     });
-    await syncOverflowChainMetadata(listId, token);
+    await syncOverflowChainMetadata(listId, token, { preserveEmptyTail: true });
     await syncRootMembershipPlacements(listId, token);
     listDebugLog('addToList.processListStep.syncMetadata.complete', {
       listId,
@@ -1653,7 +1341,7 @@ const recoverPlacementAfterFailedMutation = async ({
   }
 
   try {
-    await syncOverflowChainMetadata(rootListId, token);
+    await syncOverflowChainMetadata(rootListId, token, { preserveEmptyTail: true });
     await syncRootMembershipPlacements(rootListId, token);
   } catch (syncError) {
     listDebugWarn('addToList.callable.runMutation.recoveredPlacement.syncFailed', {
@@ -1748,6 +1436,15 @@ export const addToListDomain = async (
           }
 
           const errorPayload = getErrorPayload(result.reason);
+          // Finding an already-present sermon cannot override a rejected drift preflight.
+          if (isPublishedListDriftBlockedError(result.reason)) {
+            listDebugWarn('addToList.callable.runMutation.expectedDriftGuard', {
+              listId: destinationListIds[index],
+              mediaItemId: mediaItem.id,
+              errorPayload,
+            });
+            return { listId: destinationListIds[index], status: 'error', ...errorPayload };
+          }
           try {
             const recoveredPlacement = await recoverPlacementAfterFailedMutation({
               rootListId: destinationListIds[index],
@@ -1782,26 +1479,18 @@ export const addToListDomain = async (
             mediaItemId: mediaItem.id,
             errorPayload,
           });
-          if (isPublishedListDriftBlockedError(result.reason)) {
-            listDebugWarn('addToList.callable.runMutation.expectedDriftGuard', {
+          await captureFunctionsExceptionAndFlush(result.reason, {
+            tags: {
+              functionName: 'addtolist',
+              failureMode: 'handled-item-error',
               listId: destinationListIds[index],
+            },
+            extra: {
+              destinationListIds,
               mediaItemId: mediaItem.id,
               errorPayload,
-            });
-          } else {
-            await captureFunctionsExceptionAndFlush(result.reason, {
-              tags: {
-                functionName: 'addtolist',
-                failureMode: 'handled-item-error',
-                listId: destinationListIds[index],
-              },
-              extra: {
-                destinationListIds,
-                mediaItemId: mediaItem.id,
-                errorPayload,
-              },
-            });
-          }
+            },
+          });
           return {
             listId: destinationListIds[index],
             status: 'error',
