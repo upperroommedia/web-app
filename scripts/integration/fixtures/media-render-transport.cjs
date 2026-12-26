@@ -11,11 +11,10 @@ const { readYouTubeRenderReceipt } = require(`${audio}/temporal/hetzner-render-r
 const { readYouTubeRenderArtifact, youtubeRenderOutput } = require(`${audio}/temporal/hetzner-render-output.ts`);
 const { requireYouTubeRenderSlot, youtubeRenderSlot } = require(`${audio}/temporal/hetzner-render-slot.ts`);
 
-module.exports = ({ db, auth, bucket }) => {
-  // The only simulated surfaces are HTTP/OIDC, Hetzner process identity,
+module.exports = ({ db, auth, bucket, runtimeId, buildId }) => {
+  // The only simulated surfaces are HTTP/OIDC, Moses process identity,
   // provider extraction and parent close. Activity, DB and bytes use real SDKs.
   const serviceAccount = `tw-m-${'a'.repeat(20)}@urm-app-staging.iam.gserviceaccount.com`;
-  const buildId = 'b'.repeat(40);
   const processId = process.pid;
   identity.inspectNativeYouTubeProcess = async (pid, build) => {
     assert.equal(pid, processId + 1);
@@ -31,8 +30,9 @@ module.exports = ({ db, auth, bucket }) => {
   require(`${audio}/processYouTubeUrl.ts`).downloadYouTubeAudioToFile = async () => {
     throw Error('TEST_VENDOR_NETWORK_FORBIDDEN');
   };
-  return (_project, { episodeId }) =>
+  return (_project, { episodeId }, target) =>
     async (method, { ref, operationId }, signal) => {
+      assert.equal(target, 'moses');
       signal.throwIfAborted();
       const options = { firestore: db, auth, verifiedCallerEmail: serviceAccount, episodeId, ref };
       if (method === 'GET') {
@@ -45,7 +45,7 @@ module.exports = ({ db, auth, bucket }) => {
       const start = await claimNativeYouTubeRender({
         ...options,
         processId: processId + 1,
-        buildId,
+        buildId, runtimeId,
         assertFresh: () => signal.throwIfAborted(),
       });
       assert.equal(start.launch, true);

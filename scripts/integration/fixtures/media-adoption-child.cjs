@@ -91,18 +91,39 @@ process.once('message', async (message) => {
       };
     }
     if (remoteRender) {
+      stage = 'renderer-binding';
+      const binding = (await db.doc('_control/temporalReleaseState').get()).get('mediaRenderBinding');
+      const activation = (await db.doc('_control/temporalMosesYouTubeActivation-' + binding.releaseId).get()).data();
+      process.env.TEMPORAL_MEDIA_YOUTUBE_RENDER_TARGET = 'moses';
+      process.env.TEMPORAL_MEDIA_YOUTUBE_RENDER_RELEASE_ID = binding.releaseId;
+      process.env.TEMPORAL_BUILD_ID = binding.workerBuildId;
       process.env.TEMPORAL_MEDIA_YOUTUBE_ACQUISITION = 'hetzner-render-v1';
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = async (input, options) => {
+        const url = new URL(input.url ?? input);
+        if (url.hostname === 'yt-worker-staging.upperroommedia.org') throw Error('RETIRED_ORIGIN_FORBIDDEN');
+        if (url.origin !== 'https://yt-moses-staging.upperroommedia.org') return originalFetch(input, options);
+        if (url.pathname !== '/healthz' || !url.searchParams.has('releaseChallenge')) throw Error('Unexpected renderer request');
+        return Response.json({
+          ok: true, service: 'process-audio', releaseChallenge: url.searchParams.get('releaseChallenge'),
+          temporalYouTubeRenderMode: 'enabled', temporalYouTubeRenderTarget: 'moses', temporalYouTubeGuestOnly: true,
+          temporalYouTubeRenderPinProtocol: 1, temporalYouTubeRuntimeId: activation.runtimeId,
+          sentryEnabled: true, sentryEnvironment: 'staging', sentryRelease: 'process-audio-hetzner@staging-' + activation.commit,
+        });
+      };
       process.env.TEMPORAL_WORKER_HOSTING = 'cloud-run';
       const acquisition = require('../../../apps/process-audio/src/temporal/hetzner-acquisition.ts');
       const { getAuth } = rootRequire('firebase-admin/auth');
       const { getStorage } = rootRequire('firebase-admin/storage');
       acquisition.createHetznerAcquisitionTransport = require('./media-render-transport.cjs')({
-        db,
+        db, runtimeId: activation.runtimeId, buildId: activation.commit,
         auth: getAuth(app),
         bucket: getStorage(app).bucket(),
       });
     } else if (remoteMode) {
-      process.env.TEMPORAL_MEDIA_YOUTUBE_ACQUISITION = 'hetzner-v1';
+      // Keep historical source adoption covered without a legacy production
+      // dispatch mode. Only this emulator child supplies the old source client.
+      delete process.env.TEMPORAL_MEDIA_YOUTUBE_ACQUISITION;
       process.env.TEMPORAL_WORKER_HOSTING = 'cloud-run';
       const acquisition = require('../../../apps/process-audio/src/temporal/hetzner-acquisition.ts');
       const provider = require('../../../apps/process-audio/src/processYouTubeUrl.ts');
@@ -120,6 +141,7 @@ process.once('message', async (message) => {
         readEligibleYouTubeAcquisition,
       } = require('../../../apps/process-audio/src/temporal/hetzner-acquisition-policy.ts');
       const {
+        prepareNativeYouTubeEpisode,
         readPreparedYouTubeEpisode,
         recordYouTubeEpisodeResource,
         recordReleasedYouTubeEpisode,
@@ -210,7 +232,32 @@ process.once('message', async (message) => {
           return { status: 'ready', operationId: request.operationId, artifact: { ...artifact, crc32c: 'AAAAAA==' } };
         return { status: 'ready', operationId: request.operationId, artifact };
       };
+      const media = require('../../../apps/process-audio/src/temporal/activities.ts');
+      const createMediaActivities = media.createMediaActivities;
+      media.createMediaActivities = (dependencies) => {
+        const source = acquisition.createHetznerAcquisitionClient({
+          request: acquisition.createHetznerAcquisitionTransport(),
+          heartbeat: () => Context.current().heartbeat({ stage: 'youtube-acquisition' }),
+        });
+        return createMediaActivities({
+          ...dependencies,
+          acquireYouTubeSource: async (ref, signal) => {
+            const { activityId, attempt, workflowExecution } = Context.current().info;
+            signal.throwIfAborted();
+            await prepareNativeYouTubeEpisode({
+              firestore: db, ref,
+              caller: { buildId: 'a'.repeat(40), instanceId: 'CONTROLLED_CLOUD_' + instanceId,
+                serviceAccount: 'tw-m-' + 'a'.repeat(20) + '@urm-app-staging.iam.gserviceaccount.com' },
+              invocation: { workflowId: workflowExecution.workflowId, runId: workflowExecution.runId, activityId, attempt },
+              assertCurrent: dependencies.assertAuthorizedInTransaction,
+            });
+            signal.throwIfAborted();
+            return source.acquire(ref, signal);
+          },
+        });
+      };
     }
+    stage = 'activity-factory';
     const { createRuntimeActivities } = require('../../../apps/temporal-worker/src/runtime/activities.ts');
     const activities = createRuntimeActivities('urm-app-staging', ['urm-media'], client, {
       instanceId,
