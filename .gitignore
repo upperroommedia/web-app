@@ -53,6 +53,7 @@ firestore-coverage.html
 .worktrees/
 .agents
 .github/*
+!.github/dependabot.yml
 !.github/workflows/
 !.github/workflows/*.yml
 *.secret*
