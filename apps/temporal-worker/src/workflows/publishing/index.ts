@@ -16,6 +16,7 @@ import {
   executeChild,
   defineQuery,
   defineSignal,
+  patched,
   proxyActivities,
   setHandler,
   sleep,
@@ -241,8 +242,17 @@ async function executePublishingWorkflow(
         ].includes(result.code ?? '') &&
         encodingChecks < 120
       ) {
+        const fastListRetry =
+          result.code === 'PUBLISHING_LIST_RESOURCE_BUSY' &&
+          patched('publishing-list-lock-backoff-v1') &&
+          encodingChecks < 5;
+        // Only confirmed contention is eligible. The workflow sandbox supplies
+        // seeded randomness so simultaneous publications separate on replay too.
+        const delayMs = fastListRetry
+          ? 1_000 * 2 ** encodingChecks + Math.floor(Math.random() * 1_000)
+          : 30_000;
         encodingChecks += 1;
-        await sleep('30 seconds');
+        await sleep(delayMs);
         continue;
       }
       if (result.code === 'PUBLISHING_TRANSIENT' && automaticRetries < 5) {

@@ -2,6 +2,8 @@ import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { HttpsError } from 'firebase-functions/v2/https';
 import * as lockStore from '../../locks/subsplashLockStore';
 import { sortLockKeys, withSubsplashLocks } from '../../locks/withSubsplashLocks';
+import { withListPublishLocks } from '../../locks/withListPublishLocks';
+import { buildSubsplashLockBusyError } from '../../locks/contentionError';
 import * as releaseFailureSink from '../../locks/releaseFailureSink';
 
 jest.setTimeout(45_000);
@@ -64,6 +66,43 @@ describe('subsplash lock store', () => {
       locked_keys: [lockKey],
       wait_ms: 10_000,
     });
+  });
+
+  it('releases earlier lists while waiting for a busy destination, then publishes exactly once', async () => {
+    const busy = 'list:z';
+    const earlier = 'list:a';
+    await lockStore.acquireWithWait(busy, { ownerToken: 'other' });
+    const run = jest.fn(async () => 'published');
+    const original = lockStore.isSubsplashLockActive;
+    const poll = jest.spyOn(lockStore, 'isSubsplashLockActive').mockImplementationOnce(async (key) => {
+      expect(key).toBe(busy);
+      expect(await original(earlier)).toBe(false);
+      expect(run).not.toHaveBeenCalled();
+      await lockStore.releaseLock(busy, 'other');
+      return false;
+    });
+    await expect(withListPublishLocks([busy, earlier], run, 'op', 5_000)).resolves.toBe('published');
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(poll).toHaveBeenCalledTimes(1);
+    expect(await original(earlier)).toBe(false);
+    expect(await original(busy)).toBe(false);
+  });
+
+  it('times out the whole set without starting a provider mutation', async () => {
+    await lockStore.acquireWithWait('list:z', { ownerToken: 'other' });
+    const run = jest.fn();
+    await expect(withListPublishLocks(['list:a', 'list:z'], run, 'op', 150)).rejects.toMatchObject({
+      code: 'aborted', details: { code: 'SUBSPLASH_LOCK_BUSY', wait_ms: 150, locked_keys: ['list:z'] },
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(await lockStore.isSubsplashLockActive('list:a')).toBe(false);
+  });
+
+  it('does not repeat a started mutation even if it throws the same contention code', async () => {
+    const error = buildSubsplashLockBusyError({ lockedKeys: ['list:a'] });
+    const run = jest.fn().mockRejectedValue(error);
+    await expect(withListPublishLocks(['list:a'], run, 'op', 2_000)).rejects.toBe(error);
+    expect(run).toHaveBeenCalledTimes(1);
   });
 
   it('allows stale lock takeover after lease expiry', async () => {

@@ -117,10 +117,12 @@ export async function publishListDestinations({
   const prefix = `durable:${ref.projectId}:${ref.jobId}:${intent.sermonId}`;
   // Other callers acquire lists before media. While holding media, try list
   // leases without waiting, so an opposing caller can always finish on release.
+  let enteredMediaLock = false;
   await withSubsplashLocks(
     [`media-item:${mediaId}`],
-    () =>
-      runListDestinationGroups(
+    () => {
+      enteredMediaLock = true;
+      return runListDestinationGroups(
         destinations,
         async ({ listId, rootId, remoteId }) => {
           const destinationKey = providerMutationFingerprint(listId);
@@ -231,7 +233,14 @@ export async function publishListDestinations({
           }
         },
         priorityRoots
-      ),
-    { operationKey: `${prefix}:list-add` }
-  );
+      );
+    },
+    { operationKey: `${prefix}:list-add`, waitTimeoutMs: 0 }
+  ).catch((error: unknown) => {
+    // The media lease failed before any destination was touched. Never
+    // reinterpret a provider error from inside the callback as a safe retry.
+    if (!enteredMediaLock && (error as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)
+      throw failure('PUBLISHING_LIST_RESOURCE_BUSY');
+    throw error;
+  });
 }

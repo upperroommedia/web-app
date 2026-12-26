@@ -267,7 +267,6 @@ describe('native publishing workflows', () => {
     });
     const replay = {
       workflowsPath: require.resolve('./index'),
-      interceptors: { workflowModules: [require.resolve('./fastTimers.testFixture')] },
     };
     const worker = await Worker.create({
       ...replay,
@@ -286,7 +285,11 @@ describe('native publishing workflows', () => {
       expect(activities.ensurePublishingMedia).toHaveBeenCalledTimes(1);
       expect(activities.ensurePublishingSoundCloud).toHaveBeenCalledTimes(1);
       expect(activities.compilePublishingCriticalRepairEvidence).not.toHaveBeenCalled();
-      await Worker.runReplayHistory(replay, await handle.fetchHistory());
+      const history = await handle.fetchHistory();
+      const delay = history.events?.find((event) => event.timerStartedEventAttributes)
+        ?.timerStartedEventAttributes?.startToFireTimeout;
+      expect(Number(delay?.seconds)).toBe(1);
+      await Worker.runReplayHistory(replay, history);
     });
   });
   it('does not automatically repeat an ambiguous create and resumes only after signal', async () => {
