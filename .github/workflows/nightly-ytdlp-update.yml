@@ -112,7 +112,18 @@ jobs:
           latest_pot_provider_digest="$(curl -fsSI -H "Authorization: Bearer ${provider_registry_token}" -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' "https://registry-1.docker.io/v2/brainicism/bgutil-ytdlp-pot-provider/manifests/${latest_pot_provider_version}" | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }')"
           [[ "$latest_pot_provider_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Could not resolve OCI digest for bgutil provider ${latest_pot_provider_version}" >&2; exit 1; }
           expected_pot_provider_image="docker.io/brainicism/bgutil-ytdlp-pot-provider:${latest_pot_provider_version}@${latest_pot_provider_digest}"
-          pot_provider_refs_current="$(EXPECTED_POT_PROVIDER_IMAGE="$expected_pot_provider_image" python3 -c "import os, pathlib; expected = os.environ['EXPECTED_POT_PROVIDER_IMAGE']; files = {'apps/process-audio/compose.dev.yaml': 1, 'apps/process-audio/compose.youtube-test.yaml': 1}; print('true' if all(pathlib.Path(path).read_text().count(f'image: {expected}') == count for path, count in files.items()) else 'false')")"
+          # Dev pins a literal image. The YouTube test reads the shared env
+          # contract, so it must never be rewritten to a literal digest.
+          pot_provider_refs_current="$(python3 - "$expected_pot_provider_image" <<'PY'
+          import pathlib, sys
+          dev = pathlib.Path('apps/process-audio/compose.dev.yaml').read_text()
+          test = pathlib.Path('apps/process-audio/compose.youtube-test.yaml').read_text()
+          ref = 'image: ${PROCESS_AUDIO_BGUTIL_IMAGE:?PROCESS_AUDIO_BGUTIL_IMAGE must come from media-runtime-versions.env}'
+          if test.count(ref) != 1:
+              sys.exit('YouTube test Compose must consume the shared provider image contract')
+          print('true' if dev.count(f'image: {sys.argv[1]}') == 1 else 'false')
+          PY
+          )"
           latest_playwright_version="$(curl -fsSL https://registry.npmjs.org/playwright/latest | python3 -c "import json, sys; data = json.load(sys.stdin); version = (data.get('version') or '').strip(); assert version, 'No latest Playwright version found'; print(version)")"
           for arch in linux64 linuxarm64; do
             curl -fsSI "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n${latest_ffmpeg_version}-latest-${arch}-gpl-${latest_ffmpeg_version}.tar.xz" >/dev/null
@@ -225,19 +236,13 @@ jobs:
                   changed = True
 
           provider_image = f"docker.io/brainicism/bgutil-ytdlp-pot-provider:{os.environ['LATEST_POT_PROVIDER_VERSION']}@{os.environ['LATEST_POT_PROVIDER_DIGEST']}"
-          for path in [
-              pathlib.Path('apps/process-audio/compose.dev.yaml'),
-              pathlib.Path('apps/process-audio/compose.youtube-test.yaml'),
-          ]:
-              text = path.read_text()
-              updated = re.sub(
-                  r'docker\.io/brainicism/bgutil-ytdlp-pot-provider:[^\s]+',
-                  provider_image,
-                  text,
-              )
-              if updated != text:
-                  path.write_text(updated)
-                  changed = True
+          path = pathlib.Path('apps/process-audio/compose.dev.yaml')
+          text = path.read_text()
+          updated, count = re.subn(r'docker\.io/brainicism/bgutil-ytdlp-pot-provider:[^\s]+', provider_image, text)
+          assert count == 1, 'Expected one development provider image'
+          if updated != text:
+              path.write_text(updated)
+              changed = True
           ops_compose = pathlib.Path('ops/process-audio-hetzner/compose.yaml').read_text()
           assert ops_compose.count('image: ${PROCESS_AUDIO_BGUTIL_IMAGE:?PROCESS_AUDIO_BGUTIL_IMAGE is required}') == 2, 'Hetzner Compose must consume the shared provider image contract'
           assert changed, 'Pinned media runtime files did not change during version bump'
@@ -262,7 +267,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch_name"
           git add apps/process-audio/yt-dlp.lock ops/process-audio-moses-staging/{renderer.py,inspect-renderer.cjs}
-          git add ops/process-audio-hetzner/media-runtime-versions.env apps/process-audio/Dockerfile apps/browser-fallback/Dockerfile Dockerfile.browser-fallback-cloudflare apps/process-audio/compose.dev.yaml apps/process-audio/compose.youtube-test.yaml ops/process-audio-hetzner/compose.yaml apps/browser-fallback/package.json apps/web/package.json pnpm-lock.yaml
+          git add ops/process-audio-hetzner/media-runtime-versions.env apps/process-audio/Dockerfile apps/browser-fallback/Dockerfile Dockerfile.browser-fallback-cloudflare apps/process-audio/compose.dev.yaml ops/process-audio-hetzner/compose.yaml apps/browser-fallback/package.json apps/web/package.json pnpm-lock.yaml
           remote="refs/remotes/origin/$branch_name"
           if [[ -n "$existing_pr" ]] && git rev-parse --verify -q "$remote" >/dev/null &&
              git merge-base --is-ancestor HEAD "$remote" && git diff --cached --quiet "$remote"; then
