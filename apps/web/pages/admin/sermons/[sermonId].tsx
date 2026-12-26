@@ -914,7 +914,7 @@ const SermonDetailsPage = () => {
               <>
                 <Divider sx={{ my: { xs: 2, sm: 3 } }} />
                 <Box>
-                  <Typography variant="subtitle1" fontWeight={600} gutterBottom>
+                  <Typography data-guide="progress" variant="subtitle1" fontWeight={600} gutterBottom>
                     Publish Sermon
                   </Typography>
                   <SermonPublishPanel

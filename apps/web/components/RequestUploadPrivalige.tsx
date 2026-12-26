@@ -146,6 +146,7 @@ const RequestRoleChange = () => {
         <Select
           defaultValue={defaultValue}
           labelId="role-select-label"
+          data-guide="role"
           id="role-select"
           value={role}
           label="Role"
@@ -161,6 +162,7 @@ const RequestRoleChange = () => {
         <TextField
           fullWidth
           rows={4}
+          data-guide="reason"
           id="reason-text"
           label="Reason"
           name="reason"
@@ -178,7 +180,9 @@ const RequestRoleChange = () => {
       {user && <EntityJobHistory entity={{ type: 'user', id: user.uid }} />}
       <Stack spacing={1}>
         <Stack direction="row" justifyContent="space-between" alignItems="center">
-          <Typography variant="h6">Open Requests</Typography>
+          <Typography data-guide="requests" variant="h6">
+            Open Requests
+          </Typography>
           <Button size="small" onClick={fetchRequests} disabled={loadingRequests || submitting} sx={{ minWidth: 76 }}>
             {loadingRequests ? <CircularProgress size={16} color="inherit" /> : 'Refresh'}
           </Button>

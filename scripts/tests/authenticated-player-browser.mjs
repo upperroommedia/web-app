@@ -17,6 +17,7 @@ export const SPECS = Object.freeze([
   'tests/audio-trimmer.spec.ts',
   'tests/player-clear-on-upload.spec.ts',
   'tests/admin-debug.spec.ts',
+  'tests/guides.spec.ts',
 ]);
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SERVICE_ENV = {

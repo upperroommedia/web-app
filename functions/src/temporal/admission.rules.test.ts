@@ -56,6 +56,33 @@ describe('durable projection and immutable source rules', () => {
     await assertFails(owner.firestore().doc('durableJobs/job-1').update({ state: 'succeeded' }));
     await assertFails(admin.firestore().doc('durableJobIntents/job-1').get());
   });
+  it('keeps dismissals private, role-specific and monotonic, including accounts awaiting access', async () => {
+    const key = 'walkthroughPreferences/guide-owner/roles/';
+    const user = environment.authenticatedContext('guide-owner').firestore();
+    const uploader = environment.authenticatedContext('guide-owner', { role: 'uploader' }).firestore();
+    const other = environment.authenticatedContext('other', { role: 'admin' }).firestore();
+    const preference = uploader.doc(key + 'uploader');
+    await assertSucceeds(user.doc(key + 'user').set({ dismissedThrough: 1 }));
+    await assertFails(user.doc(key + 'uploader').set({ dismissedThrough: 1 }));
+    await assertSucceeds(preference.set({ dismissedThrough: 1 }));
+    await assertSucceeds(preference.update({ dismissedThrough: 2 }));
+    await assertSucceeds(preference.get());
+    await assertFails(preference.update({ dismissedThrough: 1 }));
+    await assertFails(preference.update({ dismissedThrough: '3' }));
+    await assertFails(preference.update({ debugMode: true }));
+    await assertFails(preference.delete());
+    await assertFails(user.doc(key + 'uploader').get());
+    await assertFails(other.doc(key + 'uploader').get());
+    await assertFails(other.doc(key + 'admin').set({ dismissedThrough: 3 }));
+    await assertFails(uploader.collection('walkthroughPreferences/guide-owner/roles').get());
+    await assertFails(
+      environment
+        .unauthenticatedContext()
+        .firestore()
+        .doc(key + 'user')
+        .get()
+    );
+  });
   it('limits debug preferences to the signed-in admin and a single boolean', async () => {
     const db = environment.authenticatedContext('owner', { role: 'admin' }).firestore();
     const ref = db.doc('adminPreferences/owner');
