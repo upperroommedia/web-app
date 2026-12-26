@@ -31,17 +31,22 @@ GATE = job("main-from-staging", "enforce-staging-source")
 MEDIA = job("nightly-ytdlp-update", "update-media-tool-pr")
 
 
-def run_step(step, event, live):
+def run_step(step, event, live, run_fields=None):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory)
-        (path / "event").write_text(json.dumps({"pull_request": event}))
+        run = {"event": "pull_request", "path": ".github/workflows/main-from-staging.yml",
+               "head_repository": event["head"]["repo"], "head_branch": event["head"]["ref"],
+               "head_sha": event["head"]["sha"], **(run_fields or {})}
+        (path / "event").write_text(json.dumps({"pull_request": event, "workflow_run": run}))
         (path / "live").write_text(json.dumps(live))
         (path / "out").touch()
         # Execute the workflow's actual shell with local API responses. Reject
         # any write except a base edit on the expected PR.
         mock = """
 gh() {
-  if [[ "$*" == "api repos/example/repo/pulls/42" || "$*" == "api --method GET "* ]]; then
+  if [[ "$*" == "api --method GET repos/example/repo/pulls -f state=open -f base=main -f head=example:dependabot/npm_and_yarn/deps" ]]; then
+    jq '[.]' live
+  elif [[ "$*" == "api repos/example/repo/pulls/42" || "$*" == "api --method GET "* ]]; then
     cat live
   elif [[ "$*" == "api --method PATCH repos/example/repo/pulls/42 -f base=staging" ]]; then
     echo retarget >> out
@@ -69,6 +74,15 @@ class AutomationPolicy(unittest.TestCase):
                                               ("staging", "fork/repo", 1), (BOT["head"]["ref"], REPO, 1)]:
             pr["head"].update(ref=branch, repo={"full_name": repository})
             self.assertEqual(run_step(GATE["steps"][0], pr, pr), (expected, ""))
+
+    def test_router_starts_from_trusted_default_branch_and_rejects_unrelated_runs(self):
+        workflow = yaml.safe_load((ROOT / "workflows/route-dependabot.yml").read_text())
+        self.assertEqual(workflow[True], {"workflow_run": {"workflows": ["main-from-staging"], "types": ["requested"]}})
+        self.assertEqual(workflow["permissions"], {})
+        for override in [{"event": "push"}, {"path": ".github/workflows/fake.yml"},
+                         {"head_repository": {"full_name": "fork/repo"}}, {"head_branch": "staging"},
+                         {"head_sha": "bad"}, {"head_sha": "b" * 40}]:
+            self.assertEqual(run_step(ROUTE["steps"][0], BOT, BOT, override), (0, ""), override)
 
     def test_verified_update_must_actually_leave_main(self):
         self.assertEqual(ROUTE["permissions"], {"pull-requests": "write"})

@@ -3,12 +3,7 @@ import Button from '@mui/material/Button';
 import { useProviderEnvironment } from '../context/provider/ProviderEnvironmentContext';
 export default function ProviderSimulationBanner() {
   const { status, loading, error, refresh } = useProviderEnvironment();
-  if (loading)
-    return (
-      <Alert severity="info" sx={{ mb: 2 }}>
-        Checking publishing mode…
-      </Alert>
-    );
+  if (loading) return null;
   if (error || !status || status.mode === 'blocked')
     return (
       <Alert

@@ -92,19 +92,17 @@ const AdminSermons = () => {
       return;
     }
 
-    await router.replace(
-      {
-        pathname: '/admin/sermons',
-        query: remainingQuery,
-      }
-    );
+    await router.replace({
+      pathname: '/admin/sermons',
+      query: remainingQuery,
+    });
   }, [router]);
 
   const deleteIntentPayload = useMemo(() => {
     return getDeleteIntentPayloadFromRoute(router.query, router.asPath);
   }, [router.asPath, router.query]);
   const effectiveHiddenSermonIds = useMemo(
-    () => deleteIntentPayload ? [deleteIntentPayload.sermonId] : [],
+    () => (deleteIntentPayload ? [deleteIntentPayload.sermonId] : []),
     [deleteIntentPayload]
   );
 
@@ -139,7 +137,7 @@ const AdminSermons = () => {
         setDeleteToast({
           open: true,
           severity: 'success',
-          message: 'Deletion queued. Follow cleanup in Activity.',
+          message: 'Deletion queued. Cleanup will continue in the background.',
           id: Date.now(),
         });
       } catch (error) {

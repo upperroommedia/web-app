@@ -44,6 +44,23 @@ async function freeze(cutoff: unknown = FieldValue.serverTimestamp()) {
   });
   await batch.commit();
 }
+// createTime can have sub-millisecond precision while the emulator rounds a
+// serverTimestamp down to whole milliseconds. Make this fixture's ordering
+// explicit without changing the real cutoff check or relying on a client clock.
+async function freezeAfterOriginal() {
+  const source = await db.doc(`sermons/${payload.id}`).get();
+  const created = source.createTime!;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await freeze();
+    const cutoff = (await control.get()).get('legacyAdmissionCutoff') as Timestamp;
+    if (
+      cutoff.seconds > created.seconds ||
+      (cutoff.seconds === created.seconds && cutoff.nanoseconds > created.nanoseconds)
+    )
+      return;
+  }
+  throw new Error('The emulator did not advance past the original admission.');
+}
 async function originalFile() {
   const host = process.env.FIREBASE_STORAGE_EMULATOR_HOST;
   if (!host || !/^(127\.0\.0\.1|localhost):[0-9]+$/.test(host)) throw new Error('Dedicated Storage emulator required.');
@@ -261,7 +278,7 @@ it('cookie status remains read-only even when a healthy browser and deferred old
 
 it('continues a canonical source admitted before cutoff using its actual tracked source lease', async () => {
   const original = await originalFile();
-  await freeze();
+  await freezeAfterOriginal();
   await withLegacyAdmissionLease(
     db,
     {
@@ -411,7 +428,7 @@ it('actual native HTTP execution wrapper retains failed artifact/projection sett
 
 it('binds immutable original bytes and rejects a later source overwrite rather than blessing its new generation', async () => {
   const original = await originalFile();
-  await freeze();
+  await freezeAfterOriginal();
   const options = {
     projectId,
     domain: 'media',
@@ -437,7 +454,7 @@ it('binds immutable original bytes and rejects a later source overwrite rather t
 });
 it('does not renew original authority or permit terminal replay, changed selection or foreign source buckets', async () => {
   const original = await originalFile();
-  await freeze();
+  await freezeAfterOriginal();
   await withLegacyAdmissionLease(
     db,
     {

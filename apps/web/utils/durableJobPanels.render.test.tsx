@@ -11,6 +11,10 @@ const collectionDataMock = jest.fn();
 const documentDataMock = jest.fn();
 const providerEnvironmentMock = jest.fn();
 let admin = true;
+let debugMode = true;
+jest.mock('../context/user/AdminDebugContext', () => ({
+  useAdminDebug: () => ({ enabled: debugMode && admin }),
+}));
 let mockRuntimeProject = 'urm-app';
 // This render suite consumes verified provider status; callable initialization and status loading
 // belong to the provider context's integration boundary, not the panel's Firebase fixtures.
@@ -35,7 +39,11 @@ jest.mock('../components/AvatarWithDefaultImage', () => ({ __esModule: true, def
 jest.mock('../firebase/firebase', () => ({
   __esModule: true,
   isDevelopment: false,
-  default: { get options() { return { projectId: mockRuntimeProject }; } },
+  default: {
+    get options() {
+      return { projectId: mockRuntimeProject };
+    },
+  },
 }));
 jest.mock('../firebase/firestore', () => ({
   __esModule: true,
@@ -116,6 +124,7 @@ const buttonMarkup = (html: string, label: string) =>
     .filter((markup) => markup.includes(`>${label}<`));
 
 beforeEach(() => {
+  debugMode = true;
   admin = true;
   mockRuntimeProject = 'urm-app';
   jest.clearAllMocks();
@@ -155,15 +164,25 @@ describe('rendered durable job tracking', () => {
       state: 'needs_attention',
       actions: ['resolve'],
       attention: {
-        kind: 'external_result_unknown', stepId: 'lists', resolutionKind: 'critical_repair',
-        certificateId: 'a'.repeat(64), message: 'Review required.',
+        kind: 'external_result_unknown',
+        stepId: 'lists',
+        resolutionKind: 'critical_repair',
+        certificateId: 'a'.repeat(64),
+        message: 'Review required.',
       },
-      providerExecution: { mode: 'sandbox', profileId: 'urm-app-staging-publishing-v1', version: 1, scenario: 'success' },
+      providerExecution: {
+        mode: 'sandbox',
+        profileId: 'urm-app-staging-publishing-v1',
+        version: 1,
+        scenario: 'success',
+      },
     });
     expect(renderToStaticMarkup(<JobStatusPanel job={stopped} />)).not.toContain('Review simulated list change');
     mockRuntimeProject = 'urm-app-staging';
     expect(renderToStaticMarkup(<JobStatusPanel job={stopped} />)).toContain('Review simulated list change');
-    expect(renderToStaticMarkup(<JobStatusPanel job={stopped} />)).not.toContain('Keep committed change and stop remaining work');
+    expect(renderToStaticMarkup(<JobStatusPanel job={stopped} />)).not.toContain(
+      'Keep committed change and stop remaining work'
+    );
     admin = false;
     expect(renderToStaticMarkup(<JobStatusPanel job={stopped} />)).not.toContain('Review simulated list change');
   });
@@ -234,9 +253,8 @@ describe('rendered durable job tracking', () => {
     expect(buttonMarkup(html, 'Unpublish From Everywhere')[0]).toContain('disabled=""');
     expect(html).not.toContain('Scenario for the next simulated request');
     const notice = renderToStaticMarkup(<ProviderSimulationBanner />);
-    expect(notice).toContain(
-      environment.loading ? 'Checking publishing mode' : 'Publishing mode could not be verified. Publishing is paused.'
-    );
+    if (environment.loading) expect(notice).toBe('');
+    else expect(notice).toContain('Publishing mode could not be verified. Publishing is paused.');
     expect(notice).not.toContain('changes are simulated');
   });
 
@@ -263,6 +281,13 @@ describe('rendered durable job tracking', () => {
     const panel = renderToStaticMarkup(<SermonPublishPanel sermon={sermon} />);
     expect(panel).toContain('Scenario for the next simulated request');
     expect(panel).toContain('Retries keep the task’s original scenario.');
+    debugMode = false;
+    const normal = renderToStaticMarkup(<SermonPublishPanel sermon={sermon} />);
+    expect(normal).not.toContain('Scenario for the next simulated request');
+    expect(normal).not.toContain('aria-label="Recent activity"');
+    expect(buttonMarkup(normal, 'Unpublish From Everywhere')[0]).not.toContain('disabled=""');
+    expect(renderToStaticMarkup(<ProviderSimulationBanner />)).toContain('changes are simulated');
+    debugMode = true;
     expect(buttonMarkup(panel, 'Unpublish From Everywhere')[0]).not.toContain('disabled=""');
     providerEnvironmentMock.mockReturnValue({
       status: { ...status, scenarioSelectionAllowed: false },

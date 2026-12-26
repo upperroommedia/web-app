@@ -1,11 +1,11 @@
+import { loginWithDebugMode } from './helpers/loginWithDebugMode';
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 import type { DurableJob } from '@upperroom/contracts/temporal';
 import { getAdminDb, seedPlayableSermon } from './helpers/seedPlayableSermon';
 
 async function login(page: Page, target: string) {
-  await page.goto(`/login?callbackurl=${encodeURIComponent(target)}`);
-  await page.getByRole('button', { name: /Dev Login/i }).click();
+  await loginWithDebugMode(page, target);
   await expect(page).toHaveURL(new RegExp(target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 }
 async function seedJob(sermonId: string, patch: Partial<DurableJob> = {}) {

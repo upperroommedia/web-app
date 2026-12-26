@@ -1,3 +1,4 @@
+import { loginWithDebugMode } from './helpers/loginWithDebugMode';
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import type { DurableAdmissionReceipt, DurableJob } from '@upperroom/contracts/temporal';
@@ -79,8 +80,7 @@ test('a completed accepted job aging out of history does not leave publishing di
       });
     });
     const target = `/admin/sermons/${sermon.id}`;
-    await page.goto(`/login?callbackurl=${encodeURIComponent(target)}`);
-    await page.getByRole('button', { name: /Dev Login/i }).click();
+    await loginWithDebugMode(page, target);
     await expect(page).toHaveURL(new RegExp(`/admin/sermons/${sermon.id}$`));
     const publish = page.getByRole('button', { name: /^Publish to /, exact: false });
     const unpublish = page.getByRole('button', { name: 'Unpublish From Everywhere', exact: true });

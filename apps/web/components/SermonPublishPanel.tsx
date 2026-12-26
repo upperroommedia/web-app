@@ -1,3 +1,4 @@
+import { useAdminDebug } from '../context/user/AdminDebugContext';
 import { getSubsplashTagValidationError } from '@upperroom/shared/shared/subsplashTagValidation';
 import { useId, useMemo, useState } from 'react';
 import TextField from '@mui/material/TextField';
@@ -59,6 +60,7 @@ function SermonPublishPanel({
   onRequestAddToSeries: _onRequestAddToSeries,
 }: SermonPublishPanelProps) {
   const { user } = useAuth();
+  const canDebug = useAdminDebug().enabled && user?.isAdmin();
   const theme = useTheme();
   const advancedConfigId = useId();
   const environment = useProviderEnvironment();
@@ -166,7 +168,7 @@ function SermonPublishPanel({
         entity,
         payload: {
           ...payload,
-          ...(simulation && environment.status?.scenarioSelectionAllowed
+          ...(canDebug && simulation && environment.status?.scenarioSelectionAllowed
             ? { providerSimulationScenario: scenario }
             : {}),
         },
@@ -324,7 +326,7 @@ function SermonPublishPanel({
       {modeUnavailable && (
         <Alert severity="warning">Publishing is paused until the server confirms the publishing mode.</Alert>
       )}
-      {simulation && environment.status?.scenarioSelectionAllowed && (
+      {canDebug && simulation && environment.status?.scenarioSelectionAllowed && (
         <Stack spacing={1}>
           <TextField
             select
@@ -824,9 +826,7 @@ function SermonPublishPanel({
           </Stack>
         </Stack>
       </Collapse>
-      {showActivityHistory && user?.isAdmin() && (
-        <EntityJobHistory entity={entity} activeRefs={sermon.activeDurableJobs} />
-      )}
+      {showActivityHistory && canDebug && <EntityJobHistory entity={entity} activeRefs={sermon.activeDurableJobs} />}
     </Stack>
   );
 }

@@ -54,7 +54,7 @@ export async function fingerprintAudioFile(file: File): Promise<SourceFingerprin
 export async function readAudioJob(jobId: string): Promise<DurableJob> {
   const snapshot = await getDocFromServer(doc(firestore, 'durableJobs', jobId));
   if (!snapshot.exists())
-    throw new Error('The upload request could not be found. Refresh Activity before trying again.');
+    throw new Error('The upload request could not be found. Refresh the page before trying again.');
   return snapshot.data() as DurableJob;
 }
 
@@ -98,7 +98,7 @@ export async function transferAudioSource(
       !metadata.generation
     ) {
       throw new Error(
-        'The saved source differs from this upload request. Review this task in Activity; the source has been retained.'
+        'The saved source differs from this upload request. The original file was kept. Ask an administrator to review the upload.'
       );
     }
   };
@@ -202,7 +202,9 @@ const uploadFile = async (props: UploadFileProps): Promise<AudioAdmissionReceipt
     if (receipt.clientResult?.alreadyComplete === true) {
       const sermonId = receipt.clientResult.sermonId;
       if (typeof sermonId !== 'string' || !sermonId || sermonId.length > 200 || sermonId.includes('/'))
-        throw new Error('The processed sermon reference could not be confirmed. Check this request in Activity.');
+        throw new Error(
+          'The processed sermon reference could not be confirmed. Ask an administrator to review this upload.'
+        );
       receipt = { ...receipt, sermonId, alreadyComplete: true };
       props.onAdmission?.(receipt);
       props.setUploadProgress({
@@ -215,19 +217,19 @@ const uploadFile = async (props: UploadFileProps): Promise<AudioAdmissionReceipt
     }
     const job = await readAudioJob(receipt.jobId);
     if (job.entity.type !== 'sermon' || !job.entity.id)
-      throw new Error('The canonical sermon reference is unavailable. Check this request in Activity.');
+      throw new Error('The canonical sermon reference is unavailable. Ask an administrator to review this upload.');
     receipt = { ...receipt, sermonId: job.entity.id };
     props.onAdmission?.(receipt);
     if (file) {
       if (job.state === 'awaiting_source') await transferAudioSource(job, file, props.setUploadProgress, fingerprint);
       else if (['failed', 'cancelled', 'superseded'].includes(job.state))
-        throw new Error('This upload needs review in Activity before another file can be sent.');
+        throw new Error('An administrator must review this upload before another file can be sent.');
     }
     props.setUploadProgress({
       error: false,
       phase: 'admitted',
       percent: 100,
-      message: 'Request saved. Follow audio processing in Activity.',
+      message: 'Request saved. You can track audio processing on the sermon page.',
     });
     return receipt;
   } catch (error) {
@@ -237,7 +239,7 @@ const uploadFile = async (props: UploadFileProps): Promise<AudioAdmissionReceipt
       message:
         error instanceof Error
           ? error.message
-          : 'The request could not be confirmed. Your source has been kept. Check Activity before starting another upload.',
+          : 'The request could not be confirmed. Your source has been kept. Check the sermon page before starting another upload.',
     });
     // Never delete the source or sermon on an ambiguous admission/transfer response.
     throw error;

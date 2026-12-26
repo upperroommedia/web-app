@@ -6,7 +6,7 @@ import Alert from '@mui/material/Alert';
 import Button from '@mui/material/Button';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
-import AppLayout from '../../../layout/AppLayout';
+import AdminActivityLayout from '../../../layout/AdminActivityLayout';
 import useAuth from '../../../context/user/UserContext';
 import { createFunctionV2 } from '../../../utils/createFunction';
 import ProviderSandboxInspection from '../../../components/jobs/ProviderSandboxInspection';
@@ -70,5 +70,5 @@ const InspectionPage: React.FC & { PageLayout?: React.ComponentType<{ children: 
     </Stack>
   );
 };
-InspectionPage.PageLayout = AppLayout;
+InspectionPage.PageLayout = AdminActivityLayout;
 export default InspectionPage;

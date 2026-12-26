@@ -1,3 +1,4 @@
+import { useAdminDebug } from '../context/user/AdminDebugContext';
 /**
  * SidebarLayout - Modern sidebar navigation
  * - Desktop: Fixed 260px sidebar on the left
@@ -63,8 +64,20 @@ const publisherNavItems: NavItem[] = [
 ];
 
 // Additional navigation items for admins only
+function ActivityBadge() {
+  const activity = useVisibleJobs(true);
+  const activeCount =
+    activity.stale || activity.error ? undefined : activity.jobs.length >= 100 ? '100+' : activity.jobs.length;
+
+  return (
+    <Badge badgeContent={activeCount} color="primary">
+      <HistoryIcon />
+    </Badge>
+  );
+}
+
 const adminOnlyNavItems: NavItem[] = [
-  { label: 'Activity', path: '/admin/activity', icon: <HistoryIcon /> },
+  { label: 'Activity', path: '/admin/activity', icon: <ActivityBadge /> },
   { label: 'Users', path: '/admin/users', icon: <PeopleIcon /> },
   { label: 'Speakers', path: '/admin/speakers', icon: <RecordVoiceOverIcon /> },
   { label: 'Lists', path: '/admin/lists', icon: <PlaylistPlayIcon /> },
@@ -103,10 +116,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const isAdmin = user?.isAdmin() ?? false;
-  const activity = useVisibleJobs(true);
-  const activeCount =
-    activity.stale || activity.error ? undefined : activity.jobs.length >= 100 ? '100+' : activity.jobs.length;
-
+  const { enabled } = useAdminDebug();
   const formattedRole = user?.role ? user.role.charAt(0).toUpperCase() + user.role.slice(1).toLowerCase() : 'User';
 
   const handleDrawerToggle = useCallback(() => {
@@ -342,20 +352,9 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
           </Typography>
 
           <List sx={{ py: 0, px: 0.5 }} dense>
-            {adminOnlyNavItems.map((item) =>
-              renderNavItem(
-                item.path === '/admin/activity'
-                  ? {
-                      ...item,
-                      icon: (
-                        <Badge badgeContent={activeCount} color="primary">
-                          <HistoryIcon />
-                        </Badge>
-                      ),
-                    }
-                  : item
-              )
-            )}
+            {adminOnlyNavItems
+              .filter((item) => item.path !== '/admin/activity' || enabled)
+              .map((item) => renderNavItem(item))}
           </List>
         </>
       )}

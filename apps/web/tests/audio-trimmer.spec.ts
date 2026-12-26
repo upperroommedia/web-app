@@ -387,13 +387,13 @@ test.describe('Bounded optional waveform lifetime', () => {
       await page.evaluate(() => {
         Object.assign(window, { __mediaSpaNavigation: 'waveform-lifetime' });
       });
-      const activityLink = page.getByRole('link', { name: 'Activity', exact: true });
-      if (!(await activityLink.isVisible()))
+      const advancedLink = page.getByRole('link', { name: 'Advanced', exact: true });
+      if (!(await advancedLink.isVisible()))
         await page.getByRole('button', { name: 'open drawer', exact: true }).click();
-      await expect(activityLink).toHaveCount(1);
-      await expect(activityLink).toBeVisible();
-      await activityLink.click();
-      await expect(page.getByRole('heading', { name: 'Activity', exact: true })).toBeVisible();
+      await expect(advancedLink).toHaveCount(1);
+      await expect(advancedLink).toBeVisible();
+      await advancedLink.click();
+      await expect(page.getByRole('heading', { name: 'Admin settings', exact: true })).toBeVisible();
       expect(
         await page.evaluate(() => (window as unknown as { __mediaSpaNavigation?: string }).__mediaSpaNavigation)
       ).toBe('waveform-lifetime');

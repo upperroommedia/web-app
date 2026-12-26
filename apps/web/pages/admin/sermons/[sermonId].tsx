@@ -1,3 +1,4 @@
+import { useAdminDebug } from '../../../context/user/AdminDebugContext';
 /**
  * Sermon Details Page
  * - View full sermon metadata
@@ -113,8 +114,9 @@ const SermonDetailsPage = () => {
   const [selectedOwnedSeriesId, setSelectedOwnedSeriesId] = useState('');
   const [ownedSeriesSearchQuery, setOwnedSeriesSearchQuery] = useState('');
   const [isAddingToSeries, setIsAddingToSeries] = useState(false);
+  const { enabled: debugMode } = useAdminDebug();
   const [relatedJobId, setRelatedJobId] = useState<string>();
-  const { job: relatedJob } = useDurableJob(relatedJobId);
+  const { job: relatedJob } = useDurableJob(debugMode ? relatedJobId : undefined);
 
   // Real-time sermon document listener
   const [sermonSnapshot, sermonLoading, sermonError] = useDocument(
@@ -650,7 +652,7 @@ const SermonDetailsPage = () => {
                         )}
                       </Stack>
 
-                      {user?.isAdmin() && (
+                      {debugMode && user?.isAdmin() && (
                         <Accordion
                           key={sermon.id}
                           disableGutters

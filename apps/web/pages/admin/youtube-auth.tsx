@@ -3,7 +3,7 @@ import Alert from '@mui/material/Alert';
 import Button from '@mui/material/Button';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
-import AppLayout from '../../layout/AppLayout';
+import AdminActivityLayout from '../../layout/AdminActivityLayout';
 import useAuth from '../../context/user/UserContext';
 import { getYouTubeAdminToken } from '../../utils/youtubeAdminToken';
 
@@ -92,5 +92,5 @@ const YouTubeAuthPage = () => {
     </Stack>
   );
 };
-YouTubeAuthPage.PageLayout = AppLayout;
+YouTubeAuthPage.PageLayout = AdminActivityLayout;
 export default YouTubeAuthPage;

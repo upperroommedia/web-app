@@ -313,12 +313,7 @@ const buildRemoteItems = (
       expectedNextSubsplashListId,
     });
     const linkRows = expectedNextSubsplashListId
-      ? node.rows.filter(
-          (row, rowIndex, rows) =>
-            row.type === 'list' &&
-            rowIndex === rows.length - 1 &&
-            normalizeString(row._embedded?.list?.id) === expectedNextSubsplashListId
-        )
+      ? node.rows.filter((row) => row.type === 'list' && getRemoteRowResourceId(row) === expectedNextSubsplashListId)
       : [];
 
     if (expectedNextSubsplashListId) {
@@ -333,7 +328,7 @@ const buildRemoteItems = (
       } else {
         const linkRow = linkRows[0];
         const targetId = normalizeString(linkRow._embedded?.list?.id);
-        const isLastRow = node.rows[node.rows.length - 1]?.id === linkRow.id;
+        const isLastRow = node.rows[node.rows.length - 1] === linkRow;
         if (targetId !== expectedNextSubsplashListId || !isLastRow) {
           pushIssue(issues, {
             code: 'CONTINUATION_ROW_INVALID',

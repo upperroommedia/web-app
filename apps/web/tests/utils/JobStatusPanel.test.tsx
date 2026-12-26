@@ -3,6 +3,10 @@ import type { DurableJob } from '@upperroom/contracts/temporal';
 import JobStatusPanel from '../../components/jobs/JobStatusPanel';
 
 let child: DurableJob | undefined;
+let debugMode = true;
+jest.mock('../../context/user/AdminDebugContext', () => ({
+  useAdminDebug: () => ({ enabled: debugMode }),
+}));
 const identity = { user: { uid: 'admin', isAdmin: () => true } };
 jest.mock('../../utils/durableJobs', () => ({ submitDurableCommand: jest.fn() }));
 jest.mock('../../hooks/useDurableJobs', () => ({
@@ -90,7 +94,30 @@ describe('accessible truthful job details', () => {
     const live = renderToStaticMarkup(<JobStatusPanel job={job()} />);
     expect(live).not.toContain('Simulated Subsplash / SoundCloud');
   });
+  it('keeps status and cancellation visible without simulator metadata or inspection links by default', () => {
+    debugMode = false;
+    const html = renderToStaticMarkup(
+      <JobStatusPanel
+        compact
+        job={job({
+          providerExecution: {
+            mode: 'sandbox',
+            profileId: 'urm-app-staging-publishing-v1',
+            version: 1,
+            scenario: 'commit-then-lost-response',
+          },
+        })}
+      />
+    );
+    expect(html).toContain('Sending to destination');
+    expect(html).toContain('Request cancellation');
+    expect(html).toContain('Simulated Subsplash / SoundCloud');
+    expect(html).not.toContain('urm-app-staging-publishing-v1');
+    expect(html).not.toContain('/admin/simulation/');
+    expect(html).not.toContain('/admin/activity/');
+  });
   beforeEach(() => {
+    debugMode = true;
     child = undefined;
     identity.user = { uid: 'admin', isAdmin: () => true };
   });
