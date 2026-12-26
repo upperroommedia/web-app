@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { UserProvider } from '../../context/user/UserContext';
 
 jest.mock('../../firebase/auth', () => ({ __esModule: true, default: {} }));
-jest.mock('@sentry/nextjs', () => ({ setUser: jest.fn(), setTag: jest.fn(), setContext: jest.fn() }));
+jest.mock('@sentry/react', () => ({ setUser: jest.fn(), setTag: jest.fn(), setContext: jest.fn() }));
 
 describe('public initial rendering', () => {
   it('renders public content while browser authentication is still unresolved', () => {

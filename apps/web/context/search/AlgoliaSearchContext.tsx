@@ -1,6 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { SearchClient } from 'algoliasearch';
-import { algoliasearch } from 'algoliasearch';
 import useAuth from '../user/UserContext';
 import { createFunction } from '../../utils/createFunction';
 import type {
@@ -111,6 +110,8 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
         ) {
           throw new Error('Search credentials are invalid or expired.');
         }
+        const { algoliasearch } = await import('algoliasearch');
+        if (cancelled) return;
         const nextSermons = algoliasearch(appId, result.apiKey);
         const nextShared = algoliasearch(appId, result.sharedApiKey);
         setCredentials((previous) => {

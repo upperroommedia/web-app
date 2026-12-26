@@ -4,7 +4,7 @@ import { createEmptySermon } from '../types/Sermon';
 import { sermonStatusType } from '../types/SermonTypes';
 
 let mockDesktop = true;
-jest.mock('next/router', () => ({ useRouter: () => ({ push: jest.fn() }) }));
+jest.mock('../routing/useRouter', () => ({ useRouter: () => ({ push: jest.fn() }) }));
 jest.mock('@mui/material/useMediaQuery', () => ({
   __esModule: true,
   default: (query: string) => (mockDesktop ? query.includes('min-width') : query.includes('max-width')),

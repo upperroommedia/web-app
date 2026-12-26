@@ -43,12 +43,8 @@ Current Sentry rollout status:
 - `apps/web` is instrumented for Sentry project `web-app` in org `upper-room-media`.
 - Firebase Cloud Functions are instrumented for Sentry project `firebase-functions` in org `upper-room-media`.
 - Sentry bootstrap is in [apps/process-audio/src/instrument.ts](/Users/yasaad/Projects/upper-room-media/web-app/apps/process-audio/src/instrument.ts).
-- Frontend bootstrap lives in:
-  - [apps/web/instrumentation-client.ts](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/instrumentation-client.ts)
-  - [apps/web/sentry.server.config.ts](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/sentry.server.config.ts)
-  - [apps/web/sentry.edge.config.ts](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/sentry.edge.config.ts)
-  - [apps/web/sentry.shared.ts](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/sentry.shared.ts)
-  - [apps/web/pages/\_error.tsx](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/pages/_error.tsx)
+- Browser monitoring starts in [instrumentation-client.ts](apps/web/instrumentation-client.ts) with [shared privacy settings](apps/web/sentry.shared.ts), [masked replay](apps/web/sentryReplay.ts), and [route error reporting](apps/web/main.tsx).
+
 - Firebase Functions bootstrap is in [functions/src/sentry.ts](/Users/yasaad/Projects/upper-room-media/web-app/functions/src/sentry.ts) and is initialized from each split codebase entrypoint.
 - Hetzner deploy injects `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE`, `SENTRY_TRACES_SAMPLE_RATE`, `SENTRY_ENABLE_LOGS`, and `SENTRY_LOG_LEVELS` from [scripts/deploy-process-audio-hetzner.sh](/Users/yasaad/Projects/upper-room-media/web-app/scripts/deploy-process-audio-hetzner.sh).
 - GCP secret name for the Hetzner runtime is `PROCESS_AUDIO_SENTRY_DSN` in both `urm-app` and `urm-app-staging`.
@@ -67,7 +63,7 @@ When working on `apps/web`:
 
 - keep App Hosting secrets and Cloud Functions secrets separate; `apphosting.yaml` secrets do not flow into Cloud Functions
 - keep [apps/web/apphosting.yaml](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/apphosting.yaml) aligned with the current Sentry secret names
-- keep `WEB_APP_SENTRY_AUTH_TOKEN` available to App Hosting builds so Next.js source maps upload during `next build`
+- keep `WEB_APP_SENTRY_AUTH_TOKEN` available to App Hosting builds so Vite can upload source maps during the build
 - remember local `firebase.json` points App Hosting deploys at backend `web-staging`; production App Hosting should roll from the `main` branch/backend wiring documented in setup docs rather than a naive `firebase deploy --project urm-app --only apphosting`
 - if source maps are required, provide `SENTRY_AUTH_TOKEN` at build time; event capture does not depend on it
 

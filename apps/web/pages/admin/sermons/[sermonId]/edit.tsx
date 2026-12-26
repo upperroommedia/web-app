@@ -3,8 +3,7 @@
  * - Same functionality as EditSermonForm dialog but as a full page
  * - Only allows editing existing sermon data, not uploading new
  */
-import { useRouter } from 'next/router';
-import Head from 'next/head';
+import { useRouter } from '../../../../routing/useRouter';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
@@ -14,7 +13,7 @@ import Alert from '@mui/material/Alert';
 import Breadcrumbs from '@mui/material/Breadcrumbs';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import NavigateNextIcon from '@mui/icons-material/NavigateNext';
-import Link from 'next/link';
+import Link from '../../../../routing/Link';
 
 import AppLayout from '../../../../layout/AppLayout';
 import firestore, { doc, getDoc, collection } from '../../../../firebase/firestore';
@@ -199,9 +198,7 @@ const EditSermonPage = () => {
 
   return (
     <>
-      <Head>
-        <title>Edit: {sermon.title} | Admin | Upper Room Media</title>
-      </Head>
+      <title>Edit: {sermon.title} | Admin | Upper Room Media</title>
 
       <Box sx={{ maxWidth: 1200, mx: 'auto', py: 2, px: { xs: 2, sm: 3 } }}>
         {/* Breadcrumbs */}

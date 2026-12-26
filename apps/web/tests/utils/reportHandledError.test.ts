@@ -3,7 +3,7 @@ export {};
 const captureExceptionMock = jest.fn();
 const withScopeMock = jest.fn();
 
-jest.mock('@sentry/nextjs', () => ({
+jest.mock('@sentry/react', () => ({
   __esModule: true,
   withScope: (callback: (scope: {
     setLevel: (level: string) => void;

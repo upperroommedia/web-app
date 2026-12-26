@@ -1,0 +1,32 @@
+# Web builds and Hosting
+
+The React app uses Vite. One static shell serves all 24 routes. React Router loads each page on demand and keeps the audio player and authenticated providers mounted during navigation. Hashed files under `/assets/` are immutable for a year. Browsers revalidate the shell on each navigation to a new document.
+
+The public shell contains no user data. Firebase rules and backend handlers enforce access. The YouTube status route forwards the caller's bearer token to `youtubeauthstatus` in `us-central1`. The function rejects revoked tokens and checks the current admin role. The trimmer debug handler exists only in local development.
+
+## Development and verification
+
+Run `pnpm dev` from the repository root. The frontend listens on port 3000. The local proxy uses the Functions emulator. Existing `NEXT_PUBLIC_*` configuration names are retained for shared Firebase code. The Vite configuration compiles only explicitly listed values.
+
+After installing the pinned dependencies and Chromium, run the following checks in order. Use the dedicated test emulators for media tests.
+
+```sh
+pnpm run build:packages
+pnpm --dir apps/web run test:media:types
+node scripts/tests/authenticated-player-browser.mjs --build-production
+node scripts/tests/authenticated-player-browser.mjs --cold-navigation
+node scripts/tests/authenticated-player-browser.mjs
+pnpm exec firebase emulators:exec --only hosting --project demo-temporal-ci --config firebase.web.json 'node scripts/tests/static-web-smoke.mjs --hosting-emulator'
+```
+
+The test build uses a synthetic project and rejects live origins. Never deploy it. The manifest and test receipt live outside `apps/web/dist`. Production and staging builds use `pnpm --dir apps/web run build:prod` and `pnpm --dir apps/web run build:staging` respectively.
+
+## Release sequence
+
+1. Check the active Temporal release before changing either backend. Leave automatic rollouts paused while the controller owns the release. Do not promote unfinished staging changes to main.
+2. Deploy the compatible core functions through the existing release process. Confirm that unauthenticated access to `youtubeauthstatus` returns 401. Keep minimum instances at zero.
+3. Verify the destination site, connected domains, Firebase Auth authorized domains and OAuth callbacks. Record the current Hosting version for rollback. The production default site already has a legacy release. Publishing to that site replaces its current content.
+4. Use a clean checkout of the reviewed branch tip, Firebase CLI credentials, Application Default Credentials for the deployment guard and Secret Manager access. Run `bash scripts/deploy-static-web.sh staging` for staging. After the production promotion and site cutover are approved, run `bash scripts/deploy-static-web.sh prod` from main. Each command builds a fresh artifact, verifies static routes and runs the deployment through the existing release guard.
+5. Check login, a direct sermon URL, uploader navigation, playback and the admin status page on the target site before moving custom domains. Verify Sentry source maps and CDN headers. Use the Firebase Hosting release history to roll back the site if required.
+
+The existing App Hosting domains can serve the same static artifact using `apps/web/serve.mjs` while domains move. This compatibility server has zero minimum instances. Classic Hosting serves static files directly and requires no web process. Only the authenticated status endpoint is rewritten to a function. Keep both web hosting configurations separate from backend and rules deployments.

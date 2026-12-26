@@ -6,9 +6,12 @@ import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
-import Image from 'next/image';
+import { drawSpeakerPreview } from '../../utils/speakerPreview';
 import { ChangeEvent, useEffect, useMemo, useState } from 'react';
-import { CreateSpeakerRequestInputType, CreateSpeakerRequestOutputType } from '@upperroom/contracts/speakerRequests/speakerRequestTypes';
+import {
+  CreateSpeakerRequestInputType,
+  CreateSpeakerRequestOutputType,
+} from '@upperroom/contracts/speakerRequests/speakerRequestTypes';
 import { createFunctionV2 } from '../../utils/createFunction';
 import PopUp from '../PopUp';
 import storage, { getDownloadURL, ref, uploadBytes } from '../../firebase/storage';
@@ -39,33 +42,41 @@ const SpeakerRequestPopup = ({ open, setOpen }: SpeakerRequestPopupProps) => {
   const [speakerName, setSpeakerName] = useState(emptyState.speakerName);
   const [description, setDescription] = useState(emptyState.description);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null);
+  const [previewed, setPreviewed] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ severity: AlertColor; message: string } | null>(null);
   const [submittedSpeakerName, setSubmittedSpeakerName] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!selectedFile) {
-      setPreviewUrl(null);
-      return;
-    }
-
-    const nextPreviewUrl = URL.createObjectURL(selectedFile);
-    setPreviewUrl(nextPreviewUrl);
-    return () => URL.revokeObjectURL(nextPreviewUrl);
-  }, [selectedFile]);
+    if (!open || !canvas || !selectedFile) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void drawSpeakerPreview(selectedFile, canvas, signal)
+      .then(() => {
+        if (!signal.aborted) setPreviewed(selectedFile);
+      })
+      .catch(() => {
+        if (!signal.aborted) {
+          setFeedback({ severity: 'error', message: 'This image could not be opened. Choose another picture.' });
+        }
+      });
+    return () => controller.abort();
+  }, [canvas, open, selectedFile]);
 
   const resetForm = () => {
     setSpeakerName(emptyState.speakerName);
     setDescription(emptyState.description);
     setSelectedFile(null);
+    setPreviewed(null);
     setFeedback(null);
     setSubmittedSpeakerName(null);
   };
 
   const normalizedSpeakerName = speakerName.trim();
   const normalizedDescription = description.trim();
-  const submitDisabled = submitting || !normalizedSpeakerName || !normalizedDescription || !selectedFile;
+  const submitDisabled =
+    submitting || !normalizedSpeakerName || !normalizedDescription || !selectedFile || selectedFile !== previewed;
 
   const rawImageFileName = useMemo(() => {
     if (!selectedFile) {
@@ -79,6 +90,7 @@ const SpeakerRequestPopup = ({ open, setOpen }: SpeakerRequestPopupProps) => {
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0] ?? null;
+    setPreviewed(null);
     setSelectedFile(file);
     setFeedback(null);
   };
@@ -135,6 +147,7 @@ const SpeakerRequestPopup = ({ open, setOpen }: SpeakerRequestPopupProps) => {
         setSpeakerName(emptyState.speakerName);
         setDescription(emptyState.description);
         setSelectedFile(null);
+        setPreviewed(null);
       }
     } catch (error) {
       setFeedback({
@@ -175,13 +188,15 @@ const SpeakerRequestPopup = ({ open, setOpen }: SpeakerRequestPopupProps) => {
             Your speaker request for {submittedSpeakerName} was sent successfully.
           </Typography>
           <Alert severity="success" sx={{ width: '100%' }}>
-            You should receive an email when the request has been actioned by Upper Room Media &lt;no-reply@upperroommedia.org&gt;.
+            You should receive an email when the request has been actioned by Upper Room Media
+            &lt;no-reply@upperroommedia.org&gt;.
           </Alert>
         </Stack>
       ) : (
         <Stack spacing={2} sx={{ pt: 1 }}>
           <Typography variant="body2" color="text.secondary">
-            Tell an admin who the speaker is and include a picture. The image will stay unprocessed until an admin creates the speaker.
+            Tell an admin who the speaker is and include a picture. The image will stay unprocessed until an admin
+            creates the speaker.
           </Typography>
           {feedback && <Alert severity={feedback.severity}>{feedback.message}</Alert>}
           <TextField
@@ -215,7 +230,7 @@ const SpeakerRequestPopup = ({ open, setOpen }: SpeakerRequestPopupProps) => {
                 {selectedFile.name}
               </Typography>
             )}
-            {previewUrl && (
+            {selectedFile && (
               <Box
                 sx={{
                   position: 'relative',
@@ -230,12 +245,17 @@ const SpeakerRequestPopup = ({ open, setOpen }: SpeakerRequestPopupProps) => {
                   backgroundColor: 'background.default',
                 }}
               >
-                <Image
-                  src={previewUrl}
-                  alt={selectedFile?.name ?? 'Speaker preview'}
-                  fill
-                  sizes="(max-width: 600px) 100vw, 220px"
-                  style={{ objectFit: 'contain' }}
+                <canvas
+                  ref={setCanvas}
+                  role="img"
+                  aria-label={selectedFile.name || 'Speaker preview'}
+                  width={440}
+                  height={440}
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    visibility: selectedFile === previewed ? 'visible' : 'hidden',
+                  }}
                 />
               </Box>
             )}

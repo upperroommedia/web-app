@@ -1,6 +1,5 @@
 import { useState } from 'react';
-import type { NextPage } from 'next';
-import { useRouter } from 'next/router';
+import { useRouter } from '../../../routing/useRouter';
 import Alert from '@mui/material/Alert';
 import Button from '@mui/material/Button';
 import Stack from '@mui/material/Stack';
@@ -11,7 +10,7 @@ import { useProviderEnvironment } from '../../../context/provider/ProviderEnviro
 import { createFunctionV2 } from '../../../utils/createFunction';
 
 const CALLBACK = 'https://staging.uploader.upperroommedia.org/auth/soundcloud/callback';
-const SandboxConsent: NextPage & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
+const SandboxConsent: React.FC & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
   const router = useRouter();
   const { user } = useAuth();
   const environment = useProviderEnvironment();

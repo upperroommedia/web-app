@@ -12,7 +12,7 @@ jest.mock('../../firebase/functions', () => ({
   httpsCallableFromURL: (...args: unknown[]) => httpsCallableFromURLMock(...args),
 }));
 
-jest.mock('@sentry/nextjs', () => ({
+jest.mock('@sentry/react', () => ({
   __esModule: true,
   startSpan: (options: unknown, callback: () => Promise<unknown>) => startSpanMock(options, callback),
   withScope: (

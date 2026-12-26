@@ -9,11 +9,10 @@
 # testing
 /coverage
 
-# next.js
-/.next/
+# Web build outputs, including leftovers from the previous compiler
 **/.next/
-/out/
 next-env.d.ts
+/out/
 
 # production
 /build

@@ -6,8 +6,7 @@ import ProviderSimulationBanner from '../components/ProviderSimulationBanner';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Card from '@mui/material/Card';
-import { useRouter } from 'next/router';
-import Head from 'next/head';
+import { useRouter } from '../routing/useRouter';
 import useAuth from '../context/user/UserContext';
 import Stack from '@mui/material/Stack';
 import CircularProgress from '@mui/material/CircularProgress';
@@ -137,10 +136,10 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
 
   return (
     <>
-      <Head>
+      <>
         <title>Upper Room Media</title>
         <meta property="og:title" content="Upper Room Media" key="title" />
-      </Head>
+      </>
       <SidebarLayout>
         <Box
           data-testid="main-content-scroll"

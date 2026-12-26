@@ -1,4 +1,4 @@
-import type { Event } from '@sentry/nextjs';
+import type { Event } from '@sentry/react';
 
 const getExceptionValues = (event: Event): string[] =>
   (event.exception?.values ?? [])

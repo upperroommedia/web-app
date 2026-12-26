@@ -1,3 +1,12 @@
+@font-face {
+  font-family: 'Inter';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('./fonts/InterVariable.woff2') format('woff2');
+}
+:root { --font-inter: 'Inter', Arial, sans-serif; }
+.firebase-emulator-warning { display: none; }
+
 /* CSS Variables for theming */
 :root {
   /* Dark mode colors (default) */

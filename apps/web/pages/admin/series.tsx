@@ -26,7 +26,7 @@ import { createFunctionV2 } from '../../utils/createFunction';
 import { useEntityJobs } from '../../hooks/useDurableJobs';
 import { submitDurableIntent } from '../../utils/durableJobs';
 import EntityJobHistory from '../../components/jobs/EntityJobHistory';
-import Link from 'next/link';
+import Link from '../../routing/Link';
 import Card from '@mui/material/Card';
 import Divider from '@mui/material/Divider';
 import IconButton from '@mui/material/IconButton';

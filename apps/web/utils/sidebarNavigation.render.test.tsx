@@ -4,9 +4,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 let pathname = '/admin/activity';
 let count = 0;
 let admin = true;
-jest.mock('next/router', () => ({ useRouter: () => ({ pathname }) }));
-// Preserve forwarded anchor semantics; the browser suite verifies real Next.js SPA navigation.
-jest.mock('next/link', () => ({
+jest.mock('../routing/useRouter', () => ({ useRouter: () => ({ pathname }) }));
+// Preserve forwarded anchor semantics; the browser suite verifies real React Router navigation.
+jest.mock('../routing/Link', () => ({
   __esModule: true,
   default: React.forwardRef<HTMLAnchorElement, React.AnchorHTMLAttributes<HTMLAnchorElement> & { passHref?: boolean }>(
     function TestLink({ passHref: _passHref, ...props }, ref) {
@@ -14,7 +14,7 @@ jest.mock('next/link', () => ({
     }
   ),
 }));
-jest.mock('next/image', () => ({ __esModule: true, default: () => null }));
+jest.mock('../components/Image', () => ({ __esModule: true, default: () => null }));
 jest.mock('../components/UserAvatar', () => ({ __esModule: true, default: () => null }));
 jest.mock('next-themes', () => ({ useTheme: () => ({ resolvedTheme: 'light', setTheme: jest.fn() }) }));
 jest.mock('../hooks/useHydratedTheme', () => ({ useHydratedTheme: () => 'light' }));

@@ -8,6 +8,7 @@ setGlobalOptions({
   secrets: [runtimeAlertRecipientsSecret, functionsSentryDsnSecret, providerEgressRelayTokenSecret],
 });
 
+import { youtubeauthstatus } from '../../functions/src/youtubeAuthStatus';
 import setuserrole from '../../functions/src/setUserRole';
 import listusers from '../../functions/src/listUsers';
 import getuser from '../../functions/src/getUser';
@@ -68,6 +69,7 @@ import updateseriesmetadata from '../../functions/src/updateSeriesMetadata';
 import reorderlistitems from '../../functions/src/reorderListItems';
 import resolvelistpublisheddrift from '../../functions/src/resolveListPublishedDrift';
 
+exports.youtubeauthstatus = youtubeauthstatus;
 exports.setuserrole = setuserrole;
 exports.listusers = listusers;
 exports.getuser = getuser;
