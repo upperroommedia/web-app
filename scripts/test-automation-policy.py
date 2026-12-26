@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import tempfile
@@ -103,6 +104,21 @@ class AutomationPolicy(unittest.TestCase):
         self.assertEqual(run_step(step, live, live), (0, "number=42"))
         live["user"]["id"] = 1
         self.assertNotEqual(run_step(step, live, live)[0], 0)
+
+    def test_media_updates_keep_the_wheel_lock_and_strict_runtime_checks_together(self):
+        helpers = runpy.run_path(str(ROOT.parent / "scripts" / "update-media-runtime-lock.py"))
+        verify, replace = helpers["verify_lock"], helpers["replace_exact"]
+        verify("yt-dlp==2027.1.3 ", {"yt-dlp": "2027.01.03"})
+        for invalid in ["", "yt-dlp==2026.11.23 ", "yt-dlp==2027.1.3 \nyt-dlp==2027.1.3 "]:
+            with self.assertRaises(ValueError):
+                verify(invalid, {"yt-dlp": "2027.01.03"})
+        with self.assertRaises(ValueError):
+            replace("stale", "old", "new", 1)
+        bump = next(s["run"] for s in MEDIA["steps"] if s["name"] == "Bump pinned media runtime versions")
+        self.assertIn("python3 scripts/update-media-runtime-lock.py", bump)
+        commit = MEDIA["steps"][-1]["run"]
+        for name in ["apps/process-audio/yt-dlp.lock", "renderer.py", "inspect-renderer.cjs"]:
+            self.assertIn(name, commit)
 
     def test_security_updates_cover_all_locks(self):
         config, = yaml.safe_load((ROOT / "dependabot.yml").read_text())["updates"]
