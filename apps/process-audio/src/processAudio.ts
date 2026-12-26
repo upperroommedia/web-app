@@ -1,3 +1,5 @@
+import type { AddIntroOutroInputType } from '@upperroom/contracts/addIntroOutro/types';
+import { mosesOnly } from './mosesGuestAudio';
 import { checkBacklogEditQueued, readBacklogDocument, transitionBacklogEdit, updateUnreservedAudioDocument, type BacklogEditDelivery } from './mosesBacklogRecovery';
 import path from 'path';
 import { Bucket } from '@google-cloud/storage';
@@ -265,7 +267,8 @@ export const processAudio = async (
   taskId?: string | null,
   verifiedMosesPilotIntentNonce?: string,
   recovery?: VerifiedMosesRecoveryDelivery,
-  edit?: BacklogEditDelivery
+  edit?: BacklogEditDelivery,
+  originalPayload?: AddIntroOutroInputType
 ): Promise<ProcessAudioResult> => {
   const fileName = audioSource.id;
   // Use provided context or create a new one with sermonId
@@ -422,9 +425,9 @@ export const processAudio = async (
       await transitionBacklogEdit(realtimeDB, edit, lockRequestId, 'start');
       editStarted = true;
     }
-    const admission = recovery ? true : edit ? false : await markProcessAudioRequestRunning({
+    const admission = recovery ? true : edit ? mosesOnly() : await markProcessAudioRequestRunning({
       database: realtimeDB,
-      payload: audioSource.type === 'YouTubeUrl'
+      payload: originalPayload ?? (audioSource.type === 'YouTubeUrl'
         ? {
             id: audioSource.id,
             youtubeUrl: audioSource.source,
@@ -444,7 +447,7 @@ export const processAudio = async (
             skipTranscode,
             introUrl,
             outroUrl,
-          },
+          }),
       requestId: lockRequestId,
       taskId: taskId ?? null,
       ctx: contextWithSermonId,

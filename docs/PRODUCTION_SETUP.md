@@ -2,6 +2,8 @@
 
 Complete these one-time external setup steps before the first production deployment from `main`.
 
+See [Moses audio operations](../ops/process-audio-moses-guest/README.md) before deploying media or changing the downloader and provider relay hostnames.
+
 ## 1. Confirm production project billing
 
 App Hosting requires Blaze:

@@ -15,6 +15,7 @@ import { executeWithTimeout, getAudioSource, getFFmpegPath, logMemoryUsage, vali
 import { ProcessAudioInputType, sermonStatusType, uploadStatus, sermonStatus } from './types';
 import { isAxiosError } from 'axios';
 import { isMissingSermonDocumentError, isProcessAudioAlreadyRunningError, processAudio } from './processAudio';
+import { MosesUnavailable, mosesOnly, readMosesGuestAudioConfig } from './mosesGuestAudio';
 import { CancelToken } from './CancelToken';
 import { reconcileMosesRecovery } from './mosesDeferredRecovery';
 import { readVerifiedMosesPilotIntentNonce, RecoveryReceiptUnavailable, verifyMosesRecoveryDelivery, type VerifiedMosesRecoveryDelivery } from './mosesGuestTaskIdentity';
@@ -35,6 +36,7 @@ import { toYouTubeAlertCode, type YouTubeFailureClass } from './youtubeExtractio
 import {
   cleanupDeletedSermonProcessAudioState,
   completeProcessAudioFailure,
+  settleMosesAttempt,
   completeProcessAudioSuccess,
   deferYouTubeRequestForAuthentication,
   deferPostLiveArchiveYouTubeRequest,
@@ -677,7 +679,7 @@ app.get('/', (req, res) => {
   `);
 });
 
-app.get('/healthz', async (req, res) => {
+app.get(['/healthz', '/internal/audio-health'], async (req, res) => {
   const youtubeBrowserAuthHealth = youtubeProcessingEnabled ? await getYouTubeBrowserAuthHealth() : null;
 
   res.status(200).json({
@@ -685,7 +687,9 @@ app.get('/healthz', async (req, res) => {
     service: 'process-audio',
     revision: process.env.K_REVISION || 'local',
     runtimeProfile,
-    youtubeProcessingEnabled,
+    youtubeProcessingEnabled: youtubeProcessingEnabled || mosesOnly(),
+    mosesOnly: mosesOnly(),
+    mosesConfigured: !!readMosesGuestAudioConfig(),
     sentryEnabled,
     sentryEnvironment,
     sentryRelease: sentryRelease ?? null,
@@ -1006,7 +1010,13 @@ app.post('/process-audio', processAudioRateLimit, async (request: Request<{}, {}
   };
   if (!recovery && await stopReservedDelivery(true)) return;
 
-  if (audioSource.type === 'YouTubeUrl' && !youtubeProcessingEnabled) {
+  const exclusive = audioSource.type === 'YouTubeUrl' && mosesOnly();
+  if (exclusive && (!taskId || !readMosesGuestAudioConfig())) {
+    log.error('Missing Cloud Tasks identity or Moses configuration', { taskId });
+    res.status(503).json({ reason: 'moses_configuration' });
+    return;
+  }
+  if (audioSource.type === 'YouTubeUrl' && !youtubeProcessingEnabled && !exclusive) {
     const message = 'This process-audio runtime only supports storage-backed audio processing.';
     log.error('Rejected unsupported YouTube request for storage-only runtime', {
       runtimeProfile,
@@ -1078,7 +1088,8 @@ app.post('/process-audio', processAudioRateLimit, async (request: Request<{}, {}
           taskId,
           verifiedMosesPilotIntentNonce,
           recovery,
-          edit
+          edit,
+          data
         ),
       cancelToken.cancel,
       timeoutMillis
@@ -1108,6 +1119,7 @@ app.post('/process-audio', processAudioRateLimit, async (request: Request<{}, {}
       taskId,
       ctx,
       alreadyProcessed: processAudioResult.alreadyProcessed,
+      markSuccessorPending: () => updateUnreservedAudioDocument(docRef, { 'status.audioStatus': sermonStatusType.PENDING }),
       verifiedMosesPilotIntentNonce,
     }).catch((error: unknown) => {
       if (!processAudioResult.alreadyProcessed || !verifiedMosesPilotIntentNonce) throw error;
@@ -1189,11 +1201,40 @@ app.post('/process-audio', processAudioRateLimit, async (request: Request<{}, {}
         lockAgeMs: e.lockAgeMs,
         taskId,
       });
-      res.status(202).json({
+      res.status(exclusive ? 503 : 202).json({
         active: true,
         reason: 'already_running',
         activeRequestId: e.activeRequestId,
       });
+      return;
+    }
+
+    if (exclusive && taskId) {
+      // A disconnected tunnel is independent of video validity. Only confirmed
+      // acquisition/processing failures spend the bounded Cloud Tasks retry budget.
+      const offline = e instanceof MosesUnavailable;
+      const retryCount = Number(request.headers['x-cloudtasks-taskretrycount'] ?? 0);
+      try {
+        const outcome = await settleMosesAttempt({
+          database: realtimeDB, sermonId: data.id, taskId, requestId: ctx.requestId,
+          terminal: !offline && retryCount >= 2,
+          writeStatus: async terminal => {
+            await updateUnreservedAudioDocument(docRef, {
+              'status.audioStatus': terminal ? sermonStatusType.ERROR : sermonStatusType.PENDING,
+              'status.message': terminal ? 'Moses could not process this video. Check the source and retry.' :
+                offline ? 'Waiting for MosesTheStrong to come online' : 'Retrying audio processing',
+            });
+          },
+        });
+        const reason = offline ? e.reason : 'processing_failed';
+        if (outcome === 'terminal') log.error('Moses processing failed', { sermonId: data.id, taskId, retryCount, reason });
+        else log.info('Moses delivery retained or superseded', { sermonId: data.id, taskId, outcome, reason });
+        // Offline work is durable in RTDB. Let the scheduler wake it when Moses is ready.
+        res.status(outcome === 'retry' && !offline ? 503 : 200).json({ outcome, reason });
+      } catch {
+        log.error('Moses delivery settlement unconfirmed', { taskId });
+        res.status(503).json({ reason: 'settlement_unconfirmed' });
+      }
       return;
     }
 

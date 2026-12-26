@@ -3,6 +3,14 @@ import { open, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CancelToken } from './CancelToken';
 
+export const mosesOnly = () => process.env.MOSES_GUEST_AUDIO_ONLY === 'true';
+
+export class MosesUnavailable extends Error {
+  constructor(readonly reason: MosesGuestAudioFallbackReason) {
+    super('Waiting for MosesTheStrong to become available');
+  }
+}
+
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/u;
 const ENDPOINT_PATH = '/v1/youtube/guest-audio';
 const SECTION_PATH = '/v2/youtube/guest-audio-section';
@@ -46,6 +54,7 @@ export type MosesGuestAudioFallbackReason =
   | 'remote_busy'
   | 'remote_refused'
   | 'remote_error'
+  | 'download_failed'
   | 'invalid_response'
   | 'integrity_mismatch'
   | 'transfer_interrupted'
@@ -96,6 +105,9 @@ function readAudioHeaders(response: Response, section?: GuestAudioSection): { le
       throw new DownloadFailure('remote_error');
     }
     throw new DownloadFailure('remote_refused');
+  }
+  if (response.status >= 500 && response.headers.get('x-moses-download') === 'failed') {
+    throw new DownloadFailure('download_failed');
   }
   if (response.status >= 500) throw new DownloadFailure('remote_error');
   const length = response.headers.get('content-length') ?? '';

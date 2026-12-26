@@ -729,7 +729,7 @@ test('terminal edit requires its private named grant and exact ACK, then only it
   }) } } as unknown as Parameters<typeof readBacklogEditDelivery>[1];
   const headers = { 'x-urm-moses-pilot-intent': [nonce], 'x-cloudtasks-taskname': [name], 'x-cloudtasks-queuename': ['processaudioyoutubetask'] };
   const env = { NODE_ENV: 'production', FIREBASE_PROJECT_ID: 'urm-app', PROCESS_AUDIO_RUNTIME_ENV: 'production',
-    PROCESS_AUDIO_RUNTIME_HOST: 'hetzner', PROCESS_AUDIO_RUNTIME_PROFILE: 'hetzner' };
+    PROCESS_AUDIO_RUNTIME_HOST: 'cloud-run', PROCESS_AUDIO_RUNTIME_PROFILE: 'cloudrun', MOSES_GUEST_AUDIO_ONLY: 'true' };
   const deliver = (body = edited, h = headers) => readBacklogEditDelivery(f.db, ref, { data: body }, h, env);
   assert.equal(await deliver(edited, { ...headers, 'x-urm-moses-pilot-intent': ['00000000-0000-4000-8000-000000000000'] }), undefined);
   assert.equal(await deliver(f.target), undefined);

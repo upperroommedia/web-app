@@ -5,11 +5,11 @@ import type { GetYouTubeCookieStatusOutputType } from '@upperroom/contracts/getY
 const PROCESS_AUDIO_BASE_URLS = {
   prod: {
     storage: 'https://process-audio-yshbijirxq-uc.a.run.app',
-    youtube: 'https://yt-worker.upperroommedia.org',
+    youtube: 'https://process-audio-yshbijirxq-uc.a.run.app',
   },
   staging: {
     storage: 'https://process-audio-staging-pvaq33fxyq-uc.a.run.app',
-    youtube: 'https://yt-worker-staging.upperroommedia.org',
+    youtube: 'https://process-audio-staging-pvaq33fxyq-uc.a.run.app',
   },
   local: 'http://127.0.0.1:8080',
 };

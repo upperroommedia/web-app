@@ -239,7 +239,13 @@ async function uploadTrackAttempt(accessToken: string, params: UploadTrackParams
   const form = new FormData();
   try {
     form.append('track[title]', params.title);
-    form.append('track[asset_data]', audioSource.stream, {
+    // Large recordings exceed the tunnel upload limit. Send only the ID of an
+    // already-readable sermon. The authenticated relay reads its own bucket.
+    const sermonId = /^intro-outro-sermons\/([a-zA-Z0-9_-]{1,128})$/.exec(params.audioStoragePath)?.[1];
+    const relayAudio = process.env.PROVIDER_EGRESS_RELAY_TOKEN?.trim() &&
+      ['urm-app', 'urm-app-staging'].includes(process.env.GCLOUD_PROJECT ?? '') &&
+      (audioSource.knownLength ?? 0) >= 80 * 1024 * 1024 && sermonId;
+    if (!relayAudio) form.append('track[asset_data]', audioSource.stream, {
       filename: audioSource.filename,
       contentType: audioSource.contentType,
       knownLength: audioSource.knownLength,
@@ -260,6 +266,7 @@ async function uploadTrackAttempt(accessToken: string, params: UploadTrackParams
       headers: {
         ...authHeaders(accessToken),
         ...form.getHeaders(),
+        ...(relayAudio ? { 'x-urm-sermon-id': relayAudio, 'x-urm-audio-bytes': String(audioSource.knownLength) } : {}),
       },
       maxBodyLength: Infinity,
       maxContentLength: Infinity,

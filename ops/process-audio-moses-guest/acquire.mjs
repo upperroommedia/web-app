@@ -32,7 +32,9 @@ class GuestToolExited extends RequestFailure {
 function failResponse(res, status) {
   if (res.destroyed) return;
   if (res.headersSent) return res.destroy();
-  res.writeHead(status, { 'Cache-Control': 'no-store', Connection: 'close' });
+  // Distinguish an actual downloader failure from a tunnel/host outage.
+  res.writeHead(status, { 'Cache-Control': 'no-store', Connection: 'close',
+    ...([502, 504].includes(status) ? { 'X-Moses-Download': 'failed' } : {}) });
   res.end('Guest audio unavailable\n');
 }
 

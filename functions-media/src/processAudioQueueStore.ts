@@ -19,6 +19,7 @@ import {
   PROCESS_AUDIO_QUEUE_CLAIMS_PATH,
   PROCESS_AUDIO_REQUESTS_PATH,
   PROCESS_AUDIO_QUEUE_CLAIM_TTL_MS,
+  MOSES_PENDING_PATH,
   PROCESS_AUDIO_DEFERRED_DISPOSITIONS,
   sanitizeProcessAudioPayload,
   type ProcessAudioSourceType,
@@ -675,7 +676,6 @@ export async function queueOrReplaceProcessAudioRequest(args: {
       if (!args.initialCreate && args.authorizedBacklogEdit) return args.authorizedBacklogEdit(backlogFence.val(), claimOwner);
       throw new Error('Recovery owns this original upload. Its existing request has been preserved.');
     }
-    await args.markPending?.();
     let sanitizedPayload = sanitizeProcessAudioPayload(payload);
     let requestVersion = computeProcessAudioRequestVersion(sanitizedPayload);
     let sourceType = getProcessAudioSourceType(sanitizedPayload);
@@ -686,6 +686,15 @@ export async function queueOrReplaceProcessAudioRequest(args: {
     let declinedReceipt: PilotReceipt | null = null;
     let declinedPending: Record<string, unknown> | null = null;
     const [requestSnapshot, lockSnapshot] = await Promise.all([requestRef.get(), lockRef.get()]);
+    // A browser from before the cutover can race the retryable Firestore create.
+    // Never replace its identical active delivery or regress an in-progress document.
+    const live = requestSnapshot.val() as StoredProcessAudioRequestState | null;
+    if (sourceType === 'youtube' && !args.initialCreate && live?.currentRequestVersion === requestVersion &&
+        (live.runningRequestId || live.nextRequestVersion === requestVersion || live.deferredAt ||
+         (live.queuedTaskId && (await database.ref(`${MOSES_PENDING_PATH}/${payload.id}`).get()).val() === live.queuedTaskId))) {
+      return { action: 'unchanged', requestVersion, sourceType };
+    }
+    await args.markPending?.();
     if (requestSnapshot.child('deferredAt').exists()) {
       const reservation = await database.ref(`${YOUTUBE_QUEUE_DEFERRED_PATH}/${sanitizedPayload.id}/mosesRecoveryReservation`).get();
       if (reservation.exists()) {
@@ -851,6 +860,20 @@ export async function queueOrReplaceProcessAudioRequest(args: {
     if ((await database.ref(`${MOSES_BACKLOG_FENCES_PATH}/${payload.id}`).get()).exists()) {
       throw new Error('Recovery has acquired this original upload.');
     }
+    if (sourceType === 'youtube' && !declinedReceipt && new URL(targetUri).hostname.endsWith('.run.app')) {
+      // Persist intent before contacting Cloud Tasks. The scheduled reconciler covers a
+      // crash here, an ambiguous enqueue response, task expiry, and a powered-off host.
+      await database.ref().update({
+        [`${PROCESS_AUDIO_REQUESTS_PATH}/${payload.id}`]: { ...nextState, queuedTaskId: taskId, queuedAt: now, deferredAt: null },
+        [`${MOSES_PENDING_PATH}/${payload.id}`]: taskId,
+      });
+      try {
+        await queue.enqueue(sanitizedPayload, { id: taskId, dispatchDeadlineSeconds: 1800, uri: targetUri });
+      } catch {
+        console.warn('Moses dispatch unconfirmed, retained for reconciliation', { sermonId: payload.id, taskId });
+      }
+      return { action: 'queued', requestVersion, taskId, sourceType };
+    }
     await deleteExistingTask(queue, currentState.queuedTaskId);
     await queue.enqueue(sanitizedPayload, {
       id: taskId,
@@ -882,19 +905,7 @@ export async function queueOrReplaceProcessAudioRequest(args: {
   });
 }
 
-function isFirstGuestRetry(entry: StoredDeferredYouTubeRequest): boolean {
-  const age = Date.now() - Date.parse(entry.deferredAt);
-  return age >= 120_000 && age <= 60 * 60_000 &&
-    entry.attemptCount === 1 && entry.dispatchGeneration === 0 &&
-    entry.disposition === PROCESS_AUDIO_DEFERRED_DISPOSITIONS.WAITING_FOR_YOUTUBE_AUTH &&
-    entry.dependencyScope === 'authenticated_session' && entry.probeMode === 'cookie_provider' &&
-    entry.lastFailureClass === 'cookie_session_stale_or_challenged' &&
-    !!entry.payload && entry.payload.id === entry.sermonId && 'youtubeUrl' in entry.payload &&
-    !entry.payload.skipTranscode && computeProcessAudioRequestVersion(entry.payload) === entry.requestVersion;
-}
-
 export async function beginYouTubeQueueProbe(args: {
-  guestRetry?: (payload: AddIntroOutroInputType) => Promise<boolean>;
   database: Database;
   targetUri: string;
   ownerId: string;
@@ -912,10 +923,7 @@ export async function beginYouTubeQueueProbe(args: {
       dependencyScope: entry.dependencyScope ?? 'authenticated_session',
     })
   );
-  const eligible = (entry: StoredDeferredYouTubeRequest) =>
-    !('mosesRecoveryReservation' in entry) && (!args.guestRetry || isFirstGuestRetry(entry));
-  const available = deferredEntries.filter(eligible);
-  if (args.guestRetry && !available.length) return;
+  const available = deferredEntries.filter(entry => !('mosesRecoveryReservation' in entry));
   if (deferredEntries.length && !available.length) return;
   const probeCandidate = available.sort(
     (left, right) => Date.parse(left.deferredAt) - Date.parse(right.deferredAt)
@@ -991,7 +999,7 @@ export async function beginYouTubeQueueProbe(args: {
         })
       )
       .sort((left, right) => Date.parse(left.deferredAt) - Date.parse(right.deferredAt));
-    const liveProbeCandidate = liveDeferredEntries.find(eligible);
+    const liveProbeCandidate = liveDeferredEntries.find(entry => !('mosesRecoveryReservation' in entry));
     if (
       liveProbeCandidate?.sermonId !== probeCandidate.sermonId ||
       liveProbeCandidate.requestVersion !== probeCandidate.requestVersion
@@ -1006,29 +1014,11 @@ export async function beginYouTubeQueueProbe(args: {
     const taskId = computeProcessAudioTaskId(
       probeCandidate.sermonId,
       probeCandidate.requestVersion,
-      args.guestRetry ? `guest-retry:${probeCandidate.deferredAt}` : `${ownerId}:${now}`
+      `${ownerId}:${now}`
     );
     const sanitizedPayload = sanitizeProcessAudioPayload(probeCandidate.payload);
     if (queueState.probeStatus === 'probing' || !!queueState.probeDispatchReservationId) {
       return;
-    }
-
-    if (args.guestRetry) {
-      // Re-check the exact saved delivery under the sermon claim. Never replace
-      // active work, a pending edit, a reserved recovery, or a completed version.
-      if (!isDeepStrictEqual(liveProbeCandidate, probeCandidate) ||
-          queueState.probeStatus !== 'waiting_for_auth_required_request' ||
-          existingState.sermonId !== probeCandidate.sermonId || existingState.sourceType !== 'youtube' ||
-          existingState.deferredAt !== probeCandidate.deferredAt || existingState.authenticatedDeferralAttemptCount !== 1 ||
-          existingState.currentRequestVersion !== probeCandidate.requestVersion ||
-          !isDeepStrictEqual(existingState.currentPayload, probeCandidate.payload) ||
-          existingState.lastCompletedRequestVersion === probeCandidate.requestVersion ||
-          existingState.queuedTaskId || existingState.runningRequestId || existingState.runningTaskId ||
-          existingState.runningAt || existingState.runningRequestVersion || existingState.queuedAt ||
-          existingState.nextPayload || existingState.nextRequestVersion || existingState.mosesGuestPilot ||
-          existingState.mosesGuestPilotIntent ||
-          (await database.ref(`${PROCESS_AUDIO_LOCKS_PATH}/${probeCandidate.sermonId}`).get()).exists() ||
-          !(await args.guestRetry(sanitizedPayload))) return;
     }
 
     const reservationId = randomUUID();

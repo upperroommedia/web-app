@@ -381,8 +381,8 @@ export async function readBacklogEditDelivery(
       env.NODE_ENV !== 'production' || env.FIREBASE_PROJECT_ID !== 'urm-app' ||
       env.PROCESS_AUDIO_RUNTIME_ENV !== 'production' || env.FIRESTORE_EMULATOR_HOST !== undefined ||
       env.FIREBASE_DATABASE_EMULATOR_HOST !== undefined ||
-      env.PROCESS_AUDIO_RUNTIME_PROFILE !== (youtube ? 'hetzner' : 'cloudrun') ||
-      env.PROCESS_AUDIO_RUNTIME_HOST !== (youtube ? 'hetzner' : 'cloud-run')) return;
+      env.PROCESS_AUDIO_RUNTIME_PROFILE !== 'cloudrun' || env.PROCESS_AUDIO_RUNTIME_HOST !== 'cloud-run' ||
+      (youtube && env.MOSES_GUEST_AUDIO_ONLY !== 'true')) return;
 
   const releaseRef = doc.firestore.collection(MOSES_BACKLOG_RELEASES).doc(doc.id);
   const [fence, releaseDoc, grantDoc] = await Promise.all([

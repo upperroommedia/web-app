@@ -23,4 +23,37 @@ For whole-sermon requests only, a normal yt-dlp exit reporting HTTP 403, 500, 50
 
 ## Production recovery
 
-The media function `retrydeferredguestaudio` checks every five minutes for a first `cookie_session_stale_or_challenged` deferral between two minutes and one hour old. It checks the pending sermon and trim, the queue version and ownership, and Moses readiness before dispatching a single standard YouTube queue probe. A second deferral waits for normal auth recovery. The guest retry does not clear the signed-in session warning. Look for `Selected first YouTube deferral for guest retry` in Cloud Logging, then match the Moses event and the RTDB request's completed version.
+The retryable Firestore create trigger owns the initial request. A repeated callable with the same active request version leaves that delivery alone. The media functions write the sanitized request and its task ID to Realtime Database in one update before sending a task. The private Cloud Run service handles both upload types. It downloads YouTube audio exclusively through Moses and verifies the transfer before processing. Videos that require a signed-in YouTube session can fail. Administrators can check the queue and download test at `/admin/youtube-auth`.
+
+The request lives at `processAudioRequests/{sermonId}`. Its pending index at `processAudioQueues/youtube/mosesPending/{sermonId}` contains only the task ID. Both survive an outage independently of Cloud Tasks retention. A busy host, a disconnected tunnel or an interrupted transfer returns the sermon to pending. A confirmed download or processing failure gets bounded retries. Successful and terminal deliveries clear the index. A new edit supersedes an older delivery.
+
+Every five minutes `retrydeferredguestaudio` checks for outstanding work. Once Moses is ready and idle, it checks the saved task under the sermon claim. It replaces a missing task only for a live pending or processing sermon. It skips a current task, an active lock or reserved recovery work. A failed task lookup leaves ownership intact. Look for `Restored missing Moses audio delivery` followed by `Moses supplied verified guest audio` and `Completed process-audio request successfully` in Cloud Logging. To request an immediate pass after fixing an outage, run
+
+```sh
+gcloud scheduler jobs run firebase-schedule-retrydeferredguestaudio-us-central1 --project urm-app --location us-central1
+```
+
+## Host services
+
+The production and staging tunnels use different credentials, tokens and loopback listeners. The guest container runs `acquire.mjs` with Node, yt-dlp, Deno, ffmpeg and ffprobe. Set `MOSES_GUEST_TOKEN` from that project's `MOSES_GUEST_AUDIO_TOKEN` secret. Bind the guest to loopback, allow one download, and use a read-only filesystem with a writable 384 MiB tmpfs at `/tmp`. Use Docker restart policy `unless-stopped` and enable the user tunnel service with login lingering. The Pi identifies the production guest by its container name and command, so keep both stable.
+
+| Service | Production | Staging |
+| --- | --- | --- |
+| Download host | moses-guest.upperroommedia.org | moses-guest-staging.upperroommedia.org |
+| Guest port | 8791 | 8792 |
+| Provider host | yt-worker.upperroommedia.org | yt-worker-staging.upperroommedia.org |
+| Provider port | 8793 | 8794 |
+
+Run the compiled `dist/mosesProviderRelay.js` from the process-audio image in separate containers with `FIREBASE_PROJECT_ID` and that project's `PROVIDER_EGRESS_RELAY_TOKEN`. Map port 8080 to the loopback ports above. Route only `/healthz` and `/internal/provider-relay/*` on these hostnames. SoundCloud and Subsplash publishing need Moses online. For a large SoundCloud track the relay fetches the public sermon from its fixed environment bucket, verifies the length and streams it into the multipart upload. Never forward the relay token to a provider.
+
+## Watchdog checks
+
+```sh
+ssh piwatchdog 'cd ~/moses-watchdog && ./watchdog.py --status && ./watchdog.py --probe && systemctl --user is-active moses-watchdog.timer'
+systemctl --user is-active urm-youtube-moses-production-pr277-tunnel.service
+docker logs --tail 20 urm-production-moses-guest-pr277
+curl -fsS https://moses-guest.upperroommedia.org/readyz
+curl -fsS https://yt-worker.upperroommedia.org/healthz
+```
+
+The Pi checks every 15 seconds. It checks local liveness before restarting an unresponsive guest and requires sustained host failure plus LAN checks before power recovery. A failing YouTube readiness check alone does not justify a power cycle. Firmware must restore power after an AC interruption for unattended hardware recovery. Queue durability is independent of the Pi. Check the active schedule, task queue and saved request if the host is healthy but processing has not resumed after the next pass.

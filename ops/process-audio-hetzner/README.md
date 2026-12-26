@@ -1,16 +1,6 @@
-# Process Audio Hetzner VM
+# Historical Hetzner deployment
 
-This is the operator guide for the split `process-audio` runtime.
-
-The current architecture is intentional:
-
-- normal file uploads are processed on Cloud Run
-- YouTube uploads are processed on a dedicated Hetzner VM
-- staging and production share the same Hetzner VM, but run in separate containers with separate Firebase env
-- public videos use cookie-free yt-dlp extraction first
-- both Hetzner containers retain one host-native Chrome profile for classified authenticated fallback
-
-Whenever Upper Room owns the original recording, direct file/object-storage ingestion is the preferred source. YouTube download is a compatibility path, not the canonical media store.
+These instructions describe the retired VM. For current production operations see the [Moses guide](../process-audio-moses-guest/README.md).
 
 ## High-Level Architecture
 

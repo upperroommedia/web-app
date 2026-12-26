@@ -17,7 +17,7 @@ import {
 } from './utils';
 import { CustomMetadata, AudioSource } from './types';
 import { downloadYouTubeAudioToFile } from './processYouTubeUrl';
-import { downloadMosesGuestAudio, getMosesGuestSection, readMosesGuestAudioConfig } from './mosesGuestAudio';
+import { mosesOnly, MosesUnavailable, downloadMosesGuestAudio, getMosesGuestSection, readMosesGuestAudioConfig } from './mosesGuestAudio';
 import { mosesGuestMediaInputArgs, verifyMosesGuestAudio } from './mosesGuestMedia';
 import { finished } from 'stream';
 import { spawn } from 'child_process';
@@ -299,7 +299,7 @@ const trimAndTranscode = async (
           if (sectionRequired && (!section || !config?.sectionEnabled || !videoId || !config.videoIds?.has(videoId))) {
             throw new Error('Moses guest section is outside the authorized scope');
           }
-          const primary = !deferredRecovery && process.env.MOSES_GUEST_AUDIO_PRIMARY === 'true' && !config?.videoIds;
+          const primary = mosesOnly() || (!deferredRecovery && process.env.MOSES_GUEST_AUDIO_PRIMARY === 'true' && !config?.videoIds);
           if (config && videoId && (primary || config.videoIds?.has(videoId))) {
             const result = await downloadMosesGuestAudio({
               config,
@@ -328,10 +328,17 @@ const trimAndTranscode = async (
               } else {
                 await unlink(result.filePath);
                 tempFiles.delete(result.filePath);
+                if (mosesOnly()) throw new Error('Moses audio verification failed');
                 if (section) throw new Error('Moses guest section media verification failed');
                 log.info('Continuing YouTube acquisition on Hetzner', { mosesFallbackReason: 'invalid_audio' });
               }
             } else {
+              if (mosesOnly()) {
+                if (['remote_busy', 'remote_error', 'transfer_interrupted', 'timeout'].includes(result.reason)) {
+                  throw new MosesUnavailable(result.reason);
+                }
+                throw new Error(`Moses could not acquire this YouTube video (${result.reason})`);
+              }
               if (section && !['remote_refused', 'remote_busy'].includes(result.reason)) {
                 throw new Error('Unconfirmed Moses guest section attempt');
               }
@@ -341,12 +348,14 @@ const trimAndTranscode = async (
               log.info('Continuing YouTube acquisition on Hetzner', { mosesFallbackReason: result.reason });
             }
           } else {
+            if (mosesOnly()) throw new Error('Missing Moses configuration or invalid video ID');
             log.info('Continuing YouTube acquisition on Hetzner', {
               mosesFallbackReason: config ? 'ineligible_video' : 'not_configured',
             });
           }
         }
         if (!downloadedFile) {
+          if (mosesOnly()) throw new Error('Moses audio was not acquired');
           downloadedFile = await downloadYouTubeAudioToFile(
             ytdlpPath,
             audioSource.source,

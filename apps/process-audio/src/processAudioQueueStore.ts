@@ -1,6 +1,7 @@
 import { MOSES_BACKLOG_FENCES_PATH } from '@upperroom/contracts/mosesDeferredRecovery';
 import type { Database } from 'firebase-admin/database';
 import { getFunctions, type TaskQueue } from 'firebase-admin/functions';
+import { mosesOnly } from './mosesGuestAudio';
 import { GoogleAuth } from 'google-auth-library';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -18,6 +19,7 @@ import type {
 import {
   getMosesGuestPilotSelection,
   getProcessAudioTaskQueueNameForSource,
+  MOSES_PENDING_PATH,
   PROCESS_AUDIO_DEFERRED_DISPOSITIONS,
 } from '@upperroom/contracts/processAudioQueue';
 import { createLoggerWithContext } from './WinstonLogger';
@@ -36,11 +38,11 @@ const YOUTUBE_QUEUE_DEFERRED_PATH = `${PROCESS_AUDIO_QUEUES_PATH}/youtube/deferr
 const PROCESS_AUDIO_BASE_URLS = {
   prod: {
     storage: 'https://process-audio-yshbijirxq-uc.a.run.app',
-    youtube: 'https://yt-worker.upperroommedia.org',
+    youtube: 'https://process-audio-yshbijirxq-uc.a.run.app',
   },
   staging: {
     storage: 'https://process-audio-staging-pvaq33fxyq-uc.a.run.app',
-    youtube: 'https://yt-worker-staging.upperroommedia.org',
+    youtube: 'https://process-audio-staging-pvaq33fxyq-uc.a.run.app',
   },
   local: 'http://127.0.0.1:8080',
 };
@@ -1063,6 +1065,12 @@ export async function markProcessAudioRequestRunning(args: {
 
     if ('youtubeUrl' in sanitizedPayload &&
         (await database.ref(`${YOUTUBE_QUEUE_DEFERRED_PATH}/${sanitizedPayload.id}/mosesRecoveryReservation`).get()).exists()) return 'stale';
+    // The caller holds the sermon execution lock. A redelivery can reclaim its own
+    // expired running marker, but cannot adopt a newer request or an untracked task.
+    const exclusive = mosesOnly() && 'youtubeUrl' in sanitizedPayload;
+    if (exclusive && (!taskId || existingState.queuedTaskId !== taskId || existingState.deferredAt ||
+        (existingState.runningRequestVersion ?? existingState.currentRequestVersion) !== requestVersion ||
+        existingState.mosesGuestPilotIntent || existingState.mosesGuestPilot)) return 'stale';
     let mosesEligible = false;
     if (
       typeof args.verifiedMosesPilotIntentNonce === 'string' &&
@@ -1125,13 +1133,14 @@ export async function markProcessAudioRequestRunning(args: {
       delete runningState.mosesGuestPilotIntent;
       return runningState;
     };
-    if (mosesEligible || primary) {
+    if (exclusive || mosesEligible || primary) {
       // A replacement can win if the additional remote reads outlive the queue claim.
       // Grant Moses only on the transaction that consumes the original snapshot.
       const transition = await requestRef.transaction((current) => {
-        const sameSnapshot = isDeepStrictEqual(current, existingState);
-        mosesEligible = sameSnapshot && current?.nextPayload == null;
         if (current === null) return null; // Allow RTDB to resolve a cold cache without recreating a deleted row.
+        const sameSnapshot = isDeepStrictEqual(current, existingState);
+        if (exclusive && !sameSnapshot) return undefined;
+        mosesEligible = exclusive || (sameSnapshot && current?.nextPayload == null);
         if (!current || (!sameSnapshot && !hasOnlyStagedNextRequest(current, existingState))) return undefined;
         return markRunning(current);
       }, undefined, false);
@@ -1155,6 +1164,7 @@ export async function completeProcessAudioSuccess(args: {
   requestId: string;
   taskId: string | null;
   ctx?: LogContext;
+  markSuccessorPending?: () => Promise<void>;
   alreadyProcessed?: boolean;
   verifiedMosesPilotIntentNonce?: string;
 }): Promise<void | 'stale'> {
@@ -1178,6 +1188,8 @@ export async function completeProcessAudioSuccess(args: {
     let requestState = requestSnapshot.exists()
       ? (requestSnapshot.val() as StoredProcessAudioRequestState)
       : buildProcessAudioRequestState(sanitizedPayload, computeProcessAudioRequestVersion(sanitizedPayload), now);
+    if (mosesOnly() && 'youtubeUrl' in payload && (!taskId || requestState.queuedTaskId !== taskId ||
+        (!alreadyProcessed && requestState.runningRequestId !== requestId))) return 'stale';
     const completedState = (state: StoredProcessAudioRequestState) => ({
       ...state,
       queuedTaskId: state.queuedTaskId === taskId ? null : state.queuedTaskId,
@@ -1446,8 +1458,10 @@ export async function completeProcessAudioSuccess(args: {
           } satisfies StoredYouTubeQueueState;
         });
       } else {
-        await deleteExistingTask(queue, requestState.queuedTaskId);
-        await enqueueTask(nextPayload, nextTaskId);
+        if (!(mosesOnly() && nextSourceType === 'youtube')) {
+          await deleteExistingTask(queue, requestState.queuedTaskId);
+          await enqueueTask(nextPayload, nextTaskId);
+        }
       }
 
       const nextState = {
@@ -1474,6 +1488,15 @@ export async function completeProcessAudioSuccess(args: {
         lastCompletedAt: now,
         updatedAt: now,
       } satisfies StoredProcessAudioRequestState;
+      if (mosesOnly() && nextSourceType === 'youtube') {
+        await args.markSuccessorPending?.();
+        // The reconciler dispatches the successor after this invocation releases its lock.
+        await database.ref().update({
+          [`${PROCESS_AUDIO_REQUESTS_PATH}/${nextPayload.id}`]: nextState,
+          [`${MOSES_PENDING_PATH}/${nextPayload.id}`]: nextTaskId,
+        });
+        return;
+      }
       if (alreadyProcessed && args.verifiedMosesPilotIntentNonce !== undefined) {
         // A delayed enqueue response must not write this successor over a different owner.
         const advanced = await requestRef.transaction((current) =>
@@ -1485,13 +1508,54 @@ export async function completeProcessAudioSuccess(args: {
       return;
     }
 
-    await requestRef.set(completedState(requestState));
+    if (mosesOnly() && 'youtubeUrl' in payload) {
+      await database.ref().update({
+        [`${PROCESS_AUDIO_REQUESTS_PATH}/${payload.id}`]: completedState(requestState),
+        [`${MOSES_PENDING_PATH}/${payload.id}`]: null,
+      });
+    } else {
+      await requestRef.set(completedState(requestState));
+    }
 
     log.info('Completed process-audio request successfully', {
       sermonId: sanitizedPayload.id,
       taskId,
     });
     return;
+  });
+}
+
+// The worker releases the execution lock before the HTTP handler catches a failure.
+// Re-check ownership under the queue claim before touching the document or its outbox.
+export async function settleMosesAttempt(args: {
+  database: Database;
+  sermonId: string;
+  taskId: string;
+  requestId: string;
+  terminal: boolean;
+  writeStatus: (terminal: boolean) => Promise<void>;
+}): Promise<'stale' | 'retry' | 'terminal' | 'successor'> {
+  const { database, sermonId, taskId, requestId } = args;
+  return withProcessAudioQueueClaim(database, sermonId, 'settle:' + requestId, async () => {
+    if (await hasMosesBacklogFence(database, sermonId)) return 'stale';
+    const path = `${PROCESS_AUDIO_REQUESTS_PATH}/${sermonId}`;
+    const row = (await database.ref(path).get()).val() as StoredProcessAudioRequestState | null;
+    if (!row || row.queuedTaskId !== taskId) return 'stale';
+    if (row.runningRequestId !== requestId) return 'retry';
+    const successor = row.nextPayload && row.nextRequestVersion;
+    const terminal = args.terminal && !successor;
+    await args.writeStatus(terminal);
+    const queuedTaskId = terminal ? null : successor
+      ? computeProcessAudioTaskId(sermonId, successor, randomUUID()) : taskId;
+    await database.ref().update({
+      [path]: {
+        ...row, queuedTaskId, queuedAt: terminal ? null : row.queuedAt,
+        runningRequestId: null, runningTaskId: null, runningRequestVersion: null, runningAt: null,
+        nextPayload: null, nextRequestVersion: null, nextUpdatedAt: null, updatedAt: getNowIsoString(),
+      },
+      [`${MOSES_PENDING_PATH}/${sermonId}`]: queuedTaskId,
+    });
+    return successor ? 'successor' : terminal ? 'terminal' : 'retry';
   });
 }
 

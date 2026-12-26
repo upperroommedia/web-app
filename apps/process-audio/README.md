@@ -1,38 +1,8 @@
 # Process Audio
 
-Shared `process-audio` runtime with two deployment profiles:
+Firebase queues both file and YouTube jobs for private Cloud Run. MosesTheStrong is the only production YouTube downloader. Cloud Run verifies the transfer, trims and merges the audio, then saves both MP3s in Firebase Storage. File uploads work independently of Moses.
 
-- Cloud Run: storage-backed trim/transcode only
-- Hetzner: YouTube-capable worker with `yt-dlp`, browser session access, and browser fallback support
-
-## YouTube Extraction Model
-
-The YouTube path now follows a strict access order:
-
-1. `public_provider`
-   Uses `yt-dlp` with the bgutil PO-token provider and no cookies.
-2. `cookie_provider`
-   Uses `yt-dlp --cookies-from-browser` against the shared host Chrome profile on Hetzner.
-3. `browser_fallback`
-   Final authority when the direct extractor path is challenged.
-
-This is intentional. Cloud Run is no longer part of the YouTube extraction path. File-backed audio stays on Cloud Run, while YouTube extraction stays on Hetzner. The shared Chrome profile is an authenticated fallback, not the default credential source for public videos.
-
-For Upper Room-owned media, the original recording or an object-storage upload is the preferred source. YouTube extraction is a compatibility path for cases where the original is not yet available; it should not become the canonical copy of owned audio.
-
-## What Changed
-
-- Request-scoped YouTube access decisions are cached so one sermon request does not repeatedly probe YouTube after a known failure.
-- Hetzner no longer relies on RTDB cookie blobs; the shared host Chrome profile is the YouTube session source of truth.
-- Hetzner now reports runtime failures to Sentry project `process-audio-hetzner`.
-- Operational alerts now classify YouTube failures into:
-  - `public_ip_or_reputation_block`
-  - `cookie_session_stale`
-  - `account_required_no_valid_session`
-  - `browser_fallback_failed`
-  - `provider_unhealthy`
-- The service exposes `GET /healthz`.
-- A local Docker validation loop now gates changes before deployment.
+See the [Moses operations guide](../../ops/process-audio-moses-guest/README.md) for offline recovery, readiness checks, the Pi watchdog and provider relays. Production uses `PROCESS_AUDIO_RUNTIME_PROFILE=cloudrun`, `MOSES_GUEST_AUDIO_ONLY=true` and the project-specific guest token. The older local extraction profile exists for development and historical recovery tooling.
 
 ## Prerequisites
 
@@ -147,55 +117,9 @@ Deployment rule:
 
 - Do not deploy YouTube extraction changes until the local loop passes.
 
-## Sentry
+## Observability
 
-Hetzner `process-audio` sends runtime exceptions to Sentry project `process-audio-hetzner` in org `upper-room-media`.
-
-Implementation references:
-
-- [src/instrument.ts](/Users/yasaad/Projects/upper-room-media/web-app/apps/process-audio/src/instrument.ts)
-- [src/index.ts](/Users/yasaad/Projects/upper-room-media/web-app/apps/process-audio/src/index.ts)
-
-Current behavior:
-
-- Sentry is initialized before Express boot
-- handled request failures are captured explicitly before sermon error state is written
-- long-running work is traced with explicit spans for:
-  - `process-audio.run`
-  - `Downloading YouTube Audio` / trim / transcode stage
-  - `process-audio.merge-intro-outro`
-- Winston forwards high-signal application logs into Sentry Logs
-  - deploy default: `SENTRY_ENABLE_LOGS=true`
-  - deploy default levels: `SENTRY_LOG_LEVELS=warn,error`
-- `GET /healthz` reports:
-  - `sentryEnabled`
-  - `sentryEnvironment`
-  - `sentryRelease`
-  - `sentryLogsEnabled`
-  - `sentryLogLevels`
-  - `sentryTracesSampleRate`
-
-Hetzner deploys inject Sentry from GCP Secret Manager:
-
-- secret name: `PROCESS_AUDIO_SENTRY_DSN`
-- staging project: `urm-app-staging`
-- production project: `urm-app`
-
-Quick verification after deploy:
-
-```bash
-curl https://yt-worker-staging.upperroommedia.org/healthz | jq '.sentryEnabled, .sentryEnvironment, .sentryRelease, .sentryLogsEnabled, .sentryLogLevels, .sentryTracesSampleRate'
-curl https://yt-worker.upperroommedia.org/healthz | jq '.sentryEnabled, .sentryEnvironment, .sentryRelease, .sentryLogsEnabled, .sentryLogLevels, .sentryTracesSampleRate'
-```
-
-Container-level verification:
-
-```bash
-ssh root@<hetzner-ip> "docker exec process-audio-hetzner-process-audio-staging-1 /bin/sh -lc 'env | grep -E \"^SENTRY_|^PROCESS_AUDIO_RUNTIME_(ENV|HOST|PROFILE)=\" | sort'"
-ssh root@<hetzner-ip> "docker exec process-audio-hetzner-process-audio-production-1 /bin/sh -lc 'env | grep -E \"^SENTRY_|^PROCESS_AUDIO_RUNTIME_(ENV|HOST|PROFILE)=\" | sort'"
-```
-
-If you send a synthetic smoke event from a live container, ignore the resulting issue in Sentry immediately so it does not create operational noise.
+Use Cloud Logging for the Cloud Run processor, the Firebase dispatcher and the scheduled recovery function. The [Sentry setup](../../docs/SENTRY_SETUP.md) describes Firebase instrumentation. Use the local container logs on Moses for per-video download evidence.
 
 ## Local Test Topology
 
@@ -222,132 +146,7 @@ Keep at least one live smoke test in staging, but use the deterministic local lo
 
 ## Deploying to Google Cloud Run
 
-Runtime failure alert recipients are injected from the Secret Manager secret `RUNTIME_ALERT_RECIPIENTS` during Cloud Run deploys. The app also supports `PROCESS_AUDIO_ALERT_RECIPIENTS`, `RUNTIME_ALERT_RECIPIENTS`, or `RUNTIME_ALERT_EMAILS`, but deploy should bind `RUNTIME_ALERT_RECIPIENTS`.
-
-The current production split is:
-
-- Cloud Run `process-audio`: storage-backed processing only
-- Hetzner `yt-worker`: YouTube extraction and transcode orchestration
-- optional but recommended browser fallback worker on a stateful host with:
-  - persistent Chromium profile storage
-  - a dedicated YouTube service account
-  - stable outbound IP
-
-## Browser Fallback Contract
-
-The browser worker endpoint referenced by `YOUTUBE_BROWSER_FALLBACK_URL` must accept JSON `POST` requests.
-
-Supported actions:
-
-- `action=resolve_audio_url`
-  - request body: `youtubeUrl`
-  - response body: `{ "url": "...", "format": "m4a", "duration": 123 }`
-- `action=download_section`
-  - request body: `youtubeUrl`, `startTime`, `duration`
-  - response body: `{ "downloadUrl": "...", "ext": "m4a" }`
-
-Operational endpoints expected on the worker:
-
-- `GET /healthz`
-- `GET /session-status`
-
-For non-Google fallback hosts such as Cloudflare, `process-audio` can authenticate with the optional `BROWSER_FALLBACK_SHARED_SECRET` header instead of Google ID tokens.
-
-## Cookie Rotation Workflow
-
-Hetzner uses the shared host Chrome profile rather than RTDB cookie blobs.
-
-Use the operator guide for the current workflow:
-
-- [ops/process-audio-hetzner/README.md](/Users/yasaad/Projects/upper-room-media/web-app/ops/process-audio-hetzner/README.md)
-
-Current rule:
-
-- keep the shared host Chrome profile signed in
-- attempt public videos through the cookie-free provider first
-- let `yt-dlp --cookies-from-browser` read the profile only for authenticated fallback
-- do not rotate YouTube cookies through RTDB for the Hetzner workers
-
-### Why `yt-dlp-getpot-wpc` is not installed
-
-WPC `1.1.2` was evaluated for the authenticated fallback but does not match this runtime's session contract. The released plugin exposes only `browser_path`, hard-codes a visible new browser, does not expose a user-data directory or an attach-to-existing-debugger option, and marks existing-browser support as a TODO. Its launch path also clears all cookies before navigating to YouTube. See the pinned upstream [configuration](https://github.com/coletdjnz/yt-dlp-getpot-wpc/blob/c75bca75ae94b07908ce62303eafeeb45bcbcec1/yt_dlp_plugins/extractor/getpot_wpc.py#L144-L159) and [browser lifecycle](https://github.com/coletdjnz/yt-dlp-getpot-wpc/blob/c75bca75ae94b07908ce62303eafeeb45bcbcec1/yt_dlp_plugins/extractor/getpot_wpc.py#L88-L101).
-
-The process-audio container has no local Chrome/display, while the authenticated host profile is mounted read-only and already owned by the running host Chrome. Stock WPC therefore cannot reuse that session safely or be exercised by the authenticated canary. Installing it would add an untested provider, so the maintained bgutil provider plus the existing cookie/browser-token fallback remains in place. Reconsider WPC only when an upstream release supports attaching to the existing browser without clearing or copying its cookies, or when it is deployed with an isolated writable profile and its own end-to-end canary.
-
-## Verifying the Production Setup
-
-After deployment, run a YouTube job and inspect logs.
-
-Healthy signals:
-
-- `Applying yt-dlp extractor args with PO token provider`
-- `public_provider` attempted first
-- a non-empty `poTokenProviderBaseUrl`
-- `healthz` reports `ytDlpJsRuntime: deno`
-- browser fallback only used after classified public/cookie failure
-- logs showing one access-decision flow rather than repeated provider thrash
-
-Failure interpretation:
-
-- `public_ip_or_reputation_block`
-  - Cloud Run public path was challenged; verify outbound IP reputation and browser fallback health
-- `cookie_session_stale`
-  - rotate cookies from a fresh private session
-- `account_required_no_valid_session`
-  - content requires auth and there is no usable cookie/browser session
-- `provider_unhealthy`
-  - check bgutil provider deployment, readiness, and revision
-- `browser_fallback_failed`
-  - check worker `healthz`, `session-status`, persistent profile storage, and account login state
-
-## Cloud Run Smoke Test
-
-GET:
-
-```bash
-curl \
-  -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
-  https://process-audio-yshbijirxq-uc.a.run.app
-```
-
-POST:
-
-```bash
-curl \
-  -X POST \
-  -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
-  https://process-audio-yshbijirxq-uc.a.run.app/process-audio \
-  -d '{
-    "data": {
-      "deleteOriginal": true,
-      "id": "fbff2e40-ff55-4ce0-95b8-60ed455188af",
-      "introUrl": "https://firebasestorage.googleapis.com/v0/b/urm-app.appspot.com/o/intros%2FBible%20Studies_intro.mp3?alt=media&token=21e3ed85-c569-4609-9f71-258f2cadc491",
-      "outroUrl": "https://firebasestorage.googleapis.com/v0/b/urm-app.appspot.com/o/outros%2Fdefault_outro.mp3?alt=media&token=c0748088-dc68-4619-a9a7-ec4f6272f055",
-      "duration": 713.5,
-      "startTime": 2570.5,
-      "youtubeUrl": "https://www.youtube.com/watch?v=MVQ_TCo28jU"
-    }
-  }'
-```
-
-Local:
-
-```bash
-curl \
-  -X POST \
-  -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
-  http://localhost:8080/process-audio \
-  -d '{
-    "data": {
-      "id": "ID",
-      "youtubeUrl": "https://www.youtube.com/watch?v=MUIw7qrSW6k",
-      "startTime": 5155,
-      "duration": 1320
-    }
-  }'
-```
+The production workflow runs `scripts/deploy-process-audio.sh production <commit>`. Grant the Cloud Run runtime service account access to `MOSES_GUEST_AUDIO_TOKEN` and `RUNTIME_ALERT_RECIPIENTS` in the target project. Keep the service private and check the authenticated `/internal/audio-health` response for `mosesOnly` and `mosesConfigured`. Use the deployment branch specific to each environment. Staging has separate Temporal orchestration and sandbox controls.
 
 ## Download the Latest yt-dlp Binary
 

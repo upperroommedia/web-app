@@ -36,6 +36,25 @@ describe('soundcloudClient', () => {
     jest.clearAllMocks();
   });
 
+  it('sends the ID and byte count for a large recording through the Moses relay', async () => {
+    const old = process.env;
+    process.env = { ...old, GCLOUD_PROJECT: 'urm-app', PROVIDER_EGRESS_RELAY_TOKEN: 'test' };
+    try {
+      const bucket = createBucket();
+      bucket.__file.getMetadata.mockResolvedValueOnce([{ size: '125519874', contentType: 'audio/mpeg' }]);
+      mockedAxios.post.mockImplementationOnce(async (_url, body, config) => {
+        expect(config?.headers).toMatchObject({ 'x-urm-sermon-id': 'large-sermon', 'x-urm-audio-bytes': '125519874' });
+        expect(String((body as { _streams: unknown[] })._streams)).not.toContain('track[asset_data]');
+        return { data: { urn: 'soundcloud:tracks:12345' } };
+      });
+      await uploadTrack('test', { bucket, audioStoragePath: 'intro-outro-sermons/large-sermon',
+        title: 'Sermon', tags: [], description: '' });
+      expect(mockedAxios.post).toHaveBeenCalledTimes(1);
+    } finally {
+      process.env = old;
+    }
+  });
+
   it('prefers the documented urn identifier in upload responses', async () => {
     const bucket = createBucket();
     let multipartStreams: unknown[] = [];

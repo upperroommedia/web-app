@@ -9,6 +9,8 @@ export const PROCESS_AUDIO_REQUESTS_PATH = 'processAudioRequests';
 export const PROCESS_AUDIO_LOCKS_PATH = 'processAudioLocks';
 export const PROCESS_AUDIO_QUEUE_CLAIMS_PATH = 'processAudioQueueClaims';
 export const PROCESS_AUDIO_QUEUES_PATH = 'processAudioQueues';
+// Only outstanding deliveries are indexed. The canonical payload stays on the request.
+export const MOSES_PENDING_PATH = `${PROCESS_AUDIO_QUEUES_PATH}/youtube/mosesPending`;
 export const YOUTUBE_QUEUE_STATE_PATH = `${PROCESS_AUDIO_QUEUES_PATH}/youtube/state`;
 export const YOUTUBE_QUEUE_DEFERRED_PATH = `${PROCESS_AUDIO_QUEUES_PATH}/youtube/deferred`;
 export const YOUTUBE_BROWSER_FALLBACK_STATE_PATH = `${PROCESS_AUDIO_QUEUES_PATH}/youtube/browserFallback`;

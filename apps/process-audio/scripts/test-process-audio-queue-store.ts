@@ -165,7 +165,7 @@ async function testMosesPilotAdmission(): Promise<void> {
     PROCESS_AUDIO_RUNTIME_PROFILE: 'hetzner', FIREBASE_PROJECT_ID: 'urm-app', GOOGLE_CLOUD_PROJECT: 'urm-app',
     GCLOUD_PROJECT: 'urm-app', PROCESS_AUDIO_MOSES_GUEST_PILOT_SERMON_ID: payload.id,
     PROCESS_AUDIO_MOSES_GUEST_PILOT_NOT_BEFORE: queuedAt, MOSES_GUEST_AUDIO_VIDEO_IDS: 'dKaZ89SkVYY',
-    MOSES_GUEST_AUDIO_ENABLED: 'true', MOSES_GUEST_AUDIO_PRIMARY: undefined,
+    MOSES_GUEST_AUDIO_ENABLED: 'true', MOSES_GUEST_AUDIO_PRIMARY: undefined, MOSES_GUEST_AUDIO_ONLY: undefined,
     MOSES_GUEST_AUDIO_ORIGIN: 'https://moses-guest.upperroommedia.org',
     FIRESTORE_EMULATOR_HOST: undefined,
     FIREBASE_DATABASE_EMULATOR_HOST: undefined, FUNCTIONS_EMULATOR: undefined,
@@ -189,6 +189,13 @@ async function testMosesPilotAdmission(): Promise<void> {
     const queued = () => fixture({ [requestPath]: { ...original, mosesGuestPilot: null } });
     assert.equal(await mark(queued(), null), true);
     assert.equal(await mark(queued(), null, 'wrong-task'), false);
+    setEnv({ MOSES_GUEST_AUDIO_ONLY: 'true', PROCESS_AUDIO_RUNTIME_PROFILE: 'cloudrun', MOSES_GUEST_AUDIO_PRIMARY: undefined });
+    assert.equal(await mark(queued(), null), true);
+    assert.equal(await mark(queued(), null, 'superseded'), 'stale');
+    const coldMoses = createMockDatabase({ [requestPath]: { ...original, mosesGuestPilot: null } }, [], {}, {}, [requestPath]);
+    assert.equal(await mark(coldMoses, null), true, 'a cold RTDB transaction must read the server before rejecting the task');
+    assert.equal(await mark(fixture({ [requestPath]: null }), null), 'stale');
+    setEnv(pilotEnv);
     setEnv({ GCLOUD_PROJECT: 'urm-app-staging' });
     assert.equal(await mark(queued(), null), false);
     setEnv(pilotEnv);
@@ -2152,7 +2159,7 @@ async function main(): Promise<void> {
   );
   assert.equal(parsedBody.task.dispatchDeadline, '1800s');
   assert.equal(parsedBody.task.httpRequest.httpMethod, 'POST');
-  assert.equal(parsedBody.task.httpRequest.url, 'https://yt-worker.upperroommedia.org/process-audio');
+  assert.equal(parsedBody.task.httpRequest.url, 'https://process-audio-yshbijirxq-uc.a.run.app/process-audio');
   assert.deepEqual(parsedBody.task.httpRequest.headers, {
     'Content-Type': 'application/json',
   });

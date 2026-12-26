@@ -55,8 +55,7 @@ const addintrooutrotaskgenerator = onCall({ invoker: 'public' }, async (request:
       authorizedBacklogEdit: async (fence, claimOwner) => {
         const user = request.auth;
         const options = firebaseAdmin.app().options;
-        const route = sourceType === 'youtube' ? 'https://yt-worker.upperroommedia.org/process-audio' :
-          'https://process-audio-yshbijirxq-uc.a.run.app/process-audio';
+        const route = 'https://process-audio-yshbijirxq-uc.a.run.app/process-audio';
         if (!user || options.projectId !== 'urm-app' || options.storageBucket !== 'urm-app.appspot.com' ||
             !['https://urm-app-default-rtdb.firebaseio.com', 'https://urm-app-default-rtdb.firebaseio.com/'].includes(options.databaseURL ?? '') ||
             targetUri !== route || process.env.GCLOUD_PROJECT !== 'urm-app' || process.env.NODE_ENV !== 'production' ||

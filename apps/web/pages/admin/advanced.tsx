@@ -330,15 +330,14 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
             <CardContent>
               <Stack spacing={1.5}>
                 <Typography variant="h6" fontWeight={700}>
-                  YouTube login recovery
+                  YouTube processing
                 </Typography>
                 <Typography variant="body2">
-                  Sign in to the shared YouTube account on the remote browser. The recovery page includes Google
-                  verification codes, step-by-step instructions, and the current recovery status.
+                  Check MosesTheStrong’s last download test and the number of outstanding YouTube requests.
                 </Typography>
                 <Box>
                   <Button variant="contained" href="/admin/youtube-auth">
-                    Restore YouTube access
+                    Check YouTube processing
                   </Button>
                 </Box>
               </Stack>

@@ -105,15 +105,6 @@ const uploadFile = async (props: UploadFileProps) => {
   props.setUploadProgress({ error: false, message: 'Uploading...', percent: 0 });
   const audioSource = props.audioSource;
   const sermonRef = ref(storage, `sermons/${props.sermon.id}`);
-  const { introRef, outroRef } = await getIntroAndOutro(props.sermon);
-  const metadata: UploadMetadata = {
-    customMetadata: {
-      startTime: props.trimStart.toString(),
-      duration: (props.sermon.trimDurationSeconds ?? 0).toString(),
-      introUrl: introRef,
-      outroUrl: outroRef,
-    },
-  };
   props.sermon.images = await Promise.all(
     props.sermon.images.map(async (image): Promise<ImageType> => {
       if (!image.subsplashId) {
@@ -126,33 +117,22 @@ const uploadFile = async (props: UploadFileProps) => {
 
   if (audioSource.type === 'YoutubeUrl') {
     await addFirestoreDocument(
-      { ...props.sermon, youtubeUrl: audioSource.source },
+      { ...props.sermon, sourceStartTime: props.trimStart, youtubeUrl: audioSource.source },
       props.sermonList,
       props.setUploadProgress
     );
-    try {
-      const generateAddIntroOutroTask = createFunctionV2<AddIntroOutroInputType>('addintrooutrotaskgenerator');
-      const data: AddIntroOutroInputType = {
-        id: props.sermon.id,
-        youtubeUrl: audioSource.source,
-        startTime: props.trimStart,
-        duration: props.sermon.trimDurationSeconds ?? 0,
-        deleteOriginal: true,
+    // The retryable Firestore create trigger owns initial dispatch, including when Moses is offline.
+    props.setUploadProgress({ error: false, percent: 100, message: 'Upload Successful!' });
+  } else {
+    const { introRef, outroRef } = await getIntroAndOutro(props.sermon);
+    const metadata: UploadMetadata = {
+      customMetadata: {
+        startTime: props.trimStart.toString(),
+        duration: (props.sermon.trimDurationSeconds ?? 0).toString(),
         introUrl: introRef,
         outroUrl: outroRef,
-      };
-      await generateAddIntroOutroTask(data, {
-        metadata: { operationKey: createOperationKey('upload-file-add-intro-outro', props.sermon.id) },
-      });
-      props.setUploadProgress({ error: false, percent: 100, message: 'Upload Successful!' });
-    } catch (e) {
-       
-      console.error('Error generatingAddIntroOutroTask', e);
-      props.setUploadProgress({ error: true, message: `${JSON.stringify(e)}`, percent: 0 });
-      await Promise.all([deleteDoc(doc(firestore, 'sermons', props.sermon.id)), deleteObject(sermonRef)]);
-    }
-    // handle processing youtube video
-  } else {
+      },
+    };
     try {
       await retryStorageUpload({
         upload: () =>

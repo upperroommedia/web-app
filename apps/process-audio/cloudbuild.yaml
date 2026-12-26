@@ -70,13 +70,18 @@ steps:
           sleep "$$((attempt * 15))"
         done
 
-  # Step 4: Deploy the storage-only Cloud Run service.
+  # Step 4: Deploy private processing with Moses as the sole YouTube source.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     entrypoint: bash
     args:
       - -ceu
       - |
-        set_secrets="RUNTIME_ALERT_RECIPIENTS=${_RUNTIME_ALERT_RECIPIENTS_SECRET}:latest"
+        set_secrets="RUNTIME_ALERT_RECIPIENTS=${_RUNTIME_ALERT_RECIPIENTS_SECRET}:latest,MOSES_GUEST_AUDIO_TOKEN=MOSES_GUEST_AUDIO_TOKEN:latest"
+        case "${_PROJECT_ID}" in
+          urm-app) moses_origin=https://moses-guest.upperroommedia.org ;;
+          urm-app-staging) moses_origin=https://moses-guest-staging.upperroommedia.org ;;
+          *) exit 1 ;;
+        esac
 
         DEPLOY_ARGS=(
           deploy "${_SERVICE_NAME}"
@@ -94,7 +99,7 @@ steps:
           --timeout "${_TIMEOUT}"
           --clear-network
           --set-secrets "$${set_secrets}"
-          --set-env-vars "NODE_ENV=production,FIREBASE_PROJECT_ID=${_FIREBASE_PROJECT_ID},FIREBASE_STORAGE_BUCKET=${_FIREBASE_STORAGE_BUCKET},FIREBASE_DATABASE_URL=${_FIREBASE_DATABASE_URL},PROCESS_AUDIO_RUNTIME_PROFILE=cloudrun,PROCESS_AUDIO_RUNTIME_HOST=cloud-run,PROCESS_AUDIO_RUNTIME_ENV=${_RUNTIME_ENV}"
+          --set-env-vars "NODE_ENV=production,FIREBASE_PROJECT_ID=${_FIREBASE_PROJECT_ID},FIREBASE_STORAGE_BUCKET=${_FIREBASE_STORAGE_BUCKET},FIREBASE_DATABASE_URL=${_FIREBASE_DATABASE_URL},PROCESS_AUDIO_RUNTIME_PROFILE=cloudrun,PROCESS_AUDIO_RUNTIME_HOST=cloud-run,PROCESS_AUDIO_RUNTIME_ENV=${_RUNTIME_ENV},MOSES_GUEST_AUDIO_ENABLED=true,MOSES_GUEST_AUDIO_ONLY=true,MOSES_GUEST_AUDIO_ORIGIN=$${moses_origin}"
         )
 
         gcloud run "${DEPLOY_ARGS[@]}"
