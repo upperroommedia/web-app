@@ -16,7 +16,7 @@ check_clean_source() {
 python3 - <<'PY'
 import subprocess, sys
 entries = subprocess.check_output(['git', 'status', '--porcelain=v1', '-z', '--untracked-files=all']).split(b'\0')
-changed = [entry[3:].decode() for entry in entries if entry and not entry[3:].startswith(b'graphify-out/')]
+changed = [entry[3:].decode() for entry in entries if entry]
 if changed:
     print('Commit application/validation changes locally before running the clean snapshot. No push is needed.', file=sys.stderr)
     for path in changed[:15]: print('  '+path, file=sys.stderr)

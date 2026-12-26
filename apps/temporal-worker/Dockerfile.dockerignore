@@ -7,7 +7,6 @@
 **/.env.*
 **/*service-account*.json
 **/*credentials*.json
-graphify-out
 .playwright
 .playwright-cli
 .turbo
@@ -33,7 +32,6 @@ apps/web
 docs
 .github
 ops
-graphify-out
 
 # Google Actions OIDC credentials are local auth artifacts, never source or image content.
 /gha-creds-*.json

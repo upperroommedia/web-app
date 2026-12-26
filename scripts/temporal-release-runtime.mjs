@@ -161,11 +161,7 @@ export function pinReleaseCheckouts(
   // An uncommitted executable must not become a dependency through a new import.
   const unknown = git(operatorRoot, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean);
   if (
-    unknown.some(
-      (p) =>
-        !p.startsWith('graphify-out/') &&
-        !/^(apps\/web|functions|function-kits\/firestore-algolia-search)\/node_modules\/?$/.test(p)
-    )
+    unknown.some((p) => !/^(apps\/web|functions|function-kits\/firestore-algolia-search)\/node_modules\/?$/.test(p))
   )
     throw fail('RELEASE_OPERATOR_UNTRACKED_SOURCE');
   const runtimePins = {};
