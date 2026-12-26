@@ -1,5 +1,5 @@
 import firebaseAdmin from '../../../packages/shared/firebase/firebaseAdmin.js';
-import { FieldValue, type DocumentReference, type SetOptions } from 'firebase-admin/firestore';
+import { FieldValue, type DocumentReference, type QuerySnapshot, type SetOptions } from 'firebase-admin/firestore';
 import type { List } from '../../../packages/shared/types/List';
 import { uploadStatus } from '../../../packages/shared/types/SermonTypes';
 import { HttpsError } from 'firebase-functions/v2/https';
@@ -103,6 +103,12 @@ type StoredChainNode = {
   depth: number;
 };
 
+// A stored edge alone cannot authorize rewriting an independently owned series.
+const conflictsWithOverflowOwnership = (data: StoredListData, rootId: string): boolean => {
+  const owner = normalizeString(data.rootListId);
+  return data.isRootList === true || data.isMoreSermonsList === false || Boolean(owner && owner !== rootId);
+};
+
 const getStoredChainNodesFromRoot = async (
   rootRecord: StoredListRecord
 ): Promise<StoredChainNode[]> => {
@@ -128,11 +134,19 @@ const getStoredChainNodesFromRoot = async (
       break;
     }
 
-    currentRecord = await getStoredListRecordBySubsplashId(nextSubsplashListId);
-    if (!currentRecord) {
-      break;
+    const children = await getStoredListRecordsByField('subsplashId', nextSubsplashListId);
+    if (children.length === 0) break;
+    currentRecord = children[0];
+    if (
+      children.length !== 1 ||
+      conflictsWithOverflowOwnership(currentRecord.data, rootRecord.id) ||
+      (currentRecord.data.overflowDepth != null && currentRecord.data.overflowDepth !== depth + 1)
+    ) {
+      throw new HttpsError(
+        'failed-precondition',
+        'Cannot synchronize an ambiguous or independently owned overflow page.'
+      );
     }
-
     depth += 1;
   }
 
@@ -188,7 +202,7 @@ const getStoredSermonsBySubsplashIds = async (subsplashIds: string[]): Promise<M
 };
 
 const getStoredRootProjectionItemsBySubsplashId = (
-  rootListItemsSnapshot: FirebaseFirestore.QuerySnapshot
+  rootListItemsSnapshot: QuerySnapshot
 ): Map<string, StoredSermonRecord> => {
   const itemsBySubsplashId = new Map<string, StoredSermonRecord>();
 
@@ -736,12 +750,11 @@ const buildChainFromRoot = async (
     }
 
     const nextRecord = nextMatches[0];
-    const nextExplicitRootListId = normalizeString(nextRecord.data.rootListId);
-    if (nextExplicitRootListId && nextExplicitRootListId !== rootRecord.id) {
+    if (conflictsWithOverflowOwnership(nextRecord.data, rootRecord.id)) {
       pushIssue(issues, {
         code: 'CHAIN_ROOT_METADATA_CONFLICT',
         severity: 'blocking',
-        message: 'Overflow page metadata points to a different logical root.',
+        message: 'Overflow page metadata conflicts with the logical root or declares a standalone list.',
         firestoreListId: nextRecord.id,
         subsplashListId: nextRecord.data.subsplashId,
       });
