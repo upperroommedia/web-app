@@ -43,6 +43,11 @@ export async function resolvePublishContinuation(
   const depth = data.isMoreSermonsList === true ? data.overflowDepth : 0;
   const fail = (reason: string): never => continuationConflict(rootId, `List ${parent.id}: ${reason}`);
   if (stored && target !== stored) return fail('the stored continuation must be the final row.');
+  if (
+    (text(data.manualOverflowTargetSubsplashId) && text(data.manualOverflowTargetSubsplashId) !== target) ||
+    (text(data.manualOverflowRowId) && text(data.manualOverflowRowId) !== last?.id)
+  )
+    return fail('the manually selected continuation does not match the terminal row.');
   const lists = db.collection('lists');
   if (!stored && (data.hasOverflowPages === true || rows.some((row) => row.type === 'list'))) {
     // A known orphan earlier on the page must not silently become ordinary content.
@@ -142,6 +147,8 @@ export async function resolvePublishContinuation(
       const ref = lists.doc();
       const inherited = { ...data };
       delete inherited.moreSermonsRef;
+      delete inherited.manualOverflowTargetSubsplashId;
+      delete inherited.manualOverflowRowId;
       delete inherited.hasOverflowPages;
       delete inherited.logicalCount;
       tx.create(ref, {

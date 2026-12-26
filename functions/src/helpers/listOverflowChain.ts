@@ -963,7 +963,8 @@ export const buildOverflowChainRepairPlan = (
 
 export const syncOverflowChainMetadata = async (
   startingSubsplashId: string,
-  token: string
+  token: string,
+  options: { preserveEmptyTail?: boolean } = {}
 ): Promise<void> => {
   listDebugLog('listOverflowChain.syncOverflowChainMetadata.start', {
     startingSubsplashId,
@@ -979,7 +980,8 @@ export const syncOverflowChainMetadata = async (
   const issues: GetListOverflowChainIssue[] = [];
   const rootRecord = await resolveRootRecord(startingRecord, issues);
 
-  await collapseEmptyTailOverflowPages(rootRecord, token);
+  // Publishing can be retrying a completed parent patch before the child is populated.
+  if (!options.preserveEmptyTail) await collapseEmptyTailOverflowPages(rootRecord, token);
 
   const latestRootRecord = (await getStoredListRecordById(rootRecord.id)) ?? rootRecord;
   const chain = await getStoredChainNodesFromRoot(latestRootRecord);

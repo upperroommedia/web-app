@@ -12,6 +12,7 @@ import { clearFirestore, createListDocument, getListBySubsplashId } from './fire
 import addToList, { addPublishingListDestination } from '../../addToList';
 import { preparePublishingContinuation } from '../../helpers/publishContinuation';
 import { freezeListMutationProjection } from '../../helpers/addToListHelpers';
+import { markListOverflowLinkDomain as markOverflow } from '../../markListOverflowLink';
 import { ensureCanPerformStrictPublishedMutation } from '../../helpers/publishedListDrift';
 import { getRemoteRowResourceId } from '../../helpers/remoteChainItems';
 import type { SubsplashListRow } from '../../types/Subsplash';
@@ -265,5 +266,22 @@ it('recovers a lost Temporal edge before the destination plan can omit the child
   );
   expect(authorize).toHaveBeenCalledTimes(1);
   expect((await read(root))?.moreSermonsRef).toBe(more);
+  expect(subsplashMock.getHistory()).toEqual([]);
+});
+
+it.each(['stored', 'remote'])('refuses manual conversion of a %s standalone series', async (kind) => {
+  await seed(4, 'psalms');
+  subsplashMock.createList('psalms', 'Psalms');
+  if (kind === 'stored') await createListDocument({ subsplashId: 'psalms', title: 'Psalms', overflowBehavior });
+  const before = await read('psalms');
+  const request = {
+    auth: testCallableAuth('admin'),
+    data: { rootListId: 'owner', physicalFirestoreListId: 'owner', rowId: 'row-speaker-4' },
+  };
+  await expect((markOverflow as unknown as (input: typeof request) => Promise<unknown>)(request)).rejects.toMatchObject(
+    { code: 'failed-precondition' }
+  );
+  expect(await read('psalms')).toEqual(before);
+  expect((await read(root))?.moreSermonsRef).toBeUndefined();
   expect(subsplashMock.getHistory()).toEqual([]);
 });

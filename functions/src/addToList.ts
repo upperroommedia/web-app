@@ -929,6 +929,8 @@ async function processListStepOnce(
           const newListRef = firestoreDB.collection('lists').doc();
           const dataToCopy = { ...listData };
           delete dataToCopy.moreSermonsRef;
+          delete dataToCopy.manualOverflowTargetSubsplashId;
+          delete dataToCopy.manualOverflowRowId;
           delete dataToCopy.logicalCount;
           delete dataToCopy.hasOverflowPages;
           pendingOverflowDoc = {
@@ -1225,7 +1227,7 @@ async function processListStepOnce(
       listId,
       itemId: itemToAdd.id,
     });
-    await syncOverflowChainMetadata(listId, token);
+    await syncOverflowChainMetadata(listId, token, { preserveEmptyTail: true });
     await syncRootMembershipPlacements(listId, token);
     listDebugLog('addToList.processListStep.syncMetadata.complete', {
       listId,
@@ -1336,7 +1338,7 @@ const recoverPlacementAfterFailedMutation = async ({
   }
 
   try {
-    await syncOverflowChainMetadata(rootListId, token);
+    await syncOverflowChainMetadata(rootListId, token, { preserveEmptyTail: true });
     await syncRootMembershipPlacements(rootListId, token);
   } catch (syncError) {
     listDebugWarn('addToList.callable.runMutation.recoveredPlacement.syncFailed', {
