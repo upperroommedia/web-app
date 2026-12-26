@@ -178,7 +178,7 @@ describe('addToList - Transaction Retry Inconsistency Bug', () => {
     }
   });
 
-  it.skip('should handle transaction retry correctly when Subsplash is already updated', async () => {
+  it('preserves an empty verified continuation when the parent patch succeeded before Firestore committed', async () => {
     // This test simulates the exact scenario:
     // 1. Transaction starts, creates overflow list in Subsplash
     // 2. Transaction fails (e.g., due to conflict)
@@ -225,7 +225,7 @@ describe('addToList - Transaction Retry Inconsistency Bug', () => {
     const updatedRows = [newRow, ...initialRows];
     
     // Create overflow list in Subsplash (simulating successful first attempt)
-    const overflowList = subsplashMock.postList('More Simulated Retry List');
+    const overflowList = subsplashMock.postList('More Simulated Retry List sermons', 'Page 1');
     const overflowListId = overflowList.id;
     
     // Patch the list in Subsplash (simulating successful first attempt)
@@ -242,11 +242,15 @@ describe('addToList - Transaction Retry Inconsistency Bug', () => {
       }
     };
     const finalRows = [...itemsToKeep, linkRow];
+    // Subsplash retains omitted rows. The publisher deletes both displaced rows before the parent PATCH.
+    subsplashMock.listRows.set(listId, initialRows.slice(0, 8));
     subsplashMock.patchList(listId, {
       id: listId,
       _embedded: { 'list-rows': finalRows }
     });
     
+    expect(subsplashMock.getListRows(listId)).toHaveLength(10);
+    expect(subsplashMock.getListRows(listId).at(-1)?._embedded.list?.id).toBe(overflowListId);
     // Now try to add the same item again (simulating transaction retry)
     // The exists check should return true, but we should still ensure
     // the Firestore document exists
@@ -261,31 +265,14 @@ describe('addToList - Transaction Retry Inconsistency Bug', () => {
 
     const result = await addToListHandler(request);
     
-    // The operation should succeed (item already exists, early return)
     expect(result[0].status).toBe('success');
-    
-    // BUG VERIFICATION: Even though we returned early, the overflow list
-    // Firestore document should exist (it was created in the first attempt)
-    // But if the bug exists, it might not exist because the transaction failed
-    // and the retry returned early
-    
-    // Check if overflow list document exists in Firestore
-    const overflowListDoc = await getListBySubsplashId(overflowListId);
-    
-    if (!overflowListDoc) {
-      // BUG CONFIRMED: Overflow list exists in Subsplash but not in Firestore
-      throw new Error(
-        `BUG CONFIRMED: Overflow list ${overflowListId} exists in Subsplash but not in Firestore. ` +
-        `The transaction retried, saw the item already exists, returned early, ` +
-        `and the Firestore document was never created.`
-      );
-    }
-    
-    // Verify the document exists and is correct
-    expect(overflowListDoc).not.toBeNull();
-    const overflowData = overflowListDoc!.data();
-    expect(overflowData.subsplashId).toBe(overflowListId);
-    expect(overflowData.isMoreSermonsList).toBe(true);
+    expect((await getListBySubsplashId(listId))?.data().moreSermonsRef).toBe(overflowListId);
+    expect((await getListBySubsplashId(overflowListId))?.data()).toMatchObject({
+      subsplashId: overflowListId,
+      isMoreSermonsList: true,
+      overflowDepth: 1,
+    });
+    expect(subsplashMock.getListRows(listId).at(-1)?._embedded.list?.id).toBe(overflowListId);
   });
 
   it('should replay deterministic result for duplicate operation keys after overflow writes', async () => {

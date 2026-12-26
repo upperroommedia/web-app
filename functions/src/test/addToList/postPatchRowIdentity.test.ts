@@ -311,6 +311,11 @@ describe('addToList - post-patch row identity', () => {
       throw new Error(`Expected success, received ${result[0].status}`);
     }
     expect(result[0].listItemId).toBeDefined();
+    expect(result[0].actualPlacement).toMatchObject({
+      subsplashListId: rootListId,
+      listItemId: result[0].listItemId,
+      position: 1,
+    });
 
     const rootRows = subsplashMock.getListRows(rootListId);
     expect(rootRows.map((row) => row._embedded['media-item']?.id)).toEqual(
