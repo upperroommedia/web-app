@@ -145,6 +145,16 @@ jobs:
             fi
           fi
 
+          # Temporal release 500e1b75 (revision 152) deployed the staging backend
+          # outside Actions. An older Actions run must not replay that release.
+          controlled_deploy_sha=44e714d222eabd42114c881414774456a3a204aa
+          if [[ "$diff_source" == last_successful_deploy_run:* ]] &&
+            git merge-base --is-ancestor "$base_sha" "$controlled_deploy_sha" &&
+            git merge-base --is-ancestor "$controlled_deploy_sha" "$head_sha"; then
+            base_sha="$controlled_deploy_sha"
+            diff_source="verified_temporal_release:152"
+          fi
+
           if [[ -z "$base_sha" || "$base_sha" == "0000000000000000000000000000000000000000" ]]; then
             diff_source="bootstrap_fallback"
             if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
@@ -163,20 +173,28 @@ jobs:
 
           changed_files_for_functions="$(echo "$changed_files" | grep -Ev '^functions/src/sentryBuildInfo\.ts$' || true)"
 
-          contains_path() {
-            local pattern="$1"
-            if echo "$changed_files" | grep -Eq "$pattern"; then
-              return 0
-            fi
-            return 1
+          # A pipe to grep -q can return SIGPIPE under pipefail on large diffs.
+          contains_path() { grep -Eq "$1" <<< "$changed_files"; }
+          contains_function_path() { grep -Eq "$1" <<< "$changed_files_for_functions"; }
+
+          deployment_config() {
+            # Ignore only this planner's embedded shell script, preserving job
+            # permissions, environments, all other steps and deployment commands.
+            git show "$1:.github/workflows/$WORKFLOW_FILE" | awk '
+              /^      - id: detect$/ { detect=1 }
+              detect && /^        run: \|$/ { script=1; detect=0; print; next }
+              /[^ ]/ && !/^          / { script=0 }
+              !script { print }
+            '
           }
 
-          contains_function_path() {
-            local pattern="$1"
-            if echo "$changed_files_for_functions" | grep -Eq "$pattern"; then
-              return 0
-            fi
-            return 1
+          staging_workflow_requires_backend() {
+            contains_path '^\.github/workflows/staging-selective-deploy\.yml$' || return 1
+            [[ "$base_sha" == "$controlled_deploy_sha" ]] || return 0
+            local before after
+            before="$(deployment_config "$base_sha")" || return 0
+            after="$(deployment_config "$head_sha")" || return 0
+            [[ -z "$before" || "$before" != "$after" ]]
           }
 
           deploy_firestore=false
@@ -207,7 +225,7 @@ jobs:
             deploy_functions_integrations=true
           else
             # Configuration and deployment tooling can change any backend target.
-            if contains_path '^(firebase\.json|\.firebaserc|\.github/workflows/(main|staging)-selective-deploy\.yml|scripts/(temporal-deploy-guard\.mjs|temporal-function-env\.mjs|firebase-deploy-with-quota-retry\.sh|materialize-catalog-for-firebase\.mjs|write-sentry-build-info\.mjs|create-kit-deploy-config\.mjs))$|^\.github/actions/setup-backend-deploy/'; then
+            if staging_workflow_requires_backend || contains_path '^(firebase\.json|\.firebaserc|\.github/workflows/main-selective-deploy\.yml|scripts/(temporal-deploy-guard\.mjs|temporal-function-env\.mjs|firebase-deploy-with-quota-retry\.sh|materialize-catalog-for-firebase\.mjs|write-sentry-build-info\.mjs|create-kit-deploy-config\.mjs))$|^\.github/actions/setup-backend-deploy/'; then
               deploy_function_kits=true
               deploy_firestore=true
               deploy_database=true
