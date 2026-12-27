@@ -375,7 +375,13 @@ for (const queue of ['urm-search', 'urm-email', 'urm-images', 'urm-media'])
       await tick();
       expect(mockWorkers).toHaveLength(1);
       expect(jest.mocked(Worker.create).mock.calls[0][0].workflowBundle).toEqual(
-        hosting === 'cloud-run' || queue === 'urm-media' ? undefined : { codePath: '/fixture/workflows.js' }
+        hosting === 'cloud-run'
+          ? queue === 'urm-media'
+            ? { code: mockConsumedBundle.code }
+            : undefined
+          : queue === 'urm-media'
+          ? undefined
+          : { codePath: '/fixture/workflows.js' }
       );
       const identity = jest.mocked(Worker.create).mock.calls[0][0].identity;
       if (hosting === 'cloud-run') {

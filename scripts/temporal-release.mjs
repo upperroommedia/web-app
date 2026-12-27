@@ -2712,7 +2712,12 @@ await runWithCleanup(
             await verifyUiCommit(state, { requireFrozen: true });
             if (proofDigest(await readPreopenSmoke()) !== preopenSmokeSHA256)
               throw new Error('Pre-open smoke evidence changed while verifying the release');
-            await transition(control.revision, 'open', { openedAt: Date.now(), preopenSmokeSHA256 }, { admission: 'open', domains });
+            // verifyReleaseWorkers checks the media workflow and activity registrations
+            // and the consumed bundle on this exact staging deployment before opening.
+            const mediaWorkflow = config.projectId === 'urm-app-staging' && platform.workerHosting === 'cloud-run'
+              ? { mediaWorkflowReleaseId: config.releaseId } : {};
+            await transition(control.revision, 'open', { openedAt: Date.now(), preopenSmokeSHA256 },
+              { admission: 'open', domains, ...mediaWorkflow });
           } else if (action === 'restore-auto') {
             requirePhase(state, ['open', 'complete']);
             if (state.phase === 'complete') {

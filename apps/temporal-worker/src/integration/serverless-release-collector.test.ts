@@ -171,7 +171,9 @@ test('collector joins actual version routing, native activity history and privat
         taskQueue: `urm-${binding.role}`,
         identity: cloudRunPollerIdentity(instanceId, processId),
         workflowsPath:
-          binding.role === 'orchestration' ? require.resolve('../workflows/verification/runtime') : undefined,
+          binding.role === 'orchestration' || binding.role === 'media'
+            ? require.resolve('../workflows/verification/runtime')
+            : undefined,
         workerDeploymentOptions: {
           version: { deploymentName: binding.deploymentName, buildId },
           useWorkerVersioning: true,

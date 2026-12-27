@@ -91,7 +91,10 @@ test('fresh native role executions persist private witnesses and return only rec
       const worker = await Worker.create({
         connection: environment.nativeConnection,
         taskQueue: queue,
-        workflowsPath: role === 'orchestration' ? require.resolve('../workflows/verification/runtime') : undefined,
+        workflowsPath:
+          role === 'orchestration' || role === 'media'
+            ? require.resolve('../workflows/verification/runtime')
+            : undefined,
         activities,
       });
       workers.push(worker);

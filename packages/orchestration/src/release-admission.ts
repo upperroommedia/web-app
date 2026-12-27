@@ -7,6 +7,9 @@ export interface TemporalReleaseControl {
   domains: Record<string, { owner: 'temporal' | 'legacy'; admission: 'open' | 'paused' }>;
   updatedAt: number;
   releaseId: string;
+  /** Set at open only after the staging media workflow poller is verified.
+   * A later release cannot inherit the capability by copying control. */
+  mediaWorkflowReleaseId?: string;
   legacyAdmissionCutoff?: { seconds: number; nanoseconds: number };
 }
 export class TemporalReleaseAdmissionError extends Error {

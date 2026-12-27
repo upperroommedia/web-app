@@ -1,3 +1,4 @@
+import { expect, test } from '@jest/globals';
 import type { Firestore } from 'firebase-admin/firestore';
 import type { Bucket } from '@google-cloud/storage';
 import { createMediaAdmission } from './admission';
@@ -54,7 +55,7 @@ class TransactionDatabase {
     throw new Error('Transaction retry exhausted');
   }
 }
-function fixture(projectId = 'test-project') {
+function fixture(projectId = 'test-project', release?: { releaseId: string; mediaWorkflowReleaseId?: string }) {
   const database = new TransactionDatabase();
   database.records.set('sermons/sermon', { uploaderId: 'actor' });
   database.records.set('durableUploadSessions/upload-job', {
@@ -77,6 +78,7 @@ function fixture(projectId = 'test-project') {
     } as unknown as Bucket,
     projectId,
     coordinatorTaskQueue: 'urm-orchestration',
+    assertAdmissionReleaseInTransaction: async () => release,
     mediaTaskQueue: 'urm-media',
     assertLegacyDrained: async () => {},
     enqueueInTransaction: (transaction, input) => {
@@ -137,6 +139,39 @@ test.each(['urm-app-staging', 'urm-app'])(
     });
   }
 );
+
+test.each([
+  ['urm-app-staging', 'active', 'active', 'urm-media'],
+  ['urm-app-staging', 'active', 'old', 'urm-orchestration'],
+  ['urm-app-staging', '', '', 'urm-orchestration'],
+  ['urm-app', 'active', 'active', 'urm-orchestration'],
+])(
+  'audio routing for %s on release "%s" with capability "%s"',
+  async (projectId, releaseId, mediaWorkflowReleaseId, expected) => {
+    const { database, admit, args } = fixture(projectId, { releaseId, mediaWorkflowReleaseId });
+    const first = await admit(args);
+    const repeat = await admit(args);
+    expect(repeat.ref).toEqual(first.ref);
+    const edit = await admit({ ...args, sourceUploadJobId: undefined, requestId: 'later-edit' });
+    for (const ref of [first.ref, edit.ref]) {
+      const dispatch = database.records.get('outbox/' + ref.jobId)!.dispatch;
+      expect(dispatch.taskQueue).toBe(expected);
+      expect(dispatch.workflowId).toBe('audio:' + projectId + ':sermon');
+      expect(dispatch.signal).toEqual({ name: 'media.request', args: ref });
+      if (expected === 'urm-media') expect(dispatch.startArgs).toEqual({ initial: ref, mediaTaskQueue: 'urm-media' });
+    }
+  }
+);
+
+test('a retried admission after a release change cannot send work to a retired media poller', async () => {
+  const release = { releaseId: 'active', mediaWorkflowReleaseId: 'active' };
+  const { database, admit, args } = fixture('urm-app-staging', release);
+  database.beforeFirstCommit = () => {
+    release.releaseId = 'rollback';
+  };
+  const first = await admit(args);
+  expect(database.records.get('outbox/' + first.ref.jobId)!.dispatch.taskQueue).toBe('urm-orchestration');
+});
 
 test('cancelled source upload cannot create media work', async () => {
   const { database, admit, args } = fixture();
