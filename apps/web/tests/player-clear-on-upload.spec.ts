@@ -649,7 +649,7 @@ test('Series cards adapt to the available width, preserve artwork and separate a
       [1440, 3],
     ]) {
       await page.setViewportSize({ width, height: 890 });
-      // WebKit can acknowledge a viewport change before applying its media queries.
+      // Measure after the gallery responds to the new available width.
       await expect
         .poll(
           () =>
