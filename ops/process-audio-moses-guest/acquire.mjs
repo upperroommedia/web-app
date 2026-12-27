@@ -34,6 +34,7 @@ function failResponse(res, status) {
   if (res.headersSent) return res.destroy();
   // Distinguish an actual downloader failure from a tunnel/host outage.
   res.writeHead(status, { 'Cache-Control': 'no-store', Connection: 'close',
+    ...(status === 425 ? { 'X-Moses-Download': 'format_pending' } : {}),
     ...([502, 504].includes(status) ? { 'X-Moses-Download': 'failed' } : {}) });
   res.end('Guest audio unavailable\n');
 }
@@ -183,7 +184,10 @@ async function acquire(videoId, file, directory, config, signal) {
     '--no-cookies', '--no-cookies-from-browser', '--no-cache-dir', '--no-playlist',
     '--retries', '0', '--extractor-retries', '0', '--fragment-retries', '0',
     '--max-filesize', String(config.maxBytes), '--fixup', 'never',
-    '-f', 'bestaudio[protocol=https]', '-o', '-', '--',
+    // An ended livestream may only expose DASH audio while YouTube builds
+    // the direct file. Stay audio-only and fail rather than skipping a gap.
+    '--no-progress', '--abort-on-unavailable-fragments', '--concurrent-fragments', '24',
+    '-f', 'bestaudio[protocol=https]/bestaudio[protocol=http_dash_segments]', '-o', '-', '--',
     'https://www.youtube.com/watch?v=' + videoId,
   ], directory, signal, async (stdout) => {
     for await (const chunk of stdout) {
@@ -451,7 +455,11 @@ export function createGuestAudioServer({
         console.error('Guest subprocess cleanup failed');
       }
       diagnostic = error.diagnostic;
-      failure = signal.reason?.name === 'TimeoutError' ? 504 : error.status ?? 502;
+      // A distinct client-visible response survives gateway-generated 5xx pages.
+      // Keep the existing section refusal semantics for signed recovery calls.
+      failure = signal.reason?.name === 'TimeoutError' ? 504
+        : !section && !signal.aborted && error instanceof GuestToolExited && diagnostic?.reason === 'format_unavailable'
+          ? 425 : error.status ?? 502;
     } finally {
       res.off('close', disconnect);
       try {

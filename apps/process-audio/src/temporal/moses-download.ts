@@ -1,5 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
+// The initial file request runs without a format preflight on Moses.
+// Only audio is eligible. A missing segment must fail the entire acquisition.
+export const mosesFilePolicy = {
+  selector: 'bestaudio[protocol=https]/bestaudio[protocol=http_dash_segments]',
+  concurrency: '24',
+  abortOnUnavailableFragments: true,
+} as const;
+
 /** Only a closed local file download can be repeated. Streaming, upload and
  * ambiguous provider writes are outside this retry boundary. */
 export async function downloadMosesGuestFile(

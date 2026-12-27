@@ -55,7 +55,8 @@ async function startFixture(t, mode = 'ok', limits = {}) {
       '--no-cookies', '--no-cookies-from-browser', '--no-cache-dir', '--no-playlist',
       '--retries', '0', '--extractor-retries', '0', '--fragment-retries', '0',
       '--max-filesize', ${JSON.stringify(String(limits.maxBytes ?? 4096))}, '--fixup', 'never',
-      '-f', 'bestaudio[protocol=https]', '-o', '-', '--', ${JSON.stringify(canonicalUrl)},
+      '--no-progress', '--abort-on-unavailable-fragments', '--concurrent-fragments', '24',
+      '-f', 'bestaudio[protocol=https]/bestaudio[protocol=http_dash_segments]', '-o', '-', '--', ${JSON.stringify(canonicalUrl)},
     ]);
     assert.equal(process.env.HOME, process.cwd());
     assert.equal(process.env.TMPDIR, process.cwd());
@@ -64,6 +65,12 @@ async function startFixture(t, mode = 'ok', limits = {}) {
     const first = !fs.existsSync(marker);
     fs.appendFileSync(marker, String(process.pid) + '\\n');
     const mode = ${JSON.stringify(mode)};
+    if (mode === 'post-live-pending' || mode === 'fragment-gap') {
+      process.stdout.write('incomplete');
+      process.stderr.write(mode === 'post-live-pending' ? 'Requested format is not available' : 'fragment 8 unavailable, aborting');
+      process.exitCode = 1;
+      return;
+    }
     if (mode === 'recover-once' && first) {
       process.stdout.write('partial');
       process.stderr.write('HTTP Error 403: Forbidden');
@@ -402,4 +409,24 @@ test('one fresh download replaces partial audio after a transient 403', async t 
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), payload);
   assert.equal((await readFile(marker, 'utf8')).trim().split('\n').length, 2);
   await eventually(async () => (await readdir(scratch)).length === 0, 'Retry scratch should close');
+});
+
+test('a missing archive format stays retryable and does not look like a dead relay', async t => {
+  const { post, scratch } = await startFixture(t, 'post-live-pending');
+  const response = await post();
+  assert.equal(response.status, 425);
+  assert.equal(response.headers.get('x-moses-download'), 'format_pending');
+  assert.equal(response.headers.get('x-content-sha256'), null);
+  assert.doesNotMatch(await response.text(), /incomplete/);
+  assert.deepEqual(await readdir(scratch), []);
+});
+
+test('a missing DASH fragment never delivers partial audio', async t => {
+  const { post, scratch } = await startFixture(t, 'fragment-gap');
+  const response = await post();
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get('x-moses-download'), 'failed');
+  assert.equal(response.headers.get('x-content-sha256'), null);
+  assert.doesNotMatch(await response.text(), /incomplete/);
+  assert.deepEqual(await readdir(scratch), []);
 });

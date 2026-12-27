@@ -1,3 +1,4 @@
+import { mosesFilePolicy } from './temporal/moses-download';
 import { isMosesYouTubeRenderHost } from './temporal/youtube-render-target';
 import { requestRenderBrowserPoToken } from './temporal/hetzner-render-po-token';
 import { activeRenderProfileSnapshot } from './temporal/hetzner-render-profile';
@@ -634,7 +635,12 @@ export function resolveYouTubeDownloadPolicy(
   protocol: string | undefined | null,
   fragmentCount: number
 ): YouTubeResolvedDownloadPolicy {
-  const dashFragmentedDownload = isDashProtocol(protocol) && fragmentCount > 0;
+  const moses = isMosesYouTubeRenderHost();
+  const dashFragmentedDownload = isDashProtocol(protocol) && (fragmentCount > 0 || moses);
+  if (moses && dashFragmentedDownload) {
+    return { dashFragmentedDownload, dashConcurrency: mosesFilePolicy.concurrency,
+      abortOnUnavailableFragments: mosesFilePolicy.abortOnUnavailableFragments, useExternalDownloader: false };
+  }
   return {
     dashFragmentedDownload,
     dashConcurrency: dashFragmentedDownload ? getYtDlpDashConcurrentFragments() : getYtDlpConcurrentFragments(),
@@ -3920,7 +3926,8 @@ async function downloadYouTubeAudioToFileInternal(
   let previousPercent = -1;
   let cookieContext: YouTubeCookieContext | undefined;
   const cleaned = { done: false };
-  const directAudioFormatSelector = getPreferredDirectAudioFormatSelector();
+  const mosesFile = !streamSink && isMosesYouTubeRenderHost();
+  const directAudioFormatSelector = mosesFile ? mosesFilePolicy.selector : getPreferredDirectAudioFormatSelector();
 
   type DownloadAttemptConfig = {
     formatSpec: string;
@@ -4422,9 +4429,9 @@ async function downloadYouTubeAudioToFileInternal(
     protocol: 'https',
     fragmentCount: 0,
     durationSeconds: null,
-    dashConcurrency: null,
-    abortOnUnavailableFragments: false,
-    useConcurrentFragments: false,
+    dashConcurrency: mosesFile ? mosesFilePolicy.concurrency : null,
+    abortOnUnavailableFragments: mosesFile && mosesFilePolicy.abortOnUnavailableFragments,
+    useConcurrentFragments: mosesFile,
     useRequestPacing: false,
     useExternalDownloader: false,
     noPart: true,
