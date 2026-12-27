@@ -18,6 +18,11 @@ const mockVendor = jest.fn((_app: string, key: string) => ({
 
 jest.mock('react', () => ({
   ...jest.requireActual('react'),
+  useRef: (initial: unknown) => {
+    const slot = mockStateCursor++;
+    if (!(slot in mockStates)) mockStates[slot] = { current: initial };
+    return mockStates[slot];
+  },
   useState: (initial: unknown) => {
     const slot = mockStateCursor++;
     if (!(slot in mockStates)) mockStates[slot] = initial;
@@ -73,6 +78,13 @@ const credentials = () => ({
   sharedIndices: ['speakers'],
 });
 
+let unsubscribe: () => void;
+const stayActiveUntilRenewal = async () => {
+  await jest.advanceTimersByTimeAsync(3 * 60_000);
+  window.dispatchEvent(new Event('keydown'));
+  await jest.advanceTimersByTimeAsync(60_000);
+};
+
 beforeEach(() => {
   jest.useFakeTimers().setSystemTime(new Date('2026-10-13T00:00:00Z'));
   mockStates.length = 0;
@@ -92,6 +104,7 @@ beforeEach(() => {
     configurable: true,
     value: Object.assign(new EventTarget(), { visibilityState: 'visible' }),
   });
+  unsubscribe = render().subscribe();
 });
 afterEach(() => {
   mockEffects.forEach((effect) => effect.cleanup?.());
@@ -152,7 +165,7 @@ test('renews before expiry; refresh failure drops credentials and retries rather
   render();
   expect((await settle()).searchClient).toBeTruthy();
   mockGenerate.mockRejectedValue(new Error('offline'));
-  await jest.advanceTimersByTimeAsync(4 * 60_000);
+  await stayActiveUntilRenewal();
   render();
   const failed = await settle();
   expect(failed.searchClient).toBeNull();
@@ -176,7 +189,7 @@ test('rejects an already expired response and refreshes token once for an unauth
   expect(state.error).toContain('expired');
 });
 
-test.each(['automatic', 'focus', 'visibility', 'auth-object'])(
+test.each(['automatic', 'focus', 'visibility'])(
   '%s renewal preserves the clients that own selector query/results and InstantSearch state',
   async (trigger) => {
     render();
@@ -193,10 +206,13 @@ test.each(['automatic', 'focus', 'visibility', 'auth-object'])(
           resolve = done;
         })
     );
-    if (trigger === 'automatic') await jest.advanceTimersByTimeAsync(4 * 60_000);
+    if (trigger === 'automatic') await stayActiveUntilRenewal();
+    if (trigger === 'focus' || trigger === 'visibility') {
+      await jest.advanceTimersByTimeAsync(4 * 60_000);
+      expect(mockGenerate).toHaveBeenCalledTimes(1);
+    }
     if (trigger === 'focus') window.dispatchEvent(new Event('focus'));
     if (trigger === 'visibility') document.dispatchEvent(new Event('visibilitychange'));
-    if (trigger === 'auth-object') mockUser = { ...mockUser! };
     render();
     expect(render().sharedSearchClient).toBe(originalClient);
     expect(render().loading).toBe(false);
@@ -214,9 +230,63 @@ test('retained credentials expire while renewal is still pending', async () => {
   render();
   expect((await settle()).sharedSearchClient).toBeTruthy();
   mockGenerate.mockImplementationOnce(() => new Promise(() => {}));
-  await jest.advanceTimersByTimeAsync(4 * 60_000);
+  await stayActiveUntilRenewal();
   render();
   expect(render().sharedSearchClient).toBeTruthy();
   await jest.advanceTimersByTimeAsync(60_000);
   expect(render().sharedSearchClient).toBeNull();
+});
+
+test('no client is provisioned without a consumer, and the last unmount stops renewals', async () => {
+  unsubscribe();
+  render();
+  expect(mockGenerate).not.toHaveBeenCalled();
+  const release = render().subscribe();
+  render();
+  await settle();
+  expect(mockGenerate).toHaveBeenCalledTimes(1);
+  release();
+  render();
+  await stayActiveUntilRenewal();
+  expect(mockGenerate).toHaveBeenCalledTimes(1);
+});
+
+test('idle tabs expire without polling, then resume once on the next interaction', async () => {
+  render();
+  await settle();
+  await jest.advanceTimersByTimeAsync(30 * 60_000);
+  expect(render().searchClient).toBeNull();
+  expect(mockGenerate).toHaveBeenCalledTimes(1);
+  window.dispatchEvent(new Event('pointerdown'));
+  window.dispatchEvent(new Event('focus'));
+  document.dispatchEvent(new Event('visibilitychange'));
+  expect((await settle()).searchClient).toBeTruthy();
+  expect(mockGenerate).toHaveBeenCalledTimes(2);
+  window.dispatchEvent(new Event('focus'));
+  expect(mockGenerate).toHaveBeenCalledTimes(2);
+});
+
+test('background tabs defer their first fetch and all renewals until visible', async () => {
+  Object.assign(document, { visibilityState: 'hidden' });
+  render();
+  await settle();
+  expect(mockGenerate).not.toHaveBeenCalled();
+  Object.assign(document, { visibilityState: 'visible' });
+  document.dispatchEvent(new Event('visibilitychange'));
+  expect((await settle()).sharedSearchClient).toBeTruthy();
+  await jest.advanceTimersByTimeAsync(3 * 60_000);
+  window.dispatchEvent(new Event('keydown'));
+  Object.assign(document, { visibilityState: 'hidden' });
+  await jest.advanceTimersByTimeAsync(2 * 60_000);
+  expect(render().sharedSearchClient).toBeNull();
+  expect(mockGenerate).toHaveBeenCalledTimes(1);
+});
+
+test('a Firebase token refresh for the same account does not start another search lookup', async () => {
+  render();
+  const original = await settle();
+  mockUser = { ...mockUser! };
+  render();
+  expect((await settle()).sharedSearchClient).toBe(original.sharedSearchClient);
+  expect(mockGenerate).toHaveBeenCalledTimes(1);
 });
