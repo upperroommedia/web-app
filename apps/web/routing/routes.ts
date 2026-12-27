@@ -8,7 +8,12 @@ function page(path: string, load: () => Promise<{ default: Page }>): RouteObject
   return {
     path,
     lazy: async () => {
-      const { default: Component } = await load();
+      // Fetch workspace code alongside the page. Signed-out entry was already
+      // redirected by initialLogin, and login never imports this code.
+      const [{ default: Component }] = await Promise.all([
+        load(),
+        path === '/login' ? undefined : import('../WorkspaceProviders'),
+      ]);
       return { Component, handle: { PageLayout: Component.PageLayout } };
     },
   };

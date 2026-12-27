@@ -31,12 +31,14 @@ test('production cold navigation preserves the login callback without loading pr
   await page.goto('/login');
   await expect(page.getByRole('button', { name: /google/i }).first()).toBeVisible();
   await expect(page.getByRole('button', { name: /dev login/i })).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => performance.getEntriesByName('urm_login_ready', 'mark').length)).toBe(1);
   expect(privateChunks).toEqual([]);
   const response = await page.goto('/admin/sermons/pw-production-cold-navigation');
   expect(response?.status()).toBe(200);
   await expect(page).toHaveURL(/\/login(?:\?|$)/);
   await expect(page.getByRole('button', { name: /google/i }).first()).toBeVisible();
   expect(new URL(page.url()).searchParams.get('callbackurl')).toBe('/admin/sermons/pw-production-cold-navigation');
+  await expect.poll(() => page.evaluate(() => performance.getEntriesByName('urm_login_ready', 'mark').length)).toBe(1);
   expect(privateChunks).toEqual([]);
   expect(errors).toEqual([]);
 });

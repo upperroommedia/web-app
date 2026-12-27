@@ -110,15 +110,18 @@ const ImageSelector = (props: {
     const images: AlgoliaImage[] = [];
     if (client) {
       try {
-        const response: SearchResponse<AlgoliaImage> = await client.searchSingleIndex({
-          indexName: 'images',
-          searchParams: {
-            query,
-            hitsPerPage,
-            page,
-            filters: `type:${props.selectedImageFromSpeakerDetails.type}`,
-          },
+        const { results } = await client.search<AlgoliaImage>({
+          requests: [
+            {
+              indexName: 'images',
+              query,
+              hitsPerPage,
+              page,
+              filters: `type:${props.selectedImageFromSpeakerDetails.type}`,
+            },
+          ],
         });
+        const response = results[0] as SearchResponse<AlgoliaImage>;
         response.hits.forEach((hit) => {
           images.push(hit);
         });

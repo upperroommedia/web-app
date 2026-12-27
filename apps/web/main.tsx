@@ -1,3 +1,4 @@
+import { beginVisit, phase } from './utils/pageTiming';
 import './instrumentation-client';
 import { StrictMode, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -22,6 +23,7 @@ function RouteError() {
 }
 
 async function start() {
+  const entry = performance.now();
   const login = initialLogin(window.location);
   if (login) {
     // Firebase resolves redirect sign-ins and restores IndexedDB sessions first.
@@ -33,6 +35,8 @@ async function start() {
       Sentry.captureException(error);
     }
   }
+  beginVisit(window.location.pathname, entry);
+  if (login) phase('auth_restore');
   const router = createBrowserRouter([
     {
       path: '/',
@@ -59,6 +63,16 @@ async function start() {
       ],
     },
   ]);
+
+  let key = router.state.location.key;
+  router.subscribe((state) => {
+    const target = state.navigation.location ?? state.location;
+    if (target.key !== key) {
+      key = target.key;
+      beginVisit(target.pathname);
+    }
+    if (state.initialized && state.navigation.state === 'idle') phase('route_code');
+  });
 
   const root = document.getElementById('root')!;
   document.querySelector('[data-shell-title]')?.remove();

@@ -1,3 +1,4 @@
+import { milestone } from '../utils/pageTiming';
 import { stagingPasswordResetMessage } from '../utils/providerSimulation';
 import { getFirebaseProjectId } from '../shared/firebaseProjectConfig';
 // import Button from '@mui/material/Button';
@@ -109,6 +110,10 @@ const Login = () => {
     const callbackDestination = resolveAuthCallbackDestination(router.query.callbackurl, router.query.callbackUrl);
     void router.replace(callbackDestination);
   }, [loading, router, router.isReady, router.query.callbackurl, router.query.callbackUrl, user]);
+
+  useEffect(() => {
+    if (!loading && !user) milestone('login', 'ready');
+  }, [loading, user]);
 
   const handleLogin = async (providerName: string, loginFunction: () => Promise<UserCredential | null>) => {
     if (providerLoginLoading) {

@@ -1,3 +1,5 @@
+import { phase, milestone } from '../../utils/pageTiming';
+import deferred from '../../components/deferred';
 /**
  * Admin page for managing media series
  * - Publishers see only their own series
@@ -14,18 +16,16 @@ import firestore, {
   query,
   where,
   getDocs,
-  QueryConstraint,
+  startAfter,
+  type QueryDocumentSnapshot,
 } from '../../firebase/firestore';
-import DeleteEntityPopup from '../../components/DeleteEntityPopup';
-import { memo, useCallback, useEffect, useState } from 'react';
-import NewSeriesPopup from '../../components/NewSeriesPopup';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import AvatarWithDefaultImage from '../../components/AvatarWithDefaultImage';
 import Typography from '@mui/material/Typography';
 import CircularProgress from '@mui/material/CircularProgress';
 import { createFunctionV2 } from '../../utils/createFunction';
 import { useEntityJobs } from '../../hooks/useDurableJobs';
 import { submitDurableIntent } from '../../utils/durableJobs';
-import EntityJobHistory from '../../components/jobs/EntityJobHistory';
 import Link from '../../routing/Link';
 import Card from '@mui/material/Card';
 import Divider from '@mui/material/Divider';
@@ -54,6 +54,10 @@ import type { DirectoryUser as AppUser } from '../../types/User';
 import type { GetUsersByIdsInputType, GetUsersByIdsOutputType } from '@upperroom/contracts/getUsersByIds';
 import { formatLockBusyRetryMessage, parseLockBusyDetails } from '../../utils/callableConcurrency';
 import { reportHandledError } from '../../utils/reportHandledError';
+
+const NewSeriesPopup = deferred(() => import('../../components/NewSeriesPopup'));
+const EntityJobHistory = deferred(() => import('../../components/jobs/EntityJobHistory'));
+const DeleteEntityPopup = deferred(() => import('../../components/DeleteEntityPopup'));
 
 const ITEMS_PER_PAGE = 20;
 
@@ -413,43 +417,99 @@ const AdminSeriesPage = () => {
     .map((job) => `${job.jobId}:${job.revision}`)
     .join('|');
 
-  const fetchSeries = useCallback(async () => {
-    if (!user) return;
+  const uid = user?.uid;
+  const [cursor, setCursor] = useState<QueryDocumentSnapshot<Series>>();
+  const [filterFailed, setFilterFailed] = useState(false);
+  const filtering = Boolean(searchQuery) || filter !== 'all';
+  const readSeries = useCallback(
+    (after?: QueryDocumentSnapshot<Series>) => {
+      if (!uid) throw new Error('Sign in first');
+      return getDocs(
+        query(
+          collection(firestore, 'series'),
+          ...(!isAdmin ? [where('ownerId', '==', uid)] : []),
+          orderBy('updatedAt', 'desc'),
+          ...(after ? [startAfter(after)] : []),
+          limit(after ? ITEMS_PER_PAGE * 4 : ITEMS_PER_PAGE)
+        ).withConverter(seriesConverter)
+      );
+    },
+    [uid, isAdmin]
+  );
 
+  useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setError(null);
-
-    try {
-      const queryConstraints: QueryConstraint[] = [
-        orderBy('updatedAt', 'desc'),
-        limit(ITEMS_PER_PAGE * 5), // Fetch more to allow client-side filtering
-      ];
-
-      // Non-admins can only see their own series
-      if (!isAdmin) {
-        queryConstraints.push(where('ownerId', '==', user.uid));
-      }
-
-      const seriesQuery = query(collection(firestore, 'series'), ...queryConstraints).withConverter(seriesConverter);
-
-      const snapshot = await getDocs(seriesQuery);
-      const allSeries = snapshot.docs.map((doc) => doc.data());
-      setSeriesList(allSeries);
-    } catch (err: unknown) {
-      console.error('Error fetching series:', err);
-      setError(getErrorMessage(err, 'Failed to fetch series'));
-    }
-
-    setLoading(false);
-  }, [user, isAdmin]);
+    setCursor(undefined);
+    setFilterFailed(false);
+    void readSeries()
+      .then((snapshot) => {
+        if (cancelled) return;
+        phase('list_query');
+        setSeriesList(snapshot.docs.map((item) => item.data()));
+        if (snapshot.docs.length === ITEMS_PER_PAGE) setCursor(snapshot.docs.at(-1));
+      })
+      .catch((err) => {
+        if (!cancelled) setError(getErrorMessage(err, 'Failed to fetch series'));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [readSeries, completedRevision]);
 
   useEffect(() => {
-    if (completedRevision) void fetchSeries();
-  }, [completedRevision, fetchSeries]);
+    if (!loading)
+      milestone('series', error ? 'error' : 'ready', error ? 'error' : seriesList.length ? 'content' : 'empty');
+  }, [loading, error, seriesList.length]);
 
+  // Preserve the existing 100-record filter window, fetching the other 80
+  // only on first use. Keystrokes and status changes share that one read.
   useEffect(() => {
-    fetchSeries();
-  }, [fetchSeries]);
+    if (!filtering || !cursor || loading || filterFailed) return;
+    let cancelled = false;
+    void readSeries(cursor)
+      .then((snapshot) => {
+        if (cancelled) return;
+        const older = snapshot.docs.map((item) => item.data());
+        setSeriesList((current) => {
+          const found = new Set(current.map((item) => item.id));
+          return [...current, ...older.filter((item) => !found.has(item.id))];
+        });
+        setCursor(undefined);
+      })
+      .catch(() => {
+        if (!cancelled) setFilterFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [filtering, cursor, loading, filterFailed, readSeries]);
+
+  // Filter series based on search query and filter type
+  const filteredSeries = useMemo(
+    () =>
+      seriesList
+        .filter((series) => {
+          // Search filter
+          const matchesSearch = searchQuery ? series.name.toLowerCase().includes(searchQuery.toLowerCase()) : true;
+
+          // Status filter
+          let matchesFilter = true;
+          if (filter === 'published') {
+            matchesFilter = !!series.subsplashId;
+          } else if (filter === 'draft') {
+            matchesFilter = !series.subsplashId;
+          }
+
+          return matchesSearch && matchesFilter;
+        })
+        .slice(0, ITEMS_PER_PAGE),
+    [seriesList, searchQuery, filter]
+  );
 
   useEffect(() => {
     if (!isAdmin) {
@@ -459,7 +519,7 @@ const AdminSeriesPage = () => {
 
     const ownerIds = Array.from(
       new Set(
-        seriesList
+        filteredSeries
           .map((series) => series.ownerId)
           .filter((ownerId): ownerId is string => Boolean(ownerId && ownerId !== user?.uid))
       )
@@ -494,7 +554,7 @@ const AdminSeriesPage = () => {
     return () => {
       cancelled = true;
     };
-  }, [isAdmin, seriesList, user?.uid]);
+  }, [isAdmin, filteredSeries, user?.uid]);
 
   const handleSeriesDelete = async () => {
     if (!selectedSeries) return;
@@ -537,24 +597,6 @@ const AdminSeriesPage = () => {
     setSelectedSeries(s);
     setDeleteSeriesPopup(true);
   }, []);
-
-  // Filter series based on search query and filter type
-  const filteredSeries = seriesList
-    .filter((series) => {
-      // Search filter
-      const matchesSearch = searchQuery ? series.name.toLowerCase().includes(searchQuery.toLowerCase()) : true;
-
-      // Status filter
-      let matchesFilter = true;
-      if (filter === 'published') {
-        matchesFilter = !!series.subsplashId;
-      } else if (filter === 'draft') {
-        matchesFilter = !series.subsplashId;
-      }
-
-      return matchesSearch && matchesFilter;
-    })
-    .slice(0, ITEMS_PER_PAGE);
 
   if (!user) {
     return (
@@ -649,7 +691,12 @@ const AdminSeriesPage = () => {
             </Box>
 
             {/* Series List */}
-            {filteredSeries.length === 0 ? (
+            {filtering && filterFailed ? (
+              <Button onClick={() => setFilterFailed(false)}>Could not load older series. Retry</Button>
+            ) : filtering && cursor ? (
+              <Typography role="status">Checking older series…</Typography>
+            ) : null}
+            {filteredSeries.length === 0 && filtering && cursor ? null : filteredSeries.length === 0 ? (
               <Card
                 sx={{
                   borderRadius: 1,
@@ -698,16 +745,20 @@ const AdminSeriesPage = () => {
         )}
       </Box>
 
-      <DeleteEntityPopup
-        entityBeingDeleted="series"
-        handleDelete={handleSeriesDelete}
-        deleteConfirmationPopup={deleteSeriesPopup}
-        setDeleteConfirmationPopup={setDeleteSeriesPopup}
-        isDeleting={isDeleting}
-      />
+      {deleteSeriesPopup && (
+        <DeleteEntityPopup
+          entityBeingDeleted="series"
+          handleDelete={handleSeriesDelete}
+          deleteConfirmationPopup={deleteSeriesPopup}
+          setDeleteConfirmationPopup={setDeleteSeriesPopup}
+          isDeleting={isDeleting}
+        />
+      )}
 
       {selectedSeries && <EntityJobHistory entity={{ type: 'series', id: selectedSeries.id }} />}
-      <NewSeriesPopup open={newSeriesPopup} setOpen={setNewSeriesPopup} onSeriesCreated={handleSeriesCreated} />
+      {newSeriesPopup && (
+        <NewSeriesPopup open={newSeriesPopup} setOpen={setNewSeriesPopup} onSeriesCreated={handleSeriesCreated} />
+      )}
 
       {editSeriesPopup && selectedSeries && (
         <NewSeriesPopup open={editSeriesPopup} setOpen={setEditSeriesPopup} existingSeries={selectedSeries} />
@@ -735,7 +786,7 @@ const ProtectedAdminSeriesPage = () => {
     );
   }
 
-  return <AdminSeriesPage />;
+  return <AdminSeriesPage key={JSON.stringify([user.uid, user.role])} />;
 };
 
 ProtectedAdminSeriesPage.PageLayout = AppLayout;

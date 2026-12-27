@@ -1,4 +1,5 @@
-import type { SearchClient, SearchResponse } from 'algoliasearch';
+import type { SearchResponse } from 'algoliasearch';
+import type { LiteClient } from 'algoliasearch/lite';
 import type { Order } from '../../context/types';
 import { ListType, OverflowBehavior, type List } from '../../types/List';
 import type { ImageType } from '../../types/Image';
@@ -7,6 +8,8 @@ import type { Sermon, sermonStatus } from '../../types/SermonTypes';
 import { sermonStatusType, uploadStatus } from '../../types/SermonTypes';
 import { resolveListIndexName } from './listSorting';
 import { resolveSpeakerIndexName } from './speakerSorting';
+
+type SearchClient = Pick<LiteClient, 'search' | 'clearCache'>;
 
 export interface AlgoliaSermonHit extends Omit<Partial<Sermon>, 'status'> {
   objectID: string;

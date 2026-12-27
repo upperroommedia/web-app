@@ -1,5 +1,6 @@
+import { phase } from '../../utils/pageTiming';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import type { SearchClient } from 'algoliasearch';
+import type { LiteClient } from 'algoliasearch/lite';
 import useAuth from '../user/UserContext';
 import { createFunction } from '../../utils/createFunction';
 import type {
@@ -13,6 +14,8 @@ import {
   browserSearchUnavailableMessage,
   externalSearchDisabled,
 } from '../../utils/algolia/browserSearch';
+
+type SearchClient = Pick<LiteClient, 'search' | 'clearCache'>;
 
 type AlgoliaSearchContextValue = {
   subscribe: () => () => void;
@@ -119,6 +122,9 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
         const generate = createFunction<GenerateSecuredApiKeyInputType, GenerateSecuredApiKeyOutputType>(
           'generatesecuredapikey'
         );
+        // Start the small browser client alongside the protected read. Handle
+        // import failure even if credentials fail or this consumer unmounts.
+        const vendor = import('algoliasearch/lite').catch(() => null);
         let result: GenerateSecuredApiKeyOutputType;
         try {
           result = await generate({});
@@ -142,10 +148,13 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
         ) {
           throw new Error('Search credentials are invalid or expired.');
         }
-        const { algoliasearch } = await import('algoliasearch');
+        phase('search_key');
+        const module = await vendor;
         if (cancelled) return;
-        const nextSermons = algoliasearch(appId, result.apiKey);
-        const nextShared = algoliasearch(appId, result.sharedApiKey);
+        if (!module) throw new Error('Search could not load. Please retry.');
+        const { liteClient } = module;
+        const nextSermons = liteClient(appId, result.apiKey);
+        const nextShared = liteClient(appId, result.sharedApiKey);
         setCredentials((previous) => {
           if (
             previous &&
@@ -265,10 +274,10 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
   return <AlgoliaSearchContext.Provider value={value}>{children}</AlgoliaSearchContext.Provider>;
 };
 
-export const useAlgoliaSearch = (): AlgoliaSearchContextValue => {
+export const useAlgoliaSearch = (enabled = true): AlgoliaSearchContextValue => {
   const context = useContext(AlgoliaSearchContext);
 
-  const subscribe = context?.subscribe;
+  const subscribe = enabled ? context?.subscribe : undefined;
   useEffect(() => subscribe?.(), [subscribe]);
 
   if (!context) {

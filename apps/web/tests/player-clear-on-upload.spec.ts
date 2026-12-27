@@ -176,3 +176,59 @@ test('automatic publishing requires a verified mode and explicit consent on each
   await page.getByRole('button', { name: 'Clear Form', exact: true }).click();
   await expect(toggle).not.toBeChecked();
 });
+
+test('primary pages measure usable content and Series filters reach beyond the first 20', async ({
+  authenticatedMedia: { page },
+}) => {
+  const db = getAdminDb();
+  const refs = Array.from({ length: 23 }, () => db.collection('series').doc());
+  const initial = db.batch();
+  const now = Date.now();
+  refs.forEach((ref, i) =>
+    initial.create(ref, {
+      name: 'Fixture series ' + (100 + i),
+      ownerId: 'ci-player-admin',
+      updatedAt: new Date(now - i * 1000),
+      images: [],
+      status: 'draft',
+      subsplashId: '',
+    })
+  );
+  await initial.commit();
+  const sample = (name: string) =>
+    page.evaluate((label) => {
+      const marks = performance.getEntriesByName(label, 'mark') as PerformanceMark[];
+      return marks.map(({ detail }) => ({ positive: detail.duration_ms > 0, ...detail }));
+    }, name);
+  try {
+    await expect.poll(() => sample('urm_upload_form')).toMatchObject([{ positive: true, navigation: 'document' }]);
+    await expect.poll(() => sample('urm_upload_catalog')).toMatchObject([{ outcome: 'content' }]);
+    const bundles = await page.evaluate(
+      () => performance.getEntriesByType('resource').filter((e) => e.name.includes('createtopicbundle')).length
+    );
+    expect(bundles).toBe(0);
+    await page.locator('#bundle-list-selector-input').click();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () => performance.getEntriesByType('resource').filter((e) => e.name.includes('createtopicbundle')).length
+        )
+      )
+      .toBe(1);
+    await page.keyboard.press('Escape');
+    await page.goto('/admin/series');
+    await expect(page.getByText('Fixture series 100', { exact: true })).toBeVisible();
+    await expect(page.getByText('Fixture series 122', { exact: true })).toHaveCount(0);
+    await expect.poll(() => sample('urm_series_ready')).toMatchObject([{ positive: true, outcome: 'content' }]);
+    await page.getByPlaceholder('Search series by name...').fill('series 122');
+    await expect(page.getByText('Fixture series 122', { exact: true })).toBeVisible();
+    await page.getByPlaceholder('Search series by name...').clear();
+    await expect(page.getByText('Fixture series 100', { exact: true })).toBeVisible();
+    await page.goto('/admin/sermons');
+    await expect.poll(() => sample('urm_sermons_ready')).toMatchObject([{ positive: true, navigation: 'document' }]);
+  } finally {
+    const cleanup = db.batch();
+    refs.forEach((ref) => cleanup.delete(ref));
+    await cleanup.commit();
+  }
+});
