@@ -25,8 +25,12 @@ const db: any = {
           expect(ref.states).toContain('needs_attention');
           return { size: jobs.length, docs: jobs.map((data) => ({ id: data.jobId, data: () => data })) };
         }
-        if (ref.path.startsWith('durableJobIntents/')) return { data: () => intent };
+        expect(ref.path).not.toMatch(/^durableJobIntents\//);
         return { data: () => marker };
+      },
+      getAll: async (...refs: { path: string }[]) => {
+        expect(refs.map(({ path }) => path)).toEqual(['durableJobIntents/job']);
+        return [{ id: 'job', data: () => intent }];
       },
     });
   },

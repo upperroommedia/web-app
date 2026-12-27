@@ -1,3 +1,4 @@
+import { useStagingRouting } from '../routine-queue';
 import {
   ActivityCancellationType,
   condition,
@@ -46,6 +47,9 @@ export async function awaitPublishingReview(
   ref: DurableJobRef,
   options: { resumed(): boolean; evidenceVersion(): number; rotate(): Promise<never> }
 ): Promise<void> {
+  const adaptive = useStagingRouting(ref.projectId, 'staging-review-wake-v1');
+  let previous: string | undefined;
+  let quietHours = 1;
   let pages = 0;
   while (!options.resumed()) {
     if (pages >= 100 || workflowInfo().continueAsNewSuggested || workflowInfo().targetWorkerDeploymentVersionChanged)
@@ -64,6 +68,7 @@ export async function awaitPublishingReview(
     if (pages >= 100 || workflowInfo().continueAsNewSuggested || workflowInfo().targetWorkerDeploymentVersionChanged)
       return options.rotate();
     if (result.state === 'pending') {
+      previous = undefined;
       // A successful bounded metadata page has made progress. Scheduling the
       // next control activity yields to the queue without delaying review for
       // every compiler phase. Failures retain the backoff above; the page bound
@@ -73,6 +78,19 @@ export async function awaitPublishingReview(
     }
     // Durable source signals provide the normal wake-up. A sparse fallback repairs
     // a missed historical notification without continuously polling unknown RPCs.
-    await condition(() => options.resumed() || options.evidenceVersion() > evidence, '1 hour');
+    const changed = () => options.resumed() || options.evidenceVersion() > evidence;
+    if (!adaptive) {
+      await condition(changed, '1 hour');
+      continue;
+    }
+    // A settled result needs new evidence or explicit approval. Keep a bounded
+    // reconciliation timer for missed signals. A real notification always wins.
+    const key = result.state + '/' + evidence;
+    quietHours = key === previous ? Math.min(24, quietHours * 2) : 1;
+    previous = key;
+    await condition(
+      () => changed() || workflowInfo().targetWorkerDeploymentVersionChanged || workflowInfo().continueAsNewSuggested,
+      quietHours * 60 * 60 * 1000
+    );
   }
 }

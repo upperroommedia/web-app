@@ -1,9 +1,4 @@
-import {
-  createRuntimeYouTubeArchiveWaitRecorder,
-  createRuntimeYouTubeRender,
-  createRuntimeYouTubeRenderAuthentication,
-} from './hetzner-media';
-import { createReviewedCreateActivities } from './reviewed-create';
+import { mediaDocuments } from '../../../process-audio/src/temporal/media-documents';
 import { readSandboxListStopHandoff, requestSandboxListNativeCancellation } from './sandbox-list-stop-handoff';
 import { beginClaimedPublishingStep } from './activity-step-start';
 import { readAuthoritativeCriticalRepairStepIds } from '../../../../functions/src/temporal/publishing/criticalRepairStepAuthority';
@@ -48,36 +43,18 @@ import { Storage, type Bucket } from '@google-cloud/storage';
 import { withProviderIndexedTransaction } from '@upperroom/orchestration/provider-transaction';
 import { createDurableJobStore, durableEntityKey } from '@upperroom/orchestration/job-store';
 import type { DurableJobRef, DurableJobStep } from '@upperroom/contracts/temporal';
-import { createMediaArtifactCleanupActivities } from '../../../../functions-media/src/temporal/artifactCleanup';
-import { verifyPublishingProviderFetchSettled } from '../../../../functions/src/temporal/publishing/providerReadiness';
-import { createPublishingMediaDependency } from '../../../../functions-media/src/temporal/publishingDependency';
-import { assertAdmissionReleaseInTransaction } from '../../../../functions/src/temporal/releaseControl';
-import { admitMedia } from '../../../../functions/src/temporal/bridge';
-import { createMediaActivities } from '../../../process-audio/src/temporal/activities';
-import { createPublishingActivities } from '../../../../functions/src/temporal/publishing/activities';
-import { createProviderOrphanReviewActivities } from '../../../../functions/src/temporal/publishing/orphanReview';
-import { createFirebasePublishingDependencies } from '../../../../functions/src/temporal/publishing/firebaseDependencies';
-import { createAccountActivities } from '../../../../functions/src/temporal/accounts/activities';
-import { createBundleActivities } from '../../../../functions/src/temporal/bundles/activities';
-import {
-  createImageActivities,
-  createImageControlActivities,
-} from '../../../../functions/src/temporal/images/activities';
-import { createEmailActivities } from '../activities/email';
-import { createEmailControlActivities } from '../activities/email/controls';
-import { createSearchActivities, createSearchControlActivities } from '../activities/search';
-import { loadSearchConfigurations } from './search-config';
+
 import { createLifecycleActivities } from '../activities/lifecycle';
-import { createMediaProjection } from './media-projection';
+
 import { createActorAuthorization } from './authorization';
-import { createPublishingEntityActivities } from '../../../../functions/src/temporal/publishing/entityActivities';
+
 import {
   runCriticalPublishingRepair,
   type DurableCriticalPreparation,
 } from '../../../../functions/src/temporal/publishing/durableOperationContext';
 import { createProviderMutationRegistry } from './provider-mutations';
 import { createPublishingEvidenceWakeup } from './evidence-wakeup';
-import { createCriticalRepairCompilationActivities } from './private-compilation';
+
 import { createMutationSettlementProjection } from './mutation-settlement';
 import { assertLiveProviderMutationProject } from './provider-isolation';
 import { isSandboxProviderIntent } from '../../../../functions/src/providerSandbox/admission';
@@ -90,6 +67,11 @@ import {
   sandboxProfileDocumentPath,
 } from '../../../../functions/src/providerSandbox/profile';
 import { safeActivities, safeCancellation, type ActivityFailureProjection } from './safe-activities';
+
+function once<T extends object>(create: () => T): () => T {
+  let value: T | undefined;
+  return () => (value ??= create());
+}
 
 export function createRuntimeActivities(
   projectId: string,
@@ -328,216 +310,226 @@ export function createRuntimeActivities(
       if (Context.current().cancellationSignal.aborted) throw safeCancellation(Context.current().cancellationSignal);
     },
   });
-  const shared = {
-    getSourceStepIds: executions.currentStepIds,
-    prepareProviderMutationEffectsClosed: (
-      ref: DurableJobRef,
-      tx: Parameters<typeof store.assertCurrentInTransaction>[0],
-      plan: Parameters<typeof mutations.prepareProviderMutationEffectsClosed>[2]
-    ) => mutations.prepareProviderMutationEffectsClosed(tx, ref, plan),
-    abortProviderMutationPlan: mutations.abortProviderMutationPlan,
-    beginProviderMutationPlan: mutations.beginProviderMutationPlan,
-    runPublishingProviderMutation: mutations.runPublishingProviderMutation,
-    prepareProviderMutationPlanCommit: (
-      ref: DurableJobRef,
-      tx: Parameters<typeof store.assertCurrentInTransaction>[0],
-      plan: Parameters<typeof mutations.prepareProviderMutationPlanCommit>[2]
-    ) => mutations.prepareProviderMutationPlanCommit(tx, ref, plan),
-    prepareAcknowledgedProjectionPlan: (
-      ref: DurableJobRef,
-      tx: Parameters<typeof store.assertCurrentInTransaction>[0],
-      plan: Parameters<typeof mutations.prepareAcknowledgedProjectionPlan>[2]
-    ) => mutations.prepareAcknowledgedProjectionPlan(tx, ref, plan),
-    markCritical: async (ref: DurableJobRef, reasonCode: string, prepare?: DurableCriticalPreparation) => {
-      await store.markCritical(ref, {
-        reasonCode,
-        prepare: async (tx) => {
-          const intent = await store.assertCurrentInTransaction(tx, ref);
-          await authorizeActor(intent, tx);
-          const commit = prepare ? await prepare(tx) : () => {};
-          // Reservations and critical capabilities share this actual transaction;
-          // fresh authority must still hold after potentially slow preparation.
-          await authorizeActor(intent, tx);
-          if (Context.current().cancellationSignal.aborted)
-            throw safeCancellation(Context.current().cancellationSignal);
-          return commit;
+  // Register only the dependencies of selected roles. In the traditional
+  // multi-queue process, share a factory result across its two consumers.
+  const publishingNames = new Set<string>();
+  const getPublishing = once(() => {
+    const { createPublishingMediaDependency } =
+      require('../../../../functions-media/src/temporal/publishingDependency') as typeof import('../../../../functions-media/src/temporal/publishingDependency');
+    const { createMediaArtifactCleanupActivities } =
+      require('../../../../functions-media/src/temporal/artifactCleanup') as typeof import('../../../../functions-media/src/temporal/artifactCleanup');
+    const { verifyPublishingProviderFetchSettled } =
+      require('../../../../functions/src/temporal/publishing/providerReadiness') as typeof import('../../../../functions/src/temporal/publishing/providerReadiness');
+    const { admitMedia } =
+      require('../../../../functions/src/temporal/bridge') as typeof import('../../../../functions/src/temporal/bridge');
+    const { createPublishingActivities } =
+      require('../../../../functions/src/temporal/publishing/activities') as typeof import('../../../../functions/src/temporal/publishing/activities');
+    const { createFirebasePublishingDependencies } =
+      require('../../../../functions/src/temporal/publishing/firebaseDependencies') as typeof import('../../../../functions/src/temporal/publishing/firebaseDependencies');
+    const { createPublishingEntityActivities } =
+      require('../../../../functions/src/temporal/publishing/entityActivities') as typeof import('../../../../functions/src/temporal/publishing/entityActivities');
+    const { createAccountActivities } =
+      require('../../../../functions/src/temporal/accounts/activities') as typeof import('../../../../functions/src/temporal/accounts/activities');
+    const { createBundleActivities } =
+      require('../../../../functions/src/temporal/bundles/activities') as typeof import('../../../../functions/src/temporal/bundles/activities');
+    const shared = {
+      getSourceStepIds: executions.currentStepIds,
+      prepareProviderMutationEffectsClosed: (
+        ref: DurableJobRef,
+        tx: Parameters<typeof store.assertCurrentInTransaction>[0],
+        plan: Parameters<typeof mutations.prepareProviderMutationEffectsClosed>[2]
+      ) => mutations.prepareProviderMutationEffectsClosed(tx, ref, plan),
+      abortProviderMutationPlan: mutations.abortProviderMutationPlan,
+      beginProviderMutationPlan: mutations.beginProviderMutationPlan,
+      runPublishingProviderMutation: mutations.runPublishingProviderMutation,
+      prepareProviderMutationPlanCommit: (
+        ref: DurableJobRef,
+        tx: Parameters<typeof store.assertCurrentInTransaction>[0],
+        plan: Parameters<typeof mutations.prepareProviderMutationPlanCommit>[2]
+      ) => mutations.prepareProviderMutationPlanCommit(tx, ref, plan),
+      prepareAcknowledgedProjectionPlan: (
+        ref: DurableJobRef,
+        tx: Parameters<typeof store.assertCurrentInTransaction>[0],
+        plan: Parameters<typeof mutations.prepareAcknowledgedProjectionPlan>[2]
+      ) => mutations.prepareAcknowledgedProjectionPlan(tx, ref, plan),
+      markCritical: async (ref: DurableJobRef, reasonCode: string, prepare?: DurableCriticalPreparation) => {
+        await store.markCritical(ref, {
+          reasonCode,
+          prepare: async (tx) => {
+            const intent = await store.assertCurrentInTransaction(tx, ref);
+            await authorizeActor(intent, tx);
+            const commit = prepare ? await prepare(tx) : () => {};
+            // Reservations and critical capabilities share this actual transaction;
+            // fresh authority must still hold after potentially slow preparation.
+            await authorizeActor(intent, tx);
+            if (Context.current().cancellationSignal.aborted)
+              throw safeCancellation(Context.current().cancellationSignal);
+            return commit;
+          },
+        });
+      },
+      getExecutionIdentity: store.getExecutionIdentity,
+      loadIntent: store.loadIntent,
+      assertCurrent,
+      assertCurrentInTransaction,
+      recordStep: domainStep,
+    };
+    const publishingMedia = createPublishingMediaDependency({
+      firestore: db,
+      bucket: firebaseAdmin.storage().bucket(),
+      projectId,
+      loadIntent: async (ref) => (await store.loadIntent<any>(ref)).payload,
+      assertCurrent,
+      assertCurrentInTransaction: async (tx, ref) => {
+        await store.assertCurrentInTransaction(tx, ref);
+      },
+      verifyProviderFetchSettled: verifyPublishingProviderFetchSettled,
+      admitMedia: (payload, actorUid, requestId, parentRef) =>
+        admitMedia(payload, actorUid, requestId, undefined, undefined, undefined, undefined, parentRef),
+    });
+    const publishing = createPublishingActivities(
+      createFirebasePublishingDependencies({
+        getSourceStepIds: shared.getSourceStepIds,
+        prepareProviderMutationEffectsClosed: shared.prepareProviderMutationEffectsClosed,
+        abortProviderMutationPlan: shared.abortProviderMutationPlan,
+        beginProviderMutationPlan: shared.beginProviderMutationPlan,
+        runPublishingProviderMutation: shared.runPublishingProviderMutation,
+        prepareProviderMutationPlanCommit: shared.prepareProviderMutationPlanCommit,
+        prepareAcknowledgedProjectionPlan: shared.prepareAcknowledgedProjectionPlan,
+        markCritical: shared.markCritical,
+        loadIntent: async (ref) => (await store.loadIntent<any>(ref)).payload,
+        assertCurrent: async (ref) => {
+          await store.assertCurrent(ref);
         },
-      });
-    },
-    getExecutionIdentity: store.getExecutionIdentity,
-    loadIntent: store.loadIntent,
-    assertCurrent,
-    assertCurrentInTransaction,
-    recordStep: domainStep,
-  };
-  const publishingMedia = createPublishingMediaDependency({
-    firestore: db,
-    bucket: firebaseAdmin.storage().bucket(),
-    projectId,
-    loadIntent: async (ref) => (await store.loadIntent<any>(ref)).payload,
-    assertCurrent,
-    assertCurrentInTransaction: async (tx, ref) => {
-      await store.assertCurrentInTransaction(tx, ref);
-    },
-    verifyProviderFetchSettled: verifyPublishingProviderFetchSettled,
-    admitMedia: (payload, actorUid, requestId, parentRef) =>
-      admitMedia(payload, actorUid, requestId, undefined, undefined, undefined, undefined, parentRef),
-  });
-  const publishing = createPublishingActivities(
-    createFirebasePublishingDependencies({
+        commitCurrent: async (ref, mutate) => {
+          await store.assertCurrent(ref);
+          await db.runTransaction(async (tx) => {
+            const intent = await store.assertCurrentInTransaction(tx, ref);
+            await authorizeActor(intent, tx);
+            await withProviderIndexedTransaction(tx, db, projectId, mutate);
+          });
+        },
+        leaseAudio: async (ref, sermonId, sourcePath, sourceGeneration) => {
+          await publishingMedia.leasePublishingAudio(ref, sermonId, sourcePath, sourceGeneration);
+        },
+        releaseAudio: publishingMedia.releasePublishingAudio,
+        recordStep: domainStep,
+      })
+    );
+    const entities = createPublishingEntityActivities({
       getSourceStepIds: shared.getSourceStepIds,
-      prepareProviderMutationEffectsClosed: shared.prepareProviderMutationEffectsClosed,
+      prepareProviderMutationEffectsClosed: mutations.prepareProviderMutationEffectsClosed,
       abortProviderMutationPlan: shared.abortProviderMutationPlan,
       beginProviderMutationPlan: shared.beginProviderMutationPlan,
       runPublishingProviderMutation: shared.runPublishingProviderMutation,
-      prepareProviderMutationPlanCommit: shared.prepareProviderMutationPlanCommit,
-      prepareAcknowledgedProjectionPlan: shared.prepareAcknowledgedProjectionPlan,
+      prepareProviderMutationPlanCommit: mutations.prepareProviderMutationPlanCommit,
+      prepareAcknowledgedProjectionPlan: mutations.prepareAcknowledgedProjectionPlan,
       markCritical: shared.markCritical,
-      loadIntent: async (ref) => (await store.loadIntent<any>(ref)).payload,
-      assertCurrent: async (ref) => {
-        await store.assertCurrent(ref);
-      },
+      loadIntent: store.loadIntent,
+      assertCurrent,
       commitCurrent: async (ref, mutate) => {
-        await store.assertCurrent(ref);
-        await db.runTransaction(async (tx) => {
-          const intent = await store.assertCurrentInTransaction(tx, ref);
+        await store.commitCurrent(ref, async (tx, intent) => {
           await authorizeActor(intent, tx);
-          await withProviderIndexedTransaction(tx, db, projectId, mutate);
+          return withProviderIndexedTransaction(tx, db, projectId, mutate);
         });
       },
       leaseAudio: async (ref, sermonId, sourcePath, sourceGeneration) => {
         await publishingMedia.leasePublishingAudio(ref, sermonId, sourcePath, sourceGeneration);
       },
       releaseAudio: publishingMedia.releasePublishingAudio,
-      recordStep: domainStep,
-    })
-  );
-  const entities = createPublishingEntityActivities({
-    getSourceStepIds: shared.getSourceStepIds,
-    prepareProviderMutationEffectsClosed: mutations.prepareProviderMutationEffectsClosed,
-    abortProviderMutationPlan: shared.abortProviderMutationPlan,
-    beginProviderMutationPlan: shared.beginProviderMutationPlan,
-    runPublishingProviderMutation: shared.runPublishingProviderMutation,
-    prepareProviderMutationPlanCommit: mutations.prepareProviderMutationPlanCommit,
-    prepareAcknowledgedProjectionPlan: mutations.prepareAcknowledgedProjectionPlan,
-    markCritical: shared.markCritical,
-    loadIntent: store.loadIntent,
-    assertCurrent,
-    commitCurrent: async (ref, mutate) => {
-      await store.commitCurrent(ref, async (tx, intent) => {
-        await authorizeActor(intent, tx);
-        return withProviderIndexedTransaction(tx, db, projectId, mutate);
-      });
-    },
-    leaseAudio: async (ref, sermonId, sourcePath, sourceGeneration) => {
-      await publishingMedia.leasePublishingAudio(ref, sermonId, sourcePath, sourceGeneration);
-    },
-    releaseAudio: publishingMedia.releasePublishingAudio,
-    recordResult: async (ref, result) => {
-      await domainStep(ref, 'entity', result);
-    },
-  });
-  const assertMediaActorInTransaction = async (
-    tx: Parameters<typeof store.assertCurrentInTransaction>[0],
-    ref: DurableJobRef
-  ) => {
-    const intent = await store.assertCurrentInTransaction(tx, ref);
-    await authorizeActor(intent, tx);
-    return intent;
-  };
-  const media = createMediaActivities({
-    requireRemoteYouTube: witness?.cloudRun !== undefined,
-    recordYouTubeArchiveWait: createRuntimeYouTubeArchiveWaitRecorder({
-      projectId,
+      recordResult: async (ref, result) => {
+        await domainStep(ref, 'entity', result);
+      },
+    });
+    const artifactCleanup = createMediaArtifactCleanupActivities({
       firestore: db,
-      witness,
-      assertCurrent: assertMediaActorInTransaction,
-    }),
-    renderYouTube: createRuntimeYouTubeRender({
-      projectId,
-      firestore: db,
-      witness,
       bucket: firebaseAdmin.storage().bucket(),
-      assertCurrent: assertMediaActorInTransaction,
-    }),
-    recoverYouTubeRenderAuthentication: createRuntimeYouTubeRenderAuthentication({
+      projectId,
+      loadIntent: store.loadIntent,
+      assertAuthorized: assertCurrent,
+      assertCurrentInTransaction,
+    });
+
+    const accountActivities = createAccountActivities({
+      ...shared,
+      assertCurrent: async (ref) => {
+        await db.runTransaction(async (tx) => {
+          await store.assertCurrentInTransaction(tx, ref);
+        });
+      },
+    });
+    const bundleActivities = createBundleActivities(shared);
+
+    for (const name of Object.keys(publishing)) publishingNames.add(name);
+    return { publishing, publishingMedia, entities, accountActivities, bundleActivities, artifactCleanup };
+  });
+  const { observers } = mediaDocuments(db, projectId);
+  const getMedia = once(() => {
+    const {
+      createRuntimeYouTubeArchiveWaitRecorder,
+      createRuntimeYouTubeRender,
+      createRuntimeYouTubeRenderAuthentication,
+    } = require('./hetzner-media') as typeof import('./hetzner-media');
+    const { createMediaActivities } =
+      require('../../../process-audio/src/temporal/activities') as typeof import('../../../process-audio/src/temporal/activities');
+    const { createMediaProjection } = require('./media-projection') as typeof import('./media-projection');
+    const assertMediaActorInTransaction = async (
+      tx: Parameters<typeof store.assertCurrentInTransaction>[0],
+      ref: DurableJobRef
+    ) => {
+      const intent = await store.assertCurrentInTransaction(tx, ref);
+      await authorizeActor(intent, tx);
+      return intent;
+    };
+    const media = createMediaActivities({
+      requireRemoteYouTube: witness?.cloudRun !== undefined,
+      recordYouTubeArchiveWait: createRuntimeYouTubeArchiveWaitRecorder({
+        projectId,
+        firestore: db,
+        witness,
+        assertCurrent: assertMediaActorInTransaction,
+      }),
+      renderYouTube: createRuntimeYouTubeRender({
+        projectId,
+        firestore: db,
+        witness,
+        bucket: firebaseAdmin.storage().bucket(),
+        assertCurrent: assertMediaActorInTransaction,
+      }),
+      recoverYouTubeRenderAuthentication: createRuntimeYouTubeRenderAuthentication({
+        projectId,
+        firestore: db,
+        witness,
+        assertCurrent: assertMediaActorInTransaction,
+      }),
+      assertAuthorizedInTransaction: assertMediaActorInTransaction,
+      assertAuthorized: assertCurrent,
       projectId,
       firestore: db,
-      witness,
-      assertCurrent: assertMediaActorInTransaction,
-    }),
-    assertAuthorizedInTransaction: assertMediaActorInTransaction,
-    assertAuthorized: assertCurrent,
-    projectId,
-    firestore: db,
-    database: firebaseAdmin.database(),
-    bucket: diagnosticMedia?.bucket ?? firebaseAdmin.storage().bucket(),
-    ...(diagnosticMedia
-      ? {
-          recoveryArtifactRegistry: {
-            operationId: diagnosticMedia.operationId,
-            releaseId: diagnosticMedia.releaseId,
-            bucketName: diagnosticMedia.bucket.name,
-          },
-        }
-      : {}),
-    ytdlpPath: process.env.YTDLP_PATH || '/usr/local/bin/yt-dlp',
-    projectJob: async (ref, value) => {
-      const patch = createMediaProjection(await store.loadJob(ref), value, Context.current().info.attempt, Date.now());
-      if (patch) await project(ref, patch);
-    },
-  });
-  const artifactCleanup = createMediaArtifactCleanupActivities({
-    firestore: db,
-    bucket: firebaseAdmin.storage().bucket(),
-    projectId,
-    loadIntent: store.loadIntent,
-    assertAuthorized: assertCurrent,
-    assertCurrentInTransaction,
-  });
+      database: firebaseAdmin.database(),
+      bucket: diagnosticMedia?.bucket ?? firebaseAdmin.storage().bucket(),
+      ...(diagnosticMedia
+        ? {
+            recoveryArtifactRegistry: {
+              operationId: diagnosticMedia.operationId,
+              releaseId: diagnosticMedia.releaseId,
+              bucketName: diagnosticMedia.bucket.name,
+            },
+          }
+        : {}),
+      ytdlpPath: process.env.YTDLP_PATH || '/usr/local/bin/yt-dlp',
+      projectJob: async (ref, value) => {
+        const patch = createMediaProjection(
+          await store.loadJob(ref),
+          value,
+          Context.current().info.attempt,
+          Date.now()
+        );
+        if (patch) await project(ref, patch);
+      },
+    });
 
-  const configurations = loadSearchConfigurations(projectId, selectedQueues);
-  const search = createSearchActivities({
-    firestore: db,
-    configurations,
-    loadIntent: store.loadIntent,
-    assertCurrent,
-    assertCurrentInTransaction,
-    project,
-    enqueueDocument: async (input) => {
-      const jobId = createHash('sha256')
-        .update(JSON.stringify([projectId, input.requestId]))
-        .digest('hex');
-      const ref = { projectId, jobId };
-      const entity = {
-        type: 'maintenance' as const,
-        id: createHash('sha256').update(`${input.instanceId}:${input.documentPath}`).digest('hex'),
-      };
-      await db.runTransaction(async (tx) => {
-        const job = await tx.get(db.collection('durableJobs').doc(jobId));
-        const entityDoc = db.collection('durableJobEntities').doc(durableEntityKey(projectId, entity, 'search.sync'));
-        const entityState = await tx.get(entityDoc);
-        if (job.exists) return;
-        await assertAdmissionReleaseInTransaction(tx, db, 'search.sync', { continuation: true });
-        store.createInTransaction(tx, {
-          ref,
-          kind: 'search.sync',
-          entity,
-          actorUid: 'system:search',
-          payload: input,
-          requestId: input.requestId,
-          generation: (entityState.data()?.generation ?? 0) + 1,
-          createdAt: Date.now(),
-          dispatch: {
-            ref,
-            workflowType: 'SearchDocument',
-            workflowId: `search:${projectId}:${jobId}`,
-            taskQueue: 'urm-orchestration',
-          },
-        });
-      });
-      return ref;
-    },
+    return media;
   });
   const retrySteps: Record<string, { id: string; label: string }> = {
     preparePublishingDeletePlan: { id: 'delete-plan', label: 'Prepare deletion' },
@@ -651,7 +643,7 @@ export function createRuntimeActivities(
       executions.run(name, args, stepIds(name, args), async () => {
         try {
           if (
-            (name in publishing &&
+            (publishingNames.has(name) &&
               ![
                 'loadPublishingPlan',
                 'projectPublishingAttention',
@@ -695,7 +687,7 @@ export function createRuntimeActivities(
           // already registered SDK execution. Establish it before source work,
           // rather than waiting for the provider result to create the step.
           const publishingStep =
-            name in publishing && !publishingControlNamesForStart.has(name)
+            publishingNames.has(name) && !publishingControlNamesForStart.has(name)
               ? retrySteps[name] ?? publishingAdditionalStarts[name]
               : publishingEntityStarts.has(name)
               ? retrySteps[name]
@@ -722,17 +714,6 @@ export function createRuntimeActivities(
     names: readonly K[]
   ): Pick<T, K> =>
     Object.fromEntries(Object.entries(activities).filter(([name]) => names.includes(name as K))) as Pick<T, K>;
-  const mediaControls = select(media, [
-    'prepareMedia',
-    'publishMedia',
-    'projectMediaWaiting',
-    'projectMediaFailure',
-    'cleanupMedia',
-    'registerMediaObserver',
-    'readMediaObservers',
-    'readMediaCompletion',
-    'requestMediaCancellation',
-  ] as const);
   const artifactControlNames = ['loadMediaCleanupPlan'] as const;
   const publishingControlNames = [
     'loadPublishingPlan',
@@ -752,24 +733,34 @@ export function createRuntimeActivities(
     'releaseDeletedSermonArtifacts',
     'leasePublishingAudio',
   ] as const;
-  const accountActivities = createAccountActivities({
-    ...shared,
-    assertCurrent: async (ref) => {
-      await db.runTransaction(async (tx) => {
-        await store.assertCurrentInTransaction(tx, ref);
-      });
-    },
-  });
   const accountControlNames = ['validateAccountOperation', 'reportAccountAttention'] as const;
-  const bundleActivities = createBundleActivities(shared);
   const bundleControlNames = ['resolveLatestBundleJob'] as const;
   const omit = <T extends object, K extends Extract<keyof T, string>>(activities: T, names: readonly K[]): Omit<T, K> =>
     Object.fromEntries(Object.entries(activities).filter(([name]) => !names.includes(name as K))) as Omit<T, K>;
   const factories = {
-    'urm-orchestration': () =>
-      protect({
+    'urm-orchestration': () => {
+      const { publishing, publishingMedia, entities, accountActivities, bundleActivities, artifactCleanup } =
+        getPublishing();
+      const lifecycle = createLifecycleActivities(store);
+      return protect({
+        ...(projectId === 'urm-app-staging'
+          ? {
+              registerMediaObserver: observers.registerMediaObserver,
+              readMediaCompletion: observers.readMediaCompletion,
+              beginDurableJob: lifecycle.beginDurableJob,
+              finishDurableJob: lifecycle.finishDurableJob,
+              loadPublishingPlan: publishing.loadPublishingPlan,
+              resolveLatestBundleJob: bundleActivities.resolveLatestBundleJob,
+              validateAccountOperation: accountActivities.validateAccountOperation,
+            }
+          : {}),
         repairPublishingCritical: async (ref: DurableJobRef, certificateId: string) => {
-          const simulatorStop = await readSandboxListStopHandoff(db, ref, certificateId, store.assertCurrentInTransaction);
+          const simulatorStop = await readSandboxListStopHandoff(
+            db,
+            ref,
+            certificateId,
+            store.assertCurrentInTransaction
+          );
           if (simulatorStop) return simulatorStop;
           const certificate = await criticalRepair.loadCertificate(ref, certificateId);
           const affectedSteps = await readAuthoritativeCriticalRepairStepIds(ref, certificate, db);
@@ -912,10 +903,37 @@ export function createRuntimeActivities(
         ...omit(entities, entityControlNames),
         ...omit(accountActivities, accountControlNames),
         ...omit(bundleActivities, bundleControlNames),
-      }),
-    'urm-controls': () =>
-      protect({
-        ...mediaControls,
+      });
+    },
+    'urm-controls': () => {
+      const { publishing, publishingMedia, entities, accountActivities, bundleActivities, artifactCleanup } =
+        getPublishing();
+      const { createEmailControlActivities } =
+        require('../activities/email/controls') as typeof import('../activities/email/controls');
+      const { createReviewedCreateActivities } = require('./reviewed-create') as typeof import('./reviewed-create');
+      const { createCriticalRepairCompilationActivities } =
+        require('./private-compilation') as typeof import('./private-compilation');
+      const { createProviderOrphanReviewActivities } =
+        require('../../../../functions/src/temporal/publishing/orphanReview') as typeof import('../../../../functions/src/temporal/publishing/orphanReview');
+
+      const { createImageControlActivities } =
+        require('../../../../functions/src/temporal/images/activities') as typeof import('../../../../functions/src/temporal/images/activities');
+      const { createSearchControlActivities } =
+        require('../activities/search/controls') as typeof import('../activities/search/controls');
+      // A review or cancellation check does not need the native audio stack.
+      // Preserve the same protected activity surface and resolve media only on use.
+      type Media = ReturnType<typeof getMedia>;
+      return protect({
+        ...observers,
+        prepareMedia: (...args: Parameters<Media['prepareMedia']>) => getMedia().prepareMedia(...args),
+        publishMedia: (...args: Parameters<Media['publishMedia']>) => getMedia().publishMedia(...args),
+        projectMediaWaiting: (...args: Parameters<Media['projectMediaWaiting']>) =>
+          getMedia().projectMediaWaiting(...args),
+        projectMediaFailure: (...args: Parameters<Media['projectMediaFailure']>) =>
+          getMedia().projectMediaFailure(...args),
+        cleanupMedia: (...args: Parameters<Media['cleanupMedia']>) => getMedia().cleanupMedia(...args),
+        requestMediaCancellation: (...args: Parameters<Media['requestMediaCancellation']>) =>
+          getMedia().requestMediaCancellation(...args),
         ...select(artifactCleanup, artifactControlNames),
         ...select(publishingMedia, publishingMediaControlNames),
         ...select(publishing, publishingControlNames),
@@ -927,7 +945,12 @@ export function createRuntimeActivities(
         requestSandboxListNativeCancellation: async (ref: DurableJobRef, certificateId: string) => {
           if (!client) throw new Error('SANDBOX_LIST_NATIVE_CANCELLATION_UNAVAILABLE');
           await requestSandboxListNativeCancellation(
-            db, client, ref, certificateId, executions.current(), store.assertCurrentInTransaction
+            db,
+            client,
+            ref,
+            certificateId,
+            executions.current(),
+            store.assertCurrentInTransaction
           );
         },
         ...createLifecycleActivities(store, {
@@ -944,11 +967,18 @@ export function createRuntimeActivities(
         }),
         ...createSearchControlActivities({ firestore: db, project }),
         ...createProviderOrphanReviewActivities(db, projectId, project),
-      }),
-    'urm-media': () => protect(media),
-    'urm-email': () => protect(createEmailActivities({ db, store, projectId })),
-    'urm-images': () =>
-      protect(
+      });
+    },
+    'urm-media': () => protect(getMedia()),
+    'urm-email': () => {
+      const { createEmailActivities } = require('../activities/email') as typeof import('../activities/email');
+
+      return protect(createEmailActivities({ db, store, projectId }));
+    },
+    'urm-images': () => {
+      const { createImageActivities } =
+        require('../../../../functions/src/temporal/images/activities') as typeof import('../../../../functions/src/temporal/images/activities');
+      return protect(
         createImageActivities({
           imagesBucket: getFirebaseImagesBucket(),
           getActor: (uid: string) => firebaseAdmin.auth().getUser(uid),
@@ -961,9 +991,64 @@ export function createRuntimeActivities(
           recordStep,
           project,
         })
-      ),
-    'urm-search': () =>
-      protect({
+      );
+    },
+    'urm-search': () => {
+      const { loadSearchConfigurations } = require('./search-config') as typeof import('./search-config');
+
+      const { createSearchActivities } = require('../activities/search') as typeof import('../activities/search');
+      const { assertAdmissionReleaseInTransaction } =
+        require('../../../../functions/src/temporal/releaseControl') as typeof import('../../../../functions/src/temporal/releaseControl');
+      const configurations = loadSearchConfigurations(projectId, selectedQueues);
+      const search = createSearchActivities({
+        firestore: db,
+        configurations,
+        loadIntent: store.loadIntent,
+        assertCurrent,
+        assertCurrentInTransaction,
+        project,
+        enqueueDocument: async (input) => {
+          const jobId = createHash('sha256')
+            .update(JSON.stringify([projectId, input.requestId]))
+            .digest('hex');
+          const ref = { projectId, jobId };
+          const entity = {
+            type: 'maintenance' as const,
+            id: createHash('sha256').update(`${input.instanceId}:${input.documentPath}`).digest('hex'),
+          };
+          await db.runTransaction(async (tx) => {
+            const job = await tx.get(db.collection('durableJobs').doc(jobId));
+            const entityDoc = db
+              .collection('durableJobEntities')
+              .doc(durableEntityKey(projectId, entity, 'search.sync'));
+            const entityState = await tx.get(entityDoc);
+            if (job.exists) return;
+            await assertAdmissionReleaseInTransaction(tx, db, 'search.sync', { continuation: true });
+            store.createInTransaction(tx, {
+              ref,
+              kind: 'search.sync',
+              entity,
+              actorUid: 'system:search',
+              payload: input,
+              requestId: input.requestId,
+              generation: (entityState.data()?.generation ?? 0) + 1,
+              createdAt: Date.now(),
+              dispatch: {
+                ref,
+                workflowType: 'SearchDocument',
+                workflowId: `search:${projectId}:${jobId}`,
+                taskQueue: 'urm-orchestration',
+              },
+            });
+          });
+          return ref;
+        },
+      });
+
+      return protect({
+        ...(projectId === 'urm-app-staging'
+          ? select(search, ['confirmSearchPage', 'finishSearch', 'finishSearchBackfill'] as const)
+          : {}),
         syncSearchDocument: async (...args: Parameters<typeof search.syncSearchDocument>) => {
           await store.assertCurrent(args[0]);
           return search.syncSearchDocument(...args);
@@ -972,7 +1057,8 @@ export function createRuntimeActivities(
           await store.assertCurrent(args[0]);
           return search.searchBackfillPage(...args);
         },
-      }),
+      });
+    },
   };
   const queues = Object.fromEntries(
     selectedQueues.map((queue) => [queue, factories[queue as keyof typeof factories]()])

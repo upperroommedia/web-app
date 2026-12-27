@@ -1,3 +1,4 @@
+import { mediaDocuments, matchesMediaRef as matches } from './media-documents';
 import { awaitYouTubeRenderDrain } from './hetzner-render-drain';
 import { isDeepStrictEqual } from 'node:util';
 import { youtubeRenderOutput } from './hetzner-render-output';
@@ -12,7 +13,7 @@ import type { Database } from 'firebase-admin/database';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { AddIntroOutroInputType } from '@upperroom/contracts/addIntroOutro/types';
 import {
   computeProcessAudioRequestVersion,
@@ -108,12 +109,6 @@ export interface MediaActivityDependencies {
   checkAuthenticatedMedia?: (ref: MediaJobRef) => Promise<{ ready: boolean; generation: string | null }>;
 }
 
-const matches = (left: MediaJobRef | undefined, right: MediaJobRef) =>
-  left?.jobId === right.jobId &&
-  left.projectId === right.projectId &&
-  left.revision === right.revision &&
-  left.requestVersion === right.requestVersion;
-
 export function storagePathFromMediaUrl(value: string, bucket: string): string {
   if (!value.includes('://')) return value;
   const url = new URL(value);
@@ -141,22 +136,7 @@ export function createMediaActivities(dependencies: MediaActivityDependencies): 
     dependencies.requireRemoteYouTube || dependencies.acquireYouTubeSource || dependencies.renderYouTube
       ? undefined
       : dependencies.checkAuthenticatedMedia ?? createMediaAuthenticationProbe(dependencies);
-  const requestDoc = (ref: MediaJobRef) => db.collection('temporalMediaRequests').doc(ref.jobId);
-  const stateDoc = (ref: MediaJobRef) => db.collection('temporalMediaState').doc(ref.sermonId);
-  const sermonDoc = (ref: MediaJobRef) => db.collection('sermons').doc(ref.sermonId);
-  const validRef = (ref: MediaJobRef) => {
-    if (
-      ref.projectId !== dependencies.projectId ||
-      (recovery &&
-        (ref.jobId !== 'media-recovery-' + recovery.operationId || ref.sermonId !== ref.jobId || ref.revision !== 1)) ||
-      !/^[A-Za-z0-9_-]+$/.test(ref.jobId) ||
-      !/^[A-Za-z0-9_-]+$/.test(ref.sermonId) ||
-      !/^[a-f0-9]{16}$/.test(ref.requestVersion) ||
-      !Number.isSafeInteger(ref.revision) ||
-      ref.revision < 1
-    )
-      throw ApplicationFailure.nonRetryable('Invalid media job reference', 'INVALID_MEDIA_REFERENCE');
-  };
+  const { requestDoc, stateDoc, sermonDoc, validRef, observers } = mediaDocuments(db, dependencies.projectId, recovery);
   const load = async (ref: MediaJobRef): Promise<PrivateRequest> => {
     validRef(ref);
     const snapshot = await requestDoc(ref).get();
@@ -939,37 +919,7 @@ export function createMediaActivities(dependencies: MediaActivityDependencies): 
       )
         await releaseMediaJobArtifacts(db, ref);
     },
-    registerMediaObserver: async (ref, workflowId) => {
-      validRef(ref);
-      if (typeof workflowId !== 'string' || !workflowId || workflowId.length > 1024)
-        throw ApplicationFailure.nonRetryable('Invalid media observer reference', 'INVALID_MEDIA_OBSERVER');
-      const id = createHash('sha256').update(workflowId).digest('hex');
-      await requestDoc(ref).collection('observers').doc(id).set({ workflowId });
-    },
-    readMediaObservers: async (ref) => {
-      validRef(ref);
-      const observers = await requestDoc(ref).collection('observers').limit(100).get();
-      return observers.docs
-        .map((document) => document.get('workflowId'))
-        .filter((value): value is string => typeof value === 'string');
-    },
-    readMediaCompletion: async (ref) => {
-      validRef(ref);
-      const [job, state, sermon] = await Promise.all([
-        db.collection('durableJobs').doc(ref.jobId).get(),
-        stateDoc(ref).get(),
-        sermonDoc(ref).get(),
-      ]);
-      const status = job.get('state');
-      if (status === 'succeeded') {
-        // A newer revision must never be mistaken for this parent's required audio result.
-        if (sermon.get('audioArtifacts.jobId') !== ref.jobId || !matches(state.get('ref'), ref))
-          return { kind: 'superseded' };
-        return { kind: 'succeeded' };
-      }
-      if (status === 'failed' || status === 'cancelled' || status === 'superseded') return { kind: status };
-      return { kind: 'pending' };
-    },
+    ...observers,
     requestMediaCancellation: async (ref) => {
       validRef(ref);
       await db.runTransaction(async (transaction) => {

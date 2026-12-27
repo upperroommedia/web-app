@@ -1,3 +1,4 @@
+import { routineQueue } from '../routine-queue';
 import {
   ActivityCancellationType,
   isCancellation,
@@ -22,13 +23,16 @@ const activities = proxyActivities<
   cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
   retry: { initialInterval: '1 second', maximumInterval: '1 minute', maximumAttempts: 12 },
 });
-const controls = proxyActivities<Pick<Activities, 'validateAccountOperation' | 'reportAccountAttention'>>({
-  taskQueue: 'urm-controls',
-  startToCloseTimeout: '1 minute',
-  heartbeatTimeout: '30 seconds',
-  cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-  retry: { maximumAttempts: 12 },
-});
+const projectionsOn = (taskQueue: string) =>
+  proxyActivities<Pick<Activities, 'validateAccountOperation' | 'reportAccountAttention'>>({
+    taskQueue,
+    startToCloseTimeout: '1 minute',
+    heartbeatTimeout: '30 seconds',
+    cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+    retry: { maximumAttempts: 12 },
+  });
+const controls = projectionsOn('urm-controls');
+const routine = (projectId: string) => projectionsOn(routineQueue(projectId, 'urm-orchestration'));
 // The speaker domain already has receipts, but ambiguous external creation must
 // enter review rather than automatically reissuing an entire provider mutation.
 const speaker = proxyActivities<Pick<Activities, 'createAccountSpeaker'>>({
@@ -108,7 +112,7 @@ async function runAccountWorkflow(
   return withDurableLifecycle(
     ref,
     async () => {
-      await run('validate', () => controls.validateAccountOperation(ref));
+      await run('validate', () => routine(ref.projectId).validateAccountOperation(ref));
       await run('claims', () => activities.applyAccountClaims(ref));
       await run('sessions', () => activities.revokeAccountSessions(ref));
       await run('speaker', () => speaker.createAccountSpeaker(ref));

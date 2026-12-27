@@ -1,3 +1,4 @@
+import { routineQueue } from './routine-queue';
 import {
   ActivityCancellationType,
   CancellationScope,
@@ -8,12 +9,14 @@ import {
 } from '@temporalio/workflow';
 import type { DurableJobRef } from '@upperroom/contracts/temporal';
 import type { LifecycleActivities } from '../activities/lifecycle';
-const lifecycle = proxyActivities<LifecycleActivities>({
-  taskQueue: 'urm-controls',
-  startToCloseTimeout: '30 seconds',
-  cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-  retry: { initialInterval: '1 second', maximumInterval: '30 seconds', maximumAttempts: 12 },
-});
+const lifecycleOn = (taskQueue: string) =>
+  proxyActivities<LifecycleActivities>({
+    taskQueue,
+    startToCloseTimeout: '30 seconds',
+    cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+    retry: { initialInterval: '1 second', maximumInterval: '30 seconds', maximumAttempts: 12 },
+  });
+const lifecycle = lifecycleOn('urm-controls');
 export async function withDurableLifecycle<T>(
   ref: DurableJobRef,
   operation: () => Promise<T>,
@@ -27,6 +30,10 @@ export async function withDurableLifecycle<T>(
     criticalRepairCertificateId?: string;
   } = {}
 ): Promise<T> {
+  const ordinary =
+    options.reviewOnly || options.criticalRepairCertificateId || options.cleanupOnly || options.continuingAttention
+      ? lifecycle
+      : lifecycleOn(routineQueue(ref.projectId, 'urm-orchestration'));
   const reportRepairFailure = async () => {
     for (;;) {
       try {
@@ -53,9 +60,9 @@ export async function withDurableLifecycle<T>(
         await CancellationScope.nonCancellable(reportRepairFailure);
       }
     } else if (options.cleanupOnly) await lifecycle.beginDurableCleanup(ref);
-    else if (!options.continuingAttention) await lifecycle.beginDurableJob(ref);
+    else if (!options.continuingAttention) await ordinary.beginDurableJob(ref);
     const result = await operation();
-    await lifecycle.finishDurableJob(
+    await ordinary.finishDurableJob(
       ref,
       (options.reviewOnly && !options.reviewedDesiredResume?.()) ||
         options.cleanupOnly ||

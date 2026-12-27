@@ -1,3 +1,4 @@
+import { routineQueue } from '../routine-queue';
 import {
   ActivityCancellationType,
   CancellationScope,
@@ -32,11 +33,14 @@ function imageActivities(): ImageWork {
     ...(workflowInfo().taskQueue === 'urm-orchestration' && { taskQueue: 'urm-images' }),
   });
 }
-const controls = proxyActivities<Pick<ImageActivities, 'finishImage' | 'getImageDisposition'>>({
-  taskQueue: 'urm-controls',
-  startToCloseTimeout: '2 minutes',
-  cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-});
+const projectionsOn = (taskQueue: string) =>
+  proxyActivities<Pick<ImageActivities, 'finishImage' | 'getImageDisposition'>>({
+    taskQueue,
+    startToCloseTimeout: '2 minutes',
+    cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+  });
+const controls = projectionsOn('urm-controls');
+const routine = (projectId: string) => projectionsOn(routineQueue(projectId, 'urm-images'));
 export const imageResume = defineSignal('image.resume');
 interface ImageAttentionContinuation {
   schemaVersion: 1;
@@ -46,6 +50,7 @@ interface ImageAttentionContinuation {
 export async function ImageIngest(ref: DurableJobRef, attention?: ImageAttentionContinuation): Promise<void> {
   assertAttentionContinuation(attention);
   const activities = imageActivities();
+  const projection = routine(ref.projectId);
   let resumed = attention?.resumeRequested ?? false;
   setHandler(imageResume, () => {
     resumed = true;
@@ -81,7 +86,7 @@ export async function ImageIngest(ref: DurableJobRef, attention?: ImageAttention
       await makeContinueAsNewFunc<typeof ImageIngest>({ initialVersioningBehavior: 'AUTO_UPGRADE' })(ref);
     if (workflowInfo().continueAsNewSuggested) await continueAsNew<typeof ImageIngest>(ref);
     try {
-      const disposition = await controls.getImageDisposition(ref);
+      const disposition = await projection.getImageDisposition(ref);
       if (disposition === 'additional_review') {
         await controls.finishImage(ref, 'needs_attention', 'ImageAdditionalAllocationReview');
         await sleep('1 minute');
@@ -95,7 +100,7 @@ export async function ImageIngest(ref: DurableJobRef, attention?: ImageAttention
       await activities.allocateImage(ref);
       await activities.uploadImageBytes(ref);
       await activities.commitImage(ref);
-      await controls.finishImage(ref, 'succeeded');
+      await projection.finishImage(ref, 'succeeded');
       return;
     } catch (error) {
       if ((error as { cause?: { type?: string } })?.cause?.type === 'STALE_GENERATION') {
@@ -115,6 +120,7 @@ export async function ImageIngest(ref: DurableJobRef, attention?: ImageAttention
 export async function ImageDelete(ref: DurableJobRef, attention?: ImageAttentionContinuation): Promise<void> {
   assertAttentionContinuation(attention);
   const activities = imageActivities();
+  const projection = routine(ref.projectId);
   let resumed = attention?.resumeRequested ?? false;
   setHandler(imageResume, () => {
     resumed = true;
@@ -149,7 +155,7 @@ export async function ImageDelete(ref: DurableJobRef, attention?: ImageAttention
   while (true) {
     try {
       await activities.deleteImageProviders(ref);
-      await controls.finishImage(ref, 'succeeded');
+      await projection.finishImage(ref, 'succeeded');
       return;
     } catch (error) {
       if ((error as { cause?: { type?: string } })?.cause?.type === 'STALE_GENERATION') {

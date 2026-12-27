@@ -1,3 +1,4 @@
+import { routineQueue, useStagingRouting } from '../routine-queue';
 import { ApplicationFailure, ActivityFailure } from '@temporalio/common';
 import {
   ActivityCancellationType,
@@ -72,12 +73,17 @@ export async function SermonAudioCoordinator(input: MediaCoordinatorInput): Prom
       | 'readMediaObservers'
     >
   >({
-    taskQueue: input.controlTaskQueue ?? 'urm-controls',
+    taskQueue:
+      input.controlTaskQueue ??
+      (input.mediaTaskQueue === 'urm-media' ? routineQueue(input.initial.projectId, 'urm-media') : 'urm-controls'),
     startToCloseTimeout: '3 minutes',
     scheduleToCloseTimeout: '30 minutes',
     cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
     retry: { initialInterval: '5 seconds', maximumInterval: '1 minute', maximumAttempts: 10 },
   });
+  // Signal-With-Start handles later edits. Close before the scale-down window
+  // so an idle coordinator does not need a new instance just to expire.
+  const idleTimeout = useStagingRouting(input.initial.projectId, 'staging-audio-idle-v1') ? '30 seconds' : '10 minutes';
   let desired = input.initial;
   let current: MediaJobRef | null = null;
   let phase = 'queued';
@@ -107,7 +113,7 @@ export async function SermonAudioCoordinator(input: MediaCoordinatorInput): Prom
 
   const superseded = (ref: MediaJobRef) => desired.revision > ref.revision;
   while (true) {
-    if (!(await condition(() => desired.revision > completedRevision, '10 minutes'))) {
+    if (!(await condition(() => desired.revision > completedRevision, idleTimeout))) {
       await condition(allHandlersFinished);
       if (desired.revision <= completedRevision) return;
     }
@@ -403,6 +409,7 @@ interface AwaitMediaInput {
   ref: MediaJobRef;
   mediaTaskQueue: string;
   controlTaskQueue?: string;
+  observerTaskQueue?: 'urm-orchestration';
   nextCheckMs?: number;
 }
 type MediaCompletion = { kind: 'succeeded' | 'failed' | 'cancelled' | 'superseded' };
@@ -429,7 +436,7 @@ export async function DrainSermonAudio(input: AwaitMediaInput): Promise<MediaCom
 
 /** A bounded dependency execution observes the sole coordinator; it never starts a second processor. */
 export async function AwaitSermonAudio(input: AwaitMediaInput): Promise<MediaCompletion> {
-  const observations = proxyActivities<
+  const controls = proxyActivities<
     Pick<MediaActivities, 'registerMediaObserver' | 'readMediaCompletion' | 'requestMediaCancellation'>
   >({
     taskQueue: input.controlTaskQueue ?? 'urm-controls',
@@ -438,6 +445,16 @@ export async function AwaitSermonAudio(input: AwaitMediaInput): Promise<MediaCom
     retry: { initialInterval: '5 seconds', maximumInterval: '1 minute' },
     cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
   });
+  const observations =
+    input.observerTaskQueue && input.ref.projectId === 'urm-app-staging'
+      ? proxyActivities<Pick<MediaActivities, 'registerMediaObserver' | 'readMediaCompletion'>>({
+          taskQueue: input.observerTaskQueue,
+          startToCloseTimeout: '1 minute',
+          scheduleToCloseTimeout: '30 minutes',
+          retry: { initialInterval: '5 seconds', maximumInterval: '1 minute' },
+          cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+        })
+      : controls;
   let notified = false;
   let phase = 'registering';
   setHandler(defineQuery<string>('media.dependencyState'), () => phase);
@@ -471,7 +488,7 @@ export async function AwaitSermonAudio(input: AwaitMediaInput): Promise<MediaCom
     phase = 'cancelling';
     // Cancellation acknowledgement to the parent is delayed until native work has stopped and settled.
     await CancellationScope.nonCancellable(async () => {
-      await observations.requestMediaCancellation(input.ref);
+      await controls.requestMediaCancellation(input.ref);
       try {
         await getExternalWorkflowHandle(`audio:${input.ref.projectId}:${input.ref.sermonId}`).signal(
           mediaCancel,
@@ -480,8 +497,10 @@ export async function AwaitSermonAudio(input: AwaitMediaInput): Promise<MediaCom
       } catch {
         /* Reconcile completed/coordinator-restarted work from the persisted status. */
       }
-      while ((await observations.readMediaCompletion(input.ref)).kind === 'pending')
+      while ((await controls.readMediaCompletion(input.ref)).kind === 'pending') {
         await condition(() => notified, '30 seconds');
+        notified = false;
+      }
     });
     throw error;
   }

@@ -1,3 +1,4 @@
+import { routineQueue, useStagingRouting } from '../routine-queue';
 import { CancelledFailure } from '@temporalio/common';
 import { AwaitSermonAudio, DrainSermonAudio } from '../media';
 import type { MediaJobRef } from '../../../../../apps/process-audio/src/temporal/types';
@@ -29,12 +30,13 @@ import type {
 } from '../../../../../functions/src/temporal/publishing/types';
 
 type Activities = ReturnType<typeof createPublishingActivities>;
-const read = proxyActivities<Pick<Activities, 'loadPublishingPlan'>>({
-  taskQueue: 'urm-controls',
-  startToCloseTimeout: '30 seconds',
-  cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-  retry: { maximumAttempts: 5 },
-});
+const routine = (projectId: string) =>
+  proxyActivities<Pick<Activities, 'loadPublishingPlan'>>({
+    taskQueue: routineQueue(projectId, 'urm-orchestration'),
+    startToCloseTimeout: '30 seconds',
+    cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+    retry: { maximumAttempts: 5 },
+  });
 // Membership mutations may create overflow resources. Retries are explicit after
 // receipts/reconciliation, never implicit whole-operation replays.
 const mutate = proxyActivities<Omit<Activities, 'loadPublishingPlan'>>({
@@ -248,9 +250,7 @@ async function executePublishingWorkflow(
           encodingChecks < 5;
         // Only confirmed contention is eligible. The workflow sandbox supplies
         // seeded randomness so simultaneous publications separate on replay too.
-        const delayMs = fastListRetry
-          ? 1_000 * 2 ** encodingChecks + Math.floor(Math.random() * 1_000)
-          : 30_000;
+        const delayMs = fastListRetry ? 1_000 * 2 ** encodingChecks + Math.floor(Math.random() * 1_000) : 30_000;
         encodingChecks += 1;
         await sleep(delayMs);
         continue;
@@ -360,7 +360,7 @@ async function executePublishingWorkflow(
         if (continuation.cleanupOnly || criticalCertificateId)
           throw new CancelledFailure('Continue cancellation cleanup');
         return await desiredScope.run(async () => {
-          const plan = reviewedPlan ?? (await read.loadPublishingPlan(ref));
+          const plan = reviewedPlan ?? (await routine(ref.projectId).loadPublishingPlan(ref));
           if (plan.action === 'publish') {
             const soundcloud = plan.soundcloud
               ? (async () => {
@@ -427,7 +427,16 @@ async function executePublishingWorkflow(
               const audioRef = await media.preparePublishingAudio(ref);
               const outcome = await executeChild(AwaitSermonAudio, {
                 workflowId: `publishing-audio:${ref.projectId}:${ref.jobId}`,
-                args: [{ ref: audioRef, mediaTaskQueue: 'urm-media', controlTaskQueue: 'urm-controls' }],
+                args: [
+                  {
+                    ref: audioRef,
+                    mediaTaskQueue: 'urm-media',
+                    controlTaskQueue: 'urm-controls',
+                    ...(useStagingRouting(ref.projectId, 'staging-media-observers-v1')
+                      ? { observerTaskQueue: 'urm-orchestration' as const }
+                      : {}),
+                  },
+                ],
               });
               if (outcome.kind !== 'succeeded')
                 throw ApplicationFailure.nonRetryable(
