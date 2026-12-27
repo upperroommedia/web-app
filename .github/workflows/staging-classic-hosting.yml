@@ -33,8 +33,6 @@ jobs:
     if: github.ref == 'refs/heads/staging'
     runs-on: ubuntu-latest
     timeout-minutes: 75
-    env:
-      GOOGLE_CLOUD_QUOTA_PROJECT: urm-app-staging
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/setup-backend-deploy
