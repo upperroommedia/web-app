@@ -10,7 +10,10 @@ jest.mock('../firebase/firestore', () => ({
   getDocsFromCache: () => mockDocs(),
 }));
 jest.mock('../firebase/database', () => ({ ref: jest.fn(), get: () => mockGet() }));
-jest.mock('../shared/firebaseProjectConfig', () => ({ getFirebaseFunctionsBaseUrl: () => 'https://example.test' }));
+jest.mock('../shared/firebaseProjectConfig', () => ({
+  getFirebaseFunctionsBaseUrl: () => 'https://example.test',
+  getFirebaseDatabaseUrl: () => 'https://urm-app-staging-default-rtdb.firebaseio.com/',
+}));
 jest.mock('../../../packages/shared/firebase/demoEmulatorMode', () => ({ isDemoEmulatorMode: false }));
 
 const path = 'bundles/durable/subtitles/job-' + 'a'.repeat(48) + '/12d5afc9-2262-485d-bae9-aef28f0b6ac5.bin';
@@ -48,7 +51,13 @@ beforeEach(() => {
     configurable: true,
     value: { location: { hostname: 'staging.uploader.upperroommedia.org' } },
   });
-  globalThis.fetch = fetchMock;
+  globalThis.fetch = async (input, init) => {
+    if (String(input).startsWith('https://urm-app-staging-default-rtdb.firebaseio.com/')) {
+      const value = await mockGet(String(input), init);
+      return Response.json(value.val());
+    }
+    return fetchMock(input, init);
+  };
   fetchMock
     .mockReset()
     .mockImplementation(
@@ -85,6 +94,15 @@ test('coalesces reads, reuses an exact published version across reloads, and inv
   const m = await manager();
   await Promise.all([m.getData(), m.getData()]);
   expect(mockGet).toHaveBeenCalledTimes(1);
+  expect(mockGet).toHaveBeenCalledWith(
+    'https://urm-app-staging-default-rtdb.firebaseio.com/bundle-metadata/subtitle-bundle.json',
+    expect.objectContaining({
+      credentials: 'omit',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      redirect: 'error',
+    })
+  );
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(fetchMock.mock.calls[0][0]).toBe(
     'https://firebasestorage.googleapis.com/v0/b/urm-app-staging.firebasestorage.app/o/' +
@@ -129,4 +147,12 @@ test('production never contacts staging storage', async () => {
   const m = await manager();
   await m.getData();
   expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['https://example.test/createsubtitlebundle']);
+});
+
+test('unavailable public metadata falls back to the canonical endpoint without a Storage guess', async () => {
+  mockGet.mockRejectedValueOnce(new Error('unreachable'));
+  const m = await manager();
+  await expect(m.getData()).resolves.toEqual([{ id: 'category' }]);
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['https://example.test/createsubtitlebundle']);
+  expect(storage.size).toBe(0);
 });
