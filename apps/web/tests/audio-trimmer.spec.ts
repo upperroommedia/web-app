@@ -166,6 +166,61 @@ test.describe('Audio trimmer', () => {
     }
   );
 
+  test('YouTube preview distinguishes a failed script from error 153 and retries the same link', async ({
+    authenticatedMedia: { page },
+  }) => {
+    let requests = 0;
+    await page.route('https://www.youtube.com/iframe_api', async (route) => {
+      if (++requests === 1) return route.abort();
+      // Exercise the real script loader and player callbacks without external requests.
+      await route.fulfill({
+        contentType: 'application/javascript',
+        body: `
+          let cues = 0;
+          window.YT = {
+            PlayerState: { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 },
+            Player: class {
+              constructor(node, { events }) {
+                this.events = events;
+                this.ready = false;
+                queueMicrotask(() => events.onReady({ target: this }));
+              }
+              cueVideoById({ videoId }) {
+                if (++cues === 1) return this.events.onError({ target: this, data: 153 });
+                this.ready = videoId === 'axvWJfDgsi4';
+                this.events.onStateChange({ target: this, data: this.getPlayerState() });
+              }
+              getDuration() { return this.ready ? 655 : 0; }
+              getPlayerState() { return this.ready ? 5 : -1; }
+              getCurrentTime() { return 0; }
+              getVideoLoadedFraction() { return 0; }
+              isMuted() { return false; }
+              destroy() {}
+            }
+          };
+          window.onYouTubeIframeAPIReady();
+        `,
+      });
+    });
+
+    const toggle = page.getByRole('switch', { name: 'Upload from Youtube Url' });
+    if (!(await toggle.isChecked())) await toggle.click();
+    const link = 'https://www.youtube.com/watch?v=axvWJfDgsi4';
+    const input = page.getByLabel('Youtube Link');
+    await input.fill(link);
+    const retry = page.getByRole('button', { name: 'Retry preview' });
+    await expect(page.getByText(/check your connection and try again/i)).toBeVisible();
+    await retry.click();
+    await expect(page.getByText(/verify the uploader site.*153/i)).toBeVisible();
+    await expect(page.getByTestId('player-loading-overlay')).toHaveCount(0);
+    await retry.click();
+    await expect(page.getByRole('textbox', { name: 'End', exact: true })).toHaveValue('00:10:55.0');
+    await expect(input).toHaveValue(link);
+    await expect(retry).toHaveCount(0);
+    await expect(page.getByText(/verify the uploader site.*153/i)).toHaveCount(0);
+    expect(requests).toBe(2);
+  });
+
   test('scrub, trim end, and reset without console errors', async ({ authenticatedMedia: { page } }) => {
     const toggle = page.getByRole('switch', { name: 'Upload from Youtube Url' });
     if (await toggle.isChecked()) {

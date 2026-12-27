@@ -28,6 +28,8 @@ export async function verifyStaticHosting(origin) {
     assert.equal(response.status, 200, path);
     assert.equal(await response.text(), shell, path);
     assert.match(response.headers.get('cache-control') ?? '', /must-revalidate/, path);
+    // Client-side navigation can reach the trimmer from any initial shell route.
+    assert.equal(response.headers.get('referrer-policy'), 'strict-origin', path);
     assert.match(response.headers.get('x-robots-tag') ?? '', /noindex/, path);
   }
   const redirect = await get('/admin');

@@ -26,7 +26,8 @@ import useDebounce from '@/hooks/useDebounce';
 import { EditableTimeInput, TrimSlider, useTrimmerStore } from './trimmer';
 import { logTrimmerDebug } from '@/utils/trimmerDebug';
 import { extractYouTubeVideoId, normalizeYouTubeUrl } from '@/utils/youtubeUrl';
-import { TrimmerPlayerSnapshot } from './trimmer/playerAdapter';
+import { youtubePreviewError } from '@/utils/youtubePreviewError';
+import { TrimmerPlayerErrorListener, TrimmerPlayerSnapshot } from './trimmer/playerAdapter';
 import { YouTubeIframeAdapter } from './trimmer/youtubeIframeAdapter';
 
 /**
@@ -71,6 +72,7 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
   const [hasUserTappedToLoad, setHasUserTappedToLoad] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [isIframeVisible, setIsIframeVisible] = useState(false);
+  const [previewAttempt, setPreviewAttempt] = useState(0);
   const [playheadTime, setPlayheadTime] = useState(0);
   const [mediaDuration, setMediaDuration] = useState(0);
   const [pausedAttr, setPausedAttr] = useState(true);
@@ -82,7 +84,7 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
   const latestSnapshotRef = useRef<TrimmerPlayerSnapshot | null>(null);
 
   const handleSnapshotRef = useRef<(snapshot: TrimmerPlayerSnapshot) => void>(() => {});
-  const handleErrorRef = useRef<(message: string) => void>(() => {});
+  const handleErrorRef = useRef<TrimmerPlayerErrorListener>(() => {});
 
   const lastMediaTimeRef = useRef(0);
   const lastReadyRef = useRef(false);
@@ -220,18 +222,12 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
   }, [videoId]);
 
   useEffect(() => {
-    handleErrorRef.current = (message: string) => {
-      logTrimmerDebug('youtube-iframe.player-error', { message });
-      const match = message.match(/code\\s+(-?\\d+)/i);
-      const code = match ? Number(match[1]) : NaN;
-      // Startup code 2/5 can be transient during iframe handshakes/re-cue.
-      if (code === 2 || code === 5) {
-        return;
-      }
+    handleErrorRef.current = (message, code) => {
+      logTrimmerDebug('youtube-iframe.player-error', { message, code });
       setAudioSource(undefined);
       setStoreIsLoading(false);
       setStoreIsReady(false);
-      setAudioSourceError(true, 'Could not load YouTube video, please check the link');
+      setAudioSourceError(true, youtubePreviewError(code));
     };
   }, [setAudioSource, setAudioSourceError, setStoreIsLoading, setStoreIsReady]);
 
@@ -246,8 +242,8 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
       handleSnapshotRef.current(snapshot);
     });
 
-    const unsubscribeError = adapter.onError((message) => {
-      handleErrorRef.current(message);
+    const unsubscribeError = adapter.onError((message, code) => {
+      handleErrorRef.current(message, code);
     });
 
     return () => {
@@ -324,6 +320,7 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
     });
   }, [
     normalizedUrl,
+    previewAttempt,
     savedTrimStart,
     setAudioSource,
     setAudioSourceError,
@@ -491,7 +488,8 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
 
   const showPlayer = Boolean(videoId);
   const showTapToLoadOverlay = showPlayer && isIOS() && !hasUserTappedToLoad;
-  const showLoading = showPlayer && !showTapToLoadOverlay && (!isIframeVisible || isLoading);
+  const previewFailed = showPlayer && shouldLoad && showError(audioSourceError);
+  const showLoading = showPlayer && !previewFailed && !showTapToLoadOverlay && (!isIframeVisible || isLoading);
 
   return (
     <Box display="flex" width={1} flexDirection="column" justifyContent="center" alignItems="center" gap={1}>
@@ -602,7 +600,7 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
           </Box>
         )}
 
-        {showTapToLoadOverlay && (
+        {(showTapToLoadOverlay || previewFailed) && (
           <Box
             data-testid="tap-to-load-overlay"
             component="div"
@@ -617,15 +615,34 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
               zIndex: 12,
             }}
           >
-            <Button
-              variant="contained"
-              color="primary"
-              onClick={handleTapToLoad}
-              role="button"
-              aria-label="Tap to load video"
-            >
-              Tap to load video
-            </Button>
+            {previewFailed ? (
+              <Stack spacing={1} alignItems="center">
+                {!allowUrlEdit && (
+                  <Typography role="alert" color="white" align="center">
+                    {getErrorMessage(audioSourceError)}
+                  </Typography>
+                )}
+                <Button
+                  variant="contained"
+                  onClick={() => {
+                    adapterRef.current?.destroy();
+                    setPreviewAttempt((attempt) => attempt + 1);
+                  }}
+                >
+                  Retry preview
+                </Button>
+              </Stack>
+            ) : (
+              <Button
+                variant="contained"
+                color="primary"
+                onClick={handleTapToLoad}
+                role="button"
+                aria-label="Tap to load video"
+              >
+                Tap to load video
+              </Button>
+            )}
           </Box>
         )}
       </Box>

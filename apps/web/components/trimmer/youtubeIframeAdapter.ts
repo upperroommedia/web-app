@@ -108,6 +108,9 @@ function loadYouTubeIframeApi(): Promise<YouTubeIframeApi> {
       if (readyPollId !== -1) {
         window.clearInterval(readyPollId);
       }
+      if (window.onYouTubeIframeAPIReady === onApiReady) {
+        window.onYouTubeIframeAPIReady = previousReady;
+      }
       if (scriptForCleanup) {
         scriptForCleanup.removeEventListener('error', onScriptError);
       }
@@ -128,15 +131,18 @@ function loadYouTubeIframeApi(): Promise<YouTubeIframeApi> {
       }
       settled = true;
       cleanup();
+      // A failed script will never fire another load event on a manual retry.
+      scriptForCleanup?.remove();
       youtubeApiPromise = null;
       reject(error);
     };
 
     const previousReady = window.onYouTubeIframeAPIReady;
-    window.onYouTubeIframeAPIReady = () => {
+    const onApiReady = () => {
       previousReady?.();
       resolveWhenReady();
     };
+    window.onYouTubeIframeAPIReady = onApiReady;
 
     const onScriptError = () => {
       rejectWith(new Error('Failed to load YouTube iframe API script'));
@@ -241,15 +247,16 @@ export class YouTubeIframeAdapter implements TrimmerPlayerAdapter {
     this.isVideoReady = false;
 
     try {
-      await this.ensurePlayer();
-      if (this.destroyed || !this.player) return;
-
-      if (this.isIframeReady) {
-        this.cueVideo(videoId);
-      } else {
-        this.emitSnapshot(true);
+      // A new iframe cues the latest pending video in onReady. That callback can
+      // run before ensurePlayer resolves, so only re-cue an already ready player.
+      if (this.player && this.isIframeReady) {
+        this.cueVideo(videoId, this.pendingStartSeconds);
+        return;
       }
+      await this.ensurePlayer();
+      if (!this.destroyed && !this.isIframeReady) this.emitSnapshot(true);
     } catch (error) {
+      if (this.destroyed || this.pendingVideoId !== videoId) return;
       const message = error instanceof Error ? error.message : String(error);
       this.emitError(message);
     }
@@ -336,7 +343,7 @@ export class YouTubeIframeAdapter implements TrimmerPlayerAdapter {
     if (this.player) return;
 
     const api = await loadYouTubeIframeApi();
-    if (this.destroyed) return;
+    if (this.destroyed || this.player) return;
 
     this.api = api;
     this.isIframeReady = false;
@@ -359,7 +366,8 @@ export class YouTubeIframeAdapter implements TrimmerPlayerAdapter {
         rel: 0,
       },
       events: {
-        onReady: () => {
+        onReady: (event) => {
+          if (event.target !== this.player) return;
           this.isIframeReady = true;
           const pending = this.pendingVideoId;
           if (pending) {
@@ -369,6 +377,7 @@ export class YouTubeIframeAdapter implements TrimmerPlayerAdapter {
           this.startPolling();
         },
         onStateChange: (event) => {
+          if (event.target !== this.player) return;
           const unstartedState = this.api?.PlayerState.UNSTARTED ?? -1;
           if (event.data !== unstartedState && this.pendingVideoId) {
             this.isVideoReady = true;
@@ -379,7 +388,8 @@ export class YouTubeIframeAdapter implements TrimmerPlayerAdapter {
           this.emitSnapshot(true);
         },
         onError: (event) => {
-          this.emitError(`YouTube player error code ${event.data}`);
+          if (event.target !== this.player) return;
+          this.emitError(`YouTube player error code ${event.data}`, event.data);
         },
       },
     });
@@ -467,10 +477,10 @@ export class YouTubeIframeAdapter implements TrimmerPlayerAdapter {
     this.pollId = null;
   }
 
-  private emitError(message: string): void {
+  private emitError(message: string, code?: number): void {
     logTrimmerDebug('youtube-iframe.error', { message });
     this.errorListeners.forEach((listener) => {
-      listener(message);
+      listener(message, code);
     });
   }
 
