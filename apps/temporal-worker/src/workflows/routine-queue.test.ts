@@ -130,3 +130,65 @@ test('staging runs routine work and replays without any controls poller', async 
     await env.teardown();
   }
 }, 120000);
+
+test('a single staging media worker handles Signal-With-Start, duplicate delivery and idle expiry', async () => {
+  const env = await TestWorkflowEnvironment.createTimeSkipping();
+  const workflowBundle = await bundleWorkflowCode({ workflowsPath: require.resolve('./index') });
+  const taskQueue = 'urm-media';
+  const initial = {
+    projectId: 'urm-app-staging',
+    jobId: 'first',
+    revision: 1,
+    sermonId: 'single-pool',
+    requestVersion: '0123456789abcdef',
+  };
+  const workflowId = 'audio:' + initial.projectId + ':' + initial.sermonId;
+  const ready = async () => ({ kind: 'ready' });
+  const prepareMedia = jest.fn(ready);
+  try {
+    const worker = await Worker.create({
+      connection: env.nativeConnection,
+      taskQueue,
+      workflowBundle,
+      activities: {
+        prepareMedia,
+        acquireMedia: ready,
+        mergeMedia: ready,
+        publishMedia: ready,
+        cleanupMedia: async () => undefined,
+        readMediaObservers: async () => [],
+      },
+    });
+    const request = () =>
+      env.client.workflow.signalWithStart('SermonAudioCoordinator', {
+        taskQueue,
+        workflowId,
+        args: [{ initial, mediaTaskQueue: taskQueue }],
+        signal: 'media.request',
+        signalArgs: [initial],
+        workflowExecutionTimeout: '5 minutes',
+      });
+    // Both deliveries are queued while no poller is running.
+    const handle = await request();
+    await request();
+    await worker.runUntil(handle.result());
+    expect(prepareMedia).toHaveBeenCalledTimes(1);
+    const history = await handle.fetchHistory();
+    const activities = history.events!.flatMap((e) =>
+      e.activityTaskScheduledEventAttributes ? [e.activityTaskScheduledEventAttributes] : []
+    );
+    expect(activities.map((a) => a.activityType?.name)).toEqual([
+      'prepareMedia',
+      'acquireMedia',
+      'mergeMedia',
+      'publishMedia',
+      'cleanupMedia',
+      'readMediaObservers',
+    ]);
+    expect(new Set(activities.map((a) => a.taskQueue?.name))).toEqual(new Set([taskQueue]));
+    expect(history.events![0].workflowExecutionStartedEventAttributes?.taskQueue?.name).toBe(taskQueue);
+    await Worker.runReplayHistory({ workflowBundle }, history);
+  } finally {
+    await env.teardown();
+  }
+}, 120000);

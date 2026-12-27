@@ -49,7 +49,13 @@ interface Dependencies {
   assertLegacyDrained: (sermonId: string) => Promise<void>;
   enqueueInTransaction: (transaction: Transaction, admission: MediaOutboxAdmission) => void;
   assertParentCurrentInTransaction?: (transaction: Transaction, ref: DurableJobRef) => Promise<unknown>;
-  assertAdmissionReleaseInTransaction?: (transaction: Transaction, continuation: boolean) => Promise<unknown>;
+  assertAdmissionReleaseInTransaction?: (
+    transaction: Transaction,
+    continuation: boolean
+  ) => Promise<{
+    releaseId: string;
+    mediaWorkflowReleaseId?: string;
+  } | void>;
 }
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -211,7 +217,7 @@ export function createMediaAdmission(dependencies: Dependencies) {
       }
       if (args.onlyIfMissing && previous?.requestVersion === requestVersion)
         return { action: 'unchanged' as const, ref: previous, sourceType };
-      await dependencies.assertAdmissionReleaseInTransaction?.(
+      const release = await dependencies.assertAdmissionReleaseInTransaction?.(
         transaction,
         Boolean(args.sourceUploadJobId || args.parentJobRef)
       );
@@ -325,6 +331,16 @@ export function createMediaAdmission(dependencies: Dependencies) {
           result: { sermonId: payload.id, mediaJobId: ref.jobId, mediaJobRef: { jobId: ref.jobId, projectId } },
         });
       }
+      // The operator enables this only after verifying both pollers on the live
+      // media build. Read the capability in the admission transaction so rollback,
+      // release changes and outbox creation cannot race. Existing coordinators
+      // continue on their original queue under Signal-With-Start / USE_EXISTING.
+      const standardStaging =
+        projectId === 'urm-app-staging' &&
+        dependencies.mediaTaskQueue === 'urm-media' &&
+        dependencies.coordinatorTaskQueue === 'urm-orchestration';
+      const colocated =
+        standardStaging && Boolean(release?.releaseId) && release?.mediaWorkflowReleaseId === release?.releaseId;
       dependencies.enqueueInTransaction(transaction, {
         ref,
         kind: 'audio.process',
@@ -341,19 +357,14 @@ export function createMediaAdmission(dependencies: Dependencies) {
           ref,
           workflowType: 'SermonAudioCoordinator',
           workflowId: `audio:${projectId}:${payload.id}`,
-          taskQueue: dependencies.coordinatorTaskQueue,
+          taskQueue: colocated ? 'urm-media' : dependencies.coordinatorTaskQueue,
           signal: { name: 'media.request', args: ref },
-          // The deployed media pool registers every MediaActivity. For a new staging upload,
-          // avoid waking a second pool just to prepare and finalize the same audio. Existing
-          // coordinators keep their original inputs when they receive media.request.
+          // Pre-upgrade uploads still need the explicit projection override.
+          // The colocated coordinator already routes all projections to media.
           startArgs: {
             initial: ref,
             mediaTaskQueue: dependencies.mediaTaskQueue,
-            ...(projectId === 'urm-app-staging' &&
-            args.sourceUploadJobId &&
-            !args.parentJobRef &&
-            dependencies.mediaTaskQueue === 'urm-media' &&
-            dependencies.coordinatorTaskQueue === 'urm-orchestration'
+            ...(standardStaging && !colocated && args.sourceUploadJobId && !args.parentJobRef
               ? { controlTaskQueue: 'urm-media' as const }
               : {}),
           },

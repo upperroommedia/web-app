@@ -90,9 +90,10 @@ export function createWorkerReadinessActivities(options: {
         !options.witness.instanceId
       )
         throw new Error('WORKER_READINESS_EXECUTION_MISMATCH');
-      const workflowBundle = request.role === 'orchestration' ? options.workflowBundle : null;
+      const ownsWorkflows = request.role === 'orchestration' || request.role === 'media';
+      const workflowBundle = ownsWorkflows ? options.workflowBundle : null;
       if (
-        request.role === 'orchestration' &&
+        ownsWorkflows &&
         (!workflowBundle ||
           Object.keys(workflowBundle).sort().join(',') !== 'buildId,bundleBytes,bundleSHA256,schemaVersion' ||
           workflowBundle.schemaVersion !== 1 ||

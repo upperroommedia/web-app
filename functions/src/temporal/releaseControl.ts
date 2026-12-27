@@ -132,7 +132,7 @@ export async function assertAdmissionReleaseInTransaction(
   firestore: Firestore,
   kind: DurableJobKind,
   options: { continuation?: boolean; domain?: string } = {}
-): Promise<void> {
+): Promise<TemporalReleaseControl | undefined> {
   const snapshot = await transaction.get(firestore.doc(TEMPORAL_RELEASE_CONTROL_PATH));
   const control = snapshot.data() as TemporalReleaseControl | undefined;
   try {
@@ -141,6 +141,7 @@ export async function assertAdmissionReleaseInTransaction(
     if (error instanceof TemporalReleaseAdmissionError) throw new HttpsError(error.code, error.message);
     throw error;
   }
+  return control;
 }
 
 /** Compatibility backend fence: missing control preserves the pre-migration legacy owner. */

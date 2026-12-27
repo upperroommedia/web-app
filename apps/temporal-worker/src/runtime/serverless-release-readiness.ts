@@ -134,8 +134,9 @@ export function validateServerlessRoleBinding(binding: ServerlessRoleBinding): v
       (binding.role === 'orchestration' ? 'urm-worker-staging' : `urm-worker-${binding.role}-staging`) ||
     (binding.runnerServiceAccount !==
       `tw-${short[binding.role]}-${binding.buildId.slice(0, 20)}@urm-app-staging.iam.gserviceaccount.com` &&
-      (binding.role === 'media' || binding.runnerServiceAccount !==
-        `tw-${short[binding.role]}-44e714d222eabd42114c@urm-app-staging.iam.gserviceaccount.com`)) ||
+      (binding.role === 'media' ||
+        binding.runnerServiceAccount !==
+          `tw-${short[binding.role]}-44e714d222eabd42114c@urm-app-staging.iam.gserviceaccount.com`)) ||
     !/^us-central1-docker\.pkg\.dev\/urm-app-staging\/urm-temporal\/worker@sha256:[a-f0-9]{64}$/.test(binding.image)
   )
     fail();
@@ -177,7 +178,8 @@ export function verifyServerlessPool(binding: ServerlessRoleBinding, rawPool: un
     )
       fail();
     if (split.type === 'INSTANCE_SPLIT_ALLOCATION_TYPE_REVISION' || !allowDefault || split.revision)
-      if (normalize(split.revision) !== revisionName && split.revision !== revisionName.slice(revisionParent.length)) fail();
+      if (normalize(split.revision) !== revisionName && split.revision !== revisionName.slice(revisionParent.length))
+        fail();
   };
   if (!Array.isArray(desired) || desired.length > 1) fail();
   if (desired.length) oneSplit(desired[0], true);
@@ -362,7 +364,8 @@ export async function collectServerlessReadinessObservations(options: {
     const queues = version.workerDeploymentVersionInfo?.taskQueueInfos ?? [];
     if (
       !queues.some((q) => q.name === `urm-${binding.role}` && q.type === 2) ||
-      (binding.role === 'orchestration' && !queues.some((q) => q.name === 'urm-orchestration' && q.type === 1))
+      ((binding.role === 'orchestration' || binding.role === 'media') &&
+        !queues.some((q) => q.name === `urm-${binding.role}` && q.type === 1))
     )
       fail();
     return {
@@ -485,7 +488,7 @@ export async function collectServerlessReadinessObservations(options: {
         Date.now() - startedAt > 600000
       )
         fail();
-      if (binding.role === 'orchestration') {
+      if (binding.role === 'orchestration' || binding.role === 'media') {
         const bundle = object(evidence.workflowBundle);
         if (
           Object.keys(bundle).sort().join(',') !== 'buildId,bundleBytes,bundleSHA256,schemaVersion' ||

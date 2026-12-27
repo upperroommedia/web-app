@@ -58,3 +58,13 @@ jsonPayload.event="temporal_activity_queue_wait"
 ```
 
 Startup milestones are cumulative milliseconds from process start. Subtract adjacent marks to isolate imports, bundle verification, connections, identity, Activity construction, preflight and SDK worker creation. Queue logs cover attempts waiting at least five seconds from the current attempt's schedule time. They contain no inputs, user identifiers, URLs or credentials. The original signed startup witness remains unchanged.
+
+## One cold pool for staging audio
+
+The previous hosted upload waited 36.07 seconds for the first Workflow Task and 69.86 seconds for the first media Activity. On an already running pair of workers, the same 22-second file took 4.94 seconds to process. A specialist queue still has to start if the coordinator can only run on orchestration.
+
+Staging Cloud Run media workers now register Workflow and Activity pollers on `urm-media`. The coordinator uses the same pinned bundle, workflow ID, request IDs and Signal-With-Start protocol. The SDK gives Workflow Tasks separate slots from the long-running Activities. No worker needs to be kept alive. Search, publishing and other workflows keep independent scheduling, and production, traditional and restored media workers retain their previous roles.
+
+Open the route only after the current release has verified the media workflow registration, Activity registration, autoscaler with minimum zero and exact workflow bundle. The release control field `mediaWorkflowReleaseId` must match the current release. Deploying admission code first is safe. A missing or stale capability selects the previous orchestration path. To roll back, revoke the capability in the guarded release transition before retiring the media workflow poller. Retain the compatible worker for admitted outbox records and existing runs, including timers and retries, until they drain. A duplicate signal cannot move an existing execution to another queue.
+
+For a cold measurement, confirm both pool counts are zero before uploading, then inspect the first Workflow Task queue and every Activity queue in history. The staging search index may wake orchestration independently. Compare actual times from admission to completed audio, excluding browser transfer. Repeat with the same file while media is still running. Confirm replay, operator review continuity and a return to zero.

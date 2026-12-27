@@ -122,7 +122,8 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
       runtime = installed;
     });
     const consumedBundle =
-      config.hosting === 'cloud-run' && config.queues.includes('urm-orchestration')
+      config.hosting === 'cloud-run' &&
+      config.queues.some((queue) => queuePollsWorkflows(config.hosting, queue, config.projectId))
         ? await loadConsumedWorkflowBundle(config.workflowBundle, config.buildId)
         : undefined;
     if (lifecycle.draining) return;
@@ -214,7 +215,7 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
         namespace: config.namespace,
         taskQueue: queue,
         ...(cloudRunIdentity ? { identity: cloudRunIdentity } : {}),
-        workflowBundle: queuePollsWorkflows(config.hosting, queue)
+        workflowBundle: queuePollsWorkflows(config.hosting, queue, config.projectId, Boolean(restoredMedia))
           ? consumedBundle
             ? { code: consumedBundle.code }
             : { codePath: config.workflowBundle }
@@ -236,7 +237,7 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
                 buildId: config.buildId,
                 queue,
                 witness,
-                workflowBundle: consumedBundle?.evidence,
+                workflowBundle: restoredMedia ? undefined : consumedBundle?.evidence,
               })
             : {}),
         },
@@ -283,7 +284,7 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
         return (
           status.runState === 'RUNNING' &&
           (status.workflowPollerState === 'POLLING' ||
-            (!queuePollsWorkflows(config.hosting, config.queues[index]) &&
+            (!queuePollsWorkflows(config.hosting, config.queues[index], config.projectId, Boolean(restoredMedia)) &&
               status.workflowPollerState === 'SHUTDOWN')) &&
           status.activityPollerState === 'POLLING'
         );
