@@ -325,7 +325,10 @@ test('confirmed Series drafts close the dialog once and later worker writes appe
     await expect(page.getByText(title, { exact: true })).toBeVisible();
     await expect(page.getByText('Delayed series draft', { exact: true })).toBeVisible();
     await page.goto('/');
-    await page.locator('input[name="uploadAsSeries"]').check({ force: true });
+    const uploadToSeries = page.getByRole('switch', { name: /Upload to series/i });
+    await expect(uploadToSeries).not.toBeChecked();
+    await page.getByText('Upload to series', { exact: true }).click();
+    await expect(uploadToSeries).toBeChecked();
     await page.getByRole('button', { name: 'Create new series', exact: true }).click();
     await submitSeries('Draft made during upload');
     await expect(page.locator('#series-selector-input')).toHaveValue('Draft made during upload');
