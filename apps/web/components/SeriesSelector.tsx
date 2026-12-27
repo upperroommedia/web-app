@@ -16,7 +16,15 @@ import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
 import Typography from '@mui/material/Typography';
 import Tooltip from '@mui/material/Tooltip';
-import firestore, { query, collection, getDocs, where, limit, orderBy, QueryConstraint } from '../firebase/firestore';
+import firestore, {
+  query,
+  collection,
+  onSnapshot,
+  where,
+  limit,
+  orderBy,
+  QueryConstraint,
+} from '../firebase/firestore';
 import AddIcon from '@mui/icons-material/Add';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import { Series, seriesConverter } from '../types/Series';
@@ -43,44 +51,32 @@ const SeriesSelector: FunctionComponent<SeriesSelectorProps> = (props) => {
 
   const isAdmin = user?.isAdmin() ?? false;
 
-  // The query is independent of input. Autocomplete filters the same ten options locally.
+  const uid = user?.uid;
+  // One live, owner-scoped window, independent of search text. A save from another
+  // screen can become an option without replacing the user's current selection.
   useEffect(() => {
-    if (!user) return;
-    let cancelled = false;
-
-    const fetchSeries = async () => {
-      setLoading(true);
-      try {
-        const targetLimit = 10;
-        const queryConstraints: QueryConstraint[] = [limit(targetLimit), orderBy('updatedAt', 'desc')];
-
-        // Non-admins can only see their own series
-        if (!isAdmin) {
-          queryConstraints.push(where('ownerId', '==', user.uid));
-        }
-
-        const seriesQuery = query(collection(firestore, 'series'), ...queryConstraints).withConverter(seriesConverter);
-
-        const seriesSnapshot = await getDocs(seriesQuery);
-        const seriesList = seriesSnapshot.docs.map((doc) => doc.data());
-
-        if (!cancelled) setAllSeriesArray(seriesList);
-      } catch (error) {
-        console.error('Error fetching series:', error);
-        if (!cancelled) setAllSeriesArray([]);
+    setAllSeriesArray([]);
+    if (!uid) return;
+    setLoading(true);
+    const constraints: QueryConstraint[] = [limit(10), orderBy('updatedAt', 'desc')];
+    if (!isAdmin) constraints.push(where('ownerId', '==', uid));
+    const recent = query(collection(firestore, 'series'), ...constraints).withConverter(seriesConverter);
+    return onSnapshot(
+      recent,
+      (snapshot) => {
+        setAllSeriesArray(snapshot.docs.map((item) => item.data()));
+        setLoading(false);
+      },
+      () => {
+        setAllSeriesArray([]);
+        setLoading(false);
       }
-      if (!cancelled) setLoading(false);
-    };
-
-    void fetchSeries();
-    return () => {
-      cancelled = true;
-    };
-  }, [user, isAdmin]);
+    );
+  }, [uid, isAdmin]);
 
   // Add newly created series to the list and select it
   const handleSeriesCreated = (newSeries: Series) => {
-    setAllSeriesArray((prev) => [newSeries, ...prev]);
+    setAllSeriesArray((prev) => [newSeries, ...prev.filter((item) => item.id !== newSeries.id)]);
     props.setSelectedSeries(newSeries);
   };
 
@@ -157,7 +153,7 @@ const SeriesSelector: FunctionComponent<SeriesSelectorProps> = (props) => {
         />
 
         {/* Link to series details page if a series is selected */}
-        {props.selectedSeries && (
+        {props.selectedSeries && user?.canPublish() && (
           <Tooltip title="View series details">
             <Link href={`/admin/series/${props.selectedSeries.id}`} target="_blank">
               <IconButton size="small" sx={{ flexShrink: 0 }}>
@@ -168,18 +164,20 @@ const SeriesSelector: FunctionComponent<SeriesSelectorProps> = (props) => {
         )}
 
         {/* Add new series button */}
-        <Tooltip title="Create new series">
-          <Box component="span" sx={{ display: 'inline-flex', flexShrink: 0 }}>
-            <IconButton
-              size="small"
-              aria-label="Create new series"
-              onClick={() => setNewSeriesPopup(true)}
-              disabled={props.disabled}
-            >
-              <AddIcon />
-            </IconButton>
-          </Box>
-        </Tooltip>
+        {user?.canPublish() && (
+          <Tooltip title="Create new series">
+            <Box component="span" sx={{ display: 'inline-flex', flexShrink: 0 }}>
+              <IconButton
+                size="small"
+                aria-label="Create new series"
+                onClick={() => setNewSeriesPopup(true)}
+                disabled={props.disabled}
+              >
+                <AddIcon />
+              </IconButton>
+            </Box>
+          </Tooltip>
+        )}
       </Box>
 
       {newSeriesPopup && (

@@ -15,9 +15,8 @@ import ImageViewer from './ImageViewer';
 import PopUp from './PopUp';
 import useAuth from '../context/user/UserContext';
 import { submitDurableIntent, getPendingCreationId, forgetPendingCreationId } from '../utils/durableJobs';
-import { useEntityJobs } from '../hooks/useDurableJobs';
+import { useDraftSave } from '../hooks/useDraftSave';
 import EntityJobHistory from './jobs/EntityJobHistory';
-import firestore, { doc, getDoc } from '../firebase/firestore';
 import { Series, seriesConverter } from '../types/Series';
 import { useTheme } from '@mui/material/styles';
 import useMediaQuery from '@mui/material/useMediaQuery';
@@ -47,28 +46,10 @@ const NewSeriesPopup = (props: NewSeriesPopupProps) => {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [trackedId, setTrackedId] = useState('');
-  const [admitted, setAdmitted] = useState(false);
-  const [admittedJobId, setAdmittedJobId] = useState('');
-  const { jobs } = useEntityJobs({ type: 'series', id: trackedId });
-  const completionHandled = useRef('');
-  const succeededJobId = jobs.find((job) => job.jobId === admittedJobId && job.state === 'succeeded')?.jobId;
-  useEffect(() => {
-    if (!trackedId || !succeededJobId || completionHandled.current === succeededJobId) return;
-    let disposed = false;
-    void getDoc(doc(firestore, 'series', trackedId).withConverter(seriesConverter))
-      .then((snapshot) => {
-        if (disposed || !snapshot.exists()) return;
-        completionHandled.current = succeededJobId;
-        onSeriesCreated?.(snapshot.data());
-      })
-      .catch(() => {
-        if (!disposed) setError('The task completed, but the series could not be refreshed. Reload to view it.');
-      });
-    return () => {
-      disposed = true;
-    };
-  }, [onSeriesCreated, succeededJobId, trackedId]);
+  const save = useDraftSave('series', seriesConverter, (confirmed) => {
+    onSeriesCreated?.(confirmed);
+    props.setOpen(false);
+  });
 
   // Reset form when existing series changes
   useEffect(() => {
@@ -136,15 +117,14 @@ const NewSeriesPopup = (props: NewSeriesPopupProps) => {
         },
       };
       const entityId = props.existingSeries?.id || (await getPendingCreationId(kind, payload));
-      setTrackedId(entityId);
+
       const receipt = await submitDurableIntent({
         kind,
         entity: { type: 'series', id: entityId },
         payload,
       });
       if (!props.existingSeries) await forgetPendingCreationId(kind, payload);
-      setAdmittedJobId(receipt.jobId);
-      setAdmitted(true);
+      save.record(entityId, receipt);
     } catch (err: unknown) {
       console.error('Error saving series:', err);
       const message = err instanceof Error ? err.message : 'An unexpected error occurred';
@@ -155,7 +135,7 @@ const NewSeriesPopup = (props: NewSeriesPopupProps) => {
   };
 
   const handleClose = () => {
-    setAdmitted(false);
+    save.reset();
     // Reset to existing series data if editing, otherwise clear form
     if (props.existingSeries) {
       setFormData({
@@ -185,21 +165,35 @@ const NewSeriesPopup = (props: NewSeriesPopupProps) => {
     <PopUp
       title={props.existingSeries ? `Edit ${props.existingSeries.name}` : 'Create New Series'}
       open={props.open}
-      setOpen={props.setOpen}
-      onClose={handleClose}
+      setOpen={(open) => {
+        if (!submitting) props.setOpen(open);
+      }}
+      onClose={() => {
+        if (!submitting) handleClose();
+      }}
       dialogProps={{ fullWidth: true, maxWidth: 'lg', fullScreen: isMobile }}
+      disabled={submitting}
       button={
-        <Button variant="contained" disabled={!isValid || submitting || admitted} onClick={handleSubmit}>
-          {submitting ? (
-            <CircularProgress size={24} />
-          ) : admitted ? (
-            'Request accepted'
-          ) : props.existingSeries ? (
-            'Save Changes'
-          ) : (
-            'Create Series'
-          )}
-        </Button>
+        save.refreshFailed ? (
+          <Button variant="contained" onClick={save.retryRead}>
+            Retry refresh
+          </Button>
+        ) : (
+          <Button variant="contained" disabled={!isValid || submitting || save.busy} onClick={handleSubmit}>
+            {submitting ? (
+              <>
+                <CircularProgress size={16} sx={{ mr: 1 }} />
+                Saving series…
+              </>
+            ) : save.busy ? (
+              save.label
+            ) : props.existingSeries ? (
+              'Save Changes'
+            ) : (
+              'Create Series'
+            )}
+          </Button>
+        )
       }
     >
       <Box
@@ -209,16 +203,19 @@ const NewSeriesPopup = (props: NewSeriesPopupProps) => {
         flexDirection="column"
         gap={2.5}
       >
-        {admitted && (
-          <Alert severity="info">Your request is saved. You may close this dialog while work continues.</Alert>
+        {save.busy && (
+          <Alert severity={save.warning ? 'warning' : 'info'} role="status">
+            {save.message}
+          </Alert>
         )}
-        {trackedId && <EntityJobHistory entity={{ type: 'series', id: trackedId }} />}
+        {save.queuedId && <EntityJobHistory entity={{ type: 'series', id: save.queuedId }} />}
         {error && (
           <Alert severity="error" onClose={() => setError(null)}>
             {error}
           </Alert>
         )}
         <TextField
+          disabled={submitting || save.busy}
           autoFocus
           inputRef={nameInputRef}
           value={formData.name}
@@ -232,13 +229,14 @@ const NewSeriesPopup = (props: NewSeriesPopupProps) => {
         <TextField
           value={formData.summary}
           onChange={(e) => setFormData((prev) => ({ ...prev, summary: e.target.value }))}
+          disabled={submitting || save.busy}
           label="Summary"
           multiline
           rows={3}
           helperText="Optional description of the series"
         />
 
-        <Box>
+        <Box inert={submitting || save.busy}>
           <ImageViewer
             images={formData.images}
             newImageCallback={handleImageChange}

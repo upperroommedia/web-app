@@ -224,18 +224,21 @@ const getThemeOptions = (mode: PaletteMode): ThemeOptions => {
       MuiCssBaseline: {
         styleOverrides: {
           body: {
-            scrollbarColor: `${modeColors.text.tertiary} ${modeColors.background.paper}`,
-            '&::-webkit-scrollbar, & *::-webkit-scrollbar': {
-              width: 8,
-              height: 8,
-            },
-            '&::-webkit-scrollbar-thumb, & *::-webkit-scrollbar-thumb': {
-              borderRadius: 7,
-              backgroundColor: modeColors.text.tertiary,
-              border: '2px solid transparent',
-            },
-            '&::-webkit-scrollbar-track, & *::-webkit-scrollbar-track': {
-              backgroundColor: 'transparent',
+            // Touch WebKit reserves space on both axes for custom scrollbars.
+            '@media (hover: hover) and (pointer: fine)': {
+              scrollbarColor: `${modeColors.text.tertiary} ${modeColors.background.paper}`,
+              '&::-webkit-scrollbar, & *::-webkit-scrollbar': {
+                width: 8,
+                height: 8,
+              },
+              '&::-webkit-scrollbar-thumb, & *::-webkit-scrollbar-thumb': {
+                borderRadius: 7,
+                backgroundColor: modeColors.text.tertiary,
+                border: '2px solid transparent',
+              },
+              '&::-webkit-scrollbar-track, & *::-webkit-scrollbar-track': {
+                backgroundColor: 'transparent',
+              },
             },
           },
         },

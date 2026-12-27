@@ -16,6 +16,7 @@ import firestore, {
   query,
   where,
   getDocs,
+  onSnapshot,
   startAfter,
   type QueryDocumentSnapshot,
 } from '../../firebase/firestore';
@@ -24,7 +25,8 @@ import AvatarWithDefaultImage from '../../components/AvatarWithDefaultImage';
 import Typography from '@mui/material/Typography';
 import CircularProgress from '@mui/material/CircularProgress';
 import { createFunctionV2 } from '../../utils/createFunction';
-import { useEntityJobs } from '../../hooks/useDurableJobs';
+import Alert from '@mui/material/Alert';
+import { useVisibleJobs } from '../../hooks/useDurableJobs';
 import { submitDurableIntent } from '../../utils/durableJobs';
 import Link from '../../routing/Link';
 import Card from '@mui/material/Card';
@@ -411,55 +413,59 @@ const AdminSeriesPage = () => {
 
   const isAdmin = user?.isAdmin() ?? false;
 
-  const { jobs } = useEntityJobs({ type: 'series', id: selectedSeries?.id ?? '' });
-  const completedRevision = jobs
-    .filter((job) => ['succeeded', 'failed', 'cancelled', 'superseded'].includes(job.state))
-    .map((job) => `${job.jobId}:${job.revision}`)
-    .join('|');
+  // Share the existing bounded activity stream. A draft accepted by an older
+  // backend remains visible even when its dialog closes during a worker start.
+  const { jobs: activeJobs } = useVisibleJobs(true);
+  const pendingCreates = activeJobs.filter(
+    (job) =>
+      job.kind === 'series.create' &&
+      job.requestedBy === user?.uid &&
+      !seriesList.some((series) => series.id === job.entity.id)
+  );
 
   const uid = user?.uid;
   const [cursor, setCursor] = useState<QueryDocumentSnapshot<Series>>();
   const [filterFailed, setFilterFailed] = useState(false);
   const filtering = Boolean(searchQuery) || filter !== 'all';
-  const readSeries = useCallback(
+  const seriesQuery = useCallback(
     (after?: QueryDocumentSnapshot<Series>) => {
       if (!uid) throw new Error('Sign in first');
-      return getDocs(
-        query(
-          collection(firestore, 'series'),
-          ...(!isAdmin ? [where('ownerId', '==', uid)] : []),
-          orderBy('updatedAt', 'desc'),
-          ...(after ? [startAfter(after)] : []),
-          limit(after ? ITEMS_PER_PAGE * 4 : ITEMS_PER_PAGE)
-        ).withConverter(seriesConverter)
-      );
+      return query(
+        collection(firestore, 'series'),
+        ...(!isAdmin ? [where('ownerId', '==', uid)] : []),
+        orderBy('updatedAt', 'desc'),
+        ...(after ? [startAfter(after)] : []),
+        limit(after ? ITEMS_PER_PAGE * 4 : ITEMS_PER_PAGE)
+      ).withConverter(seriesConverter);
     },
     [uid, isAdmin]
   );
 
   useEffect(() => {
-    let cancelled = false;
+    if (!uid) return;
     setLoading(true);
     setError(null);
     setCursor(undefined);
     setFilterFailed(false);
-    void readSeries()
-      .then((snapshot) => {
-        if (cancelled) return;
+    // Observe only the newest page, including drafts completed in another tab.
+    // A cached empty query cannot establish that the user's collection is empty.
+    return onSnapshot(
+      seriesQuery(),
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        if (snapshot.metadata.fromCache) return;
         phase('list_query');
         setSeriesList(snapshot.docs.map((item) => item.data()));
-        if (snapshot.docs.length === ITEMS_PER_PAGE) setCursor(snapshot.docs.at(-1));
-      })
-      .catch((err) => {
-        if (!cancelled) setError(getErrorMessage(err, 'Failed to fetch series'));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [readSeries, completedRevision]);
+        setCursor(snapshot.docs.length === ITEMS_PER_PAGE ? snapshot.docs.at(-1) : undefined);
+        setLoading(false);
+        setError(null);
+      },
+      (err) => {
+        setError(getErrorMessage(err, 'Failed to fetch series'));
+        setLoading(false);
+      }
+    );
+  }, [uid, seriesQuery]);
 
   useEffect(() => {
     if (!loading)
@@ -471,7 +477,7 @@ const AdminSeriesPage = () => {
   useEffect(() => {
     if (!filtering || !cursor || loading || filterFailed) return;
     let cancelled = false;
-    void readSeries(cursor)
+    void getDocs(seriesQuery(cursor))
       .then((snapshot) => {
         if (cancelled) return;
         const older = snapshot.docs.map((item) => item.data());
@@ -487,7 +493,7 @@ const AdminSeriesPage = () => {
     return () => {
       cancelled = true;
     };
-  }, [filtering, cursor, loading, filterFailed, readSeries]);
+  }, [filtering, cursor, loading, filterFailed, seriesQuery]);
 
   // Filter series based on search query and filter type
   const filteredSeries = useMemo(
@@ -585,7 +591,9 @@ const AdminSeriesPage = () => {
   };
 
   const handleSeriesCreated = (newSeries: Series) => {
-    setSeriesList((prev) => [newSeries, ...prev]);
+    setFilter('all');
+    setSearchQuery('');
+    setSeriesList((prev) => [newSeries, ...prev.filter((item) => item.id !== newSeries.id)]);
   };
 
   const handleEditSeries = useCallback((s: Series) => {
@@ -690,13 +698,25 @@ const AdminSeriesPage = () => {
               </FormControl>
             </Box>
 
+            {pendingCreates.map((job) => (
+              <Alert
+                key={job.jobId}
+                severity={job.state === 'needs_attention' ? 'warning' : 'info'}
+                role="status"
+                sx={{ mb: 1 }}
+              >
+                {job.state === 'needs_attention' ? 'Review needed for' : 'Creating'} {job.entity.label || 'your series'}
+                {job.state === 'needs_attention' ? '.' : '… You can leave this page.'}
+              </Alert>
+            ))}
             {/* Series List */}
             {filtering && filterFailed ? (
               <Button onClick={() => setFilterFailed(false)}>Could not load older series. Retry</Button>
             ) : filtering && cursor ? (
               <Typography role="status">Checking older series…</Typography>
             ) : null}
-            {filteredSeries.length === 0 && filtering && cursor ? null : filteredSeries.length === 0 ? (
+            {filteredSeries.length === 0 &&
+            ((filtering && cursor) || pendingCreates.length > 0) ? null : filteredSeries.length === 0 ? (
               <Card
                 sx={{
                   borderRadius: 1,

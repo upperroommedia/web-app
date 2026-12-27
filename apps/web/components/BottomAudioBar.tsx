@@ -74,9 +74,15 @@ function Slider() {
       size="small"
       sx={{
         width: '100%',
-        py: 1.5,
+        // Match the production progress row. MUI's coarse-pointer padding
+        // otherwise adds to the minimum height and doubles the rail's space.
+        display: 'block',
+        height: 'var(--media-slider-height, 24px)',
+        boxSizing: 'border-box',
+        padding: 0,
         color: 'text.primary',
-        '@media (pointer: coarse)': { minHeight: 36 },
+        '@media (pointer: coarse)': { padding: 0 },
+        '&::before': { content: '""', position: 'absolute', inset: '-8px 0' },
       }}
     />
   );
@@ -592,7 +598,9 @@ const BottomAudioBar = ({
                   borderRadius: '50%',
                   transition: 'all 0.2s ease',
                   boxShadow: `0 4px 12px ${alpha(theme.palette.common.black, 0.3)}`,
-                  '&:hover': {
+                  '&:hover, &:focus-visible': {
+                    backgroundColor:
+                      theme.palette.mode === 'dark' ? theme.palette.common.white : theme.palette.grey[900],
                     transform: 'scale(1.08)',
                     boxShadow: `0 6px 16px ${alpha(theme.palette.common.black, 0.4)}`,
                   },
@@ -667,6 +675,8 @@ const BottomAudioBar = ({
               aria-label="Close audio player"
               size="small"
               sx={{
+                // Keep the 44px target while using the space of the production close icon.
+                mx: { xs: '-7px', sm: 0 },
                 minWidth: { xs: 44, lg: 32 },
                 minHeight: { xs: 44, lg: 32 },
                 color: theme.palette.mode === 'dark' ? alpha(theme.palette.common.white, 0.7) : theme.palette.grey[600],

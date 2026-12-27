@@ -136,6 +136,7 @@ test.describe('Audio player (floating bar)', () => {
         await playTarget.evaluate((button) => Math.min(button.clientWidth, button.clientHeight))
       ).toBeGreaterThanOrEqual(40);
       expect(await mobileCard.evaluate((card) => card.scrollWidth <= card.clientWidth)).toBe(true);
+      expect((await mobileCard.boundingBox())?.height).toBeLessThanOrEqual(82);
       const port = process.env.NEXT_PUBLIC_FIREBASE_STORAGE_EMULATOR_PORT ?? '9199';
       const mediaRequest = (url: URL) =>
         (url.origin === `http://127.0.0.1:${port}` || url.origin === `http://localhost:${port}`) &&
@@ -170,6 +171,13 @@ test.describe('Audio player (floating bar)', () => {
         return parseFloat(getComputedStyle(el).paddingBottom) || 0;
       });
       expect(paddingBottom).toBeGreaterThan(0);
+      const bounds = await bar.boundingBox();
+      expect(bounds?.height).toBeLessThanOrEqual(114);
+      expect(bounds?.x).toBeCloseTo(8, 0);
+      // WebKit reserves room for the scrollbar on some phone profiles.
+      const availableWidth = await page.evaluate(() => document.documentElement.clientWidth);
+      expect(bounds?.width).toBeCloseTo(availableWidth - 16, 0);
+
       const closeSize = await bar.getByRole('button', { name: 'Close audio player' }).boundingBox();
       expect(closeSize?.width).toBeGreaterThanOrEqual(44);
       expect(closeSize?.height).toBeGreaterThanOrEqual(44);
