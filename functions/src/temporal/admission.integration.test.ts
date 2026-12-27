@@ -1235,3 +1235,129 @@ describe('automatic publication after upload', () => {
     }
   );
 });
+
+describe('Firestore-only series drafts', () => {
+  const request = {
+    actorUid: 'durable-admin',
+    kind: 'series.create' as const,
+    requestId: 'draft-request',
+    entity: { type: 'series' as const, id: 'draft-series' },
+    payload: { input: { title: '  Test series  ', summary: '  A description ', images: [], skipSubsplash: true } },
+  };
+  beforeEach(async () => {
+    process.env.TASK_ORCHESTRATOR_PUBLISHING = 'temporal';
+    await db.doc('_control/temporalRelease').update({ 'domains.publishing': { owner: 'temporal', admission: 'open' } });
+  });
+  afterEach(() => {
+    delete process.env.TASK_ORCHESTRATOR_PUBLISHING;
+  });
+  it('commits the draft, completed activity and retry receipt together without dispatching work', async () => {
+    const [a, b] = await Promise.all([submitServerDurableJob(request), submitServerDurableJob(request)]);
+    expect(a).toEqual(b);
+    expect(await getServerDurableJobReceipt(request.actorUid, request.requestId)).toEqual(a);
+    expect(a.clientResult).toEqual({ alreadyComplete: true, seriesId: request.entity.id });
+    const draft = db.doc('series/draft-series');
+    expect((await draft.get()).data()).toMatchObject({
+      name: 'Test series',
+      summary: 'A description',
+      ownerId: 'durable-admin',
+      status: 'draft',
+      images: [],
+      subtitle: '0 part series',
+      itemCount: 0,
+      publishedItemCount: 0,
+      subsplashId: '',
+      createdAt: expect.anything(),
+      updatedAt: expect.anything(),
+    });
+    expect((await db.doc('durableJobs/' + a.jobId).get()).data()).toMatchObject({
+      state: 'succeeded',
+      actions: [],
+      result: { seriesId: request.entity.id },
+      finishedAt: expect.any(Number),
+    });
+    expect((await db.collection('durableJobOutbox').get()).empty).toBe(true);
+    await draft.update({ itemCount: 3, name: 'New name' });
+    expect(await submitServerDurableJob(request)).toEqual(a);
+    await expect(submitServerDurableJob({ ...request, requestId: 'other-request' })).rejects.toMatchObject({
+      code: 'already-exists',
+    });
+    await expect(
+      submitServerDurableJob({ ...request, payload: { input: { ...request.payload.input, title: 'Changed' } } })
+    ).rejects.toMatchObject({ code: 'already-exists' });
+    expect((await draft.get()).data()).toMatchObject({ itemCount: 3, name: 'New name' });
+  });
+  it('rejects closed admission, inactive users, invalid fields and existing documents without partial writes', async () => {
+    await expect(submitServerDurableJob({ ...request, actorUid: 'durable-disabled' })).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    await expect(
+      submitServerDurableJob({ ...request, payload: { input: { ...request.payload.input, summary: 12 } } })
+    ).rejects.toMatchObject({ code: 'invalid-argument' });
+    await db.doc('_control/temporalRelease').update({ 'domains.publishing.admission': 'paused' });
+    await expect(submitServerDurableJob(request)).rejects.toThrow();
+    await db.doc('_control/temporalRelease').update({ 'domains.publishing.admission': 'open' });
+    await db.doc('series/draft-series').create({ ownerId: 'someone-else', itemCount: 24 });
+    await expect(submitServerDurableJob(request)).rejects.toMatchObject({ code: 'already-exists' });
+    expect((await db.doc('series/draft-series').get()).data()).toEqual({ ownerId: 'someone-else', itemCount: 24 });
+    for (const key of ['durableJobs', 'durableJobIntents', 'durableAdmissionReceipts', 'durableJobOutbox'])
+      expect((await db.collection(key).get()).empty).toBe(true);
+  });
+  it('keeps provider creation on the durable workflow', async () => {
+    const receipt = await submitServerDurableJob({
+      ...request,
+      payload: { input: { ...request.payload.input, skipSubsplash: false } },
+    });
+    expect(receipt.admissionState).toBe('queued');
+    expect((await db.doc('durableJobOutbox/' + receipt.jobId).get()).exists).toBe(true);
+    expect((await db.doc('series/draft-series').get()).exists).toBe(false);
+  });
+  it.each(['list', 'series'] as const)('saves and edits a local %s, then queues a linked edit', async (type) => {
+    const id = 'local-' + type;
+    const ref = db.collection(type === 'series' ? 'series' : 'lists').doc(id);
+    const create = {
+      ...request,
+      entity: { type, id },
+      kind: type === 'series' ? ('series.create' as const) : ('list.create' as const),
+      payload: {
+        input: {
+          title: 'One',
+          skipSubsplash: true,
+          images: [],
+          ...(type === 'list' ? { localList: { type: 'topic-list', overflowBehavior: 'ERROR' } } : {}),
+        },
+      },
+    };
+    const a = await submitServerDurableJob(create);
+    expect(a.clientResult).toEqual({ alreadyComplete: true, [type + 'Id']: id });
+    if (type === 'list')
+      expect((await ref.get()).data()).toMatchObject({
+        id,
+        rootListId: id,
+        overflowDepth: 0,
+        isRootList: true,
+        type: 'topic-list',
+        overflowBehavior: 'ERROR',
+      });
+    await ref.update({ itemCount: 7 });
+    const edit = {
+      ...create,
+      kind: type === 'series' ? ('series.update' as const) : ('list.update' as const),
+      requestId: 'edit-one',
+      payload: { input: { title: 'Two' } },
+    };
+    const b = await submitServerDurableJob(edit);
+    expect(b.clientResult).toEqual({ alreadyComplete: true, [type + 'Id']: id });
+    expect((await ref.get()).data()).toMatchObject({ name: 'Two', itemCount: 7 });
+    expect((await db.collection('durableJobOutbox').get()).empty).toBe(true);
+    await ref.update({ subsplashId: 'linked' });
+    expect(await submitServerDurableJob(edit)).toEqual(b);
+    const c = await submitServerDurableJob({ ...edit, requestId: 'edit-two', payload: { input: { title: 'Three' } } });
+    expect(c.admissionState).toBe('queued');
+    expect((await db.doc('durableJobOutbox/' + c.jobId).get()).exists).toBe(true);
+    expect((await ref.get()).data()).toMatchObject({ name: 'Two', itemCount: 7 });
+    await expect(submitServerDurableJob({ ...edit, requestId: 'edit-three' })).rejects.toMatchObject({
+      code: 'aborted',
+    });
+  });
+});

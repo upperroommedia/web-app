@@ -1405,7 +1405,24 @@ export function createDurableJobStore(options: {
     };
   }
   /** WRITE ONLY: admission must finish duplicate, authorization and generation reads first. */
-  function createInTransaction(tx: Transaction, input: CreateDurableJobInput): DurableJob {
+  function createInTransaction(
+    tx: Transaction,
+    input: CreateDurableJobInput,
+    // This is a server-only write in the same transaction, never a browser-supplied state.
+    localDraft?: { write: () => void }
+  ): DurableJob {
+    if (
+      localDraft &&
+      (!['series', 'list'].includes(input.entity.type) ||
+        input.initialState !== 'queued' ||
+        !(
+          (input.kind === input.entity.type + '.create' &&
+            input.payload.operation === 'create' &&
+            (input.payload.input as Record<string, unknown> | undefined)?.skipSubsplash === true) ||
+          (input.kind === input.entity.type + '.update' && input.payload.operation === 'update')
+        ))
+    )
+      invalid('Only a local list or series draft can complete at admission');
     checkRef(input.ref);
     if (!isDurableJobKind(input.kind)) invalid('Invalid job kind');
     if (
@@ -1474,6 +1491,12 @@ export function createDurableJobStore(options: {
       steps: [],
       actions: input.initialState === 'awaiting_source' ? ['resume_upload', 'cancel'] : ['cancel'],
     };
+    if (localDraft) {
+      job.state = 'succeeded';
+      job.actions = [];
+      job.startedAt = job.finishedAt = input.createdAt;
+      job.result = input.entity.type === 'series' ? { seriesId: input.entity.id } : { listId: input.entity.id };
+    }
     const intent: DurableJobIntent = {
       schemaVersion: 1,
       jobId: input.ref.jobId,
@@ -1520,7 +1543,8 @@ export function createDurableJobStore(options: {
       );
     tx.create(jobDoc(input.ref), copyDefined(job));
     tx.create(intentDoc(input.ref), copyDefined(intent));
-    if (input.initialState !== 'awaiting_source')
+    if (localDraft) localDraft.write();
+    else if (input.initialState !== 'awaiting_source')
       tx.create(firestore.collection(DURABLE_COLLECTIONS.outbox).doc(input.ref.jobId), copyDefined(outbox));
     tx.set(entityDoc(intent), entity);
     // The trusted admission caller must have read/created the canonical sermon in this transaction.
