@@ -5,6 +5,9 @@ on:
     branches: [staging]
     paths:
       - 'apps/web/**'
+      - 'ops/web-reads/**'
+      - 'functions/src/**'
+      - 'functions-core/tsconfig.json'
       - 'packages/shared/**'
       - 'packages/contracts/**'
       - 'packages/orchestration/**'

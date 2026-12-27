@@ -85,3 +85,4 @@ firebase.dev.json
 
 # Google Actions OIDC credentials are local auth artifacts, never source or image content.
 /gha-creds-*.json
+/firebase.web.staging.generated.json
