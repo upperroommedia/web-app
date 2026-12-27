@@ -44,6 +44,7 @@ fi
 )
 if [[ "$project" == "urm-app-staging" ]]; then
   node scripts/build-staging-thumbnails.mjs
+  node scripts/retain-hosting-assets.mjs
 fi
 if [[ -n "$(find apps/web/dist -name '*.map' -print -quit)" ]]; then
   echo 'Source maps remain in the public artifact' >&2
