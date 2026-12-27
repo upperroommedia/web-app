@@ -70,3 +70,29 @@ test('media scaler cannot exceed the single reviewed regional workspace', () => 
   assert.throws(() => serverlessComputeArguments(media));
   assert.doesNotThrow(() => serverlessComputeArguments({ ...binding(), maxInstances: 2 }));
 });
+
+test('each new staging build has fresh pools but only the media pair changes', async () => {
+  const { legacyServerlessResourceNames } = await import('./temporal-serverless-platform.mjs');
+  const identities = new Set(), pools = new Set();
+  for (let i=0;i<100;i++) {
+    const id = i.toString(16).padStart(20,'0') + 'c'.repeat(20);
+    for (const role of ['controls','search','email','media','orchestration','images']) {
+      const names = serverlessResourceNames(id,role);
+      pools.add(names.poolName);
+      identities.add(names.runnerServiceAccount);identities.add(names.invokerServiceAccount);
+      if (role === 'media') assert.deepEqual(names,legacyServerlessResourceNames(id,role));
+    }
+  }
+  assert.equal(pools.size,600);
+  assert.equal(identities.size,10+2*100);
+});
+
+test('never mixes stable and per-build identities or trusts the wrong role', async () => {
+  const { legacyServerlessResourceNames } = await import('./temporal-serverless-platform.mjs');
+  const old = legacyServerlessResourceNames(buildId, 'orchestration');
+  assert.doesNotThrow(() => serverlessComputeArguments({...binding(), ...old}));
+  for (const key of ['runnerServiceAccount', 'invokerServiceAccount']) {
+    assert.throws(() => serverlessComputeArguments({...binding(), [key]: old[key]}));
+    assert.throws(() => serverlessComputeArguments({...binding(), [key]: serverlessResourceNames(buildId,'images')[key]}));
+  }
+});

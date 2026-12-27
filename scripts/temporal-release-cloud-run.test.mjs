@@ -1,3 +1,4 @@
+import { usesStagingRolePair, pinnedPrincipal } from './temporal-staging-identities.mjs';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -175,6 +176,7 @@ function policyApi(p, mutate = () => {}) {
       const email = url.split('/').at(-1);
       if (!ids.has(email)) ids.set(email, String(100000000000000000000n + BigInt(ids.size)));
       result = { email, projectId: 'urm-app-staging', uniqueId: ids.get(email) };
+      if (usesStagingRolePair(binding)) Object.assign(result, pinnedPrincipal(binding.role, email === binding.runnerServiceAccount ? 'runner' : 'scaler'));
     } else {
       assert.equal(body, undefined, 'getIamPolicy has an empty request body');
       assert.ok(url.endsWith('?options.requestedPolicyVersion=3'));

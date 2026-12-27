@@ -66,6 +66,9 @@ async function serve(req, res) {
   ) {
     return res.writeHead(404).end();
   }
+  // YouTube needs the embedding origin. WebKit can ignore the iframe's own
+  // policy when the parent document suppresses the Referer (player error 153).
+  if (path === '/index.html') res.setHeader('Referrer-Policy', 'strict-origin');
   res.setHeader('Content-Type', types[extname(file)]);
   res.setHeader(
     'Cache-Control',

@@ -1,3 +1,4 @@
+import { stagingDispatchAccounts, usesStagingDispatch } from './temporal-staging-identities.mjs';
 import { serverlessResourceNames, serverlessComputeArguments } from './temporal-serverless-platform.mjs';
 import { firebaseResourceEnvironment } from './temporal-platform.mjs';
 
@@ -18,10 +19,19 @@ export function dispatchResourceNames(buildId) {
     reconcileJob: `${parent}/jobs/urm-dispatch-reconcile-${suffix}`,
   };
 }
+// Old immutable operation receipts retain the original three per-build callers.
+// Only the exact fixed trio selects the new identity mode.
+export function stagingDispatchResourceNames(buildId) {
+  return { ...dispatchResourceNames(buildId), ...stagingDispatchAccounts() };
+}
+export function dispatchIdentityOptions(platform) {
+  return usesStagingDispatch(platform.dispatch) ? { identityMode: 'role' } : {};
+}
 function validate(config) {
   if (
     !config ||
-    Object.keys(config).some((key) => !['projectId', 'region', 'buildId', 'image', 'apiKeyVersion'].includes(key)) ||
+    Object.keys(config).some((key) => !['projectId', 'region', 'buildId', 'image', 'apiKeyVersion', 'identityMode'].includes(key)) ||
+    (Object.hasOwn(config,'identityMode') && config.identityMode !== 'role') ||
     typeof config.apiKeyVersion !== 'string' ||
     !/^[1-9][0-9]{0,18}$/.test(config.apiKeyVersion)
   )
@@ -45,7 +55,7 @@ function validate(config) {
 export function renderServerlessDispatchService(config, admission, callerIdentity) {
   if (!['disabled', 'enabled'].includes(admission)) throw new Error('Explicit dispatch admission required');
   validate(config);
-  const names = dispatchResourceNames(config.buildId);
+  const names = config.identityMode === 'role' ? stagingDispatchResourceNames(config.buildId) : dispatchResourceNames(config.buildId);
   if (admission === 'enabled') {
     let url;
     try { url = new URL(callerIdentity?.audience); } catch { throw new Error('Native dispatch caller identity required'); }
@@ -131,7 +141,7 @@ export function renderServerlessDispatchService(config, admission, callerIdentit
  */
 export function renderServerlessDispatchWakeups(config, observedService) {
   validate(config);
-  const names = dispatchResourceNames(config.buildId);
+  const names = config.identityMode === 'role' ? stagingDispatchResourceNames(config.buildId) : dispatchResourceNames(config.buildId);
   let url;
   try {
     url = new URL(observedService?.uri);

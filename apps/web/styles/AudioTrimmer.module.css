@@ -179,6 +179,7 @@
   --media-menu-y-offset: 30px;
   --media-border-radius: 6px;
   aspect-ratio: 16 /9;
+  container-type: inline-size;
   background-color: #212121;
   border-radius: var(--media-border-radius);
   contain: strict;
@@ -260,4 +261,31 @@
 
 .controlButton:active {
   transform: scale(0.95);
+}
+
+.controlsTime {
+  margin-inline: 8px auto;
+  white-space: nowrap;
+}
+
+/* The editor can be narrower than the viewport inside an upload or edit form. */
+@container (max-width: 420px) {
+  .controlsBottomBar {
+    flex-wrap: wrap;
+    justify-content: space-evenly;
+    gap: 4px;
+    padding: 4px;
+  }
+
+  .controlsTime {
+    order: -1;
+    flex-basis: 100%;
+    justify-content: center;
+    margin-inline: 0;
+  }
+
+  .controlButton {
+    width: 44px;
+    height: 44px;
+  }
 }

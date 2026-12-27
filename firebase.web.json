@@ -7,8 +7,7 @@
         "source": "**",
         "headers": [
           { "key": "X-Content-Type-Options", "value": "nosniff" },
-          { "key": "X-Robots-Tag", "value": "noindex, nofollow, noarchive, nosnippet, noimageindex" },
-          { "key": "Referrer-Policy", "value": "no-referrer" }
+          { "key": "X-Robots-Tag", "value": "noindex, nofollow, noarchive, nosnippet, noimageindex" }
         ]
       },
       {
@@ -17,7 +16,14 @@
       },
       {
         "source": "/{,index.html,admin/**,auth/**,invite/**,login,profile,uploader}",
-        "headers": [{ "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" }]
+        "headers": [
+          { "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" },
+          { "key": "Referrer-Policy", "value": "strict-origin" }
+        ]
+      },
+      {
+        "source": "/api/**",
+        "headers": [{ "key": "Referrer-Policy", "value": "no-referrer" }]
       }
     ],
     "redirects": [{ "source": "/admin", "destination": "/admin/sermons", "type": 301 }],

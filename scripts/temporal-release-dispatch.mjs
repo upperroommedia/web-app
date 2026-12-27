@@ -1,10 +1,11 @@
+import { verifyPinnedPrincipal } from './temporal-staging-identities.mjs';
 import { verifyDispatchManagedAgents } from './temporal-dispatch-managed-agents.mjs';
 import { createHash } from 'node:crypto';
 import { proofDigest } from './temporal-release-runtime.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { validateCloudRunReleasePlatform } from './temporal-release-cloud-run.mjs';
 import {
-  dispatchResourceNames,
+  dispatchIdentityOptions,
   renderServerlessDispatchService,
   renderServerlessDispatchWakeups,
 } from './temporal-serverless-dispatch-resources.mjs';
@@ -66,10 +67,15 @@ export async function observeCloudRunDispatchService(platform, api, admission) {
     buildId: platform.workerBuildId,
     image: platform.workerImage,
     apiKeyVersion: platform.dispatch.apiKeyVersion,
+    ...dispatchIdentityOptions(platform),
   };
-  const names = dispatchResourceNames(platform.workerBuildId);
+  const names = platform.dispatch;
   try {
     const nativeService = await api(`https://run.googleapis.com/v2/${names.service}`);
+    if (config.identityMode === 'role') {
+      const account = await api('https://iam.googleapis.com/v1/projects/urm-app-staging/serviceAccounts/'+names.runnerServiceAccount);
+      verifyPinnedPrincipal('dispatch', 'runner', account);
+    }
     let callerIdentity;
     if (admission === 'enabled') {
       const accounts = [];
@@ -77,6 +83,7 @@ export async function observeCloudRunDispatchService(platform, api, admission) {
         const account = await api(`https://iam.googleapis.com/v1/projects/urm-app-staging/serviceAccounts/${email}`);
         if (account?.email !== email || account.projectId !== project || account.disabled === true ||
           !/^[0-9]{10,30}$/.test(account.uniqueId ?? '')) fail();
+        if (config.identityMode === 'role') verifyPinnedPrincipal('dispatch', email === names.eventServiceAccount ? 'event' : 'scheduler', account);
         accounts.push(account.uniqueId);
       }
       callerIdentity = { audience: nativeService.uri, eventSubject: accounts[0], schedulerSubject: accounts[1] };
