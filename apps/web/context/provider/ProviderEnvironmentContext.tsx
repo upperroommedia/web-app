@@ -14,15 +14,25 @@ const Context = createContext<{
 const getStatus = () => createFunctionV2<Record<string, never>, ProviderSandboxStatus>('getProviderSandboxStatus')({});
 
 /** One authority read per signed-in identity, shared by the shell and all publish panels. */
-export function ProviderEnvironmentProvider({ children }: { children: React.ReactNode }) {
+export function ProviderEnvironmentProvider({
+  children,
+  enabled = true,
+}: {
+  children: React.ReactNode;
+  enabled?: boolean;
+}) {
   const { user } = useAuth();
   const identity = user ? `${user.uid}:${user.role ?? ''}` : '';
-  const allowed = Boolean(user?.canUpload());
+  const allowed = enabled && Boolean(user?.canUpload());
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState<State>({ identity: '', loading: true, error: false });
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
   useEffect(() => {
-    if (!identity || !allowed) return;
+    if (!identity || !allowed) {
+      // Re-enter publishing with no cached authority, even for the same user.
+      setState({ identity: '', loading: true, error: false });
+      return;
+    }
     let cancelled = false;
     setState({ identity, loading: true, error: false });
     void getStatus()

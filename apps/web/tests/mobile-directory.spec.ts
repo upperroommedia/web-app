@@ -89,6 +89,11 @@ test('account directory fits narrow screens and loads other sections only on dem
   authenticatedMedia: { page, data: calls },
 }) => {
   await page.setViewportSize({ width: 320, height: 720 });
+  let providerChecks = 0;
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/getProviderSandboxStatus'))
+      providerChecks++;
+  });
   await page.goto('/admin/users');
   const main = page.getByTestId('main-content-scroll');
   await expect(main.getByText(address, { exact: true })).toBeVisible();
@@ -138,6 +143,10 @@ test('account directory fits narrow screens and loads other sections only on dem
   expect(calls).toEqual(['listusers', 'listrolerequests', 'listinvites']);
   await main.getByRole('button', { name: 'Refresh users' }).click();
   await expect.poll(() => calls.length).toBe(4);
+  expect(providerChecks).toBe(0);
+  await page.getByRole('link', { name: 'Upload Sermon', exact: true }).click();
+  await expect(page.getByText(/Subsplash and SoundCloud changes are simulated/)).toBeVisible();
+  expect(providerChecks).toBe(1);
 });
 
 test('speaker, topic and list directories keep artwork, sorting and actions usable on phones', async ({
