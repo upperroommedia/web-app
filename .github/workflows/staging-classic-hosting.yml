@@ -19,6 +19,8 @@ on:
       - 'firebase.web.json'
       - 'scripts/build-staging-thumbnails.mjs'
       - 'scripts/deploy-static-web.sh'
+      - 'scripts/retain-hosting-assets.mjs'
+      - 'scripts/tests/retain-hosting-assets.test.mjs'
       - 'scripts/tests/static-web-smoke.mjs'
       - '.github/workflows/staging-classic-hosting.yml'
   workflow_dispatch:
@@ -43,5 +45,7 @@ jobs:
           gcp_project: urm-app-staging
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER_STAGING || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL_STAGING || secrets.GCP_SERVICE_ACCOUNT_EMAIL }}
+      - name: Verify immutable asset retention
+        run: node --test scripts/tests/retain-hosting-assets.test.mjs
       - name: Build and release the staging site through the Temporal deployment guard
         run: bash scripts/deploy-static-web.sh staging
