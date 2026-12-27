@@ -513,6 +513,11 @@ export async function submitServerDurableJob(
         : undefined;
     entity = { ...entity, ...entityLabel(canonicalEntity?.name ?? canonicalEntity?.title ?? desiredName) };
   }
+  const localDraftModule =
+    ['series.create', 'series.update', 'list.create', 'list.update'].includes(args.kind) &&
+    args.payload.providerSimulationScenario === undefined
+      ? await import('./publishing/localDraft')
+      : undefined;
   const providerBinding = prepareProviderAdmission(
     projectId,
     args.kind,
@@ -624,6 +629,14 @@ export async function submitServerDurableJob(
         const previousGeneration = Number(previous.get('generation') ?? 0);
         if (args.expectedGeneration !== undefined && args.expectedGeneration !== previousGeneration)
           throw new HttpsError('aborted', 'Entity changed; refresh and retry.');
+        const draft = await localDraftModule?.prepareLocalDraft(tx, db(), {
+          kind: args.kind,
+          entity,
+          payload,
+          actorUid: args.actorUid,
+          role,
+          hasHistory: previous.exists,
+        });
         if (uploadRetry) {
           const prepared = await uploadRetry.prepare(tx);
           if (prepared.alreadyComplete) {
@@ -829,15 +842,19 @@ export async function submitServerDurableJob(
             updatedAt: Date.now(),
           });
         writeUsage();
-        store.createInTransaction(tx, admission);
+        const saved = store.createInTransaction(tx, admission, draft);
         const next: DurableAdmissionReceipt = {
           ...ref,
           requestId: args.requestId,
-          admissionState: args.kind === 'upload.create' ? 'awaiting_source' : 'queued',
+          admissionState: draft ? 'accepted' : args.kind === 'upload.create' ? 'awaiting_source' : 'queued',
           revision: 1,
           generation,
           ...(sourceUpload ? { sourceUpload } : {}),
-          ...(clientResult ? { clientResult } : {}),
+          ...(draft
+            ? { clientResult: { alreadyComplete: true, ...saved.result } }
+            : clientResult
+            ? { clientResult }
+            : {}),
         };
         if (sourceUpload)
           tx.update(db().collection('durableJobs').doc(ref.jobId), { result: { sourceUpload, sermonId: entity.id } });
