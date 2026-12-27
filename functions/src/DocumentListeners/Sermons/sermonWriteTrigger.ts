@@ -36,26 +36,46 @@ const stripNonPropagatedFields = (sermon: SermonWithSearchSync) => {
   return rest;
 };
 
-async function acknowledgeAlgoliaSync(sermonId: string) {
+const INDEX_TIMEOUT = 'Timed out waiting for Algolia to index the latest sermon version.';
+const LATE_ACK_WINDOW_MS = 15 * 60_000;
+
+// Only the transition into a timeout starts a retry stream. Use the original
+// creation timestamp to prevent delayed events from following a reused ID.
+async function acknowledgeAlgoliaSync(sermonId: string, timeoutSource?: DocumentSnapshot): Promise<boolean> {
   const sermonRef = firestoreAdmin.doc(`sermons/${sermonId}`);
   const source = await sermonRef.get();
   const sermon = source.data() as SermonWithSearchSync | undefined;
-  if (!sermon?.searchPending) return;
-  const indexed = await waitForSermonToReachAlgolia({ sermonId, editedAtMillis: sermon.editedAtMillis });
-  await firestoreAdmin.runTransaction(async (tx) => {
+  if (!sermon?.searchPending) return false;
+  if (
+    timeoutSource &&
+    (sermon.searchSyncError !== INDEX_TIMEOUT ||
+      !timeoutSource.createTime ||
+      !source.createTime?.isEqual(timeoutSource.createTime))
+  )
+    return false;
+
+  const indexed = await waitForSermonToReachAlgolia({
+    sermonId,
+    editedAtMillis: sermon.editedAtMillis,
+    ...(timeoutSource ? { singleAttempt: true } : {}),
+  });
+  // Redelivery must never write another timeout or enqueue another search job.
+  if (!indexed && timeoutSource) return true;
+  return firestoreAdmin.runTransaction(async (tx) => {
     const current = await tx.get(sermonRef);
+    if (!current.exists || !current.get('searchPending')) return false;
     // Timestamp equality also fences same-millisecond edits and delete/recreate cycles.
-    if (!sameSourceRevision(source, current) || !current.get('searchPending')) return;
-    tx.update(
-      sermonRef,
-      indexed
-        ? {
-            searchPending: false,
-            searchIndexedAtMillis: Date.now(),
-            searchSyncError: FieldValue.delete(),
-          }
-        : { searchSyncError: 'Timed out waiting for Algolia to index the latest sermon version.' }
-    );
+    if (!sameSourceRevision(source, current)) return Boolean(timeoutSource);
+    if (indexed) {
+      tx.update(sermonRef, {
+        searchPending: false,
+        searchIndexedAtMillis: Date.now(),
+        searchSyncError: FieldValue.delete(),
+      });
+    } else if (sermon.searchSyncError !== INDEX_TIMEOUT) {
+      tx.update(sermonRef, { searchSyncError: INDEX_TIMEOUT });
+    }
+    return false;
   });
 }
 
@@ -80,11 +100,26 @@ const sermonWriteTrigger = firestore.onDocumentWritten(
     if (sermonAfter) {
       sermonAfterNoCounts = stripNonPropagatedFields(sermonAfter);
     }
+    // Canonical deletion and its frozen mirror inventory belong to the durable deletion operation.
+    // Delayed delete events must never remove a recreated root or its descendants.
+    if (!sermonAfter) return;
+    if (sermonBefore && isEqual(sermonBeforeNoCounts, sermonAfterNoCounts)) {
+      if (
+        event.data &&
+        sermonAfter.searchPending &&
+        sermonAfter.searchSyncError === INDEX_TIMEOUT &&
+        sermonBefore.searchSyncError !== INDEX_TIMEOUT
+      ) {
+        // Slow worker startup can exceed the synchronous poll. Let the existing
+        // retry-enabled trigger back off between single reads, without sleeping
+        // in a function or replaying mirror reconciliation.
+        const pending = await acknowledgeAlgoliaSync(sermonId, event.data.after);
+        const age = Date.now() - Date.parse(event.time);
+        if (pending && age >= 0 && age < LATE_ACK_WINDOW_MS) throw new Error('Search acknowledgement pending');
+      }
+      return;
+    }
     try {
-      // Canonical deletion and its frozen mirror inventory belong to the durable deletion operation.
-      // Delayed delete events must never remove a recreated root or its descendants.
-      if (!sermonAfter) return;
-      if (sermonBefore && isEqual(sermonBeforeNoCounts, sermonAfterNoCounts)) return;
       await reconcileCurrentCanonicalMirrors(firestoreAdmin, {
         sourcePath: `sermons/${sermonId}`,
         collectionGroup: 'listItems',
