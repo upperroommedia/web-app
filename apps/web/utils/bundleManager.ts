@@ -2,9 +2,12 @@ import { fetchPublishedBundle, publishedBundle, type PublishedBundle } from './p
 import { catalogSource } from './pageTiming';
 import { isDemoEmulatorMode } from '../../../packages/shared/firebase/demoEmulatorMode';
 import firestore, { loadBundle, namedQuery, getDocsFromCache } from '../firebase/firestore';
-import database, { ref, get } from '../firebase/database';
 import { BundleConfig } from '../shared/bundleConfigs';
-import { getFirebaseFunctionsBaseUrl, getFirebaseFunctionsEmulatorBaseUrl } from '../shared/firebaseProjectConfig';
+import {
+  getFirebaseDatabaseUrl,
+  getFirebaseFunctionsBaseUrl,
+  getFirebaseFunctionsEmulatorBaseUrl,
+} from '../shared/firebaseProjectConfig';
 
 export interface BundleMetadata {
   lastUpdated: number;
@@ -164,10 +167,36 @@ export class BundleManager<T> {
     }
   }
 
+  private async readMetadata() {
+    const path = this.config.metadataDocPath;
+    if (this.staging) {
+      // These tiny public projections are read once per catalog load. No
+      // persistent listener, session token or Realtime Database SDK is needed.
+      const base = new URL(getFirebaseDatabaseUrl());
+      if (
+        base.origin !== 'https://urm-app-staging-default-rtdb.firebaseio.com' ||
+        !/^bundle-metadata\/[a-z-]+$/.test(path)
+      ) {
+        throw new Error('Unexpected catalog metadata source');
+      }
+      const response = await fetch(new URL('/' + path + '.json', base.origin), {
+        cache: 'no-store',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        redirect: 'error',
+        signal: AbortSignal.timeout(3500),
+      });
+      if (!response.ok) throw new Error('Catalog metadata unavailable');
+      return response.json();
+    }
+    // Preserve the existing emulator wiring and production transport.
+    const { default: database, ref, get } = await import('../firebase/database');
+    return (await get(ref(database, path))).val();
+  }
+
   private async metadata() {
     try {
-      const snapshot = await get(ref(database, this.config.metadataDocPath));
-      const value = snapshot.val();
+      const value = await this.readMetadata();
       this.lastMetadataCheck = Date.now();
       this.cachedMetadataTimestamp = Number.isSafeInteger(value?.lastUpdated) ? value.lastUpdated : null;
       return {
