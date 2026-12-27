@@ -82,6 +82,17 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
   const ownerUid = user?.uid;
   const ownerRole = user?.role;
   const allowed = Boolean(user?.canUpload());
+  // Keep only the server-issued five-minute authorization between in-app
+  // visits. Search clients and result caches still die with the last consumer.
+  // Nothing is persisted, shared across tabs, or renewed by this expiry timer.
+  const authorization = useRef<GenerateSecuredApiKeyOutputType | null>(null);
+  const expiryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => {
+    return () => {
+      clearTimeout(expiryTimer.current);
+      authorization.current = null;
+    };
+  }, [appId, ownerUid, ownerRole, allowed]);
   const currentUser = useRef(user);
   useEffect(() => {
     currentUser.current = user;
@@ -102,6 +113,7 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
     }
     // A visible search view gets one initial request. Timers can renew only after
     // real activity. A background tab or an abandoned retry must never keep a service warm.
+    let firstRequest = true;
     let due = true;
     let pending = false;
     let lastInput = -Infinity;
@@ -125,28 +137,39 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
         // Start the small browser client alongside the protected read. Handle
         // import failure even if credentials fail or this consumer unmounts.
         const vendor = import('algoliasearch/lite').catch(() => null);
+        const prior = firstRequest ? authorization.current : null;
+        firstRequest = false;
         let result: GenerateSecuredApiKeyOutputType;
-        try {
-          result = await generate({});
-        } catch (error) {
-          if (cancelled || getCallableErrorCode(error) !== 'functions/unauthenticated') throw error;
-          const account = currentUser.current;
-          if (!account || account.uid !== ownerUid || account.role !== ownerRole) return;
-          await account.getIdToken(true);
-          if (cancelled || document.visibilityState !== 'visible') {
-            due = true;
-            return;
+        if (prior && prior.expiresAt > Date.now() + 60_000) {
+          result = prior;
+        } else {
+          try {
+            result = await generate({});
+          } catch (error) {
+            if (cancelled || getCallableErrorCode(error) !== 'functions/unauthenticated') throw error;
+            const account = currentUser.current;
+            if (!account || account.uid !== ownerUid || account.role !== ownerRole) return;
+            await account.getIdToken(true);
+            if (cancelled || document.visibilityState !== 'visible') {
+              due = true;
+              return;
+            }
+            result = await generate({});
           }
-          result = await generate({});
-        }
-        if (cancelled) return;
-        if (
-          !result.apiKey ||
-          !result.sharedApiKey ||
-          !Number.isFinite(result.expiresAt) ||
-          result.expiresAt <= Date.now()
-        ) {
-          throw new Error('Search credentials are invalid or expired.');
+          if (cancelled) return;
+          if (
+            !result.apiKey ||
+            !result.sharedApiKey ||
+            !Number.isFinite(result.expiresAt) ||
+            result.expiresAt <= Date.now()
+          ) {
+            throw new Error('Search credentials are invalid or expired.');
+          }
+          authorization.current = result;
+          clearTimeout(expiryTimer.current);
+          expiryTimer.current = setTimeout(() => {
+            if (authorization.current === result) authorization.current = null;
+          }, result.expiresAt - Date.now());
         }
         phase('search_key');
         const module = await vendor;
@@ -177,6 +200,8 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
         schedule(Math.max(1000, result.expiresAt - Date.now() - 60_000));
       } catch (error) {
         if (!cancelled) {
+          clearTimeout(expiryTimer.current);
+          authorization.current = null;
           setCredentials(null);
           setError(error instanceof Error ? error.message : 'Failed to initialize Algolia search.');
           schedule(30_000);

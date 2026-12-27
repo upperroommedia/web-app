@@ -290,3 +290,47 @@ test('a Firebase token refresh for the same account does not start another searc
   expect((await settle()).sharedSearchClient).toBe(original.sharedSearchClient);
   expect(mockGenerate).toHaveBeenCalledTimes(1);
 });
+
+test('returning during the same session reuses authorization but rebuilds both search caches', async () => {
+  render();
+  const original = await settle();
+  unsubscribe();
+  render();
+  expect((await settle()).searchClient).toBeNull();
+  await jest.advanceTimersByTimeAsync(45_000);
+  render().subscribe();
+  render();
+  const next = await settle();
+  expect(next.searchClient).toBeTruthy();
+  expect(next.searchClient).not.toBe(original.searchClient);
+  expect(next.sharedSearchClient).not.toBe(original.sharedSearchClient);
+  expect(mockGenerate).toHaveBeenCalledTimes(1);
+  expect(mockVendor).toHaveBeenCalledTimes(4);
+  await jest.advanceTimersByTimeAsync(180_000);
+  window.dispatchEvent(new Event('keydown'));
+  await jest.advanceTimersByTimeAsync(15_000);
+  expect(mockGenerate).toHaveBeenCalledTimes(2);
+});
+
+test.each(['logout', 'switch', 'role', 'expiry', 'near renewal'])(
+  'inactive authorization cannot survive %s',
+  async (change) => {
+    render();
+    await settle();
+    unsubscribe();
+    render();
+    const original = mockUser!;
+    if (change === 'logout') {
+      mockUser = undefined;
+      render();
+      mockUser = original;
+    } else if (change === 'switch') mockUser = { ...original, uid: 'other' };
+    else if (change === 'role') mockUser = { ...original, role: 'publisher', isAdmin: () => false };
+    else await jest.advanceTimersByTimeAsync(change === 'expiry' ? 310_000 : 245_000);
+    expect(mockGenerate).toHaveBeenCalledTimes(1);
+    render().subscribe();
+    render();
+    await settle();
+    expect(mockGenerate).toHaveBeenCalledTimes(2);
+  }
+);
