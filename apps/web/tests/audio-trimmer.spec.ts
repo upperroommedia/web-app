@@ -168,6 +168,8 @@ test.describe('Audio trimmer', () => {
 
   test('YouTube preview distinguishes a failed script from error 153 and retries the same link', async ({
     authenticatedMedia: { page },
+    browserName,
+    isMobile,
   }) => {
     let requests = 0;
     await page.route('https://www.youtube.com/iframe_api', async (route) => {
@@ -208,6 +210,7 @@ test.describe('Audio trimmer', () => {
     const link = 'https://www.youtube.com/watch?v=axvWJfDgsi4';
     const input = page.getByLabel('Youtube Link');
     await input.fill(link);
+    if (browserName === 'webkit' && isMobile) await page.getByRole('button', { name: 'Tap to load video' }).click();
     const retry = page.getByRole('button', { name: 'Retry preview' });
     await expect(page.getByText(/check your connection and try again/i)).toBeVisible();
     await retry.click();
