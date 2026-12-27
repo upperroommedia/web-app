@@ -147,7 +147,7 @@ const ListTable = ({
   listTypeOptions,
 }: ListTableProps) => {
   const router = useRouter();
-  const { ref, returnToStart } = useResultsStart();
+  const { anchor, returnToStart } = useResultsStart();
   const compact = useCompactDirectory();
   const listActions = (list: List) => (
     <Box sx={{ '& .MuiIconButton-root': { width: 44, height: 44 } }}>
@@ -200,7 +200,7 @@ const ListTable = ({
 
   return (
     <Box width={1} display="flex" justifyContent="center">
-      <Card tabIndex={-1} ref={ref} role="region" aria-labelledby="tableTitle" sx={{ width: 1 }}>
+      <Card {...anchor} aria-labelledby="tableTitle" sx={{ width: 1 }}>
         <DirectoryToolbar
           title="Lists"
           search={searchValue}

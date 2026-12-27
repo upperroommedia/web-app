@@ -188,7 +188,7 @@ const UserTable = (props: {
   const [rowsPerPage, setRowsPerPage] = useState(25);
 
   const { enabled: debug } = useAdminDebug();
-  const { ref, returnToStart } = useResultsStart();
+  const { anchor, returnToStart } = useResultsStart();
   const compact = useCompactDirectory(true);
   const normalizedSearch = searchQuery.trim().toLowerCase();
   const sortedUsers = useMemo(() => {
@@ -267,14 +267,7 @@ const UserTable = (props: {
   };
 
   return (
-    <Card
-      tabIndex={-1}
-      ref={ref}
-      role="region"
-      aria-labelledby="tableTitle"
-      aria-busy={props.loading}
-      sx={{ width: 1 }}
-    >
+    <Card {...anchor} aria-labelledby="tableTitle" aria-busy={props.loading} sx={{ width: 1 }}>
       <DirectoryToolbar
         title="Users"
         search={searchQuery}
