@@ -42,5 +42,5 @@ await build({
       },
     },
   ],
-  external: ['@google-cloud/firestore', '@google-cloud/storage', '@sentry/node'],
+  external: ['@google-cloud/storage', '@sentry/node'],
 });
