@@ -338,3 +338,103 @@ test('confirmed Series drafts close the dialog once and later worker writes appe
     await cleanup.commit();
   }
 });
+
+test('queued Series deletion stays visible and guards only its own row until the exact request settles', async ({
+  authenticatedMedia: { page },
+}) => {
+  expect(process.env.GCLOUD_PROJECT).toBe('demo-temporal-ci');
+  expect(process.env.FIRESTORE_EMULATOR_HOST).toMatch(/^127\.0\.0\.1:\d+$/);
+  const db = getAdminDb();
+  const target = db.collection('series').doc();
+  const other = db.collection('series').doc();
+  const job = db.collection('durableJobs').doc();
+  const concurrent = db.collection('durableJobs').doc();
+  const title = 'Remove this test series';
+  const ownerId = 'ci-player-admin';
+  const calls: string[] = [];
+  const cleanup = db.batch();
+  for (const ref of [target, other, job, concurrent]) cleanup.delete(ref);
+  try {
+    const draft = { ownerId, status: 'draft', images: [], updatedAt: new Date() };
+    await target.set({ ...draft, name: title });
+    await other.set({ ...draft, name: 'Keep this test series' });
+    await page.route(/\/submitDurableJob(?:\?.*)?$/i, async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      const { data } = route.request().postDataJSON();
+      expect(data.kind).toBe('series.delete');
+      expect(data.entity.id).toBe(target.id);
+      calls.push(data.requestId);
+      const now = Date.now();
+      const queued: DurableJob = {
+        schemaVersion: 1,
+        jobId: job.id,
+        projectId: 'demo-temporal-ci',
+        generation: 1,
+        revision: 1,
+        kind: 'series.delete',
+        entity: { type: 'series', id: target.id },
+        workflowId: job.id,
+        requestId: data.requestId,
+        requestedBy: ownerId,
+        state: 'queued',
+        createdAt: now,
+        updatedAt: now,
+        steps: [],
+        actions: [],
+      };
+      await job.set(queued);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'access-control-allow-origin': '*' },
+        body: JSON.stringify({
+          result: {
+            jobId: job.id,
+            requestId: data.requestId,
+            generation: 1,
+            revision: 1,
+            projectId: queued.projectId,
+            admissionState: 'accepted',
+          },
+        }),
+      });
+    });
+    await page.goto('/admin/series');
+    const row = page.getByRole('link').filter({ hasText: title });
+    const deleteButton = row.getByRole('button', { name: 'delete series', exact: true });
+    await deleteButton.click();
+    await expect(page.getByRole('dialog').getByText(title, { exact: true })).toBeVisible();
+    await page.getByText('I understand that deleting is permanent and cannot be undone').click();
+    await page.getByRole('button', { name: 'confirm delete series' }).click();
+    await expect(page.getByText(/Deleting “Remove this test series”/)).toBeVisible();
+    await expect(row.getByText('Deletion pending')).toBeVisible();
+    await expect(deleteButton).toBeDisabled();
+    await expect(row.getByRole('button', { name: 'edit series' })).toBeDisabled();
+    const kept = page.getByRole('link').filter({ hasText: 'Keep this test series' });
+    await expect(kept.getByRole('button', { name: 'edit series' })).toBeEnabled();
+    await concurrent.set({
+      ...(await job.get()).data(),
+      jobId: concurrent.id,
+      kind: 'series.update',
+      state: 'succeeded',
+      createdAt: Date.now(),
+    });
+    await job.update({ state: 'needs_attention', revision: 2 });
+    await expect(page.getByText(/Deletion of “Remove this test series” needs review/)).toBeVisible();
+    await expect(deleteButton).toBeDisabled();
+    await job.update({ state: 'failed', revision: 3 });
+    await expect(page.getByText(/Couldn’t confirm deletion/)).toBeVisible();
+    await expect(deleteButton).toBeEnabled();
+    expect(calls).toHaveLength(1);
+    await concurrent.update({ kind: 'series.delete', state: 'running', revision: 2 });
+    await page.reload();
+    await expect(row.getByText('Deletion pending')).toBeVisible();
+    await expect(deleteButton).toBeDisabled();
+    await target.delete();
+    await concurrent.update({ state: 'succeeded', revision: 3 });
+    await expect(row).toHaveCount(0);
+    await expect(kept).toBeVisible();
+  } finally {
+    await cleanup.commit();
+  }
+});

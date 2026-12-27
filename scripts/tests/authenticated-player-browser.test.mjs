@@ -211,15 +211,27 @@ test('real TypeScript media fixture limits routes and rejects foreign or malform
   }
 });
 test('every media case consumes guarded worker authentication and bounded per-case setup', () => {
-  const casesPerSpec = [4, 10, 6, 1, 2, 2];
-  for (const [index, spec] of SPECS.entries()) {
+  // Protect the existing coverage while allowing new authenticated cases and
+  // reordering files. A new test must satisfy the very same fixture checks.
+  const minimumCases = {
+    'tests/audio-player.spec.ts': 4,
+    'tests/audio-trimmer.spec.ts': 10,
+    'tests/player-clear-on-upload.spec.ts': 8,
+    'tests/admin-debug.spec.ts': 1,
+    'tests/guides.spec.ts': 2,
+    'tests/mobile-directory.spec.ts': 2,
+  };
+  assert.deepEqual([...SPECS].sort(), Object.keys(minimumCases).sort());
+  for (const spec of SPECS) {
     const source = readFileSync(new URL(`../../apps/web/${spec}`, import.meta.url), 'utf8');
     assert.match(source, /import \{[^}]*createMediaTest[^}]*\} from '\.\/helpers\/mediaTest'/);
     assert.doesNotMatch(source, /Dev Login|loginAsDevAdmin|loginAsMediaBrowserAdmin|test\.beforeEach/);
-    const cases = source.match(/^\s*(?:test|[A-Za-z]+Test)\(\s*['"]/gm) ?? [];
-    const authenticatedCases = source.match(/async \(\{\s*authenticatedMedia:/g) ?? [];
-    assert.equal(cases.length, casesPerSpec[index], `${spec}: all existing cases remain enrolled`);
-    assert.equal(authenticatedCases.length, cases.length, `${spec}: every case uses authenticated setup`);
+    const cases = [...source.matchAll(/^\s*(?:test|[A-Za-z]+Test)\(\s*['"`]/gm)];
+    assert.ok(cases.length >= minimumCases[spec], `${spec}: expected at least ${minimumCases[spec]} cases`);
+    for (const [index, item] of cases.entries()) {
+      const body = source.slice(item.index, cases[index + 1]?.index);
+      assert.match(body, /async \(\{\s*authenticatedMedia:/, `${spec} case ${index + 1}: missing authenticated setup`);
+    }
   }
   const fixture = readFileSync(new URL('../../apps/web/tests/helpers/mediaTest.ts', import.meta.url), 'utf8');
   const workerFixture = readFileSync(
