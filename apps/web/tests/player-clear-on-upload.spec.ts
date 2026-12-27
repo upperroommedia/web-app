@@ -147,7 +147,10 @@ processingTest(
     const title = page.getByText(sermon.title, { exact: true });
     const card = page.locator('.MuiCard-root').filter({ has: title });
     await expect(card.getByText('Process audio 25%', { exact: true })).toBeVisible();
-    await expect(card.getByRole('progressbar', { name: 'Process audio' })).toHaveAttribute('aria-valuenow', '25');
+    const processingBar = card.getByRole('progressbar', { name: 'Process audio' });
+    await expect(processingBar).toHaveAttribute('aria-valuenow', '25');
+    await expect(processingBar).toBeVisible();
+    expect(await processingBar.evaluate((bar) => bar.clientWidth)).toBeGreaterThan(100);
     await title.click();
     await expect(page).toHaveURL(new RegExp(`/admin/sermons/${sermon.id}$`));
     const progress = page.getByTestId('sermon-detail-processing');

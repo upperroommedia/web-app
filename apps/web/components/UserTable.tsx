@@ -1,3 +1,4 @@
+import { useResultsStart } from '../hooks/useResultsStart';
 import {
   DirectoryRows,
   DirectoryRow,
@@ -187,6 +188,7 @@ const UserTable = (props: {
   const [rowsPerPage, setRowsPerPage] = useState(25);
 
   const { enabled: debug } = useAdminDebug();
+  const { ref, returnToStart } = useResultsStart();
   const compact = useCompactDirectory(true);
   const normalizedSearch = searchQuery.trim().toLowerCase();
   const sortedUsers = useMemo(() => {
@@ -214,6 +216,7 @@ const UserTable = (props: {
 
   const handleChangePage = (_event: unknown, newPage: number) => {
     setPage(newPage);
+    returnToStart();
   };
 
   const handleChangeRowsPerPage = (event: ChangeEvent<HTMLInputElement>) => {
@@ -264,7 +267,14 @@ const UserTable = (props: {
   };
 
   return (
-    <Card aria-busy={props.loading} sx={{ width: 1 }}>
+    <Card
+      tabIndex={-1}
+      ref={ref}
+      role="region"
+      aria-labelledby="tableTitle"
+      aria-busy={props.loading}
+      sx={{ width: 1 }}
+    >
       <DirectoryToolbar
         title="Users"
         search={searchQuery}
@@ -358,7 +368,10 @@ const UserTable = (props: {
         rowsPerPage={rowsPerPage}
         page={currentPage}
         onPageChange={handleChangePage}
-        onRowsPerPageChange={handleChangeRowsPerPage}
+        onRowsPerPageChange={(event: ChangeEvent<HTMLInputElement>) => {
+          void handleChangeRowsPerPage(event);
+          returnToStart();
+        }}
       />
     </Card>
   );

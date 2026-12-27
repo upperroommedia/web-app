@@ -1,3 +1,4 @@
+import { useResultsStart } from '../hooks/useResultsStart';
 import {
   DirectoryRows,
   DirectoryRow,
@@ -125,6 +126,7 @@ const SpeakerTable = ({
   loading = false,
 }: SpeakerTableProps) => {
   const router = useRouter();
+  const { ref, returnToStart } = useResultsStart();
   const compact = useCompactDirectory();
   const showInitialLoadingState = loading && speakers.length === 0;
   const showBackgroundLoadingState = loading && speakers.length > 0;
@@ -143,7 +145,7 @@ const SpeakerTable = ({
 
   return (
     <Box width={1} display="flex" justifyContent="center">
-      <Card sx={{ width: 1 }}>
+      <Card tabIndex={-1} ref={ref} role="region" aria-labelledby="tableTitle" sx={{ width: 1 }}>
         <DirectoryToolbar
           title="Speakers"
           search={searchValue}
@@ -300,8 +302,14 @@ const SpeakerTable = ({
           count={totalSpeakers}
           rowsPerPage={rowsPerPage}
           page={page}
-          onPageChange={(_, newPage) => handlePageChange(newPage)}
-          onRowsPerPageChange={handleChangeRowsPerPage}
+          onPageChange={(_, newPage) => {
+            handlePageChange(newPage);
+            returnToStart();
+          }}
+          onRowsPerPageChange={(event: ChangeEvent<HTMLInputElement>) => {
+            void handleChangeRowsPerPage(event);
+            returnToStart();
+          }}
         />
       </Card>
     </Box>

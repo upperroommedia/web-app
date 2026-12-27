@@ -1,3 +1,4 @@
+import { useResultsStart } from '../hooks/useResultsStart';
 import { FunctionComponent, ReactNode, useCallback, useState, type JSX } from 'react';
 import { Configure, InstantSearch, useInstantSearch } from 'react-instantsearch';
 import Stack from '@mui/material/Stack';
@@ -91,6 +92,7 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
   } = useAlgoliaSearch();
   const theme = useTheme();
   const useMobileFilters = useMediaQuery(theme.breakpoints.down('lg'));
+  const { ref, returnToStart } = useResultsStart();
   const [showFilters, setShowFilters] = useState<boolean>(false);
 
   if (!user) {
@@ -113,7 +115,15 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
           future={{ preserveSharedStateOnUnmount: true }}
         >
           <Configure maxValuesPerFacet={1000} />
-          <Stack justifyContent="center" alignItems="center" gap={{ xs: 0.5, sm: 1 }}>
+          <Stack
+            ref={ref}
+            tabIndex={-1}
+            role="region"
+            aria-label="Sermon results"
+            justifyContent="center"
+            alignItems="center"
+            gap={{ xs: 0.5, sm: 1 }}
+          >
             <MobileFilterSection onToggle={handleFilterToggle} />
             <NoResultsBoundary fallback={<NoResults />}>
               <Box
@@ -127,7 +137,7 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
                 <SearchResultSermonList gridArea="results" hiddenSermonIds={hiddenSermonIds} />
                 {useMobileFilters ? <MobileFilterDrawer show={showFilters} /> : <AdminSermonFilters />}
               </Box>
-              <CustomPagination />
+              <CustomPagination onNavigate={returnToStart} />
             </NoResultsBoundary>
           </Stack>
         </InstantSearch>

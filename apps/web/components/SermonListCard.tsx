@@ -439,6 +439,7 @@ const SermonListCard: FunctionComponent<Props> = ({
       value={processingProgress}
       sx={{
         height: 2,
+        width: '100%',
         borderRadius: 1,
         overflow: 'hidden',
         mt: 0.5,
@@ -494,16 +495,16 @@ const SermonListCard: FunctionComponent<Props> = ({
         sx={{
           bgcolor: theme.palette.primary.main,
           color: theme.palette.primary.contrastText,
-          width: { xs: 18, md: 30 },
-          height: { xs: 18, md: 30 },
+          width: { xs: 40, sm: 26, md: 30 },
+          height: { xs: 40, sm: 26, md: 30 },
           flexShrink: 0,
           '&:hover': { bgcolor: theme.palette.primary.dark },
         }}
       >
         {isCurrentlyPlaying ? (
-          <PauseIcon sx={{ fontSize: { xs: 12, md: 18 } }} />
+          <PauseIcon sx={{ fontSize: { xs: 22, sm: 16, md: 18 } }} />
         ) : (
-          <PlayArrowIcon sx={{ fontSize: { xs: 12, md: 18 } }} />
+          <PlayArrowIcon sx={{ fontSize: { xs: 22, sm: 16, md: 18 } }} />
         )}
       </IconButton>
     </Box>
@@ -547,10 +548,10 @@ const SermonListCard: FunctionComponent<Props> = ({
         }
         onClick={handlePublishClick}
         sx={{
-          height: { xs: 16, sm: 22 },
+          height: { xs: 32, sm: 22 },
           cursor: 'pointer',
-          '& .MuiChip-label': { fontSize: { xs: '0.52rem', sm: '0.65rem' }, px: { xs: 0.35, sm: 0.5 } },
-          '& .MuiChip-icon': { fontSize: { xs: 10, sm: 13 }, ml: { xs: 0.35, sm: 0.5 }, mr: { xs: 0.25, sm: 0.5 } },
+          '& .MuiChip-label': { fontSize: { xs: '0.72rem', sm: '0.65rem' }, px: { xs: 0.75, sm: 0.5 } },
+          '& .MuiChip-icon': { fontSize: { xs: 14, sm: 13 }, ml: { xs: 0.35, sm: 0.5 }, mr: { xs: 0.25, sm: 0.5 } },
           '&:hover': { bgcolor: alpha(theme.palette.primary.main, 0.1) },
         }}
       />
@@ -579,10 +580,10 @@ const SermonListCard: FunctionComponent<Props> = ({
         color={isSoundCloudUploaded ? 'success' : soundCloudPublishing ? 'info' : 'default'}
         onClick={handlePublishClick}
         sx={{
-          height: { xs: 16, sm: 22 },
+          height: { xs: 32, sm: 22 },
           cursor: 'pointer',
-          '& .MuiChip-label': { fontSize: { xs: '0.52rem', sm: '0.65rem' }, px: { xs: 0.35, sm: 0.5 } },
-          '& .MuiChip-icon': { fontSize: { xs: 10, sm: 13 }, ml: { xs: 0.35, sm: 0.5 }, mr: { xs: 0.25, sm: 0.5 } },
+          '& .MuiChip-label': { fontSize: { xs: '0.72rem', sm: '0.65rem' }, px: { xs: 0.75, sm: 0.5 } },
+          '& .MuiChip-icon': { fontSize: { xs: 14, sm: 13 }, ml: { xs: 0.35, sm: 0.5 }, mr: { xs: 0.25, sm: 0.5 } },
           '&:hover': { bgcolor: alpha(theme.palette.primary.main, 0.1) },
         }}
       />
@@ -624,7 +625,7 @@ const SermonListCard: FunctionComponent<Props> = ({
           size="small"
           variant="filled"
           sx={{
-            height: compact ? 18 : { sm: 22, md: 26 },
+            height: compact ? 24 : { sm: 22, md: 26 },
             cursor: 'pointer',
             overflow: 'hidden',
             maxWidth: compact ? 120 : 'none',
@@ -641,7 +642,7 @@ const SermonListCard: FunctionComponent<Props> = ({
                 : alpha(theme.palette.warning.main, 0.4)
             }`,
             '& .MuiChip-label': {
-              fontSize: compact ? '0.48rem' : { sm: '0.58rem', md: '0.68rem' },
+              fontSize: compact ? '0.7rem' : { sm: '0.58rem', md: '0.68rem' },
               pl: compact ? 0.2 : { sm: 0.35, md: 0.45 },
               pr: compact ? 0.45 : { sm: 0.75, md: 1 },
               fontWeight: 500,
@@ -655,7 +656,7 @@ const SermonListCard: FunctionComponent<Props> = ({
               ml: 0,
               mr: compact ? 0.2 : { sm: 0.35, md: 0.45 },
               width: compact ? 26 : { sm: 34, md: 40 },
-              height: compact ? 18 : { sm: 22, md: 26 },
+              height: compact ? 24 : { sm: 22, md: 26 },
               borderRadius: 0,
             },
             '&:hover': {
@@ -685,12 +686,12 @@ const SermonListCard: FunctionComponent<Props> = ({
         color="warning"
         variant="outlined"
         sx={{
-          height: { xs: 16, sm: 20 },
+          height: { xs: 26, sm: 20 },
           width: 'fit-content',
           maxWidth: 'none',
           flexShrink: 0,
           '& .MuiChip-label': {
-            fontSize: { xs: '0.5rem', sm: '0.6rem' },
+            fontSize: { xs: '0.72rem', sm: '0.6rem' },
             px: 0.25,
             mr: 0.25,
             p: 1,
@@ -709,12 +710,12 @@ const SermonListCard: FunctionComponent<Props> = ({
         color="default"
         variant="outlined"
         sx={{
-          height: { xs: 16, sm: 20 },
+          height: { xs: 26, sm: 20 },
           width: 'fit-content',
           maxWidth: 'none',
           flexShrink: 0,
           '& .MuiChip-label': {
-            fontSize: { xs: '0.5rem', sm: '0.6rem' },
+            fontSize: { xs: '0.72rem', sm: '0.6rem' },
             px: 0.5,
             whiteSpace: 'nowrap',
           },
@@ -730,7 +731,7 @@ const SermonListCard: FunctionComponent<Props> = ({
   const renderErrorIndicator = () =>
     isError ? (
       <Tooltip title={currentSermon.status.message || 'Error'}>
-        <ErrorIcon sx={{ fontSize: 12, color: 'error.main' }} />
+        <ErrorIcon sx={{ fontSize: { xs: 18, sm: 12 }, color: 'error.main' }} />
       </Tooltip>
     ) : null;
 
@@ -772,11 +773,12 @@ const SermonListCard: FunctionComponent<Props> = ({
           overflow: 'hidden',
           mb: { xs: 1, sm: 1.5 },
           height: isMobile ? 'auto' : imageSize,
+          ...(isMobile && { flexWrap: 'wrap', gap: 1, p: 1.25 }),
           minHeight: imageSize,
           width: '100%',
           position: 'relative',
           contentVisibility: 'auto',
-          containIntrinsicSize: `${imageSize}px`,
+          containIntrinsicSize: isMobile ? 'auto 140px' : String(imageSize) + 'px',
           '&::before': {
             content: '""',
             position: 'absolute',
@@ -804,6 +806,7 @@ const SermonListCard: FunctionComponent<Props> = ({
             flexShrink: 0,
             width: imageSize,
             height: imageSize,
+            ...(isMobile && { borderRadius: 1, overflow: 'hidden' }),
             bgcolor: sermonImage?.averageColorHex || 'action.hover',
           }}
         >
@@ -817,109 +820,39 @@ const SermonListCard: FunctionComponent<Props> = ({
             minWidth: 0,
             display: 'flex',
             flexDirection: 'row',
-            p: { xs: 0.5, sm: 1, md: 1 },
+            p: { xs: 0, sm: 1 },
             overflow: 'hidden',
           }}
         >
           {isMobile ? (
-            <Box
-              sx={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 0.45,
-                flex: 1,
-                minWidth: 0,
-                justifyContent: 'space-between',
-              }}
-            >
-              <Box
-                sx={{
-                  display: 'flex',
-                  alignItems: 'flex-start',
-                  justifyContent: 'space-between',
-                  gap: 0.5,
-                  minWidth: 0,
-                }}
-              >
+            <Stack gap={0.5} sx={{ minWidth: 0, flex: 1, justifyContent: 'center' }}>
+              <Stack direction="row" alignItems="flex-start" gap={0.75}>
                 <Typography
                   fontWeight={600}
-                  noWrap
                   sx={{
-                    lineHeight: 1.2,
-                    fontSize: '0.7rem',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    minWidth: 0,
                     flex: 1,
+                    minWidth: 0,
+                    lineHeight: 1.3,
+                    fontSize: '0.9rem',
+                    overflowWrap: 'anywhere',
+                    display: '-webkit-box',
+                    WebkitLineClamp: 2,
+                    WebkitBoxOrient: 'vertical',
+                    overflow: 'hidden',
                   }}
                 >
                   {currentSermon.title}
                 </Typography>
                 {renderUploaderAvatar()}
-              </Box>
-
-              <Box
-                sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 0.5, minWidth: 0 }}
-              >
-                <Typography
-                  color="text.secondary"
-                  noWrap
-                  sx={{
-                    lineHeight: 1.2,
-                    fontSize: '0.55rem',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    minWidth: 0,
-                    flex: 1,
-                  }}
-                >
-                  {currentSermon.speakers?.map((speaker) => speaker.name).join(', ') || 'Unknown Speaker'}
-                </Typography>
-                {isProcessed ? renderSeriesTag(true) : null}
-              </Box>
-
-              <Box
-                sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 0.5, minWidth: 0 }}
-              >
-                <Stack direction="row" spacing={0.35} alignItems="center" sx={{ minWidth: 0, flexShrink: 0 }}>
-                  {isProcessed ? renderPlayButton() : null}
-                  <Typography
-                    variant="caption"
-                    color="text.secondary"
-                    sx={{ fontSize: '0.55rem', whiteSpace: 'nowrap' }}
-                  >
-                    {formatDate(currentSermon.dateMillis)}
-                  </Typography>
-                  {currentSermon.durationSeconds > 0 ? (
-                    <Typography
-                      variant="caption"
-                      color="text.secondary"
-                      sx={{ fontSize: '0.55rem', whiteSpace: 'nowrap' }}
-                    >
-                      • {formatDuration(currentSermon.durationSeconds)}
-                    </Typography>
-                  ) : null}
-                </Stack>
-
-                <Stack direction="row" spacing={0.35} alignItems="center" sx={{ minWidth: 0, flexShrink: 1 }}>
-                  {renderPendingChip()}
-                  {renderProcessingChip()}
-                  {renderErrorIndicator()}
-                </Stack>
-
-                {isProcessed && canPublish ? (
-                  <Stack direction="row" spacing={0.35} alignItems="center" sx={{ flexShrink: 0 }}>
-                    {renderSoundCloudStatus()}
-                    {renderSubsplashStatus()}
-                  </Stack>
-                ) : (
-                  <Box sx={{ width: 1, minWidth: 0 }} />
-                )}
-              </Box>
-              {processingBar}
-            </Box>
+              </Stack>
+              <Typography variant="body2" noWrap color="text.secondary" sx={{ fontSize: '0.8rem' }}>
+                {currentSermon.speakers?.map((speaker) => speaker.name).join(', ') || 'Unknown Speaker'}
+              </Typography>
+              <Typography component="div" variant="caption" color="text.secondary">
+                {formatDate(currentSermon.dateMillis)}
+                {currentSermon.durationSeconds > 0 && <> · {formatDuration(currentSermon.durationSeconds)}</>}
+              </Typography>
+            </Stack>
           ) : (
             <Box
               sx={{
@@ -1106,6 +1039,28 @@ const SermonListCard: FunctionComponent<Props> = ({
             </Box>
           )}
         </Box>
+        {isMobile && (
+          <Stack
+            direction="row"
+            alignItems="center"
+            flexWrap="wrap"
+            gap={0.75}
+            sx={{ flexBasis: '100%', minWidth: 0, '&:empty': { display: 'none' } }}
+          >
+            {isProcessed && renderPlayButton()}
+            {isProcessed && renderSeriesTag(true)}
+            {renderPendingChip()}
+            {renderProcessingChip()}
+            {renderErrorIndicator()}
+            {isProcessed && canPublish && (
+              <Stack direction="row" flexWrap="wrap" gap={0.75} sx={{ ml: 'auto' }}>
+                {renderSoundCloudStatus()}
+                {renderSubsplashStatus()}
+              </Stack>
+            )}
+            {processingBar}
+          </Stack>
+        )}
       </Card>
       <ManagePublishingPopup
         sermon={currentSermon}
