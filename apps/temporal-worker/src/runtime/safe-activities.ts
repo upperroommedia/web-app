@@ -28,6 +28,22 @@ export function safeActivities<T extends object>(
       name,
       async (...args: unknown[]) => {
         const context = Context.current();
+        if (process.env.FIREBASE_PROJECT_ID === 'urm-app-staging' && context.info?.currentAttemptScheduledTimestampMs) {
+          // Per attempt, so retry backoff is not counted as queue wait. No IDs,
+          // payloads or provider messages. Log slow starts only.
+          const queueWaitMs = Date.now() - context.info.currentAttemptScheduledTimestampMs;
+          if (queueWaitMs >= 5000) {
+            console.info(
+              JSON.stringify({
+                event: 'temporal_activity_queue_wait',
+                taskQueue: context.info.taskQueue,
+                activity: name,
+                attempt: context.info.attempt,
+                queueWaitMs,
+              })
+            );
+          }
+        }
         const beat = () => {
           try {
             context.heartbeat({ activity: name });

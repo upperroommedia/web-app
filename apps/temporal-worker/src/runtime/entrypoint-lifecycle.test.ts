@@ -13,6 +13,7 @@ let mockRequestHandler:
     ) => void)
   | undefined;
 let mockWorkerQueue = 'urm-controls';
+let mockDispatcherEnabled = false;
 let mockHosting: 'cloud-run' | 'traditional' = 'traditional';
 const mockEvents: string[] = [];
 const mockApp = { name: '[DEFAULT]', options: { projectId: 'urm-app-staging' } };
@@ -166,7 +167,12 @@ jest.mock('./activities', () => ({ createRuntimeActivities: () => ({ db: {}, que
 jest.mock('./dispatcher', () => ({
   OutboxDispatcher: class {
     healthy = true;
-    start() {}
+    constructor() {
+      mockEvents.push('dispatcher.created');
+    }
+    start() {
+      mockEvents.push('dispatcher.start');
+    }
     async stop() {
       mockEvents.push('dispatcher.stop');
     }
@@ -181,7 +187,7 @@ jest.mock('./config', () => ({
     workflowBundle: '/fixture/workflows.js',
     namespace: 'unit',
     port: 9999,
-    dispatcherEnabled: false,
+    dispatcherEnabled: mockDispatcherEnabled,
   }),
   runtimeCredentialFingerprint: () => undefined,
   assertRuntimeNamespace: jest.fn(),
@@ -211,6 +217,7 @@ const tick = async () => {
 beforeEach(() => {
   mockRequestHandler = undefined;
   mockWorkerQueue = 'urm-controls';
+  mockDispatcherEnabled = false;
   mockHosting = 'traditional';
   mockRestoredCapacity.mockReset().mockResolvedValue(undefined);
   mockEvents.length = 0;
@@ -238,6 +245,19 @@ afterEach(async () => {
   jest.restoreAllMocks();
 });
 
+test('an enabled outbox starts and drains before worker shutdown', async () => {
+  mockDispatcherEnabled = true;
+  const run = track(startWorkerProcess());
+  await tick();
+  expect(mockEvents).toContain('dispatcher.start');
+  mockSignals.get('SIGTERM')!();
+  await tick();
+  expect(mockEvents).toContain('dispatcher.stop');
+  mockWorkers[0].stop();
+  await run;
+  expect(mockEvents.indexOf('dispatcher.stop')).toBeLessThan(mockEvents.indexOf('worker.stopped'));
+});
+
 test('actual entrypoint has one SDK signal owner and waits stopped workers before SDK sockets and Sentry close', async () => {
   const run = track(startWorkerProcess());
   await tick();
@@ -251,7 +271,7 @@ test('actual entrypoint has one SDK signal owner and waits stopped workers befor
   expect(mockFirestoreClose).not.toHaveBeenCalled();
   mockWorkers[0].stop();
   await run;
-  expect(mockEvents.indexOf('dispatcher.stop')).toBeLessThan(mockEvents.indexOf('worker.shutdown'));
+  expect(mockEvents).not.toContain('dispatcher.created');
   expect(mockEvents.slice(-8)).toEqual([
     'worker.stopped',
     'server.close',
@@ -446,5 +466,43 @@ test.each([false, true])(
       mockWorkers[0].stop();
       await expect(run).rejects.toBeInstanceOf(AggregateError);
     }
+  }
+);
+
+test.each(['native', 'client'] as const)(
+  'closes a late healthy channel after the %s connection fails',
+  async (failed) => {
+    const { NativeConnection } = await import('@temporalio/worker');
+    const { Connection } = await import('@temporalio/client');
+    const native = jest.mocked(NativeConnection.connect),
+      rpc = jest.mocked(Connection.connect);
+    let resolve!: () => void;
+    const wait = new Promise<void>((done) => {
+      resolve = done;
+    });
+    const failure = new Error('unavailable');
+    if (failed === 'native') {
+      native.mockRejectedValueOnce(failure);
+      rpc.mockImplementationOnce(async () => {
+        await wait;
+        return { close: mockClientClose } as unknown as Awaited<ReturnType<typeof Connection.connect>>;
+      });
+    } else {
+      rpc.mockRejectedValueOnce(failure);
+      native.mockImplementationOnce(async () => {
+        await wait;
+        return { close: mockNativeClose } as unknown as Awaited<ReturnType<typeof NativeConnection.connect>>;
+      });
+    }
+    const running = track(runWorkerProcess());
+    await tick();
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(native).toHaveBeenCalledTimes(1);
+    expect(mockRuntimeClose).not.toHaveBeenCalled();
+    resolve();
+    await expect(running).rejects.toBeInstanceOf(AggregateError);
+    expect(failed === 'native' ? mockClientClose : mockNativeClose).toHaveBeenCalledTimes(1);
+    expect(mockRuntimeClose).toHaveBeenCalledTimes(1);
+    expect(mockWorkers).toHaveLength(0);
   }
 );

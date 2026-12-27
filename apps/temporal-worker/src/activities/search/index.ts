@@ -1,3 +1,5 @@
+import { createSearchControlActivities } from './controls';
+export { createSearchControlActivities, type SearchControlActivities } from './controls';
 import { createHash, randomUUID } from 'node:crypto';
 import { Context, heartbeat } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
@@ -299,40 +301,5 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
       };
     },
     ...createSearchControlActivities(deps),
-  };
-}
-
-export type SearchControlActivities = Pick<
-  SearchActivities,
-  'confirmSearchPage' | 'finishSearch' | 'finishSearchBackfill'
->;
-export function createSearchControlActivities(
-  deps: Pick<SearchDependencies, 'firestore' | 'project'>
-): SearchControlActivities {
-  return {
-    async confirmSearchPage(jobs) {
-      let allComplete = true;
-      for (const job of jobs) {
-        let saved = (await deps.firestore.collection('durableJobs').doc(job.jobId).get()).data();
-        if (saved?.state === 'superseded') {
-          const key = createHash('sha256')
-            .update(JSON.stringify([job.projectId, saved.entity.type, saved.entity.id, 'search']))
-            .digest('hex');
-          const current = (await deps.firestore.collection('durableJobEntities').doc(key).get()).data();
-          if (!current?.activeJobId) return false;
-          saved = (await deps.firestore.collection('durableJobs').doc(current.activeJobId).get()).data();
-        }
-        if (['failed', 'cancelled', 'needs_attention'].includes(saved?.state))
-          throw ApplicationFailure.nonRetryable('A backfill document requires attention', 'SearchBackfillIncomplete');
-        allComplete &&= saved?.state === 'succeeded';
-      }
-      return allComplete;
-    },
-    async finishSearch(ref, state) {
-      await deps.project(ref, { state, actions: state === 'needs_attention' ? ['resume', 'cancel'] : [] });
-    },
-    async finishSearchBackfill(ref, count) {
-      await deps.project(ref, { state: 'succeeded', result: { count } });
-    },
   };
 }

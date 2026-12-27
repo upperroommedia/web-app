@@ -1,3 +1,4 @@
+import { routineQueue } from '../routine-queue';
 import {
   ActivityCancellationType,
   CancellationScope,
@@ -21,11 +22,14 @@ const activities = proxyActivities<Pick<SearchActivities, 'syncSearchDocument' |
   heartbeatTimeout: '30 seconds',
   retry: { initialInterval: '10 seconds', maximumInterval: '5 minutes', maximumAttempts: 20 },
 });
-const controls = proxyActivities<SearchControlActivities>({
-  taskQueue: 'urm-controls',
-  startToCloseTimeout: '2 minutes',
-  cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-});
+const projectionsOn = (taskQueue: string) =>
+  proxyActivities<SearchControlActivities>({
+    taskQueue,
+    startToCloseTimeout: '2 minutes',
+    cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+  });
+const controls = projectionsOn('urm-controls');
+const routine = (projectId: string) => projectionsOn(routineQueue(projectId, 'urm-search'));
 export const searchResume = defineSignal('search.resume');
 interface SearchAttentionContinuation {
   schemaVersion: 1;
@@ -71,7 +75,7 @@ export async function SearchDocument(ref: DurableJobRef, attention?: SearchAtten
         (error as { cause?: { type?: string } })?.cause?.type === 'STALE_GENERATION' &&
         patched('search-document-superseded-v1')
       ) {
-        await controls.finishSearch(ref, 'superseded');
+        await routine(ref.projectId).finishSearch(ref, 'superseded');
         return;
       }
       await controls.finishSearch(ref, 'needs_attention');
@@ -125,17 +129,18 @@ export async function SearchBackfill(input: {
   while (true) {
     try {
       const page = await activities.searchBackfillPage(input.ref, cursor);
-      while (page.jobs.length && !(await controls.confirmSearchPage(page.jobs))) await sleep('5 seconds');
+      while (page.jobs.length && !(await routine(input.ref.projectId).confirmSearchPage(page.jobs)))
+        await sleep('5 seconds');
       count += page.jobs.length;
       cursor = page.cursor;
       if (page.complete) {
-        await controls.finishSearchBackfill(input.ref, count);
+        await routine(input.ref.projectId).finishSearchBackfill(input.ref, count);
         return;
       }
       pages++;
     } catch (error) {
       if ((error as { cause?: { type?: string } })?.cause?.type === 'STALE_GENERATION') {
-        await controls.finishSearch(input.ref, 'superseded');
+        await routine(input.ref.projectId).finishSearch(input.ref, 'superseded');
         return;
       }
       if (isCancellation(error)) {

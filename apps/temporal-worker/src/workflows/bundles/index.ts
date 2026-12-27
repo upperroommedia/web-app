@@ -1,5 +1,9 @@
+import { routineQueue } from '../routine-queue';
 import {
   ActivityCancellationType,
+  ActivityFailure,
+  isCancellation,
+  patched,
   condition,
   continueAsNew,
   makeContinueAsNewFunc,
@@ -13,12 +17,13 @@ import { withDurableLifecycle } from '../lifecycle';
 import type { DurableJobRef } from '@upperroom/contracts/temporal';
 import type { createBundleActivities } from '../../../../../functions/src/temporal/bundles/activities';
 
-const controls = proxyActivities<Pick<ReturnType<typeof createBundleActivities>, 'resolveLatestBundleJob'>>({
-  taskQueue: 'urm-controls',
-  startToCloseTimeout: '1 minute',
-  cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-  retry: { initialInterval: '1 second', maximumInterval: '1 minute', maximumAttempts: 12 },
-});
+const routine = (projectId: string) =>
+  proxyActivities<Pick<ReturnType<typeof createBundleActivities>, 'resolveLatestBundleJob'>>({
+    taskQueue: routineQueue(projectId, 'urm-orchestration'),
+    startToCloseTimeout: '1 minute',
+    cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+    retry: { initialInterval: '1 second', maximumInterval: '1 minute', maximumAttempts: 12 },
+  });
 const activities = proxyActivities<Omit<ReturnType<typeof createBundleActivities>, 'resolveLatestBundleJob'>>({
   startToCloseTimeout: '5 minutes',
   heartbeatTimeout: '30 seconds',
@@ -28,6 +33,7 @@ const activities = proxyActivities<Omit<ReturnType<typeof createBundleActivities
 export const requestBundleRegeneration = defineSignal<[DurableJobRef]>('requestBundleRegeneration');
 /** One coordinator per project/bundle. History contains private-job references only. */
 export async function bundlesWorkflow(initial: DurableJobRef): Promise<void> {
+  const preserveSignals = patched('bundle-retain-newer-signal-v1');
   let pending: DurableJobRef | undefined = initial;
   let latest = initial;
   let version = 0;
@@ -49,8 +55,23 @@ export async function bundlesWorkflow(initial: DurableJobRef): Promise<void> {
     const candidate = pending!;
     const generation = version;
     pending = undefined;
-    const ref = await controls.resolveLatestBundleJob(candidate);
-    if (ref) await withDurableLifecycle(ref, () => activities.regenerateBundle(ref));
+    try {
+      const ref = await routine(initial.projectId).resolveLatestBundleJob(candidate);
+      if (ref) await withDurableLifecycle(ref, () => activities.regenerateBundle(ref));
+    } catch (error) {
+      // A newer generation may supersede this one between resolution and
+      // beginDurableJob. Signal-With-Start has already acknowledged the next
+      // request. Never let the failed predecessor consume that signal.
+      if (
+        !preserveSignals ||
+        isCancellation(error) ||
+        !(error instanceof ActivityFailure) ||
+        generation === version ||
+        !pending
+      )
+        throw error;
+      // Re-resolve from the authoritative entity, never replay the stale ref.
+    }
     if (generation !== version && !pending) pending = latest;
     if (workflowInfo().continueAsNewSuggested || workflowInfo().targetWorkerDeploymentVersionChanged) {
       const rotate = workflowInfo().targetWorkerDeploymentVersionChanged

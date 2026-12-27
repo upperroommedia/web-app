@@ -1,5 +1,4 @@
 import { awaitMediaKernelLaunch, reportMediaKernelWitness } from './runtime/media-kernel-supervisor';
-import { recordMediaStartupCapacity } from './runtime/media-startup-capacity';
 import { loadConsumedWorkflowBundle } from './runtime/consumed-workflow-bundle';
 import { queuePollsWorkflows } from './runtime/queue-polling';
 import { createWorkerWakeActivities } from './runtime/worker-wake';
@@ -13,7 +12,7 @@ import { cloudRunPollerIdentity } from './runtime/cloud-run-witness';
 import { loadWorkerWitness } from './runtime/worker-witness';
 import { assertRuntimeNamespace, loadRuntimeConfig, runtimeCredentialFingerprint } from './runtime/config';
 import { initializeWorkerObservability, reportWorkerFailure, flushWorkerObservability } from './runtime/observability';
-import { OutboxDispatcher } from './runtime/dispatcher';
+import type { OutboxDispatcher } from './runtime/dispatcher';
 import { WorkerLifecycle, WorkerLifecycleFailure } from './runtime/worker-lifecycle';
 import { verifyProviderSandboxReadiness, type ProviderSandboxReadiness } from './runtime/provider-sandbox-readiness';
 
@@ -24,6 +23,11 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
     return runMediaRecoveryApplication(bindShutdown);
   }
   const config = loadRuntimeConfig();
+  const milestonesMs: Record<string, number> = {};
+  const mark = (phase: string) => {
+    milestonesMs[phase] = Math.round(process.uptime() * 1000);
+  };
+  mark('entry');
   // One Runtime installation retains telemetry and disables SDK signal ownership
   // before any native connection/worker can initialize Runtime implicitly.
   let runtime: Runtime | undefined;
@@ -122,9 +126,20 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
         ? await loadConsumedWorkflowBundle(config.workflowBundle, config.buildId)
         : undefined;
     if (lifecycle.draining) return;
-    native = await NativeConnection.connect({ address: config.address, tls: config.tls, apiKey: config.apiKey });
-    if (lifecycle.draining) return;
-    connection = await Connection.connect({ address: config.address, tls: config.tls, apiKey: config.apiKey });
+    mark('bundle');
+    // The native poller and TypeScript client have independent channels. Wait
+    // for both outcomes before teardown, including a late successful sibling.
+    const endpoint = { address: config.address, tls: config.tls, apiKey: config.apiKey };
+    const [poller, rpc] = await Promise.allSettled([
+      Promise.resolve().then(() => NativeConnection.connect(endpoint)),
+      Promise.resolve().then(() => Connection.connect(endpoint)),
+    ]);
+    if (poller.status === 'fulfilled') native = poller.value;
+    if (rpc.status === 'fulfilled') connection = rpc.value;
+    if (poller.status === 'rejected') throw poller.reason;
+    if (rpc.status === 'rejected') throw rpc.reason;
+    if (!native || !connection) throw new Error('Worker connections unavailable');
+    mark('connections');
     if (lifecycle.draining) return;
     const client = new Client({ connection, namespace: config.namespace });
     const namespaceDescription = await client.workflowService.describeNamespace({ namespace: config.namespace });
@@ -135,6 +150,7 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
       process.env.NODE_ENV === 'production' && config.queues.includes('urm-orchestration')
     );
     const mediaKernel = await reportMediaKernelWitness(witness);
+    mark('identity');
     if (lifecycle.draining) return;
     // Capture creator identity, not an app-list snapshot: static imports may
     // already have initialized our shared app. Never claim a pre-existing app.
@@ -150,6 +166,7 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
     if (lifecycle.draining) return;
     const { createRuntimeActivities } = await import('./runtime/activities');
     const { db, queues } = createRuntimeActivities(config.projectId, config.queues, client, witness);
+    mark('activities');
     let restoredMedia: { authorizePolling: () => Promise<void> } | false | undefined;
     let restoredWorker: import('./runtime/media-recovery-polling-worker').MediaRecoveryPollingWorker | undefined;
     if (
@@ -168,7 +185,8 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
         kernel: mediaKernel,
         isDraining: () => lifecycle.draining,
       });
-      if (!restoredMedia)
+      if (!restoredMedia) {
+        const { recordMediaStartupCapacity } = await import('./runtime/media-startup-capacity');
         await recordMediaStartupCapacity({
           firestore: db,
           buildId: config.buildId,
@@ -176,10 +194,12 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
           kernel: mediaKernel,
           isDraining: () => lifecycle.draining,
         });
+      }
       if (lifecycle.draining) return;
     }
     providerSandbox = await verifyProviderSandboxReadiness(db, config.projectId, config.queues, true);
     if (lifecycle.draining) return;
+    mark('preflight');
     let cloudRunIdentity: string | undefined;
     if (config.hosting === 'cloud-run') {
       if (!witness.cloudRun) throw new Error('Worker requires verified Cloud Run instance metadata');
@@ -248,11 +268,16 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
       }
       if (lifecycle.draining) return;
     }
-    dispatcher = new OutboxDispatcher({ db, client, projectId: config.projectId });
+    mark('workers');
+    if (config.dispatcherEnabled) {
+      const { OutboxDispatcher } = await import('./runtime/dispatcher');
+      if (lifecycle.draining) return;
+      dispatcher = new OutboxDispatcher({ db, client, projectId: config.projectId });
+    }
     const ready = () =>
       !lifecycle.draining &&
       temporalHealthy &&
-      Boolean(dispatcher?.healthy) &&
+      (!config.dispatcherEnabled || Boolean(dispatcher?.healthy)) &&
       lifecycle.workers.every((worker, index) => {
         const status = (worker as Worker).getStatus();
         return (
@@ -336,8 +361,7 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
       // polling authorization uses the boot window of the activation intent.
       restoredWorker.allowPolling(() => !lifecycle.draining);
     }
-    if (config.dispatcherEnabled) dispatcher.start();
-    else dispatcher.healthy = true;
+    dispatcher?.start();
     lifecycle.completeStartup();
     const running = lifecycle.run();
     if (
@@ -355,6 +379,16 @@ export async function runWorkerProcess(bindShutdown?: (shutdown: () => Promise<v
           revisionUid: witness.cloudRun.revisionUid,
           buildId: config.buildId,
           taskQueue: config.queues[0],
+        })
+      );
+      // The startup witness above has an exact signed-release schema.
+      console.info(
+        JSON.stringify({
+          event: 'temporal_worker_startup_timing',
+          taskQueue: config.queues[0],
+          buildId: config.buildId,
+          milestonesMs,
+          processReadyMs: Math.round(process.uptime() * 1000),
         })
       );
     }
