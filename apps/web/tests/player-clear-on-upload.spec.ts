@@ -220,9 +220,9 @@ test('primary pages measure usable content and Series filters reach beyond the f
     await expect(page.getByText('Fixture series 100', { exact: true })).toBeVisible();
     await expect(page.getByText('Fixture series 122', { exact: true })).toHaveCount(0);
     await expect.poll(() => sample('urm_series_ready')).toMatchObject([{ positive: true, outcome: 'content' }]);
-    await page.getByPlaceholder('Search series by name...').fill('series 122');
+    await page.getByRole('textbox', { name: 'Search series' }).fill('series 122');
     await expect(page.getByText('Fixture series 122', { exact: true })).toBeVisible();
-    await page.getByPlaceholder('Search series by name...').clear();
+    await page.getByRole('textbox', { name: 'Search series' }).clear();
     await expect(page.getByText('Fixture series 100', { exact: true })).toBeVisible();
     await page.goto('/admin/sermons');
     await expect.poll(() => sample('urm_sermons_ready')).toMatchObject([{ positive: true, navigation: 'document' }]);
@@ -295,7 +295,7 @@ test('confirmed Series drafts close the dialog once and later worker writes appe
       });
     });
     await page.goto('/admin/series');
-    await page.getByPlaceholder('Search series by name...').fill('unrelated');
+    await page.getByRole('textbox', { name: 'Search series' }).fill('unrelated');
     await page.getByRole('button', { name: 'Add Series', exact: true }).click();
     const submitSeries = async (name: string) => {
       await page.getByRole('textbox', { name: /^Name/ }).fill(name);
@@ -309,7 +309,7 @@ test('confirmed Series drafts close the dialog once and later worker writes appe
       await expect(page.getByRole('dialog')).toHaveCount(0);
     };
     await submitSeries(title);
-    await expect(page.getByPlaceholder('Search series by name...')).toHaveValue('');
+    await expect(page.getByRole('textbox', { name: 'Search series' })).toHaveValue('');
     await expect(page.getByText(title, { exact: true })).toHaveCount(1);
     expect(created).toHaveLength(1);
     await later.create({
@@ -403,18 +403,19 @@ test('queued Series deletion stays visible and guards only its own row until the
       });
     });
     await page.goto('/admin/series');
-    const row = page.getByRole('link').filter({ hasText: title });
-    const deleteButton = row.getByRole('button', { name: 'delete series', exact: true });
-    await deleteButton.click();
+    const row = page.getByRole('article', { name: title });
+    const actions = row.getByRole('button', { name: 'Actions for ' + title });
+    await actions.click();
+    await page.getByRole('menuitem', { name: 'Delete series' }).click();
     await expect(page.getByRole('dialog').getByText(title, { exact: true })).toBeVisible();
     await page.getByText('I understand that deleting is permanent and cannot be undone').click();
     await page.getByRole('button', { name: 'confirm delete series' }).click();
     await expect(page.getByText(/Deleting “Remove this test series”/)).toBeVisible();
     await expect(row.getByText('Deletion pending')).toBeVisible();
-    await expect(deleteButton).toBeDisabled();
-    await expect(row.getByRole('button', { name: 'edit series' })).toBeDisabled();
-    const kept = page.getByRole('link').filter({ hasText: 'Keep this test series' });
-    await expect(kept.getByRole('button', { name: 'edit series' })).toBeEnabled();
+    await expect(actions).toBeDisabled();
+    await expect(page.getByRole('menuitem', { name: 'Edit series' })).toHaveCount(0);
+    const kept = page.getByRole('article', { name: 'Keep this test series' });
+    await expect(kept.getByRole('button', { name: 'Actions for Keep this test series' })).toBeEnabled();
     await concurrent.set({
       ...(await job.get()).data(),
       jobId: concurrent.id,
@@ -424,15 +425,15 @@ test('queued Series deletion stays visible and guards only its own row until the
     });
     await job.update({ state: 'needs_attention', revision: 2 });
     await expect(page.getByText(/Deletion of “Remove this test series” needs review/)).toBeVisible();
-    await expect(deleteButton).toBeDisabled();
+    await expect(actions).toBeDisabled();
     await job.update({ state: 'failed', revision: 3 });
     await expect(page.getByText(/Couldn’t confirm deletion/)).toBeVisible();
-    await expect(deleteButton).toBeEnabled();
+    await expect(actions).toBeEnabled();
     expect(calls).toHaveLength(1);
     await concurrent.update({ kind: 'series.delete', state: 'running', revision: 2 });
     await page.reload();
     await expect(row.getByText('Deletion pending')).toBeVisible();
-    await expect(deleteButton).toBeDisabled();
+    await expect(actions).toBeDisabled();
     await target.delete();
     await concurrent.update({ state: 'succeeded', revision: 3 });
     await expect(row).toHaveCount(0);
@@ -555,6 +556,116 @@ test('my backdated upload stays visible after indexing, through audio and automa
     await expect(page.getByRole('button', { name: 'Review pending' })).toBeDisabled();
     await page.reload();
     await expect(progress).toContainText('List publishing needs review');
+  } finally {
+    await cleanup.commit();
+  }
+});
+
+test('Series cards adapt to the available width, preserve artwork and separate actions from navigation', async ({
+  authenticatedMedia: { page },
+}) => {
+  expect(process.env.GCLOUD_PROJECT).toBe('demo-temporal-ci');
+  expect(process.env.FIRESTORE_EMULATOR_HOST).toMatch(/^127\.0\.0\.1:\d+$/);
+  const db = getAdminDb();
+  const refs = Array.from({ length: 4 }, () => db.collection('series').doc());
+  const names = [
+    'The Life of Prayer',
+    'Finding Peace in the Psalms and Bringing It Into Every Part of Our Daily Lives',
+    'Hope and Healing',
+    'A'.repeat(110),
+  ];
+  const now = Date.now();
+  const seed = db.batch();
+  const cleanup = db.batch();
+  const cover = { type: 'wide', downloadLink: '/apple-touch-icon.png' };
+  const broken = { type: 'wide', downloadLink: '/broken-series-art.jpg' };
+  const images = [[cover], [cover], [], [broken, { type: 'square', downloadLink: '/URM_icon.png' }]];
+  refs.forEach((ref, index) => {
+    seed.set(ref, {
+      name: names[index],
+      ownerId: 'ci-player-admin',
+      images: images[index],
+      updatedAt: new Date(now - index * 1000),
+      itemCount: [12, 1, 0, 48][index],
+      publishedItemCount: index === 0 ? 8 : 0,
+      subsplashId: index === 0 ? 'fixture-published' : '',
+      status: index === 0 ? 'published' : 'draft',
+    });
+    cleanup.delete(ref);
+  });
+  await page.route('**/broken-series-art.jpg', (route) => route.fulfill({ status: 404 }));
+  await seed.commit();
+  try {
+    await page.goto('/admin/series');
+    const cards = page.getByRole('region', { name: 'Series', exact: true }).getByRole('article');
+    await expect(cards).toHaveCount(4);
+    await expect(cards.nth(0)).toContainText('12 sermons');
+    await expect(cards.nth(0)).toContainText('Published');
+    await expect(cards.nth(1)).toContainText('1 sermon');
+    await expect(cards.nth(1)).toContainText('Draft');
+    await expect(cards.nth(2).getByTestId('series-placeholder')).toBeVisible();
+    await cards.nth(3).scrollIntoViewIfNeeded();
+    await expect(cards.nth(3).locator('img')).toHaveAttribute('src', '/URM_icon.png');
+    await expect(cards.nth(3).locator('img')).toHaveCSS('object-fit', 'contain');
+    await cards.first().scrollIntoViewIfNeeded();
+    for (const [width, columns] of [
+      [320, 1],
+      [390, 1],
+      [600, 2],
+      [768, 2],
+      [1024, 3],
+      [1440, 3],
+    ]) {
+      await page.setViewportSize({ width, height: 890 });
+      const results = await cards.evaluateAll((nodes) => {
+        const first = nodes[0].getBoundingClientRect();
+        return {
+          columns: nodes.filter((node) => Math.abs(node.getBoundingClientRect().top - first.top) < 1).length,
+          fits: nodes.every((node) => {
+            const card = node.getBoundingClientRect();
+            const trigger = node.querySelector('button')!.getBoundingClientRect();
+            const title = node.querySelector('h2')!.getBoundingClientRect();
+            return (
+              card.width >= 240 &&
+              node.scrollWidth <= node.clientWidth + 1 &&
+              card.left >= 0 &&
+              card.right <= window.innerWidth &&
+              trigger.width >= 44 &&
+              trigger.height >= 44 &&
+              title.right <= trigger.left &&
+              trigger.right <= card.right
+            );
+          }),
+        };
+      });
+      expect(results, 'Series gallery at ' + width + 'px').toEqual({ columns, fits: true });
+    }
+    await page.setViewportSize({ width: 375, height: 812 });
+    const button = cards.first().getByRole('button', { name: 'Actions for ' + names[0] });
+    await button.focus();
+    await button.press('Enter');
+    await expect(page.getByRole('menuitem', { name: 'Delete series' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(button).toBeFocused();
+    await button.click();
+    await page.getByRole('menuitem', { name: 'Edit series' }).click();
+    await expect(page.getByRole('dialog').getByText('Edit ' + names[0], { exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/\/admin\/series$/);
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await cards.first().click({ position: { x: 30, y: 30 } });
+    await expect(page).toHaveURL(new RegExp('/admin/series/' + refs[0].id + '$'));
+    const sermon = await seedPlayableSermon();
+    try {
+      await db.doc('sermons/' + sermon.id).update({ seriesId: refs[0].id, seriesName: names[0] });
+      await page.goto('/admin/sermons/' + sermon.id);
+      const related = page.getByRole('link', { name: 'View series ' + names[0] });
+      await expect(related).toContainText('12 sermons · 8 published');
+      await expect(related).toHaveAttribute('href', '/admin/series/' + refs[0].id);
+      expect(await related.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+    } finally {
+      await sermon.cleanup();
+    }
   } finally {
     await cleanup.commit();
   }
