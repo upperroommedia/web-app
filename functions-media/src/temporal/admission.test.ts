@@ -54,18 +54,18 @@ class TransactionDatabase {
     throw new Error('Transaction retry exhausted');
   }
 }
-function fixture() {
+function fixture(projectId = 'test-project') {
   const database = new TransactionDatabase();
   database.records.set('sermons/sermon', { uploaderId: 'actor' });
   database.records.set('durableUploadSessions/upload-job', {
     actorUid: 'actor',
-    projectId: 'test-project',
+    projectId,
     sermonId: 'sermon',
     state: 'awaiting_source',
   });
   database.records.set('durableJobs/upload-job', {
     requestedBy: 'actor',
-    projectId: 'test-project',
+    projectId,
     state: 'awaiting_source',
     revision: 1,
   });
@@ -75,7 +75,7 @@ function fixture() {
       name: 'test-bucket',
       file: () => ({ getMetadata: async () => [{ generation: '7', size: 100 }] }),
     } as unknown as Bucket,
-    projectId: 'test-project',
+    projectId,
     coordinatorTaskQueue: 'urm-orchestration',
     mediaTaskQueue: 'urm-media',
     assertLegacyDrained: async () => {},
@@ -114,6 +114,29 @@ test('source confirmation and media outbox commit atomically', async () => {
   expect(repeated.ref).toEqual(result.ref);
   expect(repeated.action).toBe('unchanged');
 });
+
+test.each(['urm-app-staging', 'urm-app'])(
+  'only new staging uploads use one audio activity pool in %s',
+  async (projectId) => {
+    const { database, admit, args } = fixture(projectId);
+    const first = await admit(args);
+    const dispatch = database.records.get('outbox/' + first.ref.jobId)!.dispatch;
+    expect(dispatch.startArgs).toEqual({
+      initial: first.ref,
+      mediaTaskQueue: 'urm-media',
+      ...(projectId === 'urm-app-staging' ? { controlTaskQueue: 'urm-media' } : {}),
+    });
+    expect(dispatch.taskQueue).toBe('urm-orchestration');
+    expect(dispatch.signal).toEqual({ name: 'media.request', args: first.ref });
+    const repeat = await admit(args);
+    expect(repeat.ref).toEqual(first.ref);
+    const edit = await admit({ ...args, sourceUploadJobId: undefined, requestId: 'later-edit' });
+    expect(database.records.get('outbox/' + edit.ref.jobId)!.dispatch.startArgs).toEqual({
+      initial: edit.ref,
+      mediaTaskQueue: 'urm-media',
+    });
+  }
+);
 
 test('cancelled source upload cannot create media work', async () => {
   const { database, admit, args } = fixture();
