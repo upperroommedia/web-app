@@ -232,3 +232,109 @@ test('primary pages measure usable content and Series filters reach beyond the f
     await cleanup.commit();
   }
 });
+
+test('confirmed Series drafts close the dialog once and later worker writes appear without a reload', async ({
+  authenticatedMedia: { page },
+}) => {
+  expect(process.env.GCLOUD_PROJECT).toBe('demo-temporal-ci');
+  expect(process.env.FIRESTORE_EMULATOR_HOST).toMatch(/^127\.0\.0\.1:\d+$/);
+  const db = getAdminDb();
+  const title = 'An immediate Series draft';
+  const later = db.collection('series').doc();
+  const fixtureImages = ['wide', 'banner'].map((type) => ({
+    type,
+    id: 'series-fixture-' + type,
+    size: 'original',
+    width: 1920,
+    height: type === 'wide' ? 1080 : 692,
+    dateAddedMillis: Date.now(),
+    downloadLink: '/user.png',
+    name: 'Series fixture ' + type,
+  }));
+  const created: string[] = [];
+  const cleanup = db.batch();
+  cleanup.delete(later);
+  for (const image of fixtureImages) {
+    const ref = db.collection('images').doc(image.id);
+    await ref.set(image);
+    cleanup.delete(ref);
+  }
+  try {
+    await page.route(/\/submitDurableJob(?:\?.*)?$/i, async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      const { data } = route.request().postDataJSON();
+      expect(data.kind).toBe('series.create');
+      expect(data.payload.input).toMatchObject({ skipSubsplash: true });
+      expect(data.payload.input.images).toHaveLength(2);
+      const id = data.entity.id;
+      created.push(id);
+      const ref = db.collection('series').doc(id);
+      cleanup.delete(ref);
+      await ref.create({
+        name: data.payload.input.title,
+        ownerId: 'ci-player-admin',
+        status: 'draft',
+        images: fixtureImages,
+        updatedAt: new Date(),
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'access-control-allow-origin': '*' },
+        body: JSON.stringify({
+          result: {
+            jobId: 'series-save-' + id,
+            requestId: data.requestId,
+            projectId: 'demo-temporal-ci',
+            admissionState: 'accepted',
+            revision: 1,
+            generation: 1,
+            clientResult: { alreadyComplete: true, seriesId: id },
+          },
+        }),
+      });
+    });
+    await page.goto('/admin/series');
+    await page.getByPlaceholder('Search series by name...').fill('unrelated');
+    await page.getByRole('button', { name: 'Add Series', exact: true }).click();
+    const submitSeries = async (name: string) => {
+      await page.getByRole('textbox', { name: /^Name/ }).fill(name);
+      for (const image of fixtureImages) {
+        await page.getByRole('button', { name: 'Add ' + image.type + ' image', exact: true }).click();
+        await page.getByAltText(image.name, { exact: true }).click();
+        await page.getByRole('button', { name: 'Confirm', exact: true }).click();
+      }
+      await expect(page.getByRole('button', { name: 'Create Series', exact: true })).toBeEnabled();
+      await page.getByRole('button', { name: 'Create Series', exact: true }).click();
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+    };
+    await submitSeries(title);
+    await expect(page.getByPlaceholder('Search series by name...')).toHaveValue('');
+    await expect(page.getByText(title, { exact: true })).toHaveCount(1);
+    expect(created).toHaveLength(1);
+    await later.create({
+      name: 'Delayed series draft',
+      ownerId: 'ci-player-admin',
+      status: 'draft',
+      images: [],
+      updatedAt: new Date(),
+    });
+    await expect(page.getByText('Delayed series draft', { exact: true })).toBeVisible();
+    await expect(page.getByText(title, { exact: true })).toHaveCount(1);
+    await page.reload();
+    await expect(page.getByText(title, { exact: true })).toBeVisible();
+    await expect(page.getByText('Delayed series draft', { exact: true })).toBeVisible();
+    await page.goto('/');
+    await page.locator('input[name="uploadAsSeries"]').check({ force: true });
+    await page.getByRole('button', { name: 'Create new series', exact: true }).click();
+    await submitSeries('Draft made during upload');
+    await expect(page.locator('#series-selector-input')).toHaveValue('Draft made during upload');
+    expect(created).toHaveLength(2);
+    await later.update({ name: 'Another updated series', updatedAt: new Date() });
+    await page.locator('#series-selector-input').click();
+    await expect(page.getByRole('option', { name: /Another updated series/ })).toBeVisible();
+    await expect(page.locator('#series-selector-input')).toHaveValue('Draft made during upload');
+  } finally {
+    await cleanup.commit();
+  }
+});
