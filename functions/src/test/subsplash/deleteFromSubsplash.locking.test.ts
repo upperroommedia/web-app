@@ -5,7 +5,9 @@ import { HttpsError } from 'firebase-functions/v2/https';
 import { buildSubsplashLockBusyError } from '../../locks/contentionError';
 import { withIdempotency } from '../../locks/withIdempotency';
 import { withSubsplashLocks } from '../../locks/withSubsplashLocks';
-import deleteFromSubsplash from '../../deleteFromSubsplash';
+import deleteFromSubsplash, { deleteFromSubsplashDomain } from '../../deleteFromSubsplash';
+import * as providerProfile from '../../providerSandbox/profile';
+import * as providerTransport from '../../providerSandbox/http';
 import { authenticateSubsplash } from '../../subsplashUtils';
 
 jest.mock('../../subsplashUtils', () => ({
@@ -83,6 +85,44 @@ describe('deleteFromSubsplash lock contract', () => {
         data: { ...buildValidPayload(), operationKey: '' },
       })
     ).rejects.toBeInstanceOf(HttpsError);
+  });
+
+  describe('provider credentials', () => {
+    beforeEach(() => {
+      delete process.env.SUBSPLASH_EMAIL;
+      delete process.env.SUBSPLASH_PASSWORD;
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('allows the validated staging simulator to acknowledge a media delete without live secrets', async () => {
+      jest.spyOn(providerProfile, 'getProviderExecutionProfile').mockReturnValue(providerProfile.STAGING_SANDBOX_PROFILE);
+      const simulated = jest.spyOn(providerTransport, 'default').mockResolvedValue({ status: 204 } as never);
+      const onResponse = jest.fn();
+      await deleteFromSubsplashDomain(
+        { auth: testCallableAuth('admin'), data: buildValidPayload() },
+        { bearerToken: 'provider-sandbox:urm-app-staging-publishing-v1:subsplash', onResponse }
+      );
+      expect(simulated).toHaveBeenCalledWith(expect.objectContaining({ method: 'DELETE' }));
+      expect(onResponse).toHaveBeenCalledWith({ status: 204 });
+      expect(mockAxios).not.toHaveBeenCalled();
+    });
+
+    it('still requires credentials before a live delete even with a supplied bearer token', async () => {
+      jest.spyOn(providerProfile, 'getProviderExecutionProfile').mockReturnValue(
+        providerProfile.resolveProviderExecutionProfile('urm-app', {})
+      );
+      await expect(
+        deleteFromSubsplashDomain(
+          { auth: testCallableAuth('admin'), data: buildValidPayload() },
+          { bearerToken: 'trusted-token' }
+        )
+      ).rejects.toMatchObject({ code: 'failed-precondition' });
+      expect(mockAxios).not.toHaveBeenCalled();
+      expect(mockWithIdempotency).not.toHaveBeenCalled();
+    });
   });
 
   it('wraps delete mutations with idempotency and media-item lock scope', async () => {

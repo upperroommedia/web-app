@@ -1,5 +1,5 @@
 import {assertSynchronousProviderMutationCompleted} from './temporal/publishing/providerMutationCompletion';
-import axios from './providerSandbox/http';
+import axios, { currentSandboxProfile } from './providerSandbox/http';
 import { isAxiosError } from 'axios';
 import { logger } from 'firebase-functions/v2';
 import { CallableRequest, HttpsError, FunctionsErrorCode, onCall } from 'firebase-functions/v2/https';
@@ -37,8 +37,12 @@ export const deleteFromSubsplashDomain = async (
     throw new HttpsError('invalid-argument', 'operationKey is required.');
   }
 
-  // Environment validation
-  if (process.env.SUBSPLASH_EMAIL == undefined || process.env.SUBSPLASH_PASSWORD == undefined) {
+  // The staging simulator has no live provider secrets. Use the same
+  // project-bound profile as the request transport and the upload path.
+  if (
+    !currentSandboxProfile() &&
+    (process.env.SUBSPLASH_EMAIL == undefined || process.env.SUBSPLASH_PASSWORD == undefined)
+  ) {
     throw new HttpsError('failed-precondition', 'SUBSPLASH_EMAIL or SUBSPLASH_PASSWORD is not set.');
   }
 
