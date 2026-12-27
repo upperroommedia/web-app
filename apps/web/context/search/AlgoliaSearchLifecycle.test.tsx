@@ -266,6 +266,24 @@ test('idle tabs expire without polling, then resume once on the next interaction
   expect(mockGenerate).toHaveBeenCalledTimes(2);
 });
 
+test('explicit resume after idle expiry requests one fresh key and ignores repeat activations', async () => {
+  render();
+  await settle();
+  await jest.advanceTimersByTimeAsync(6 * 60_000);
+  const idle = render();
+  expect(idle.searchClient).toBeNull();
+  expect(idle.loading).toBe(false);
+  expect(mockGenerate).toHaveBeenCalledTimes(1);
+  idle.resume();
+  idle.resume();
+  expect((await settle()).searchClient).toBeTruthy();
+  expect(mockGenerate).toHaveBeenCalledTimes(2);
+  unsubscribe();
+  render();
+  idle.resume();
+  expect(mockGenerate).toHaveBeenCalledTimes(2);
+});
+
 test('background tabs defer their first fetch and all renewals until visible', async () => {
   Object.assign(document, { visibilityState: 'hidden' });
   render();

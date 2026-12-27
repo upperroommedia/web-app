@@ -75,7 +75,7 @@ import { reportHandledError } from '../../../utils/reportHandledError';
 import { submitDurableIntent } from '../../../utils/durableJobs';
 import EntityJobHistory from '../../../components/jobs/EntityJobHistory';
 import JobStatusPanel from '../../../components/jobs/JobStatusPanel';
-import { publicationStatus, publishingJob } from '../../../utils/sermonActivity';
+import { publicationStatus, publishingJob, sermonDeletionStatus } from '../../../utils/sermonActivity';
 import { useDurableJob, useEntityJobSummary } from '../../../hooks/useDurableJobs';
 import { getSermonProcessing } from '../../../utils/sermonProcessing';
 import { getSermonFinalAudioPath } from '../../../utils/uploadUtils';
@@ -109,6 +109,10 @@ const SermonDetailsPage = () => {
   const [error, setError] = useState<string | null>(null);
   const [deletePopup, setDeletePopup] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteRequest, setDeleteRequest] = useState<{ jobId: string; sermonId: string; uid: string }>();
+  const request =
+    deleteRequest && deleteRequest.sermonId === sermonId && deleteRequest.uid === user?.uid ? deleteRequest : undefined;
+  const receipt = useDurableJob(request?.jobId);
 
   // Publishing-related series assignment state
   const [addToSeriesDialogOpen, setAddToSeriesDialogOpen] = useState(false);
@@ -131,6 +135,9 @@ const SermonDetailsPage = () => {
   const sermon = sermonSnapshot?.data();
   const processingEntity = useMemo(() => ({ type: 'sermon' as const, id: sermonId ?? '' }), [sermonId]);
   const { jobs: sermonJobs, stale: sermonJobsStale } = useEntityJobSummary(processingEntity, sermon?.activeDurableJobs);
+  const deletion = request
+    ? sermonDeletionStatus(receipt.jobs, sermonId, receipt.stale || Boolean(receipt.error), request)
+    : sermonDeletionStatus(sermonJobs, sermonId, sermonJobsStale);
   const processing =
     sermon &&
     getSermonProcessing(
@@ -261,7 +268,7 @@ const SermonDetailsPage = () => {
 
   // Handle delete
   const handleDelete = useCallback(async () => {
-    if (!sermon || isDeleting) return;
+    if (!sermon || !user?.uid || isDeleting || deletion?.blocked) return;
 
     setIsDeleting(true);
     try {
@@ -269,9 +276,13 @@ const SermonDetailsPage = () => {
         setCurrentSermon(undefined);
       }
 
-      await submitDurableIntent({ kind: 'sermon.delete', entity: { type: 'sermon', id: sermon.id }, payload: {} });
+      const accepted = await submitDurableIntent({
+        kind: 'sermon.delete',
+        entity: { type: 'sermon', id: sermon.id },
+        payload: {},
+      });
+      setDeleteRequest({ uid: user.uid, sermonId: sermon.id, jobId: accepted.jobId });
       setDeletePopup(false);
-      // Admission is durable. Keep this page open to show cleanup rather than claiming deletion finished.
     } catch (err) {
       console.error('Error deleting sermon:', err);
       const message = err instanceof Error ? err.message : 'Failed to start delete';
@@ -283,9 +294,10 @@ const SermonDetailsPage = () => {
         },
       });
       alert(message);
+    } finally {
       setIsDeleting(false);
     }
-  }, [sermon, currentSermon, isDeleting, setCurrentSermon, sermonId]);
+  }, [sermon, currentSermon, isDeleting, setCurrentSermon, sermonId, deletion?.blocked, user?.uid]);
 
   const openAddToSeriesDialog = useCallback(async () => {
     if (!user?.uid) {
@@ -396,6 +408,24 @@ const SermonDetailsPage = () => {
     sermon &&
     (canPublish || (user?.canUpload() && !isSermonPublishedExternally(sermon) && !isSermonProcessingLocked(sermon)));
 
+  const deletionNotice = deletion && (
+    <Alert role="status" severity={deletion.warning ? 'warning' : deletion.busy ? 'info' : 'success'}>
+      <Typography fontWeight={600}>{deletion.label}</Typography>
+      {deletion.detail}
+      {deletion.busy && <LinearProgress aria-label={deletion.label} sx={{ mt: 1 }} />}
+    </Alert>
+  );
+  if (deletion?.blocked || (deletion && !sermon)) {
+    return (
+      <Box sx={{ ...pageContainerSx, py: 2 }}>
+        {deletionNotice}
+        <Button startIcon={<ArrowBackIcon />} onClick={() => router.push('/admin/sermons')} sx={{ mt: 2 }}>
+          Back to Sermons
+        </Button>
+      </Box>
+    );
+  }
+
   if (sermonLoading) {
     return (
       <Box sx={{ ...pageContainerSx, display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: 400 }}>
@@ -420,6 +450,7 @@ const SermonDetailsPage = () => {
       <title>{sermon.title} | Admin | Upper Room Media</title>
 
       <Box sx={pageContainerSx}>
+        {deletionNotice}
         {/* Breadcrumbs */}
         <Breadcrumbs separator={<NavigateNextIcon fontSize="small" />} sx={{ mb: { xs: 1, sm: 2 } }}>
           <Link href="/admin/sermons" style={{ textDecoration: 'none' }}>

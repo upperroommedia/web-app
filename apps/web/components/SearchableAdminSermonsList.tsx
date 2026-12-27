@@ -3,6 +3,7 @@ import { useResultsStart } from '../hooks/useResultsStart';
 import { FunctionComponent, useCallback, useState, useEffect } from 'react';
 import { Configure, InstantSearch } from 'react-instantsearch';
 import Stack from '@mui/material/Stack';
+import Button from '@mui/material/Button';
 import CustomPagination from './algoliaComponents/CustomPagination';
 import SearchResultSermonList from './SearchResultSermonsList';
 import CustomSearchBox from './algoliaComponents/CustomSearchBox';
@@ -88,6 +89,7 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
   const {
     searchClient,
     loading: searchClientLoading,
+    resume,
     error: searchClientError,
     sermonSearchRevision,
   } = useAlgoliaSearch();
@@ -159,12 +161,16 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
           justifyContent="center"
           alignItems="center"
         >
-          <Typography variant="h6">{searchClientError ? 'Search unavailable' : 'Loading'}</Typography>
+          <Typography variant="h6">
+            {searchClientError ? 'Search unavailable' : searchClientLoading ? 'Loading' : 'Search paused'}
+          </Typography>
           {searchClientError ? (
             <Typography color="error">{searchClientError}</Typography>
           ) : searchClientLoading ? (
             <CircularProgress />
-          ) : null}
+          ) : (
+            <Button onClick={resume}>Resume search</Button>
+          )}
         </Stack>
       )}
     </>

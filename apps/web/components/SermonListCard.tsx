@@ -49,7 +49,7 @@ import AvatarWithDefaultImage from './AvatarWithDefaultImage';
 import { useEntityJobSummary } from '../hooks/useDurableJobs';
 import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
 import { jobStateLabel, stoppedRepairMessage } from '../utils/durableJobPresentation';
-import { publicationStatus, publishingJob } from '../utils/sermonActivity';
+import { publicationStatus, publishingJob, sermonDeletionStatus } from '../utils/sermonActivity';
 import { getSermonProcessing } from '../utils/sermonProcessing';
 
 const ManagePublishingPopup = deferred(() => import('./ManagePublishingPopup'));
@@ -433,10 +433,12 @@ const SermonListCard: FunctionComponent<Props> = ({
     return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: '2-digit' });
   };
 
+  const deletion = sermonDeletionStatus(jobs, currentSermon.id, jobStateStale);
   const publication =
-    isProcessed && canPublish && !isProcessing
+    deletion ??
+    (isProcessed && canPublish && !isProcessing
       ? publicationStatus(currentSermon, publishingJob(jobs, currentSermon), jobStateStale)
-      : undefined;
+      : undefined);
   const publicationLine = publication && (
     <Box role="status" aria-live="polite" sx={{ minWidth: 0, width: '100%' }}>
       <Typography
@@ -450,7 +452,9 @@ const SermonListCard: FunctionComponent<Props> = ({
         }}
       >
         {publication.label}
-        {!jobStateStale && subsplashTotal > 0 ? ' · ' + subsplashUploaded + '/' + subsplashTotal + ' lists' : ''}
+        {!deletion && !jobStateStale && subsplashTotal > 0
+          ? ' · ' + subsplashUploaded + '/' + subsplashTotal + ' lists'
+          : ''}
       </Typography>
       {publication.busy && (
         <LinearProgress aria-label={publication.label} sx={{ height: 2, borderRadius: 1, mt: 0.5 }} />
