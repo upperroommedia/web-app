@@ -1,6 +1,6 @@
 import type { DurableJob } from '@upperroom/contracts/temporal';
 import { createSermon } from '../types/Sermon';
-import { publicationStatus, publishingJob, trackedSermons } from './sermonActivity';
+import { publicationStatus, publishingJob, trackedSermons, sermonDeletionStatus } from './sermonActivity';
 import { reconcileAdminSermonSearchResults } from './sermonSearchResults';
 const now = 1000000000;
 const base: DurableJob = {
@@ -84,4 +84,20 @@ it('uses destination work for this sermon and never turns uncertainty into succe
   expect(publicationStatus({ ...sermon, automaticPublication: 'waiting' }, undefined, false)?.label).toBe(
     'Publishing queued'
   );
+});
+
+it('confirms deletion only from fresh, matching server evidence', () => {
+  const job: DurableJob = { ...base, kind: 'sermon.delete', state: 'succeeded', entity: { type: 'sermon', id: 'one' } };
+  const receipt = { jobId: job.jobId, uid: job.requestedBy };
+  const checking = { label: 'Checking deletion status…', blocked: true };
+  expect(sermonDeletionStatus([], 'one', false, receipt)).toMatchObject(checking);
+  expect(sermonDeletionStatus([job], 'one', true, receipt)).toMatchObject(checking);
+  expect(sermonDeletionStatus([job], 'other', false, receipt)).toMatchObject(checking);
+  expect(sermonDeletionStatus([job], 'one', false, { ...receipt, uid: 'someone-else' })).toMatchObject(checking);
+  expect(sermonDeletionStatus([job], 'one', false, { ...receipt, jobId: 'older' })).toMatchObject(checking);
+  expect(sermonDeletionStatus([job], 'one', false, receipt)?.label).toBe('Sermon deleted');
+  expect(sermonDeletionStatus([{ ...job, state: 'failed' }], 'one', false, receipt)?.blocked).toBe(false);
+  expect(sermonDeletionStatus([{ ...job, state: 'cancelled' }], 'one', false, receipt)?.blocked).toBe(false);
+  expect(sermonDeletionStatus([{ ...job, state: 'needs_attention' }], 'one', false)?.blocked).toBe(true);
+  expect(sermonDeletionStatus([job], 'other', false)).toBeUndefined();
 });

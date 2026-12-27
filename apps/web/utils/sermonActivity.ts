@@ -39,6 +39,62 @@ export function trackedSermons(jobs: readonly DurableJob[], uid: string | undefi
   return { ids, nextExpiry };
 }
 
+// A disappearing document can precede provider cleanup. Success requires a
+// server-confirmed job, and a submitted request must follow its exact receipt.
+export function sermonDeletionStatus(
+  jobs: readonly DurableJob[],
+  sermonId: string,
+  stale: boolean,
+  request?: { jobId: string; uid: string }
+) {
+  const deletions = jobs.filter(
+    (job) => job.kind === 'sermon.delete' && job.entity.type === 'sermon' && job.entity.id === sermonId
+  );
+  const job = request
+    ? deletions.find((item) => item.jobId === request.jobId && item.requestedBy === request.uid)
+    : deletions.find((item) => !isDurableJobTerminal(item.state)) ?? deletions[0];
+  if (!job && !request) return;
+  if (!job || stale) {
+    if (!request && job && isDurableJobTerminal(job.state)) return;
+    return {
+      label: 'Checking deletion status…',
+      detail: 'Please don’t submit another request.',
+      busy: false,
+      warning: true,
+      blocked: true,
+    };
+  }
+  if (job.state === 'succeeded')
+    return { label: 'Sermon deleted', detail: 'Deletion is complete.', busy: false, warning: false, blocked: true };
+  if (isDurableJobTerminal(job.state)) {
+    if (!request) return;
+    return {
+      label: job.state === 'failed' ? 'Deletion failed' : 'Deletion stopped',
+      detail: 'Check the sermon before trying again.',
+      busy: false,
+      warning: true,
+      blocked: false,
+    };
+  }
+  if (job.state === 'needs_attention' || job.state === 'waiting_for_auth')
+    return {
+      label: 'Deletion needs review',
+      detail: 'Ask an administrator to check the request before trying again.',
+      busy: false,
+      warning: true,
+      blocked: true,
+    };
+  const label =
+    job.state === 'queued'
+      ? 'Deletion queued'
+      : job.state === 'cancel_requested'
+      ? 'Stopping deletion…'
+      : job.state === 'retrying'
+      ? 'Retrying deletion…'
+      : 'Deleting sermon…';
+  return { label, detail: 'You can leave this page.', busy: true, warning: false, blocked: true };
+}
+
 export function publishingJob(jobs: readonly DurableJob[], sermon: Sermon) {
   const publication = jobs.filter(
     (job) =>

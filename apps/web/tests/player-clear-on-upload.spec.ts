@@ -649,28 +649,34 @@ test('Series cards adapt to the available width, preserve artwork and separate a
       [1440, 3],
     ]) {
       await page.setViewportSize({ width, height: 890 });
-      const results = await cards.evaluateAll((nodes) => {
-        const first = nodes[0].getBoundingClientRect();
-        return {
-          columns: nodes.filter((node) => Math.abs(node.getBoundingClientRect().top - first.top) < 1).length,
-          fits: nodes.every((node) => {
-            const card = node.getBoundingClientRect();
-            const trigger = node.querySelector('button')!.getBoundingClientRect();
-            const title = node.querySelector('h2')!.getBoundingClientRect();
-            return (
-              card.width >= 240 &&
-              node.scrollWidth <= node.clientWidth + 1 &&
-              card.left >= 0 &&
-              card.right <= window.innerWidth &&
-              trigger.width >= 44 &&
-              trigger.height >= 44 &&
-              title.right <= trigger.left &&
-              trigger.right <= card.right
-            );
-          }),
-        };
-      });
-      expect(results, 'Series gallery at ' + width + 'px').toEqual({ columns, fits: true });
+      // Measure after the gallery responds to the new available width.
+      await expect
+        .poll(
+          () =>
+            cards.evaluateAll((nodes) => {
+              const first = nodes[0].getBoundingClientRect();
+              return {
+                columns: nodes.filter((node) => Math.abs(node.getBoundingClientRect().top - first.top) < 1).length,
+                fits: nodes.every((node) => {
+                  const card = node.getBoundingClientRect();
+                  const trigger = node.querySelector('button')!.getBoundingClientRect();
+                  const title = node.querySelector('h2')!.getBoundingClientRect();
+                  return (
+                    card.width >= 240 &&
+                    node.scrollWidth <= node.clientWidth + 1 &&
+                    card.left >= 0 &&
+                    card.right <= window.innerWidth &&
+                    trigger.width >= 44 &&
+                    trigger.height >= 44 &&
+                    title.right <= trigger.left &&
+                    trigger.right <= card.right
+                  );
+                }),
+              };
+            }),
+          { message: 'Series gallery at ' + width + 'px' }
+        )
+        .toEqual({ columns, fits: true });
     }
     await page.setViewportSize({ width: 375, height: 812 });
     const button = cards.first().getByRole('button', { name: 'Actions for ' + names[0] });
@@ -700,5 +706,80 @@ test('Series cards adapt to the available width, preserve artwork and separate a
     }
   } finally {
     await cleanup.commit();
+  }
+});
+
+test('a sermon deletion stays visible through reload and document removal until the exact job finishes', async ({
+  authenticatedMedia: { page },
+}) => {
+  const db = getAdminDb();
+  const sermon = await seedPlayableSermon();
+  const job = db.collection('durableJobs').doc();
+  const calls: string[] = [];
+  try {
+    await page.route(/\/submitDurableJob(?:\?.*)?$/i, async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      const { data } = route.request().postDataJSON();
+      expect(data.kind).toBe('sermon.delete');
+      expect(data.entity.id).toBe(sermon.id);
+      calls.push(data.requestId);
+      const now = Date.now();
+      const queued: DurableJob = {
+        schemaVersion: 1,
+        jobId: job.id,
+        projectId: 'demo-temporal-ci',
+        generation: 1,
+        revision: 1,
+        kind: 'sermon.delete',
+        entity: { type: 'sermon', id: sermon.id },
+        workflowId: job.id,
+        requestId: data.requestId,
+        requestedBy: 'ci-player-admin',
+        state: 'queued',
+        createdAt: now,
+        updatedAt: now,
+        steps: [],
+        actions: [],
+      };
+      await job.set(queued);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'access-control-allow-origin': '*' },
+        body: JSON.stringify({
+          result: {
+            jobId: job.id,
+            requestId: data.requestId,
+            generation: 1,
+            revision: 1,
+            projectId: queued.projectId,
+            admissionState: 'accepted',
+          },
+        }),
+      });
+    });
+    await page.goto('/admin/sermons/' + sermon.id);
+    const remove = page.getByRole('button', { name: 'Delete', exact: true });
+    await remove.click();
+    await page.getByText('I understand that deleting is permanent and cannot be undone').click();
+    await page.getByRole('button', { name: 'confirm delete sermon' }).click();
+    await expect(page.getByText('Deletion queued', { exact: true })).toBeVisible();
+    await expect(remove).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByText('Deletion queued', { exact: true })).toBeVisible();
+    await job.update({ state: 'running', revision: 2 });
+    await sermon.cleanup();
+    await expect(page.getByText('Deleting sermon…', { exact: true })).toBeVisible();
+    await expect(page.getByText('Sermon deleted', { exact: true })).toHaveCount(0);
+    await job.update({ state: 'needs_attention', revision: 3 });
+    await expect(page.getByText('Deletion needs review', { exact: true })).toBeVisible();
+    await job.update({ state: 'succeeded', revision: 4 });
+    await expect(page.getByText('Sermon deleted', { exact: true })).toBeVisible();
+    await expect(page.getByText('Sermon not found', { exact: true })).toHaveCount(0);
+    expect(calls).toHaveLength(1);
+  } finally {
+    await job.delete();
+    await sermon.cleanup();
   }
 });

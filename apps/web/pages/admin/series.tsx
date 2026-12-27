@@ -56,8 +56,9 @@ const seriesGrid = {
   display: 'grid',
   gridTemplateColumns: 'minmax(0, 1fr)',
   gap: { xs: 2, md: 2.5 },
-  '@media (min-width: 600px)': { gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' },
-  '@media (min-width: 960px)': { gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' },
+  // Base columns on space left after the sidebar, gutters and scrollbars.
+  '@container (min-width: 536px)': { gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' },
+  '@container (min-width: 856px)': { gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' },
 };
 
 type FilterType = 'all' | 'published' | 'draft';
@@ -360,7 +361,7 @@ const AdminSeriesPage = () => {
 
   return (
     <>
-      <Box sx={{ maxWidth: 1200, mx: 'auto', width: '100%' }}>
+      <Box sx={{ maxWidth: 1200, mx: 'auto', width: '100%', containerType: 'inline-size' }}>
         {error ? (
           <Box sx={{ textAlign: 'center', py: 4 }}>
             <Typography color="error">{`Error: ${error}`}</Typography>
