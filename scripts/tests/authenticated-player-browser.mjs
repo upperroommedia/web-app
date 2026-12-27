@@ -18,6 +18,7 @@ export const SPECS = Object.freeze([
   'tests/player-clear-on-upload.spec.ts',
   'tests/admin-debug.spec.ts',
   'tests/guides.spec.ts',
+  'tests/mobile-directory.spec.ts',
 ]);
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SERVICE_ENV = {

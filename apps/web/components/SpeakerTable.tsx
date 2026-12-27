@@ -1,9 +1,16 @@
+import {
+  DirectoryRows,
+  DirectoryRow,
+  DirectorySort,
+  DirectoryToolbar,
+  paginationStyles,
+  useCompactDirectory,
+} from './Directory';
 import { ChangeEvent, MouseEvent } from 'react';
 import { useRouter } from '../routing/useRouter';
 import Image from './Image';
 import Box from '@mui/material/Box';
 import Card from '@mui/material/Card';
-import InputAdornment from '@mui/material/InputAdornment';
 import Table from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
 import TableCell from '@mui/material/TableCell';
@@ -12,10 +19,7 @@ import TableHead from '@mui/material/TableHead';
 import TablePagination from '@mui/material/TablePagination';
 import TableRow from '@mui/material/TableRow';
 import TableSortLabel from '@mui/material/TableSortLabel';
-import TextField from '@mui/material/TextField';
-import Toolbar from '@mui/material/Toolbar';
 import Typography from '@mui/material/Typography';
-import SearchIcon from '@mui/icons-material/Search';
 import Button from '@mui/material/Button';
 import AddIcon from '@mui/icons-material/Add';
 import CircularProgress from '@mui/material/CircularProgress';
@@ -105,48 +109,6 @@ const SpeakerTableHead = ({
   );
 };
 
-const SpeakerTableToolbar = ({
-  searchValue,
-  onSearchChange,
-  onAddSpeaker,
-}: {
-  searchValue: string;
-  onSearchChange: (value: string) => void;
-  onAddSpeaker: () => void;
-}) => {
-  return (
-    <Toolbar
-      sx={{
-        pl: { sm: 2 },
-        pr: { xs: 1, sm: 2 },
-        gap: 2,
-        flexWrap: 'wrap',
-      }}
-    >
-      <Typography variant="h6" id="tableTitle" component="div" sx={{ flexShrink: 0 }}>
-        Speakers
-      </Typography>
-      <TextField
-        placeholder="Search speakers by name..."
-        value={searchValue}
-        onChange={(e) => onSearchChange(e.target.value)}
-        size="small"
-        sx={{ flex: 1, minWidth: 200, maxWidth: 350 }}
-        InputProps={{
-          startAdornment: (
-            <InputAdornment position="start">
-              <SearchIcon color="action" />
-            </InputAdornment>
-          ),
-        }}
-      />
-      <Button variant="contained" startIcon={<AddIcon />} onClick={onAddSpeaker}>
-        Add Speaker
-      </Button>
-    </Toolbar>
-  );
-};
-
 const SpeakerTable = ({
   speakers,
   page,
@@ -163,6 +125,7 @@ const SpeakerTable = ({
   loading = false,
 }: SpeakerTableProps) => {
   const router = useRouter();
+  const compact = useCompactDirectory();
   const showInitialLoadingState = loading && speakers.length === 0;
   const showBackgroundLoadingState = loading && speakers.length > 0;
 
@@ -181,7 +144,16 @@ const SpeakerTable = ({
   return (
     <Box width={1} display="flex" justifyContent="center">
       <Card sx={{ width: 1 }}>
-        <SpeakerTableToolbar searchValue={searchValue} onSearchChange={onSearchChange} onAddSpeaker={onAddSpeaker} />
+        <DirectoryToolbar
+          title="Speakers"
+          search={searchValue}
+          onSearch={onSearchChange}
+          actions={
+            <Button variant="contained" startIcon={<AddIcon />} onClick={onAddSpeaker}>
+              Add Speaker
+            </Button>
+          }
+        />
         <Box position="relative">
           {showBackgroundLoadingState ? (
             <LinearProgress
@@ -195,103 +167,134 @@ const SpeakerTable = ({
               }}
             />
           ) : null}
-          <TableContainer>
-            <Table sx={{ minWidth: 750, tableLayout: 'fixed' }} aria-labelledby="tableTitle" size="medium">
-              <SpeakerTableHead order={sortOrder} orderBy={sortProperty} onRequestSort={handleRequestSort} />
-              <TableBody>
-                {showInitialLoadingState ? (
-                  <TableRow>
-                    <TableCell colSpan={4} align="center">
-                      <Box display="flex" justifyContent="center" py={4}>
-                        <CircularProgress />
-                      </Box>
-                    </TableCell>
-                  </TableRow>
-                ) : speakers.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={4} align="center">
-                      <Typography color="text.secondary" py={4}>
-                        {searchValue ? `No speakers found matching "${searchValue}"` : 'No speakers found'}
-                      </Typography>
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  speakers.map((speaker) => (
-                    <TableRow
-                      hover
-                      onClick={() => router.push(`/admin/speakers/${speaker.id}`)}
-                      tabIndex={-1}
-                      key={speaker.id}
-                      sx={{ cursor: 'pointer' }}
-                    >
-                      <TableCell
-                        align="center"
-                        component="th"
-                        scope="row"
-                        padding="none"
-                        sx={{
-                          width: headCells[0].width,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {speaker.name}
-                      </TableCell>
-                      <TableCell align="center" sx={{ width: headCells[1].width }}>
-                        {speaker.sermonCount || 0}
-                      </TableCell>
-                      <TableCell
-                        align="center"
-                        sx={{
-                          width: headCells[2].width,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {speaker.listId || 'No list'}
-                      </TableCell>
-                      <TableCell sx={{ width: headCells[3].width }}>
-                        <Box display="flex" justifyContent="center" gap={1}>
-                          {['square', 'wide', 'banner'].map((type, index) => {
-                            const image = speaker.images?.find((candidate) => candidate.type === type);
-                            return (
-                              <Box
-                                key={image?.id || `${speaker.id}-${type}-${index}`}
-                                sx={{
-                                  borderRadius: 1,
-                                  overflow: 'hidden',
-                                  position: 'relative',
-                                  width: 44,
-                                  height: 44,
-                                  bgcolor: image?.averageColorHex || 'background.default',
-                                  border: '1px solid',
-                                  borderColor: 'divider',
-                                }}
-                              >
-                                {image && (
-                                  <Image
-                                    src={image.downloadLink}
-                                    alt={`Image of ${image.name}`}
-                                    width={44}
-                                    height={44}
-                                    style={{ objectFit: 'contain' }}
-                                  />
-                                )}
-                              </Box>
-                            );
-                          })}
+          {compact ? (
+            <>
+              <DirectorySort
+                options={[
+                  { id: 'name', label: 'Name' },
+                  { id: 'sermonCount', label: 'Sermon count' },
+                ]}
+                field={sortProperty}
+                order={sortOrder}
+                onChange={handleSort}
+              />
+              <DirectoryRows
+                loading={showInitialLoadingState}
+                empty={searchValue ? 'No speakers found matching the current filters' : 'No speakers found'}
+              >
+                {speakers.map((speaker) => (
+                  <DirectoryRow
+                    key={speaker.id}
+                    title={speaker.name}
+                    images={speaker.images}
+                    subtitle={(speaker.sermonCount || 0) + (speaker.sermonCount === 1 ? ' sermon' : ' sermons')}
+                    onOpen={() => router.push('/admin/speakers/' + speaker.id)}
+                    details={speaker.listId ? 'List ID · ' + speaker.listId : undefined}
+                  />
+                ))}
+              </DirectoryRows>
+            </>
+          ) : (
+            <TableContainer>
+              <Table sx={{ minWidth: 750, tableLayout: 'fixed' }} aria-labelledby="tableTitle" size="medium">
+                <SpeakerTableHead order={sortOrder} orderBy={sortProperty} onRequestSort={handleRequestSort} />
+                <TableBody>
+                  {showInitialLoadingState ? (
+                    <TableRow>
+                      <TableCell colSpan={4} align="center">
+                        <Box display="flex" justifyContent="center" py={4}>
+                          <CircularProgress />
                         </Box>
                       </TableCell>
                     </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </TableContainer>
+                  ) : speakers.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={4} align="center">
+                        <Typography color="text.secondary" py={4}>
+                          {searchValue ? `No speakers found matching "${searchValue}"` : 'No speakers found'}
+                        </Typography>
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    speakers.map((speaker) => (
+                      <TableRow
+                        hover
+                        onClick={() => router.push(`/admin/speakers/${speaker.id}`)}
+                        tabIndex={-1}
+                        key={speaker.id}
+                        sx={{ cursor: 'pointer' }}
+                      >
+                        <TableCell
+                          align="center"
+                          component="th"
+                          scope="row"
+                          padding="none"
+                          sx={{
+                            width: headCells[0].width,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {speaker.name}
+                        </TableCell>
+                        <TableCell align="center" sx={{ width: headCells[1].width }}>
+                          {speaker.sermonCount || 0}
+                        </TableCell>
+                        <TableCell
+                          align="center"
+                          sx={{
+                            width: headCells[2].width,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {speaker.listId || 'No list'}
+                        </TableCell>
+                        <TableCell sx={{ width: headCells[3].width }}>
+                          <Box display="flex" justifyContent="center" gap={1}>
+                            {['square', 'wide', 'banner'].map((type, index) => {
+                              const image = speaker.images?.find((candidate) => candidate.type === type);
+                              return (
+                                <Box
+                                  key={image?.id || `${speaker.id}-${type}-${index}`}
+                                  sx={{
+                                    borderRadius: 1,
+                                    overflow: 'hidden',
+                                    position: 'relative',
+                                    width: 44,
+                                    height: 44,
+                                    bgcolor: image?.averageColorHex || 'background.default',
+                                    border: '1px solid',
+                                    borderColor: 'divider',
+                                  }}
+                                >
+                                  {image && (
+                                    <Image
+                                      src={image.downloadLink}
+                                      alt={`Image of ${image.name}`}
+                                      width={44}
+                                      height={44}
+                                      style={{ objectFit: 'contain' }}
+                                    />
+                                  )}
+                                </Box>
+                              );
+                            })}
+                          </Box>
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
         </Box>
         <TablePagination
+          labelRowsPerPage="Rows"
+          sx={paginationStyles}
           rowsPerPageOptions={[25, 50, 100]}
           component="div"
           count={totalSpeakers}

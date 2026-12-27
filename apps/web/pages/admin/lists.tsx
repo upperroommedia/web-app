@@ -65,6 +65,7 @@ const AdminList = () => {
   useEffect(() => {
     const timeoutId = window.setTimeout(() => {
       setDebouncedSearchValue(searchValue);
+      setPage(0);
     }, 300);
 
     return () => {
@@ -189,7 +190,6 @@ const AdminList = () => {
             handleSort={handleSort}
             onSearchChange={(value) => {
               setSearchValue(value);
-              setPage(0);
             }}
             onFilterChange={(value) => {
               setListTypeFilter(value);
