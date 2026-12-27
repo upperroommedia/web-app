@@ -101,6 +101,8 @@ test('account directory fits narrow screens and loads other sections only on dem
   await expect(main.getByText(/synthetic-directory-/)).toHaveCount(0);
   await main.getByRole('button', { name: 'Go to next page' }).click();
   await expect(main.getByText(address, { exact: true })).toHaveCount(0);
+  await expect(main.getByRole('heading', { name: 'Users', exact: true })).toBeInViewport();
+  await expect(main.getByRole('region', { name: 'Users', exact: true })).toBeFocused();
   await main.getByRole('searchbox', { name: 'Search users' }).fill('Alexandra');
   await expect(main.getByText(address, { exact: true })).toBeVisible();
   await main.getByRole('combobox', { name: 'Sort by' }).selectOption('name');

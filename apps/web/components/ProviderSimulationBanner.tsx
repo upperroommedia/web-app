@@ -23,9 +23,18 @@ export default function ProviderSimulationBanner() {
     );
   if (status.mode === 'live') return null;
   return (
-    <Alert severity="info" sx={{ mb: 2 }}>
-      Staging simulation: Subsplash and SoundCloud changes are simulated. Uploads and audio processing still use staging
-      services.
+    <Alert
+      severity="info"
+      sx={{
+        mb: { xs: 1, sm: 2 },
+        px: { xs: 1.25, sm: 2 },
+        py: { xs: 0.25, sm: 0.75 },
+        color: 'text.primary',
+        '& .MuiAlert-message': { fontSize: { xs: '0.8125rem', sm: '0.875rem' }, lineHeight: 1.4 },
+        '& .MuiAlert-icon': { mr: { xs: 1, sm: 1.5 } },
+      }}
+    >
+      Subsplash and SoundCloud changes are simulated. Uploads and audio processing still use staging services.
     </Alert>
   );
 }

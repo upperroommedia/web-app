@@ -1,10 +1,9 @@
 import Pagination from '@mui/material/Pagination';
-import React from 'react';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { useTheme } from '@mui/material/styles';
 import { usePagination, UsePaginationProps } from 'react-instantsearch';
 
-const CustomPagination = (props: UsePaginationProps) => {
+const CustomPagination = ({ onNavigate, ...props }: UsePaginationProps & { onNavigate: () => void }) => {
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down('sm'));
   const { currentRefinement, nbPages, refine } = usePagination(props);
@@ -29,6 +28,7 @@ const CustomPagination = (props: UsePaginationProps) => {
       page={currentRefinement + 1}
       onChange={(_, page) => {
         refine(page - 1);
+        onNavigate();
       }}
     />
   );

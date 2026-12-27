@@ -127,6 +127,15 @@ test.describe('Audio player (floating bar)', () => {
         timeout: 15_000,
       });
 
+      const mobileCard = page
+        .locator('.MuiCard-root')
+        .filter({ has: page.getByText(seededSermon.title, { exact: true }) });
+      const playTarget = mobileCard.getByRole('button', { name: 'Play sermon', exact: true });
+      await expect(playTarget).toBeVisible();
+      expect(
+        await playTarget.evaluate((button) => Math.min(button.clientWidth, button.clientHeight))
+      ).toBeGreaterThanOrEqual(40);
+      expect(await mobileCard.evaluate((card) => card.scrollWidth <= card.clientWidth)).toBe(true);
       const port = process.env.NEXT_PUBLIC_FIREBASE_STORAGE_EMULATOR_PORT ?? '9199';
       const mediaRequest = (url: URL) =>
         (url.origin === `http://127.0.0.1:${port}` || url.origin === `http://localhost:${port}`) &&

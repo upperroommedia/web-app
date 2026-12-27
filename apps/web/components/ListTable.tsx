@@ -1,3 +1,4 @@
+import { useResultsStart } from '../hooks/useResultsStart';
 import {
   DirectoryRows,
   DirectoryRow,
@@ -146,6 +147,7 @@ const ListTable = ({
   listTypeOptions,
 }: ListTableProps) => {
   const router = useRouter();
+  const { ref, returnToStart } = useResultsStart();
   const compact = useCompactDirectory();
   const listActions = (list: List) => (
     <Box sx={{ '& .MuiIconButton-root': { width: 44, height: 44 } }}>
@@ -198,7 +200,7 @@ const ListTable = ({
 
   return (
     <Box width={1} display="flex" justifyContent="center">
-      <Card sx={{ width: 1 }}>
+      <Card tabIndex={-1} ref={ref} role="region" aria-labelledby="tableTitle" sx={{ width: 1 }}>
         <DirectoryToolbar
           title="Lists"
           search={searchValue}
@@ -397,8 +399,14 @@ const ListTable = ({
           count={totalLists}
           rowsPerPage={rowsPerPage}
           page={page}
-          onPageChange={(_, newPage) => handlePageChange(newPage)}
-          onRowsPerPageChange={handleChangeRowsPerPage}
+          onPageChange={(_, newPage) => {
+            handlePageChange(newPage);
+            returnToStart();
+          }}
+          onRowsPerPageChange={(event: ChangeEvent<HTMLInputElement>) => {
+            void handleChangeRowsPerPage(event);
+            returnToStart();
+          }}
         />
       </Card>
     </Box>
