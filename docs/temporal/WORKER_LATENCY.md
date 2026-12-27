@@ -27,7 +27,20 @@ Six open publishing reviews needed human decisions. The sample had 115 evidence 
 
 The worker uses [Temporal version markers](https://docs.temporal.io/develop/typescript/versioning) for routing changes. Keep decisions in workflow history. Replay may use a synthetic queue name. Keep the previous Activities available while old histories are active.
 
-Fresh local Node processes loading the compiled entrypoint and a single role against an isolated demo project loaded 2,931 CommonJS modules before the change. Orchestration loaded 2,307 afterwards and controls loaded 2,317. Resident memory for those two processes went from roughly 214–219 MiB to 174 MiB each. Local module loading cannot predict hosted provisioning time.
+## Matched startup measurements
+
+For 112 matched starts on 27 December through 19:53 UTC, deduplicate the Cloud Audit Log scale requests by pool and timestamp, then match each request for one instance to the next startup log before scale-down. These counts include probes. The local columns compare the old staging image with the candidate built from `0704ed4d` in three fresh network-isolated Docker containers per role and image, using the staging sandbox configuration and inert search credentials. Compare medians for loading the entrypoint and constructing the role's Activities. These timings exclude provisioning, live preflight, SDK connections and polling.
+
+| Role | Hosted starts | Old scale request to startup | Local code and registration | Resident memory |
+| --- | ---: | ---: | ---: | ---: |
+| Orchestration | 49 | 75.9 s | 1,262 → 974 ms | 202 → 169 MiB |
+| Controls | 44 | 77.6 s | 1,270 → 984 ms | 202 → 168 MiB |
+| Media | 5 | 77.9 s | 1,269 → 1,109 ms | 202 → 190 MiB |
+| Search | 7 | 76.9 s | 1,255 → 940 ms | 202 → 154 MiB |
+| Images | 3 | 56.7 s | 1,270 → 939 ms | 202 → 153 MiB |
+| Email | 4 | 67.9 s | 1,278 → 957 ms | 202 → 155 MiB |
+
+All six role factories retained their previous Activity names. The measured local improvement was under half a second for every role. Skipping a serial pool startup has a much larger potential impact. Only a hosted test of the signed release can measure that end to end.
 
 ## Release and verification
 
