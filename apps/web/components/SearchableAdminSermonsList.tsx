@@ -1,7 +1,7 @@
 import { phase, milestone } from '../utils/pageTiming';
 import { useResultsStart } from '../hooks/useResultsStart';
-import { FunctionComponent, ReactNode, useCallback, useState, useEffect, type JSX } from 'react';
-import { Configure, InstantSearch, useInstantSearch } from 'react-instantsearch';
+import { FunctionComponent, useCallback, useState, useEffect } from 'react';
+import { Configure, InstantSearch } from 'react-instantsearch';
 import Stack from '@mui/material/Stack';
 import CustomPagination from './algoliaComponents/CustomPagination';
 import SearchResultSermonList from './SearchResultSermonsList';
@@ -136,20 +136,18 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
             gap={{ xs: 0.5, sm: 1 }}
           >
             <MobileFilterSection onToggle={handleFilterToggle} />
-            <NoResultsBoundary fallback={<NoResults />}>
-              <Box
-                display="grid"
-                gridTemplateAreas={{ xs: `"filters" "results"`, lg: `"results filters"` }}
-                gridTemplateColumns={{ xs: '1fr', lg: '1fr 300px' }}
-                width={1}
-                minWidth={0}
-                columnGap={{ lg: 1 }}
-              >
-                <SearchResultSermonList gridArea="results" hiddenSermonIds={hiddenSermonIds} />
-                {useMobileFilters ? <MobileFilterDrawer show={showFilters} /> : <AdminSermonFilters />}
-              </Box>
-              <CustomPagination onNavigate={returnToStart} />
-            </NoResultsBoundary>
+            <Box
+              display="grid"
+              gridTemplateAreas={{ xs: `"filters" "results"`, lg: `"results filters"` }}
+              gridTemplateColumns={{ xs: '1fr', lg: '1fr 300px' }}
+              width={1}
+              minWidth={0}
+              columnGap={{ lg: 1 }}
+            >
+              <SearchResultSermonList gridArea="results" hiddenSermonIds={hiddenSermonIds} />
+              {useMobileFilters ? <MobileFilterDrawer show={showFilters} /> : <AdminSermonFilters />}
+            </Box>
+            <CustomPagination onNavigate={returnToStart} />
           </Stack>
         </InstantSearch>
       ) : (
@@ -172,34 +170,5 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
     </>
   );
 };
-
-function NoResultsBoundary({ children, fallback }: { children: ReactNode; fallback: JSX.Element }) {
-  const { results, indexUiState } = useInstantSearch();
-
-  if (!results.__isArtificial && results.nbHits === 0 && indexUiState.query) {
-    return (
-      <>
-        {fallback}
-        <Box hidden>{children}</Box>
-      </>
-    );
-  }
-
-  return <>{children}</>;
-}
-
-function NoResults() {
-  const { indexUiState } = useInstantSearch();
-
-  return (
-    <Box m={2}>
-      <Typography>
-        {indexUiState.query
-          ? `No results for "${indexUiState.query}".`
-          : 'No sermons found - please upload one from the Uploader tab'}
-      </Typography>
-    </Box>
-  );
-}
 
 export default SearchableAdminSermonList;

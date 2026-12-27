@@ -1,6 +1,7 @@
 import { installMediaProviderStatusFixture } from './helpers/providerStatusFixture';
 import { routePlayableAudio } from './helpers/ownedAudioFixture';
 import { createMediaTest, expect, test } from './helpers/mediaTest';
+import { FieldValue } from 'firebase-admin/firestore';
 import type { DurableJob } from '@upperroom/contracts/temporal';
 import { getAdminDb, seedPlayableSermon, type SeededPlayableSermon } from './helpers/seedPlayableSermon';
 
@@ -440,6 +441,37 @@ test('queued Series deletion stays visible and guards only its own row until the
     await expect(kept).toBeVisible();
   } finally {
     await cleanup.commit();
+  }
+});
+
+test('search finds a pending upload before indexing and shows it once after indexing', async ({
+  authenticatedMedia: { page },
+}) => {
+  const sermon = await seedPlayableSermon();
+  const doc = getAdminDb().doc('sermons/' + sermon.id);
+  try {
+    // The emulator search client orders by createdAtMillis. Missing this field
+    // excludes only the index hit, while the pending query orders by editedAtMillis.
+    await doc.update({ searchPending: true, createdAtMillis: FieldValue.delete(), 'status.audioStatus': 'PENDING' });
+    await page.goto('/admin/sermons');
+    const search = page.getByRole('searchbox').first();
+    const title = page.getByText(sermon.title, { exact: true });
+    await expect(title).toBeVisible();
+    await search.fill('unrelated-' + sermon.id);
+    await expect(page.getByText(/No results for/)).toBeVisible();
+    await expect(title).toHaveCount(0);
+    await search.fill(sermon.title);
+    await expect(page.getByText('1 result found', { exact: true })).toBeVisible();
+    await expect(title).toBeVisible();
+    await expect(page.getByText(/No results for/)).toHaveCount(0);
+    await doc.update({ searchPending: false, createdAtMillis: Date.now(), 'status.audioStatus': 'PROCESSED' });
+    await expect(page.getByRole('button', { name: 'Play sermon', exact: true })).toBeVisible();
+    await expect(title).toHaveCount(1);
+    await expect(page.getByText('1 result found', { exact: true })).toBeVisible();
+    await search.clear();
+    await expect(title).toBeVisible();
+  } finally {
+    await sermon.cleanup();
   }
 });
 
