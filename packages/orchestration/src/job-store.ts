@@ -805,7 +805,23 @@ export function validateDispatch(dispatch: DurableWorkflowDispatch): void {
     invalid('Unexpected dispatch detail');
   validateReference({ jobId: dispatch.ref.jobId, projectId: dispatch.ref.projectId });
   visit(dispatch.ref);
-  if (dispatch.startArgs) visit(dispatch.startArgs);
+  if (dispatch.startArgs) {
+    // This is a fixed routing choice, never an arbitrary history field or a
+    // client-selected queue. Keep rejecting it on refs, signals and nested objects.
+    if (Object.hasOwn(dispatch.startArgs, 'controlTaskQueue')) {
+      const { controlTaskQueue, ...references } = dispatch.startArgs;
+      if (
+        dispatch.ref.projectId !== 'urm-app-staging' ||
+        dispatch.workflowType !== 'SermonAudioCoordinator' ||
+        dispatch.taskQueue !== 'urm-orchestration' ||
+        dispatch.signal?.name !== 'media.request' ||
+        references.mediaTaskQueue !== 'urm-media' ||
+        controlTaskQueue !== 'urm-media'
+      )
+        invalid('Invalid audio projection queue');
+      visit(references);
+    } else visit(dispatch.startArgs);
+  }
   if (dispatch.signal) {
     boundedString(dispatch.signal.name, 'signal name');
     visit(dispatch.signal.args);

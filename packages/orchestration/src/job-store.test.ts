@@ -2,6 +2,7 @@ import * as usage from './provider-usage';
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
 import {
   createDurableJobStore,
+  validateDispatch,
   durableEntityKey,
   getDurableJobScope,
   type CreateDurableJobInput,
@@ -76,6 +77,32 @@ function admission(overrides: Partial<CreateDurableJobInput> = {}): CreateDurabl
     ...overrides,
   };
 }
+test('limits the media projection override to the approved staging start arguments', () => {
+  const audio = { projectId: 'urm-app-staging', jobId: 'job-1' };
+  const args = { initial: audio, mediaTaskQueue: 'urm-media', controlTaskQueue: 'urm-media' };
+  const dispatch = {
+    workflowType: 'SermonAudioCoordinator',
+    workflowId: 'audio:urm-app-staging:sermon1',
+    taskQueue: 'urm-orchestration',
+    ref: audio,
+    startArgs: args,
+    signal: { name: 'media.request', args: audio },
+  };
+  expect(() => validateDispatch(dispatch)).not.toThrow();
+  for (const override of [
+    { ref: { ...audio, projectId: 'urm-app' } },
+    { workflowType: 'PublishSermon' },
+    { taskQueue: 'urm-controls' },
+    { signal: { name: 'other', args: audio } },
+    { signal: { name: 'media.request', args: { ...audio, controlTaskQueue: 'urm-media' } } },
+    { startArgs: { ...args, controlTaskQueue: 'unexpected' } },
+    { startArgs: { ...args, mediaTaskQueue: 'unexpected' } },
+    { startArgs: { ...args, initial: { ...audio, controlTaskQueue: 'urm-media' } } },
+    { startArgs: { ...args, source: 'unexpected' } },
+  ])
+    expect(() => validateDispatch({ ...dispatch, ...override })).toThrow();
+});
+
 async function setup(projectId = 'staging') {
   const memory = memoryFirestore();
   const store = createDurableJobStore({ firestore: memory.firestore, projectId, now: () => 200 });

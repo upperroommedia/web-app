@@ -36,7 +36,7 @@ export interface MediaOutboxAdmission {
     taskQueue: string;
     ref: MediaReference;
     signal: { name: 'media.request'; args: MediaReference };
-    startArgs: { initial: MediaReference; mediaTaskQueue: string };
+    startArgs: { initial: MediaReference; mediaTaskQueue: string; controlTaskQueue?: 'urm-media' };
   };
   createdAt: number;
 }
@@ -343,7 +343,20 @@ export function createMediaAdmission(dependencies: Dependencies) {
           workflowId: `audio:${projectId}:${payload.id}`,
           taskQueue: dependencies.coordinatorTaskQueue,
           signal: { name: 'media.request', args: ref },
-          startArgs: { initial: ref, mediaTaskQueue: dependencies.mediaTaskQueue },
+          // The deployed media pool registers every MediaActivity. For a new staging upload,
+          // avoid waking a second pool just to prepare and finalize the same audio. Existing
+          // coordinators keep their original inputs when they receive media.request.
+          startArgs: {
+            initial: ref,
+            mediaTaskQueue: dependencies.mediaTaskQueue,
+            ...(projectId === 'urm-app-staging' &&
+            args.sourceUploadJobId &&
+            !args.parentJobRef &&
+            dependencies.mediaTaskQueue === 'urm-media' &&
+            dependencies.coordinatorTaskQueue === 'urm-orchestration'
+              ? { controlTaskQueue: 'urm-media' as const }
+              : {}),
+          },
         },
       });
       transaction.create(receiptRef, {

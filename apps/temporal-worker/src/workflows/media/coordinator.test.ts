@@ -115,6 +115,39 @@ describe('durable media coordinator', () => {
     );
   }, 120_000);
 
+  test('a staging upload finishes and replays with no separate controls worker', async () => {
+    const coordinator = await createWorker({
+      connection: environment.nativeConnection,
+      taskQueue: 'urm-orchestration',
+      workflowsPath: workflowPath,
+    });
+    const audio = await createWorker({
+      connection: environment.nativeConnection,
+      taskQueue: 'urm-media',
+      activities: activities(),
+    });
+    await runWorker(coordinator, () =>
+      runWorker(audio, async () => {
+        const handle = await environment.client.workflow.start(SermonAudioCoordinator, {
+          workflowId: 'staging-upload-queue-test',
+          taskQueue: 'urm-orchestration',
+          args: [{ initial: ref(1), mediaTaskQueue: 'urm-media', controlTaskQueue: 'urm-media' }],
+        });
+        await handle.result();
+        const history = await handle.fetchHistory();
+        const scheduled = history.events?.flatMap(({ activityTaskScheduledEventAttributes: activity }) =>
+          activity ? [[activity.activityType?.name, activity.taskQueue?.name]] : []
+        );
+        expect(scheduled).toEqual(
+          ['prepareMedia', 'acquireMedia', 'mergeMedia', 'publishMedia', 'cleanupMedia', 'readMediaObservers'].map(
+            (name) => [name, 'urm-media']
+          )
+        );
+        await Worker.runReplayHistory({ workflowsPath: workflowPath }, history);
+      })
+    );
+  }, 120_000);
+
   test('waits through a Moses outage beyond the Activity retry limit and publishes once on recovery', async () => {
     let probes = 0;
     const published: number[] = [];
