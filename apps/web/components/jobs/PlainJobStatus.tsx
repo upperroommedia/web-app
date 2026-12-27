@@ -12,7 +12,17 @@ import { jobStateLabel } from '../../utils/durableJobPresentation';
 import { confirmedSermonAudioJob, getSermonProcessing } from '../../utils/sermonProcessing';
 
 /** Familiar inline status and permitted cancellation, without an operational task card. */
-export default function PlainJobStatus({ job, stale = false }: { job: DurableJob; stale?: boolean }) {
+export default function PlainJobStatus({
+  job,
+  stale = false,
+  statusLabel,
+  reviewMessage,
+}: {
+  job: DurableJob;
+  stale?: boolean;
+  statusLabel?: string;
+  reviewMessage?: string;
+}) {
   const { user } = useAuth();
   const childId =
     job.kind === 'upload.create' && typeof job.result?.mediaJobId === 'string' ? job.result.mediaJobId : undefined;
@@ -36,8 +46,12 @@ export default function PlainJobStatus({ job, stale = false }: { job: DurableJob
     <Stack spacing={1} aria-label="Current request status">
       <Typography variant="body2" color="text.secondary" role="status" aria-live="polite">
         {sourceReceived && childId && !outdated ? 'Source received · ' : ''}
-        {outdated ? 'Reconnecting…' : displayed ? jobStateLabel(displayed) : 'Waiting for audio processing status'}
-        {step && !outdated ? ` · ${step.label}` : ''}
+        {outdated
+          ? 'Reconnecting…'
+          : displayed
+          ? statusLabel ?? jobStateLabel(displayed)
+          : 'Waiting for audio processing status'}
+        {!statusLabel && step && !outdated ? ` · ${step.label}` : ''}
         {progress !== undefined ? ` · ${progress}%` : ''}
       </Typography>
       {progress !== undefined && (
@@ -46,7 +60,8 @@ export default function PlainJobStatus({ job, stale = false }: { job: DurableJob
       {outdated && <Alert severity="info">Reconnecting. Displayed status may be outdated.</Alert>}
       {needsAttention && (
         <Alert severity="warning">
-          {displayed?.attention?.message ||
+          {reviewMessage ||
+            displayed?.attention?.message ||
             displayed?.error?.message ||
             'This request needs attention before it can continue.'}
         </Alert>

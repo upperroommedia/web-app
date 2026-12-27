@@ -73,6 +73,7 @@ import { reportHandledError } from '../../../utils/reportHandledError';
 import { submitDurableIntent } from '../../../utils/durableJobs';
 import EntityJobHistory from '../../../components/jobs/EntityJobHistory';
 import JobStatusPanel from '../../../components/jobs/JobStatusPanel';
+import { publicationStatus, publishingJob } from '../../../utils/sermonActivity';
 import { useDurableJob, useEntityJobSummary } from '../../../hooks/useDurableJobs';
 import { getSermonProcessing } from '../../../utils/sermonProcessing';
 import { getSermonFinalAudioPath } from '../../../utils/uploadUtils';
@@ -381,6 +382,10 @@ const SermonDetailsPage = () => {
   const uploaderName = uploader
     ? `${uploader.firstName ?? ''} ${uploader.lastName ?? ''}`.trim() || uploader.displayName || uploader.email
     : 'Unknown';
+  const publication =
+    canPublish && sermon?.status.audioStatus === sermonStatusType.PROCESSED
+      ? publicationStatus(sermon, publishingJob(sermonJobs, sermon), sermonJobsStale)
+      : undefined;
   const derivedSeriesSubtitle = series ? `${series.publishedItemCount || 0} part series` : null;
   const seriesCardImage =
     series?.images?.find((img) => img.type === 'wide') ||
@@ -523,7 +528,9 @@ const SermonDetailsPage = () => {
                     {processing && (processing.pending || processing.processing || processing.stopped) && (
                       <Stack spacing={0.75} sx={{ mb: 1.5, maxWidth: 420 }} data-testid="sermon-detail-processing">
                         <Typography variant="body2" fontWeight={600} role="status">
-                          {processing.label}
+                          {processing.label === 'Queued'
+                            ? 'Audio queued · Waiting for processing to start. You can leave this page.'
+                            : processing.label}
                           {processing.percent !== undefined ? ` · ${processing.percent}%` : ''}
                         </Typography>
                         {processing.showBar && (
@@ -533,6 +540,27 @@ const SermonDetailsPage = () => {
                             value={processing.percent}
                           />
                         )}
+                      </Stack>
+                    )}
+                    {publication && (
+                      <Stack
+                        role="status"
+                        aria-live="polite"
+                        spacing={0.5}
+                        sx={{ mb: 1.5, maxWidth: 540 }}
+                        data-testid="sermon-detail-publishing"
+                      >
+                        <Typography
+                          variant="body2"
+                          fontWeight={600}
+                          color={publication.warning ? 'warning.main' : 'text.primary'}
+                        >
+                          {publication.label}
+                        </Typography>
+                        <Typography variant="body2" color="text.secondary">
+                          {publication.detail}
+                        </Typography>
+                        {publication.busy && <LinearProgress aria-label={publication.label} />}
                       </Stack>
                     )}
                     {sermon.subtitle && (
