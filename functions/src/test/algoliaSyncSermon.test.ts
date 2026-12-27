@@ -53,6 +53,19 @@ describe('waitForSermonToReachAlgolia', () => {
     expect(mockedAlgoliaSearch).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { objectID: 'sermon-1', editedAtMillis: 100 },
+    { objectID: 'another-sermon', editedAtMillis: 123 },
+    { objectID: 'sermon-1' },
+  ])('checks a late delivery once and rejects stale or mismatched records', async (record) => {
+    const getObject = jest.fn().mockResolvedValue(record);
+    mockedAlgoliaSearch.mockReturnValue({ getObject } as never);
+    await expect(
+      waitForSermonToReachAlgolia({ sermonId: 'sermon-1', editedAtMillis: 123, singleAttempt: true })
+    ).resolves.toBe(false);
+    expect(getObject).toHaveBeenCalledTimes(1);
+  });
+
   it('retries until the latest sermon version appears in Algolia', async () => {
     jest.useFakeTimers();
 

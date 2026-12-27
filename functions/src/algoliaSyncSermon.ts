@@ -40,9 +40,11 @@ const getAlgoliaClient = async () => {
 export const waitForSermonToReachAlgolia = async ({
   sermonId,
   editedAtMillis,
+  singleAttempt = false,
 }: {
   sermonId: string;
   editedAtMillis: number;
+  singleAttempt?: boolean;
 }): Promise<boolean> => {
   const client = await getAlgoliaClient();
 
@@ -53,14 +55,15 @@ export const waitForSermonToReachAlgolia = async ({
     return false;
   }
 
-  for (let attempt = 1; attempt <= ALGOLIA_SYNC_ATTEMPTS; attempt += 1) {
+  const attempts = singleAttempt ? 1 : ALGOLIA_SYNC_ATTEMPTS;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       const record = (await client.getObject({
         indexName: ALGOLIA_SERMON_INDEX,
         objectID: sermonId,
       })) as SermonAlgoliaRecord;
 
-      if (record.editedAtMillis === editedAtMillis) {
+      if (record.objectID === sermonId && Number.isFinite(editedAtMillis) && record.editedAtMillis === editedAtMillis) {
         return true;
       }
 
@@ -80,7 +83,7 @@ export const waitForSermonToReachAlgolia = async ({
       }
     }
 
-    if (attempt < ALGOLIA_SYNC_ATTEMPTS) {
+    if (attempt < attempts) {
       await sleep(ALGOLIA_SYNC_DELAY_MS);
     }
   }

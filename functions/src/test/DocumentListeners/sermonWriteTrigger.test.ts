@@ -27,6 +27,7 @@ const event = (before: unknown, after: unknown) => ({
 let runHandler: (event: unknown) => Promise<void>;
 let sourceTime: Timestamp;
 let currentTime: Timestamp;
+const created = new Timestamp(9, 0);
 let currentExists: boolean;
 let pending: boolean;
 let writes: object[];
@@ -38,7 +39,7 @@ beforeAll(() => {
     doc: () => ref,
     runTransaction: (...args: unknown[]) => transaction(...args),
   } as unknown as ReturnType<typeof firebaseAdmin.firestore>);
-  require('../../DocumentListeners/Sermons/sermonWriteTrigger');
+  jest.requireActual('../../DocumentListeners/Sermons/sermonWriteTrigger');
   runHandler = jest.mocked(firestore.onDocumentWritten).mock.calls[0][1] as unknown as typeof runHandler;
 });
 beforeEach(() => {
@@ -57,6 +58,19 @@ beforeEach(() => {
     })
   );
 });
+const timeoutError = 'Timed out waiting for Algolia to index the latest sermon version.';
+const timedOut = { ...sourceData, searchSyncError: timeoutError };
+function retryEvent(age = 0) {
+  const change = event(sourceData, timedOut);
+  return {
+    ...change,
+    time: new Date(Date.now() - age).toISOString(),
+    data: { ...change.data, after: { ...change.data.after, createTime: created } },
+  };
+}
+function readTimedOut(override: Record<string, unknown> = {}) {
+  docRead.mockResolvedValue({ data: () => timedOut, createTime: created, updateTime: sourceTime, ...override });
+}
 describe('sermonWriteTrigger current-state projection and acknowledgement', () => {
   it('ignores delayed delete events completely, preserving recreated roots, descendants and Storage', async () => {
     await runHandler(event(sourceData, undefined));
@@ -108,5 +122,75 @@ describe('sermonWriteTrigger current-state projection and acknowledgement', () =
     jest.mocked(reconcileCurrentCanonicalMirrors).mockRejectedValue(new Error('PAGE_FAILED'));
     await expect(runHandler(event(undefined, sourceData))).rejects.toThrow('PAGE_FAILED');
     expect(waitForSermonToReachAlgolia).not.toHaveBeenCalled();
+  });
+});
+
+describe('late Algolia publication', () => {
+  it('rechecks a timed-out upload without replaying list mirrors, then ignores its acknowledgement', async () => {
+    jest.mocked(waitForSermonToReachAlgolia).mockResolvedValueOnce(false);
+    await runHandler(event(undefined, sourceData));
+    expect(writes).toEqual([{ searchSyncError: timeoutError }]);
+    readTimedOut();
+    await runHandler(retryEvent());
+    expect(writes[1]).toMatchObject({ searchPending: false, searchIndexedAtMillis: expect.any(Number) });
+    expect(waitForSermonToReachAlgolia).toHaveBeenLastCalledWith({
+      sermonId: 'sermon-1',
+      editedAtMillis: 7,
+      singleAttempt: true,
+    });
+    await runHandler(event(timedOut, { ...sourceData, searchPending: false }));
+    expect(reconcileCurrentCanonicalMirrors).toHaveBeenCalledTimes(1);
+    expect(waitForSermonToReachAlgolia).toHaveBeenCalledTimes(2);
+  });
+  it('uses the same event for bounded redelivery without a write loop or repeated mirror work', async () => {
+    readTimedOut();
+    const delivery = retryEvent();
+    jest.mocked(waitForSermonToReachAlgolia).mockResolvedValueOnce(false);
+    await expect(runHandler(delivery)).rejects.toThrow('Search acknowledgement pending');
+    expect(writes).toEqual([]);
+    await runHandler(delivery);
+    expect(writes).toMatchObject([{ searchPending: false }]);
+    pending = false;
+    await runHandler(delivery);
+    expect(writes).toHaveLength(1);
+    expect(reconcileCurrentCanonicalMirrors).not.toHaveBeenCalled();
+  });
+  it('stops redelivery after the deadline and still accepts a matching record on the last delivery', async () => {
+    readTimedOut();
+    jest.mocked(waitForSermonToReachAlgolia).mockResolvedValueOnce(false);
+    await runHandler(retryEvent(16 * 60_000));
+    expect(writes).toEqual([]);
+    await runHandler(retryEvent(16 * 60_000));
+    expect(writes).toMatchObject([{ searchPending: false }]);
+  });
+  it('does not retry a deleted, recreated or already acknowledged upload or a counter-only change', async () => {
+    for (const override of [
+      { data: () => undefined },
+      { createTime: new Timestamp(11, 0) },
+      { data: () => ({ ...timedOut, searchPending: false }) },
+      { data: () => sourceData },
+    ]) {
+      readTimedOut(override);
+      await runHandler(retryEvent());
+    }
+    readTimedOut();
+    await runHandler(event(timedOut, { ...timedOut, numberOfLists: 2 }));
+    expect(waitForSermonToReachAlgolia).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+  });
+  it('rechecks the latest version after an overlapping write and never clears its pending flag using an old lookup', async () => {
+    readTimedOut();
+    currentTime = new Timestamp(10, 2);
+    await expect(runHandler(retryEvent())).rejects.toThrow('Search acknowledgement pending');
+    expect(writes).toEqual([]);
+    sourceTime = currentTime;
+    readTimedOut({ data: () => ({ ...timedOut, editedAtMillis: 8 }) });
+    await runHandler(retryEvent());
+    expect(waitForSermonToReachAlgolia).toHaveBeenLastCalledWith({
+      sermonId: 'sermon-1',
+      editedAtMillis: 8,
+      singleAttempt: true,
+    });
+    expect(writes).toMatchObject([{ searchPending: false }]);
   });
 });

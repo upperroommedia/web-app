@@ -1,6 +1,6 @@
 import { phase, milestone } from '../utils/pageTiming';
 import { useResultsStart } from '../hooks/useResultsStart';
-import { FunctionComponent, useCallback, useState, useEffect } from 'react';
+import { type ComponentProps, FunctionComponent, useCallback, useRef, useState, useEffect } from 'react';
 import { Configure, InstantSearch } from 'react-instantsearch';
 import Stack from '@mui/material/Stack';
 import Button from '@mui/material/Button';
@@ -97,6 +97,11 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
   const useMobileFilters = useMediaQuery(theme.breakpoints.down('lg'));
   const { anchor, returnToStart } = useResultsStart();
   const [showFilters, setShowFilters] = useState<boolean>(false);
+  // The search provider is removed when the short-lived key expires. Keep
+  // only the visible search controls for this screen and this exact viewer.
+  const savedSearch = useRef<{ scope: string; state: ComponentProps<typeof InstantSearch>['initialUiState'] } | null>(
+    null
+  );
 
   if (!user) {
     throw new Error('User not found');
@@ -110,13 +115,20 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
     if (searchClient) phase('search_client');
   }, [searchClient, searchClientError]);
 
+  const scope = JSON.stringify([user.uid, user.role, sermonSearchRevision]);
   const handleFilterToggle = useCallback(() => setShowFilters((prev) => !prev), []);
 
   return (
     <>
       {searchClient ? (
         <InstantSearch
-          key={sermonSearchRevision}
+          key={scope}
+          initialUiState={savedSearch.current?.scope === scope ? savedSearch.current.state : undefined}
+          onStateChange={({ uiState, setUiState }) => {
+            const { query, refinementList, page, sortBy } = uiState.sermons ?? {};
+            savedSearch.current = { scope, state: { sermons: { query, refinementList, page, sortBy } } };
+            setUiState(uiState);
+          }}
           searchClient={searchClient}
           indexName="sermons"
           stalledSearchDelay={400}
