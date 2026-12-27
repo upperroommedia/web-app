@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-test('production cold navigation loads protected page dependencies before redirecting safely to login', async ({
+test('production cold navigation preserves the login callback without loading protected page dependencies', async ({
   page,
   baseURL,
 }) => {
@@ -12,11 +12,15 @@ test('production cold navigation loads protected page dependencies before redire
     throw new Error('Production browser smoke tests require a local server.');
   }
   const errors: string[] = [];
-  const detailChunks: number[] = [];
+  const privateChunks: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('response', (response) => {
-    if (/\/assets\/_sermonId_-[^/]+\.js(?:\?|$)/.test(response.url())) {
-      detailChunks.push(response.status());
+    if (
+      /\/assets\/(?:_sermonId_|WorkspaceProviders|VerifiedUserUploaderComponent|sentryReplay)-[^/]+\.js(?:\?|$)/.test(
+        response.url()
+      )
+    ) {
+      privateChunks.push(response.url());
     }
   });
   // This includes Firebase, Sentry and publishing providers. An empty browser
@@ -27,12 +31,12 @@ test('production cold navigation loads protected page dependencies before redire
   await page.goto('/login');
   await expect(page.getByRole('button', { name: /google/i }).first()).toBeVisible();
   await expect(page.getByRole('button', { name: /dev login/i })).toHaveCount(0);
-  detailChunks.length = 0;
+  expect(privateChunks).toEqual([]);
   const response = await page.goto('/admin/sermons/pw-production-cold-navigation');
   expect(response?.status()).toBe(200);
   await expect(page).toHaveURL(/\/login(?:\?|$)/);
   await expect(page.getByRole('button', { name: /google/i }).first()).toBeVisible();
   expect(new URL(page.url()).searchParams.get('callbackurl')).toBe('/admin/sermons/pw-production-cold-navigation');
-  expect(detailChunks).toContain(200);
+  expect(privateChunks).toEqual([]);
   expect(errors).toEqual([]);
 });

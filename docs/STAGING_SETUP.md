@@ -1,12 +1,12 @@
 # Staging Infrastructure Setup
 
-This repository is now configured for staging-first promotions and selective Firebase backend deploys. App Hosting remains connected to GitHub through the Firebase console. Complete these one-time external setup steps before the first staging deployment.
+This repository is now configured for staging-first promotions and selective Firebase backend deploys. The staging domain uses classic Firebase Hosting. See [Web builds and Hosting](WEB_HOSTING.md). Complete these one-time external setup steps before the first staging deployment.
 
 ## Publishing simulation
 
 For isolated Subsplash and SoundCloud testing, follow [Staging provider sandbox](STAGING_PROVIDER_SANDBOX.md) and the [simulation UI guide](STAGING_PROVIDER_SIMULATION_UI.md). The sandbox keeps real Firebase and Temporal processing while storing simulated destination changes privately in staging. Email delivery is captured privately too. Deployment configuration and a reviewed catalog import are required before these flows are available; merging the code alone does not enable them.
 
-Use the release controller for admission changes. During a controlled migration, keep automatic App Hosting rollouts paused until the controller restores them; the normal setup below describes the steady state after that release completes.
+Use the release controller for admission changes. During a controlled migration the deployment guard blocks independent site releases. Keep the retired App Hosting domain separate from the active site.
 
 ### Local verification
 
@@ -36,38 +36,21 @@ The Storage emulator does not currently enforce Cloud Storage's atomic `ifGenera
 
 Cloud Storage's [documented precondition contract](https://docs.cloud.google.com/storage/docs/request-preconditions) remains the production requirement. A separate check against a fresh private object in the staging bucket confirmed one successful write and three precondition rejections under four concurrent create-only uploads, with read-back bytes matching the winner. That Storage-only check does not establish full publishing-flow readiness.
 
-## 1. Upgrade staging project billing (required)
+## 1. Verify the staging project
 
-App Hosting requires Blaze:
+Use the existing `urm-app-staging` project. The backend runs on the Blaze plan with zero minimum instances.
 
-- [Upgrade `urm-app-staging` to Blaze](https://console.firebase.google.com/project/urm-app-staging/usage/details)
+## 2. Verify classic Hosting
 
-## 2. Create App Hosting backend in staging project
-
-Run after Blaze is enabled:
-
-```bash
-firebase apphosting:backends:create --project urm-app-staging --location us-central1
-```
-
-When prompted, set backend id to `web-staging` and root dir to `apps/web`.
-
-After the backend is created, open the backend settings in Firebase Console and set:
-
-- Live branch: `staging`
-- Environment name: `staging`
-
-With environment name `staging`, App Hosting will merge [`apphosting.yaml`](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/apphosting.yaml) with [`apphosting.staging.yaml`](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/apphosting.staging.yaml) for staging rollouts.
-
-If the backend already exists with the old repository-root setting, update the App Hosting backend root directory to `apps/web` before the next rollout.
-
-## 2b. Web rollout
-
-Follow [Web builds and Hosting](WEB_HOSTING.md) for classic Firebase Hosting. While the current domain is on App Hosting, keep the existing branch connection for `web-staging`. Leave automatic rollouts paused during a controlled release.
+The staging site is `urm-app-staging.web.app`, with the custom domain
+`staging.uploader.upperroommedia.org`. See [Web builds and Hosting](WEB_HOSTING.md)
+for the deployment and rollback checks. The previous `web-staging` App Hosting
+backend is a fallback during migration. Do not enable automatic builds on both.
+The workflow uses the public build configuration from `apps/web/apphosting.staging.yaml`.
 
 ## 3. Configure browser build inputs
 
-Grant `web-staging` build access to `ALGOLIA_APP_ID`, `WEB_APP_SENTRY_DSN` and `WEB_APP_SENTRY_AUTH_TOKEN` in `urm-app-staging`. Keep private service credentials in their backend codebases.
+Grant the staging deploy identity access to `ALGOLIA_APP_ID`, `WEB_APP_SENTRY_DSN` and `WEB_APP_SENTRY_AUTH_TOKEN` in `urm-app-staging`. Keep private service credentials in their backend codebases.
 
 ## 3b. Configure Cloud Functions secrets/env (staging)
 
@@ -176,8 +159,8 @@ Create a Workload Identity Provider and service account with Firebase deploy per
 
 1. Open a PR from any feature branch into `staging` and confirm `staging-selective-deploy` passes.
 2. Merge into `staging` and confirm selective deploy executes.
-3. Confirm Firebase Console starts the automatic App Hosting rollout from `staging`; the selective backend workflow does not trigger an additional rollout.
-4. Confirm the staging App Hosting backend picks up `apps/web/apphosting.staging.yaml`.
+3. For web changes, confirm `staging-classic-hosting` deploys only the staging Hosting site.
+4. Verify the public custom domain serves the same Vite shell as `urm-app-staging.web.app` and that the admin status API rejects anonymous calls.
 5. Open PR `staging -> main` and confirm `main-from-staging` passes.
 6. Open PR `feature -> main` and confirm `main-from-staging` fails.
 

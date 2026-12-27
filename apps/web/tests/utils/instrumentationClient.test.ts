@@ -46,3 +46,32 @@ describe('client Sentry instrumentation', () => {
     expect(options.beforeSend(unexpectedError)).toBe(unexpectedError);
   });
 });
+
+it('defers replay and cleans up listeners across remounts', async () => {
+  jest.useFakeTimers();
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: Object.assign(new EventTarget(), { setTimeout, clearTimeout }),
+  });
+  jest.resetModules();
+  replayIntegrationMock.mockClear();
+  jest.doMock('../../sentry.shared', () => ({
+    webSentryConfig: { enabled: true, replaysOnErrorSampleRate: 1 },
+    webTracePropagationTargets: [],
+  }));
+  try {
+    const { scheduleReplay } = await import('../../instrumentation-client');
+    const cancel = scheduleReplay();
+    cancel?.();
+    jest.advanceTimersByTime(6000);
+    expect(replayIntegrationMock).not.toHaveBeenCalled();
+    scheduleReplay();
+    window.dispatchEvent(new Event('pointerdown'));
+    await jest.advanceTimersByTimeAsync(6000);
+    expect(replayIntegrationMock).toHaveBeenCalledTimes(1);
+  } finally {
+    jest.dontMock('../../sentry.shared');
+    Reflect.deleteProperty(globalThis, 'window');
+    jest.useRealTimers();
+  }
+});

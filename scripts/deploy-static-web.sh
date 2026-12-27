@@ -35,6 +35,9 @@ pnpm run build:packages
   export NEXT_PUBLIC_SENTRY_RELEASE="web-app@$environment-$commit"
   pnpm --dir apps/web run "build:$1"
 )
+if [[ "$project" == "urm-app-staging" ]]; then
+  node scripts/build-staging-thumbnails.mjs
+fi
 if [[ -n "$(find apps/web/dist -name '*.map' -print -quit)" ]]; then
   echo 'Source maps remain in the public artifact' >&2
   exit 1

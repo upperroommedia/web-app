@@ -44,6 +44,7 @@ import UserAvatar from './UserAvatar';
 import useAuth from '../context/user/UserContext';
 import LinearProgress from '@mui/material/LinearProgress';
 import { sermonConverter } from '../types/Sermon';
+import SermonCover from './SermonCover';
 import AvatarWithDefaultImage from './AvatarWithDefaultImage';
 import { useEntityJobSummary } from '../hooks/useDurableJobs';
 import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
@@ -804,11 +805,10 @@ const SermonListCard: FunctionComponent<Props> = ({
             width: imageSize,
             height: imageSize,
             bgcolor: sermonImage?.averageColorHex || 'action.hover',
-            backgroundImage: sermonImage?.downloadLink ? `url(${sermonImage.downloadLink})` : 'url(/URM_icon.png)',
-            backgroundSize: 'cover',
-            backgroundPosition: 'center',
           }}
-        />
+        >
+          <SermonCover src={sermonImage?.downloadLink || '/URM_icon.png'} />
+        </Box>
 
         {/* Content Area */}
         <Box
