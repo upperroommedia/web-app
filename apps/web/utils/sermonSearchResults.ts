@@ -3,6 +3,7 @@ import { Sermon, sermonStatusType } from '../types/SermonTypes';
 interface ReconcileAdminSermonSearchResultsInput {
   algoliaHits: Sermon[];
   pendingSermons: Sermon[];
+  tracked?: Sermon[];
   pendingSermonsServerConfirmed: boolean;
   showPendingOverlay: boolean;
   hasSettledResults: boolean;
@@ -29,6 +30,7 @@ function isVisibleSermon(sermon: Sermon | undefined): sermon is Sermon {
 export const reconcileAdminSermonSearchResults = ({
   algoliaHits,
   pendingSermons,
+  tracked = [],
   pendingSermonsServerConfirmed,
   showPendingOverlay,
   hasSettledResults,
@@ -49,7 +51,7 @@ export const reconcileAdminSermonSearchResults = ({
       .map((sermon) => sermon.id)
   );
 
-  const visiblePendingSermons =
+  const pending =
     showPendingOverlay && pendingSermonsServerConfirmed
       ? pendingSermons
           .map((sermon) => (resolvedLiveSermonIds.has(sermon.id) ? liveSermonsById[sermon.id] : sermon))
@@ -68,6 +70,9 @@ export const reconcileAdminSermonSearchResults = ({
           })
       : [];
 
+  const pinned = showPendingOverlay ? tracked.filter(isVisibleSermon) : [];
+  const pinnedIds = new Set(pinned.map((item) => item.id));
+  const visiblePendingSermons = [...pinned, ...pending.filter((item) => !pinnedIds.has(item.id))];
   const visiblePendingIds = new Set(visiblePendingSermons.map((sermon) => sermon.id));
 
   return {

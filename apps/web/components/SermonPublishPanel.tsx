@@ -23,6 +23,7 @@ import StatusChip, {
   ExternalDestinationLink,
   getSeriesAvatarImage,
 } from './PublishDestinationChip';
+import { publicationStatus, publishingJob } from '../utils/sermonActivity';
 import PlainJobStatus from './jobs/PlainJobStatus';
 import { seriesConverter } from '../types/Series';
 import type { SermonList } from '../types/SermonList';
@@ -222,9 +223,10 @@ function SermonPublishPanel({
 
   const currentJob =
     (acceptedJob && !isDurableJobTerminal(acceptedJob.state) ? acceptedJob : undefined) ??
-    jobs.find((job) => !isDurableJobTerminal(job.state)) ??
-    acceptedJob ??
-    jobs.find((job) => job.kind === 'sermon.publish' || job.kind === 'sermon.unpublish');
+    publishingJob(jobs, sermon) ??
+    acceptedJob;
+  const publication = currentJob && publicationStatus(sermon, currentJob, stale || acceptedStale);
+  const uncertainLists = publication?.uncertainLists;
   const listArray = items;
   const isListDataLoading = listsLoading;
   const listSkeletonCount = 3;
@@ -291,6 +293,8 @@ function SermonPublishPanel({
       ? { state: 'checking', label: 'Checking status' }
       : list.uploadStatus?.status === uploadStatus.UPLOADED
       ? { state: 'published', label: 'Published' }
+      : uncertainLists
+      ? { state: 'blocked', label: 'Unconfirmed', details: 'Check the existing list entry before publishing again.' }
       : list.uploadStatus?.status === uploadStatus.ERROR
       ? { state: 'error', label: 'Needs attention', details: list.uploadStatus.reason }
       : { state: 'not_published', label: 'Not published' };
@@ -374,7 +378,16 @@ function SermonPublishPanel({
       {stale && <Alert severity="warning">Reconnecting. Displayed progress may be outdated.</Alert>}
 
       {currentJob ? (
-        <PlainJobStatus job={currentJob} stale={stale || acceptedStale} />
+        <PlainJobStatus
+          job={currentJob}
+          stale={stale || acceptedStale}
+          statusLabel={publication?.label}
+          reviewMessage={
+            uncertainLists
+              ? 'List confirmation is incomplete. Ask an administrator to verify the list before trying again.'
+              : undefined
+          }
+        />
       ) : acceptedJobId ? (
         <Typography variant="body2" role="status">
           Checking the accepted request’s current status…
@@ -418,6 +431,11 @@ function SermonPublishPanel({
                           >
                             {list.name}
                           </Box>
+                          {uncertainLists && chipStatus.state === 'blocked' && (
+                            <Box component="span" sx={{ flexShrink: 0 }}>
+                              Unconfirmed
+                            </Box>
+                          )}
                           {!simulation &&
                           !modeUnavailable &&
                           list.uploadStatus?.status === uploadStatus.UPLOADED &&
@@ -558,7 +576,11 @@ function SermonPublishPanel({
                 disabled={isBusy || !canPublish}
                 sx={actionButtonSx}
               >
-                {isRunningBasicPublish ? 'Publishing…' : basicActionPlan.publishLabel}
+                {uncertainLists
+                  ? 'Review pending'
+                  : isRunningBasicPublish
+                  ? 'Publishing…'
+                  : basicActionPlan.publishLabel}
               </Button>
             ) : null}
             {basicActionPlan.showUnpublishButton ? (

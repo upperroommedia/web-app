@@ -9,7 +9,11 @@ import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline';
 import LocalFireDepartmentIcon from '@mui/icons-material/LocalFireDepartment';
 import CloseIcon from '@mui/icons-material/Close';
 import ArrowForwardIcon from '@mui/icons-material/ArrowForward';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { useDocument } from 'react-firebase-hooks/firestore';
+import firestore, { doc } from '../../firebase/firestore';
+import { sermonConverter } from '../../types/Sermon';
+import { publicationStatus, publishingJob } from '../../utils/sermonActivity';
 import Alert from '@mui/material/Alert';
 import type { DurableAdmissionReceipt, DurableJob } from '@upperroom/contracts/temporal';
 import { AudioSource, AudioTransferProgress } from '../../utils/uploadFile';
@@ -63,6 +67,44 @@ interface UploadProgressComponentProps {
   requesterUid?: string;
   onRetrySource?: (job: DurableJob) => void;
   publishAfterProcessing?: boolean;
+}
+
+function AutomaticPublishingProgress({ sermonId }: { sermonId: string }) {
+  const ref = useMemo(() => doc(firestore, 'sermons', sermonId).withConverter(sermonConverter), [sermonId]);
+  const [snapshot, loading, error] = useDocument(ref, { snapshotListenOptions: { includeMetadataChanges: true } });
+  const current = snapshot?.data();
+  const linked = current?.activeDurableJobs?.publishing;
+  const result = useDurableJob(linked?.jobId);
+  const publication =
+    current && result.job && linked?.projectId === result.job.projectId
+      ? publishingJob([result.job], current)
+      : undefined;
+  const checking = Boolean(
+    loading ||
+      error ||
+      !current ||
+      snapshot?.metadata.fromCache ||
+      (linked && (!publication || result.error || result.stale))
+  );
+  const status = current && publicationStatus(current, publication, checking);
+  const message = checking
+    ? 'Checking publishing status…'
+    : status
+    ? status.label + ' · ' + status.detail
+    : publication?.state === 'succeeded'
+    ? 'Publishing complete.'
+    : publication?.state === 'cancelled' || publication?.state === 'superseded'
+    ? 'Publishing stopped. Check your sermon for details.'
+    : 'Checking automatic publishing. You can leave this page.';
+  return (
+    <Alert
+      role="status"
+      sx={{ mt: 2 }}
+      severity={status?.warning ? 'warning' : publication?.state === 'succeeded' && !checking ? 'success' : 'info'}
+    >
+      {message}
+    </Alert>
+  );
 }
 
 export default function UploadProgressComponent({
@@ -120,6 +162,8 @@ export default function UploadProgressComponent({
       : uploadProgress.phase === 'confirming'
       ? 'Confirming file transfer...'
       : 'Saving your upload...'
+    : currentJob?.state === 'queued'
+    ? 'Queued for audio processing'
     : currentJob
     ? currentJob.steps.find((step) => ['running', 'retrying', 'waiting'].includes(step.state))?.label ??
       (currentJob.state === 'running' ? 'Processing audio...' : JOB_STATE_LABELS[currentJob.state])
@@ -402,7 +446,13 @@ export default function UploadProgressComponent({
                 textAlign: 'center',
               }}
             >
-              {isError ? 'Upload needs attention' : isComplete ? 'Upload Complete!' : statusTitle}
+              {isError
+                ? 'Upload needs attention'
+                : isComplete
+                ? publishAfterProcessing
+                  ? 'Audio ready'
+                  : 'Upload Complete!'
+                : statusTitle}
             </Typography>
 
             {/* Sermon title when complete */}
@@ -508,7 +558,8 @@ export default function UploadProgressComponent({
                 : 'Your upload is saved. You can follow its progress on the sermon page.'}
             </Typography>
           )}
-          {publishAfterProcessing && sourceReceived && !isError && !stopped && !stale && (
+          {publishAfterProcessing && isComplete && job && <AutomaticPublishingProgress sermonId={job.entity.id} />}
+          {publishAfterProcessing && !isComplete && sourceReceived && !isError && !stopped && !stale && (
             <Typography variant="body2" sx={{ mt: 1, textAlign: 'center' }}>
               Automatic publishing requested. You can close this page and check publishing status on the sermon later.
             </Typography>

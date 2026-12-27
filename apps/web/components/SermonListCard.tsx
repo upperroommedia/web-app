@@ -49,6 +49,7 @@ import AvatarWithDefaultImage from './AvatarWithDefaultImage';
 import { useEntityJobSummary } from '../hooks/useDurableJobs';
 import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
 import { jobStateLabel, stoppedRepairMessage } from '../utils/durableJobPresentation';
+import { publicationStatus, publishingJob } from '../utils/sermonActivity';
 import { getSermonProcessing } from '../utils/sermonProcessing';
 
 const ManagePublishingPopup = deferred(() => import('./ManagePublishingPopup'));
@@ -432,6 +433,30 @@ const SermonListCard: FunctionComponent<Props> = ({
     return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: '2-digit' });
   };
 
+  const publication =
+    isProcessed && canPublish && !isProcessing
+      ? publicationStatus(currentSermon, publishingJob(jobs, currentSermon), jobStateStale)
+      : undefined;
+  const publicationLine = publication && (
+    <Box role="status" aria-live="polite" sx={{ minWidth: 0, width: '100%' }}>
+      <Typography
+        component="div"
+        title={publication.detail}
+        sx={{
+          fontSize: isMobile ? '0.72rem' : '0.81rem',
+          fontWeight: 600,
+          lineHeight: 1.35,
+          color: publication.warning ? 'warning.main' : 'text.secondary',
+        }}
+      >
+        {publication.label}
+        {!jobStateStale && subsplashTotal > 0 ? ' · ' + subsplashUploaded + '/' + subsplashTotal + ' lists' : ''}
+      </Typography>
+      {publication.busy && (
+        <LinearProgress aria-label={publication.label} sx={{ height: 2, borderRadius: 1, mt: 0.5 }} />
+      )}
+    </Box>
+  );
   const processingBar = showProcessingBar && (
     <LinearProgress
       aria-label={processingStageLabel}
@@ -686,7 +711,7 @@ const SermonListCard: FunctionComponent<Props> = ({
   const renderProcessingChip = () =>
     isProcessing || isSourceStopped ? (
       <Chip
-        label={`${processingStageLabel}${
+        label={`${processingStageLabel === 'Queued' ? 'Audio queued' : processingStageLabel}${
           processingProgress !== undefined ? ` ${Math.round(processingProgress)}%` : ''
         }`}
         size="small"
@@ -938,6 +963,7 @@ const SermonListCard: FunctionComponent<Props> = ({
                 ) : null}
               </Box>
               {processingBar}
+              {publicationLine}
             </Box>
           ) : (
             <Box
@@ -1067,7 +1093,8 @@ const SermonListCard: FunctionComponent<Props> = ({
               </Box>
 
               {processingBar}
-              {latestJob && !isProcessing && !isSourceStopped && (
+              {publicationLine}
+              {!publication && latestJob && !isProcessing && !isSourceStopped && (
                 <Chip
                   size="small"
                   variant="outlined"
@@ -1109,7 +1136,8 @@ const SermonListCard: FunctionComponent<Props> = ({
                   sx={{ mt: 0.5, alignSelf: 'flex-start' }}
                 />
               )}
-              {publishTaskRunning &&
+              {!publication &&
+                publishTaskRunning &&
                 !jobStateStale &&
                 ['running', 'queued', 'reconciling'].includes(activeJob?.state ?? '') && (
                   <LinearProgress

@@ -17,6 +17,8 @@ import { Sermon } from '../types/SermonTypes';
 import { useCollection } from 'react-firebase-hooks/firestore';
 import { normalizeAlgoliaSermonHit, type AlgoliaSermonHit } from '../utils/algolia/searchRecords';
 import { hasPendingSermonLeavingSearch, reconcileAdminSermonSearchResults } from '../utils/sermonSearchResults';
+import { useVisibleJobs } from '../hooks/useDurableJobs';
+import { trackedSermons } from '../utils/sermonActivity';
 import useAuth from '../context/user/UserContext';
 
 const FIRESTORE_IN_QUERY_LIMIT = 30;
@@ -65,7 +67,9 @@ const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAd
     verificationFailed: false,
   });
   const sermonIdsKey = useMemo(() => sermonIds.join('\u0000'), [sermonIds]);
-  const viewerKey = viewer.isAdmin ? 'admin' : `uploader:${viewer.uid ?? UNAUTHENTICATED_UPLOADER_SENTINEL}`;
+  const viewerKey = viewer.isAdmin
+    ? `admin:${viewer.uid}`
+    : `uploader:${viewer.uid ?? UNAUTHENTICATED_UPLOADER_SENTINEL}`;
   const subscriptionKey = `${viewerKey}\u0000${sermonIdsKey}`;
 
   useEffect(() => {
@@ -199,6 +203,34 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
   const hasActiveRefinements = Object.values(refinementList).some((values) => values.length > 0);
   const currentPage = typeof indexUiState.page === 'number' ? indexUiState.page : 0;
   const showPendingOverlay = !indexUiState.query && !hasActiveRefinements && currentPage === 0;
+  // Both windows share the existing sidebar and card listeners. Only the first
+  // unfiltered page needs the extra bounded set of verified sermon documents.
+  const active = useVisibleJobs(true);
+  const recent = useVisibleJobs();
+  const [clock, setClock] = useState(() => Date.now());
+  const { ids: trackedIds, nextExpiry } = useMemo(
+    () =>
+      trackedSermons(
+        [...(active.stale ? [] : active.jobs), ...(recent.stale ? [] : recent.jobs)],
+        showPendingOverlay ? userUid : undefined,
+        clock
+      ),
+    [active.stale, active.jobs, recent.stale, recent.jobs, showPendingOverlay, userUid, clock]
+  );
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timeout = window.setTimeout(() => setClock(Date.now()), Math.max(0, nextExpiry - Date.now()));
+    return () => window.clearTimeout(timeout);
+  }, [nextExpiry]);
+  const trackedLive = useLiveVisibleSermons(trackedIds, { uid: userUid, isAdmin });
+  const tracked = useMemo(
+    () =>
+      trackedIds.flatMap((id) => {
+        const sermon = trackedLive.liveSermonsById[id];
+        return !hiddenSermonIdSet.has(id) && trackedLive.resolvedIds.has(id) && sermon ? [sermon] : [];
+      }),
+    [trackedIds, trackedLive, hiddenSermonIdSet]
+  );
   const lastServerPending = useRef<{ query: typeof pendingSermonsQuery; ids: Set<string> } | undefined>(undefined);
   useEffect(() => {
     if (!pendingSermonsServerConfirmed) return;
@@ -230,6 +262,7 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
     () =>
       reconcileAdminSermonSearchResults({
         algoliaHits: normalizedHits,
+        tracked,
         pendingSermons: (pendingSermons ?? []).filter((sermon) => !hiddenSermonIdSet.has(sermon.id)),
         pendingSermonsServerConfirmed,
         showPendingOverlay,
@@ -242,6 +275,7 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
       hiddenSermonIdSet,
       liveSermonsById,
       normalizedHits,
+      tracked,
       pendingSermons,
       pendingSermonsServerConfirmed,
       resolvedLiveSermonIds,
@@ -309,7 +343,7 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
             Pending uploads could not be refreshed. Reload this page to retry.
           </Typography>
         )}
-        {verificationFailed && (
+        {(verificationFailed || trackedLive.verificationFailed) && (
           <Typography color="error.main" sx={{ px: { xs: 0.5, sm: 1 } }}>
             Sermon upload status could not be verified. Reload this page to retry.
           </Typography>

@@ -438,3 +438,121 @@ test('queued Series deletion stays visible and guards only its own row until the
     await cleanup.commit();
   }
 });
+
+test('my backdated upload stays visible after indexing, through audio and automatic publication review', async ({
+  authenticatedMedia: { page },
+}) => {
+  expect(process.env.GCLOUD_PROJECT).toBe('demo-temporal-ci');
+  expect(process.env.FIRESTORE_EMULATOR_HOST).toMatch(/^127\.0\.0\.1:\d+$/);
+  const db = getAdminDb();
+  const sermon = await seedPlayableSermon();
+  const doc = db.doc('sermons/' + sermon.id);
+  const audio = db.collection('durableJobs').doc(),
+    publish = db.collection('durableJobs').doc();
+  const cleanup = db.batch();
+  cleanup.delete(doc);
+  cleanup.delete(audio);
+  cleanup.delete(publish);
+  const now = Date.now();
+  const projectId = 'demo-temporal-ci';
+  const source: DurableJob = {
+    schemaVersion: 1,
+    jobId: audio.id,
+    projectId,
+    generation: 1,
+    revision: 1,
+    state: 'queued',
+    kind: 'audio.process',
+    entity: { type: 'sermon', id: sermon.id },
+    requestedBy: 'ci-player-admin',
+    workflowId: audio.id,
+    requestId: audio.id,
+    steps: [],
+    actions: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+  try {
+    const init = db.batch();
+    init.set(audio, source);
+    init.update(doc, {
+      date: new Date('1999-01-01T00:00:00Z'),
+      searchPending: true,
+      uploaderId: source.requestedBy,
+      'status.audioStatus': 'PROCESSING',
+      automaticPublication: 'waiting',
+      numberOfLists: 3,
+      'activeDurableJobs.audio': { jobId: audio.id, projectId, generation: 1 },
+    });
+    await init.commit();
+    await page.goto('/admin/sermons');
+    const title = page.getByText(sermon.title, { exact: true });
+    const card = page.locator('.MuiCard-root').filter({ has: title });
+    await expect(card.getByText('Audio queued', { exact: true })).toBeVisible();
+    await doc.update({ searchPending: false });
+    await page.reload();
+    await expect(card.getByText('Audio queued', { exact: true })).toBeVisible();
+    await expect(title).toHaveCount(1);
+    const ready = db.batch();
+    ready.update(audio, { state: 'succeeded', revision: 2, updatedAt: Date.now() });
+    ready.update(doc, { 'status.audioStatus': 'PROCESSED' });
+    await ready.commit();
+    await expect(card.getByText(/Publishing queued/)).toBeVisible();
+    const start = db.batch();
+    start.update(doc, {
+      automaticPublication: null,
+      'activeDurableJobs.publishing': { jobId: publish.id, projectId, generation: 1 },
+      numberOfListsUploadedTo: 2,
+      'status.soundCloud': 'UPLOADED',
+    });
+    const publication: DurableJob = {
+      ...source,
+      jobId: publish.id,
+      requestId: publish.id,
+      workflowId: publish.id,
+      kind: 'sermon.publish',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      state: 'running',
+      steps: [{ id: 'lists', label: 'lists', state: 'running', attempt: 1 }],
+    };
+    start.set(publish, publication);
+    for (const [i, name] of ['First', 'Second', 'Latest'].entries()) {
+      const ref = doc.collection('sermonLists').doc();
+      cleanup.delete(ref);
+      start.set(ref, {
+        id: ref.id,
+        name,
+        images: [],
+        uploadStatus: i === 2 ? { status: 'NOT_UPLOADED' } : { status: 'UPLOADED', listItemId: ref.id },
+      });
+    }
+    await start.commit();
+    await expect(card.getByText(/Publishing to lists.*2\/3 lists/)).toBeVisible();
+    await expect(card.getByRole('progressbar', { name: /Publishing to lists/ })).toBeVisible();
+    const fits = await card.evaluate((element) => {
+      const content = element.querySelector('[role="status"]')?.getBoundingClientRect();
+      const bounds = element.getBoundingClientRect();
+      return !!content && content.bottom <= bounds.bottom + 1 && content.right <= bounds.right + 1;
+    });
+    expect(fits).toBe(true);
+    await publish.update({
+      state: 'needs_attention',
+      revision: 2,
+      attention: { kind: 'remote_drift', stepId: 'lists', message: 'Review required.' },
+      steps: [{ id: 'lists', label: 'lists', state: 'waiting', attempt: 1 }],
+    });
+    await expect(card.getByText(/List publishing needs review/)).toBeVisible();
+    await expect(card.getByRole('progressbar')).toHaveCount(0);
+    await title.click();
+    const progress = page.getByTestId('sermon-detail-publishing');
+    await expect(progress).toContainText('2 of 3 lists confirmed');
+    await expect(progress).toContainText('SoundCloud confirmed');
+    await expect(page.getByText('Unconfirmed', { exact: true }).first()).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Review pending' })).toBeDisabled();
+    await page.reload();
+    await expect(progress).toContainText('List publishing needs review');
+  } finally {
+    await cleanup.commit();
+  }
+});
