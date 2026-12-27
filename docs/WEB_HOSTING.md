@@ -4,6 +4,24 @@ The React app uses Vite. One static shell serves all 24 routes. React Router loa
 
 The public shell contains no user data. Firebase rules and backend handlers enforce access. The YouTube status route forwards the caller's bearer token to `youtubeauthstatus` in `us-central1`. The function rejects revoked tokens and checks the current admin role. The trimmer debug handler exists only in local development.
 
+## Staging delivery
+
+The staging site is `urm-app-staging`. Its GitHub workflow builds from a clean
+staging commit and runs the Hosting emulator before taking the existing
+deployment lock. Production stays on its own App Hosting backend. Keep
+automatic staging App Hosting builds disabled once DNS points to classic
+Hosting. Verify the same shell and compressed hashed scripts on both the
+custom domain and the staging web.app origin. Only the protected status
+endpoint should require a server process.
+
+At release time, generate small WebP covers for the latest 60 staging sermons.
+Only anonymous, cacheable public originals from the two known speaker image
+buckets are eligible. No signed source URL, user data or private image enters
+the shell. A newly uploaded image or an unavailable thumbnail uses its
+original source. The Latin font subset loads first. Other scripts keep the
+original variable font. Sentry error capture starts immediately and the
+masked replay recorder starts on interaction or after five seconds.
+
 ## Development and verification
 
 Run `pnpm dev` from the repository root. The frontend listens on port 3000. The local proxy uses the Functions emulator. Existing `NEXT_PUBLIC_*` configuration names are retained for shared Firebase code. The Vite configuration compiles only explicitly listed values.

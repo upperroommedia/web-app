@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { downloadMosesGuestFile } from '../src/temporal/moses-download';
+import { downloadMosesGuestFile, mosesFilePolicy } from '../src/temporal/moses-download';
 
 import {
   buildYouTubeReadinessSnapshot,
@@ -771,6 +771,9 @@ void (async () => {
   const signal = new AbortController().signal;
   const reports: unknown[] = [];
   const rejection = new Error('yt-dlp file download exited with code 1. stderr: HTTP Error 403: sensitive query');
+  assert.equal(mosesFilePolicy.selector, 'bestaudio[protocol=https]/bestaudio[protocol=http_dash_segments]');
+  assert.equal(mosesFilePolicy.concurrency, '24');
+  assert.equal(mosesFilePolicy.abortOnUnavailableFragments, true);
   const result = await downloadMosesGuestFile(async attempt => {
     if (attempt === 1) throw rejection;
     return 'new-file';

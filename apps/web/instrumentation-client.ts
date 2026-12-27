@@ -11,8 +11,29 @@ Sentry.init({
   tracePropagationTargets: webTracePropagationTargets,
 });
 
-// Preserve error reporting from the first render. Load the larger replay
-// recorder separately so it cannot delay the sign-in screen.
-if (webSentryConfig.enabled && (webSentryConfig.replaysOnErrorSampleRate || webSentryConfig.replaysSessionSampleRate)) {
-  void import('./sentryReplay').then(({ startReplay }) => startReplay()).catch(Sentry.captureException);
+// Capture errors from the first render, then start the masked recorder on
+// interaction or after the page has had time to render. StrictMode can remount.
+let replayStarted = false;
+export function scheduleReplay() {
+  if (
+    replayStarted ||
+    !webSentryConfig.enabled ||
+    !(webSentryConfig.replaysOnErrorSampleRate || webSentryConfig.replaysSessionSampleRate)
+  )
+    return;
+  const cleanup = () => {
+    window.clearTimeout(timer);
+    window.removeEventListener('pointerdown', start);
+    window.removeEventListener('keydown', start);
+  };
+  const start = () => {
+    cleanup();
+    if (replayStarted) return;
+    replayStarted = true;
+    void import('./sentryReplay').then(({ startReplay }) => startReplay()).catch(Sentry.captureException);
+  };
+  const timer = window.setTimeout(start, 5000);
+  window.addEventListener('pointerdown', start, { passive: true });
+  window.addEventListener('keydown', start);
+  return cleanup;
 }
