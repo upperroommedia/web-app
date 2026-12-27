@@ -87,4 +87,6 @@ test('isolated callable service preserves the Firebase and application authoriza
     assert.equal((await read(route, admin.token)).status, 'success', route);
   }
   assert.equal((await read('getProviderSandboxStatus', admin.token)).mode, 'blocked');
+  // The first database read must not load a tree of external packages from the container filesystem.
+  assert.ok(!Object.keys(require.cache).some((path) => path.includes('/node_modules/@google-cloud/firestore/')));
 });
