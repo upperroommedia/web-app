@@ -1,3 +1,4 @@
+import { phase, milestone, catalogSource } from '../../utils/pageTiming';
 import { useProviderEnvironment } from '../../context/provider/ProviderEnvironmentContext';
 import { useAdminDebug } from '../../context/user/AdminDebugContext';
 /**
@@ -30,15 +31,12 @@ import Button from '@mui/material/Button';
 
 import ImageViewer from '../ImageViewer';
 import { ImageSizeType, ImageType, isImageType } from '../../types/Image';
-import ListSelector from '../ListSelector';
-import SeriesSelector from '../SeriesSelector';
 import FormControl from '@mui/material/FormControl';
 import Switch from '@mui/material/Switch';
 import FormControlLabel from '@mui/material/FormControlLabel';
 import IconButton from '@mui/material/IconButton';
 import Tooltip from '@mui/material/Tooltip';
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
-import YouTubeTrimmer from '../YouTubeTrimmer';
 import Typography from '@mui/material/Typography';
 import {
   type HolyWeekDayList,
@@ -61,13 +59,8 @@ import { createFormErrorMessage, getErrorMessage, showError } from './utils';
 import UploaderDatePicker from './UploaderDatePicker';
 import { UploaderFieldError } from '../../context/types';
 import SpeakerSelector from './SpeakerSelector';
-import SpeakerRequestPopup from './SpeakerRequestPopup';
-import SundayHomilyMonthSelector from './SundayHomilyMonthSelector';
 import { BIBLE_STUDIES_STRING, MAX_DURATION_SECONDS, PASCHA_WEEK_STRING, SUNDAY_HOMILIES_STRING } from './consts';
-import BibleChapterSelector from './BibleChapterSelector';
-import HolyWeekSelector from './HolyWeekSelector';
 import UploadButton from './UploadButton';
-import UploadProgressComponent from './UploadProgressComponent';
 import deferred from '../deferred';
 import { useBlocker } from 'react-router';
 import { useRouter } from '../../routing/useRouter';
@@ -99,6 +92,15 @@ import {
   markIntentionalNavigation,
 } from '../../utils/intentionalNavigation';
 import { removeCategoryScopedLists } from '../../utils/categoryScopedLists';
+
+const YouTubeTrimmer = deferred(() => import('../YouTubeTrimmer'));
+const BibleChapterSelector = deferred(() => import('./BibleChapterSelector'));
+const HolyWeekSelector = deferred(() => import('./HolyWeekSelector'));
+const SundayHomilyMonthSelector = deferred(() => import('./SundayHomilyMonthSelector'));
+const ListSelector = deferred(() => import('../ListSelector'));
+const SeriesSelector = deferred(() => import('../SeriesSelector'));
+const SpeakerRequestPopup = deferred(() => import('./SpeakerRequestPopup'));
+const UploadProgressComponent = deferred(() => import('./UploadProgressComponent'));
 
 const AudioTrimmerComponent = deferred(() => import('../audioTrimmerComponents/AudioTrimmerComponent'));
 
@@ -153,7 +155,7 @@ const Uploader = (props: UploaderProps) => {
   const resumeJobId = typeof router.query.resumeJob === 'string' ? router.query.resumeJob : undefined;
   const { job: resumeJob, loading: resumeLoading, error: resumeError, stale: resumeStale } = useDurableJob(resumeJobId);
   const [resumeFile, setResumeFile] = useState<File>();
-  const { invalidateSermonSearch } = useAlgoliaSearch();
+  const { invalidateSermonSearch } = useAlgoliaSearch(false);
   const [sermon, setSermon] = useState<Sermon>(() => {
     if (props.existingSermon) {
       return props.existingSermon;
@@ -313,6 +315,7 @@ const Uploader = (props: UploaderProps) => {
     void loadUploaderCatalog(
       async () => (await getSubtitlesFromBundle()).filter(isDiscoverableRootList),
       async () => {
+        catalogSource('subtitles', 4);
         const items = await readCompleteUploaderCatalog<List, QueryDocumentSnapshot<List>>(
           async (cursor, count) => {
             const listQuery = query(
@@ -331,6 +334,7 @@ const Uploader = (props: UploaderProps) => {
       () => !cancelled
     ).then((result) => {
       if (cancelled) return;
+      phase('categories');
       if (result.ok) setSubtitles(result.items);
       setCatalogErrors((previous) => ({ ...previous, subtitles: !result.ok }));
       setSubtitlesLoading(false);
@@ -339,6 +343,7 @@ const Uploader = (props: UploaderProps) => {
       void loadUploaderCatalog(
         getLatestListFromBundle,
         async () => {
+          catalogSource('latest-list', 4);
           const snapshot = await getDocs(
             query(collection(firestore, 'lists'), where('type', '==', ListType.LATEST), limit(1)).withConverter(
               listConverter
@@ -349,6 +354,7 @@ const Uploader = (props: UploaderProps) => {
         () => !cancelled
       ).then((result) => {
         if (cancelled) return;
+        phase('destination');
         if (result.ok) {
           const defaults = result.items.slice(0, 1);
           setEmptyListWithLatest(defaults);
@@ -376,6 +382,28 @@ const Uploader = (props: UploaderProps) => {
   useEffect(() => {
     clearIntentionalNavigation();
   }, []);
+
+  useEffect(() => {
+    if (props.existingSermon || resumeJobId || uploadReceipt) return;
+    milestone('upload', 'form');
+    if (!subtitlesLoading && !latestListLoading) {
+      const failed = catalogErrors.subtitles || catalogErrors.latest;
+      milestone('upload', failed ? 'error' : 'catalog', failed ? 'error' : 'content');
+    }
+    if (!environment.loading) {
+      phase('provider');
+      milestone('upload', 'publishing', publishingReady ? 'content' : 'error');
+    }
+  }, [
+    props.existingSermon,
+    resumeJobId,
+    uploadReceipt,
+    subtitlesLoading,
+    latestListLoading,
+    catalogErrors,
+    environment.loading,
+    publishingReady,
+  ]);
 
   const unsaved = Boolean(isUploading || (sermonEdited && !uploadReceipt && !resumeJobId));
   useBlocker(
@@ -1275,7 +1303,9 @@ const Uploader = (props: UploaderProps) => {
             showSpeakerRequestAction={!props.user.isAdmin()}
             onOpenSpeakerRequest={() => setSpeakerRequestPopupOpen(true)}
           />
-          <SpeakerRequestPopup open={speakerRequestPopupOpen} setOpen={setSpeakerRequestPopupOpen} />
+          {speakerRequestPopupOpen && (
+            <SpeakerRequestPopup open={speakerRequestPopupOpen} setOpen={setSpeakerRequestPopupOpen} />
+          )}
           <div style={{ width: '100%', display: 'flex', alignItems: 'center' }}>
             <BundleListSelector
               sermonList={sermonList}
@@ -1592,19 +1622,21 @@ const Uploader = (props: UploaderProps) => {
                 {invalidFormMessage && (
                   <Typography sx={{ textAlign: 'center', color: 'error.main' }}>{invalidFormMessage}</Typography>
                 )}
-                <UploadProgressComponent
-                  publishAfterProcessing={publishAfterProcessing}
-                  audioSource={audioSource}
-                  isUploading={isUploading}
-                  uploadProgress={uploadProgress}
-                  receipt={uploadReceipt}
-                  sermon={uploadedSermon || undefined}
-                  isNavigatingToSermon={isNavigatingToSermon}
-                  onNavigateToSermon={navigateToSermon}
-                  onDismiss={dismissUploadModal}
-                  requesterUid={props.user.uid}
-                  onRetrySource={retryRetainedSource}
-                />
+                {(isUploading || uploadReceipt || uploadProgress.error) && (
+                  <UploadProgressComponent
+                    publishAfterProcessing={publishAfterProcessing}
+                    audioSource={audioSource}
+                    isUploading={isUploading}
+                    uploadProgress={uploadProgress}
+                    receipt={uploadReceipt}
+                    sermon={uploadedSermon || undefined}
+                    isNavigatingToSermon={isNavigatingToSermon}
+                    onNavigateToSermon={navigateToSermon}
+                    onDismiss={dismissUploadModal}
+                    requesterUid={props.user.uid}
+                    onRetrySource={retryRetainedSource}
+                  />
+                )}
               </Box>
             </>
           )}

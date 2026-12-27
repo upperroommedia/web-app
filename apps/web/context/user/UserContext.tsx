@@ -1,3 +1,4 @@
+import { phase } from '../../utils/pageTiming';
 import { useContext, createContext, useEffect, useRef, useState } from 'react';
 import * as Sentry from '@sentry/react';
 import {
@@ -95,6 +96,7 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
         }
       }
       if (!authHydratedRef.current) {
+        phase('claims');
         authHydratedRef.current = true;
         setLoading(false);
       }

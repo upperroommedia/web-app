@@ -1,3 +1,4 @@
+import deferred from './deferred';
 /**
  * SeriesSelector: Single-select autocomplete for choosing a media series
  * - Users can only see series they own
@@ -15,13 +16,14 @@ import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
 import Typography from '@mui/material/Typography';
 import Tooltip from '@mui/material/Tooltip';
-import NewSeriesPopup from './NewSeriesPopup';
 import firestore, { query, collection, getDocs, where, limit, orderBy, QueryConstraint } from '../firebase/firestore';
 import AddIcon from '@mui/icons-material/Add';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import { Series, seriesConverter } from '../types/Series';
 import useAuth from '../context/user/UserContext';
 import Link from '../routing/Link';
+
+const NewSeriesPopup = deferred(() => import('./NewSeriesPopup'));
 
 interface SeriesSelectorProps {
   selectedSeries: Series | null;
@@ -41,9 +43,10 @@ const SeriesSelector: FunctionComponent<SeriesSelectorProps> = (props) => {
 
   const isAdmin = user?.isAdmin() ?? false;
 
-  // Fetch series on mount and when input changes
+  // The query is independent of input. Autocomplete filters the same ten options locally.
   useEffect(() => {
     if (!user) return;
+    let cancelled = false;
 
     const fetchSeries = async () => {
       setLoading(true);
@@ -61,21 +64,19 @@ const SeriesSelector: FunctionComponent<SeriesSelectorProps> = (props) => {
         const seriesSnapshot = await getDocs(seriesQuery);
         const seriesList = seriesSnapshot.docs.map((doc) => doc.data());
 
-        // Filter by input value if provided
-        const filtered = inputValue
-          ? seriesList.filter((s) => s.name.toLowerCase().includes(inputValue.toLowerCase()))
-          : seriesList;
-
-        setAllSeriesArray(filtered);
+        if (!cancelled) setAllSeriesArray(seriesList);
       } catch (error) {
         console.error('Error fetching series:', error);
-        setAllSeriesArray([]);
+        if (!cancelled) setAllSeriesArray([]);
       }
-      setLoading(false);
+      if (!cancelled) setLoading(false);
     };
 
-    fetchSeries();
-  }, [user, isAdmin, inputValue]);
+    void fetchSeries();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, isAdmin]);
 
   // Add newly created series to the list and select it
   const handleSeriesCreated = (newSeries: Series) => {
@@ -181,7 +182,9 @@ const SeriesSelector: FunctionComponent<SeriesSelectorProps> = (props) => {
         </Tooltip>
       </Box>
 
-      <NewSeriesPopup open={newSeriesPopup} setOpen={setNewSeriesPopup} onSeriesCreated={handleSeriesCreated} />
+      {newSeriesPopup && (
+        <NewSeriesPopup open={newSeriesPopup} setOpen={setNewSeriesPopup} onSeriesCreated={handleSeriesCreated} />
+      )}
     </>
   );
 };

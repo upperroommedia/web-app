@@ -46,7 +46,7 @@ jest.mock('react', () => ({
     }
   },
 }));
-jest.mock('algoliasearch', () => ({ algoliasearch: (...args: [string, string]) => mockVendor(...args) }));
+jest.mock('algoliasearch/lite', () => ({ liteClient: (...args: [string, string]) => mockVendor(...args) }));
 jest.mock('../../firebase/firebase', () => ({ isDevelopment: false }));
 jest.mock('../../utils/mockAlgoliaSearchClient', () => ({ createMockAlgoliaSearchClient: jest.fn() }));
 jest.mock('../../utils/createFunction', () => ({ createFunction: () => mockGenerate }));

@@ -1,5 +1,6 @@
+import { phase, milestone } from '../utils/pageTiming';
 import { useResultsStart } from '../hooks/useResultsStart';
-import { FunctionComponent, ReactNode, useCallback, useState, type JSX } from 'react';
+import { FunctionComponent, ReactNode, useCallback, useState, useEffect, type JSX } from 'react';
 import { Configure, InstantSearch, useInstantSearch } from 'react-instantsearch';
 import Stack from '@mui/material/Stack';
 import CustomPagination from './algoliaComponents/CustomPagination';
@@ -102,6 +103,11 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
     throw new Error('User is not an admin or uploader');
   }
 
+  useEffect(() => {
+    if (searchClientError && !searchClient) milestone('sermons', 'error', 'error');
+    if (searchClient) phase('search_client');
+  }, [searchClient, searchClientError]);
+
   const handleFilterToggle = useCallback(() => setShowFilters((prev) => !prev), []);
 
   return (
@@ -114,7 +120,14 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
           stalledSearchDelay={400}
           future={{ preserveSharedStateOnUnmount: true }}
         >
-          <Configure maxValuesPerFacet={1000} />
+          {/* Cards use server-verified Firestore documents. Only rank, identity and
+              revision are needed to reconcile search hits and pending uploads. */}
+          <Configure
+            attributesToRetrieve={['id', 'objectID', 'editedAtMillis', 'createdAtMillis']}
+            attributesToHighlight={[]}
+            attributesToSnippet={[]}
+            maxValuesPerFacet={25}
+          />
           <Stack
             {...anchor}
             aria-label="Sermon results"

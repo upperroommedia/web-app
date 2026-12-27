@@ -1,5 +1,5 @@
 const mockVendor = jest.fn();
-jest.mock('algoliasearch', () => ({ algoliasearch: (...args: unknown[]) => mockVendor(...args) }));
+jest.mock('algoliasearch/lite', () => ({ liteClient: (...args: unknown[]) => mockVendor(...args) }));
 jest.mock('../../utils/mockAlgoliaSearchClient', () => ({ createMockAlgoliaSearchClient: jest.fn() }));
 jest.mock('../../firebase/firebase', () => ({ isDevelopment: false }));
 jest.mock('../../utils/createFunction', () => ({ createFunction: jest.fn() }));

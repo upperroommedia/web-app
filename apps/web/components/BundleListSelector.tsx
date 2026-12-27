@@ -8,7 +8,7 @@ import DOMPurify from 'dompurify';
 import AvatarWithDefaultImage from './AvatarWithDefaultImage';
 import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
-import NewListPopup from './NewListPopup';
+import deferred from './deferred';
 import AddIcon from '@mui/icons-material/Add';
 import { List, ListType, ListWithHighlight, OverflowBehavior } from '../types/List';
 import { BundleManager } from '../utils/bundleManager';
@@ -30,16 +30,20 @@ interface BundleListSelectorProps {
   setError?: (error: boolean, message: string) => void;
 }
 
+const NewListPopup = deferred(() => import('./NewListPopup'));
+
 const BundleListSelector: FunctionComponent<BundleListSelectorProps> = (props: BundleListSelectorProps) => {
   const [newListPopup, setNewListPopup] = useState<boolean>(false);
   const [allListArray, setAllListArray] = useState<ListWithHighlight[]>([]);
   const [visibleListArray, setVisibleListArray] = useState<ListWithHighlight[]>([]);
   const [localTopicSearch, setLocalTopicSearch] = useState<LocalSearch<Topic> | null>(null);
   const [isLoadingBundles, setIsLoadingBundles] = useState<boolean>(false);
-  const [isSearching, setIsSearching] = useState<boolean>(false);
+  const [queryText, setQueryText] = useState('');
+  const [requested, setRequested] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   // Configuration constants for better scrolling
-  const MAX_DROPDOWN_HEIGHT = 300;  // Max height for scrollable dropdown
+  const MAX_DROPDOWN_HEIGHT = 300; // Max height for scrollable dropdown
 
   const updateSermonList = (listWithHighlight: ListWithHighlight[]) => {
     const listArray: List[] = listWithHighlight.map((s) => {
@@ -90,29 +94,38 @@ const BundleListSelector: FunctionComponent<BundleListSelectorProps> = (props: B
   });
 
   useEffect(() => {
+    if (!requested) return;
+    let cancelled = false;
     const fetchList = async () => {
       // For topic lists, use topic bundles
       if (props.listType === ListType.TOPIC_LIST) {
         setIsLoadingBundles(true);
         try {
           const bundleManager = BundleManager.getInstance<Topic>(TOPIC_BUNDLE_CONFIG);
-          let topics = await bundleManager.getData();
-          topics = topics.filter((topic) => topic.listId !== undefined);
-
-          const topicListsSnapshot = await getDocs(
-            query(collection(firestore, 'lists'), where('type', '==', ListType.TOPIC_LIST)).withConverter(listConverter)
-          );
+          const [rawTopics, topicListsSnapshot] = await Promise.all([
+            bundleManager.getData(),
+            getDocs(
+              query(collection(firestore, 'lists'), where('type', '==', ListType.TOPIC_LIST)).withConverter(
+                listConverter
+              )
+            ),
+          ]);
+          if (cancelled) return;
+          const topics = rawTopics.filter((topic) => topic.listId !== undefined);
           const topicLists = topicListsSnapshot.docs
             .map((docSnapshot) => docSnapshot.data())
             .filter(isDiscoverableRootList);
           const listsByFirestoreId = new Map(topicLists.map((list) => [list.id, list]));
           const listsBySubsplashId = new Map(
             topicLists
-              .filter((list): list is List & { subsplashId: string } => typeof list.subsplashId === 'string' && list.subsplashId.length > 0)
+              .filter(
+                (list): list is List & { subsplashId: string } =>
+                  typeof list.subsplashId === 'string' && list.subsplashId.length > 0
+              )
               .map((list) => [list.subsplashId, list])
           );
           const listsByName = new Map(topicLists.map((list) => [list.name.trim().toLowerCase(), list]));
-         
+
           // Convert topics to the format expected by ListSelector
           const resolvedTopicLists = topics.flatMap((topic) => {
             const resolvedList =
@@ -131,40 +144,52 @@ const BundleListSelector: FunctionComponent<BundleListSelectorProps> = (props: B
             return [topicToListWithHighlight(topic, resolvedList)];
           });
           setAllListArray(resolvedTopicLists);
-          setVisibleListArray(resolvedTopicLists);
+
           // Initialize local search
           const searchInstance = new LocalSearch(topics, 'title', 'topics');
           setLocalTopicSearch(searchInstance);
         } catch (error) {
+          if (cancelled) return;
+          setRequested(false);
+          setFailed(true);
           console.error('Error loading topics from bundle:', error);
         } finally {
-          setIsLoadingBundles(false);
+          if (!cancelled) setIsLoadingBundles(false);
         }
       }
       // For category lists (subtitles), use subtitle bundles
       else {
         throw new Error('List type not supported');
-       }  
-    }
-    fetchList();
-  }, [props.listType]);
-
-  const searchTopicsLocally = async (query: string): Promise<ListWithHighlight[]> => {
-    try {
-      if (!localTopicSearch || !query.trim()) {
-        return allListArray;
       }
-      const searchResults = localTopicSearch.search(query);
-      const resolvedByLegacyId = new Map(allListArray.map((list) => [list.subsplashId ?? list.id, list]));
-      return searchResults.map((result) => {
-        const topic = result.item;
-        return resolvedByLegacyId.get(topic.listId ?? topic.id);
-      }).filter((list): list is ListWithHighlight => Boolean(list));
-    } catch (error) {
-      console.error('Error searching topics locally:', error);
-      return [];
-    }
-  };
+    };
+    void fetchList();
+    return () => {
+      cancelled = true;
+    };
+  }, [props.listType, requested]);
+
+  useEffect(() => {
+    const searchTopicsLocally = (query: string): ListWithHighlight[] => {
+      try {
+        if (!localTopicSearch || !query.trim()) {
+          return allListArray;
+        }
+        const searchResults = localTopicSearch.search(query);
+        const resolvedByLegacyId = new Map(allListArray.map((list) => [list.subsplashId ?? list.id, list]));
+        return searchResults
+          .map((result) => {
+            const topic = result.item;
+            return resolvedByLegacyId.get(topic.listId ?? topic.id);
+          })
+          .filter((list): list is ListWithHighlight => Boolean(list));
+      } catch (error) {
+        console.error('Error searching topics locally:', error);
+        return [];
+      }
+    };
+
+    setVisibleListArray(searchTopicsLocally(queryText));
+  }, [queryText, allListArray, localTopicSearch]);
 
   const value: List[] = useMemo(() => {
     return props.listType ? props.sermonList.filter((list) => list.type === props.listType) : props.sermonList;
@@ -173,9 +198,9 @@ const BundleListSelector: FunctionComponent<BundleListSelectorProps> = (props: B
   const getListUnion = (array1: ListWithHighlight[], array2: ListWithHighlight[]) => {
     const difference = array1.filter((s1) => !array2.find((s2) => s1.id === s2.id));
     const combined = [...difference, ...array2];
-    
+
     // Preserve search result order when searching, use alphabetical order when not searching
-    if (isSearching) {
+    if (queryText.trim()) {
       return combined;
     } else {
       return combined.sort((a, b) => a.name.localeCompare(b.name));
@@ -189,7 +214,12 @@ const BundleListSelector: FunctionComponent<BundleListSelectorProps> = (props: B
           multiple
           fullWidth
           value={value}
+          onOpen={() => {
+            setFailed(false);
+            setRequested(true);
+          }}
           loading={isLoadingBundles}
+          noOptionsText={failed ? 'Could not load topics. Reopen to retry.' : 'No options'}
           getOptionDisabled={(option) =>
             props.listType === ListType.TOPIC_LIST &&
             value.length >= MAX_SUBSPLASH_TOPICS &&
@@ -259,30 +289,28 @@ const BundleListSelector: FunctionComponent<BundleListSelectorProps> = (props: B
               );
             });
           }}
-          onInputChange={async (_, newInputValue) => {
-            const hasQuery = newInputValue.trim().length > 0;
-            setIsSearching(hasQuery);
-            setVisibleListArray(await searchTopicsLocally(newInputValue));
-          }}
+          onInputChange={(_, value) => setQueryText(value)}
           renderOption={(props, option: ListWithHighlight) => {
             const { key: _key, ...optionProps } = props;
             return (
-            <ListItem key={option.id} {...optionProps} dense>
-              <AvatarWithDefaultImage
-                defaultImageURL="/user.png"
-                altName={option.name}
-                width={30}
-                height={30}
-                image={option.images?.find((image) => image.type === 'square')}
-                borderRadius={5}
-                sx={{ marginRight: '15px' }}
-              />
-              {option._highlightResult ? (
-                <div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(option._highlightResult.name.value) }}></div>
-              ) : (
-                <div>{option.name}</div>
-              )}
-            </ListItem>
+              <ListItem key={option.id} {...optionProps} dense>
+                <AvatarWithDefaultImage
+                  defaultImageURL="/user.png"
+                  altName={option.name}
+                  width={30}
+                  height={30}
+                  image={option.images?.find((image) => image.type === 'square')}
+                  borderRadius={5}
+                  sx={{ marginRight: '15px' }}
+                />
+                {option._highlightResult ? (
+                  <div
+                    dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(option._highlightResult.name.value) }}
+                  ></div>
+                ) : (
+                  <div>{option.name}</div>
+                )}
+              </ListItem>
             );
           }}
           getOptionLabel={(option: ListWithHighlight) => option.name}
@@ -303,7 +331,7 @@ const BundleListSelector: FunctionComponent<BundleListSelectorProps> = (props: B
             />
           )}
         />
-        {(props.listType !== ListType.CATEGORY_LIST && props.listType !== ListType.TOPIC_LIST) && (
+        {props.listType !== ListType.CATEGORY_LIST && props.listType !== ListType.TOPIC_LIST && (
           <IconButton
             size="small"
             sx={{ flexShrink: 0 }}
@@ -315,16 +343,18 @@ const BundleListSelector: FunctionComponent<BundleListSelectorProps> = (props: B
           </IconButton>
         )}
       </Box>
-      <NewListPopup
-        newListPopup={newListPopup}
-        setNewListPopup={setNewListPopup}
-        listArray={allListArray}
-        setListArray={setVisibleListArray}
-        setSermonList={props.setSermonList}
-        listType={props.listType}
-      />
+      {newListPopup && (
+        <NewListPopup
+          newListPopup={newListPopup}
+          setNewListPopup={setNewListPopup}
+          listArray={allListArray}
+          setListArray={setVisibleListArray}
+          setSermonList={props.setSermonList}
+          listType={props.listType}
+        />
+      )}
     </>
   );
 };
 
-export default memo(BundleListSelector); 
+export default memo(BundleListSelector);

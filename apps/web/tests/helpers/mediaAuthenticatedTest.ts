@@ -6,7 +6,9 @@ type MediaStorageState = Awaited<ReturnType<BrowserContext['storageState']>>;
 
 // BundleManager's six catalog caches must start cold in every independent test.
 const catalogPrefixes = ['topic', 'subtitle', 'bible-chapter', 'sunday-homily', 'holy-week', 'latest-list'];
-const catalogKeys = new Set(catalogPrefixes.flatMap((prefix) => [`${prefix}-bundle-timestamp`, `cached-${prefix}`]));
+const catalogKeys = new Set(
+  catalogPrefixes.flatMap((prefix) => [`${prefix}-bundle-timestamp`, `cached-${prefix}`, `cached-${prefix}-published`])
+);
 export function withoutMediaCatalogCache(state: MediaStorageState): MediaStorageState {
   return {
     ...state,

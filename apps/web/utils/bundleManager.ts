@@ -1,3 +1,5 @@
+import { fetchPublishedBundle, publishedBundle, type PublishedBundle } from './publishedBundle';
+import { catalogSource } from './pageTiming';
 import { isDemoEmulatorMode } from '../../../packages/shared/firebase/demoEmulatorMode';
 import firestore, { loadBundle, namedQuery, getDocsFromCache } from '../firebase/firestore';
 import database, { ref, get } from '../firebase/database';
@@ -14,6 +16,11 @@ export interface BundleMetadata {
 export class BundleManager<T> {
   private static instances: Map<string, BundleManager<unknown>> = new Map();
   private cachedData: T[] | null = null;
+  private version?: PublishedBundle;
+  private readonly staging =
+    process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID === 'urm-app-staging' &&
+    !isDemoEmulatorMode &&
+    process.env.NODE_ENV === 'production';
   private lastBundleTimestamp: number | null = null;
   private readonly cacheKey: string;
   private readonly dataCacheKey: string;
@@ -30,6 +37,25 @@ export class BundleManager<T> {
     this.config = config;
     this.cacheKey = `${config.cacheKeyPrefix}-bundle-timestamp`;
     this.dataCacheKey = `cached-${config.cacheKeyPrefix}`;
+
+    if (this.staging) {
+      // One atomic record: never combine a new version with stale data from another tab.
+      try {
+        const raw = localStorage.getItem(this.dataCacheKey + '-published');
+        if (raw) {
+          const { version, items } = JSON.parse(raw);
+          const valid = publishedBundle(version, this.config.bundleType);
+          if (valid && Array.isArray(items) && items.length === valid.count) {
+            this.version = valid;
+            this.lastBundleTimestamp = valid.lastUpdated;
+            this.cachedData = items;
+          }
+        }
+      } catch {
+        /* Storage restrictions must not block a network read. */
+      }
+      return;
+    }
 
     // Initialize timestamp from localStorage if available
     const storedTimestamp = localStorage.getItem(this.cacheKey);
@@ -138,23 +164,44 @@ export class BundleManager<T> {
     }
   }
 
-  private async checkBundleMetadata(): Promise<number | null> {
+  private async metadata() {
     try {
-      const metadataRef = ref(database, this.config.metadataDocPath);
-      const snapshot = await get(metadataRef);
-      const metadata = snapshot.val();
-
-      if (metadata) {
-        const serverTimestamp = metadata.lastUpdated;
-
-        return serverTimestamp;
-      } else {
-        return null;
-      }
-    } catch (error) {
-      console.error(`Error checking ${this.config.displayName} bundle metadata:`, error);
-      return null;
+      const snapshot = await get(ref(database, this.config.metadataDocPath));
+      const value = snapshot.val();
+      this.lastMetadataCheck = Date.now();
+      this.cachedMetadataTimestamp = Number.isSafeInteger(value?.lastUpdated) ? value.lastUpdated : null;
+      return {
+        timestamp: this.cachedMetadataTimestamp,
+        version: this.staging ? publishedBundle(value, this.config.bundleType) : undefined,
+      };
+    } catch {
+      return { timestamp: null, version: undefined };
     }
+  }
+
+  private async readPublished(version: PublishedBundle): Promise<T[]> {
+    const type = this.config.bundleType;
+    if (this.version && version.generation < this.version.generation) throw new Error('Older catalog version');
+    if (this.version?.storagePath === version.storagePath && this.cachedData?.length === version.count) {
+      catalogSource(type, 1);
+      return this.cachedData;
+    }
+    const buffer = await fetchPublishedBundle(version);
+    await this.loadBundleIntoFirestore(buffer);
+    const items = await this.getDataFromBundle();
+    if (items.length !== version.count) throw new Error('Incomplete catalog');
+    this.version = version;
+    this.lastBundleTimestamp = version.lastUpdated;
+    this.cachedData = items;
+    try {
+      const value = JSON.stringify({ version: { ...version, [type + '-count']: version.count }, items });
+      if (value.length < 1024 * 1024) localStorage.setItem(this.dataCacheKey + '-published', value);
+      else localStorage.removeItem(this.dataCacheKey + '-published');
+    } catch {
+      /* An unavailable cache should not invalidate fresh data. */
+    }
+    catalogSource(type, 2);
+    return items;
   }
 
   private shouldFetchNewBundle(serverTimestamp: number | null): boolean {
@@ -169,32 +216,35 @@ export class BundleManager<T> {
   }
 
   public async getData(): Promise<T[]> {
+    // Coalesce the metadata check too, including React remounts.
+    if (this.loadingPromise) return this.loadingPromise;
+    const request = this.readData();
+    this.loadingPromise = request;
     try {
-      // If already loading and not forcing refresh, return the existing promise
-      if (this.loadingPromise) {
-        return this.loadingPromise;
-      }
+      return await request;
+    } finally {
+      if (this.loadingPromise === request) this.loadingPromise = null;
+    }
+  }
 
-      // Check metadata first (with caching)
-      const serverTimestamp = await this.checkBundleMetadata();
-      // If no metadata exists, fetch bundle to create it
-      if (this.shouldFetchNewBundle(serverTimestamp)) {
-        this.loadingPromise = this.loadFreshBundle();
-        const result = await this.loadingPromise;
-        this.loadingPromise = null;
-        return result;
+  private async readData(): Promise<T[]> {
+    const { timestamp, version } = await this.metadata();
+    if (this.staging) {
+      if (version) {
+        try {
+          return await this.readPublished(version);
+        } catch {
+          /* The existing endpoint resolves the authoritative Firestore pointer. */
+        }
       }
-      if (!this.cachedData) {
-        this.loadingPromise = this.loadFreshBundle();
-        const result = await this.loadingPromise;
-        this.loadingPromise = null;
-        return result;
-      }
-      return this.cachedData;
+      // Never label fallback bytes with a version we could not verify.
+      catalogSource(this.config.bundleType, 3);
+      return this.loadFreshBundle();
+    }
+    try {
+      if (this.cachedData && !this.shouldFetchNewBundle(timestamp)) return this.cachedData;
+      return await this.loadFreshBundle();
     } catch (error) {
-      // Clear loading promise on error
-      this.loadingPromise = null;
-
       console.warn(`Error loading ${this.config.displayName} from bundle:`, error);
 
       // Fallback to cached data if available
@@ -231,6 +281,8 @@ export class BundleManager<T> {
     // Get data from the bundle
     const data = await this.getDataFromBundle();
 
+    if (this.staging) return data;
+
     // Update our cache
     this.cachedData = data;
     this.lastBundleTimestamp = timestamp;
@@ -256,6 +308,8 @@ export class BundleManager<T> {
   }
 
   public clearCache(): void {
+    this.version = undefined;
+    localStorage.removeItem(this.dataCacheKey + '-published');
     this.cachedData = null;
     this.lastBundleTimestamp = null;
     this.loadingPromise = null;
@@ -280,7 +334,8 @@ export class BundleManager<T> {
 
   public async checkForUpdates(): Promise<boolean> {
     try {
-      const serverTimestamp = await this.checkBundleMetadata();
+      const { timestamp: serverTimestamp, version } = await this.metadata();
+      if (this.staging) return !version || this.version?.storagePath !== version.storagePath;
 
       if (serverTimestamp === null) {
         // No metadata means we should fetch the bundle
@@ -304,7 +359,7 @@ export class BundleManager<T> {
   } {
     const now = Date.now();
     const metadataCacheAge = this.lastMetadataCheck ? now - this.lastMetadataCheck : null;
-    const hasLocalStorageBackup = !!localStorage.getItem(this.dataCacheKey);
+    const hasLocalStorageBackup = !!localStorage.getItem(this.dataCacheKey + (this.staging ? '-published' : ''));
 
     return {
       hasCachedData: this.cachedData !== null,
@@ -322,17 +377,8 @@ export class BundleManager<T> {
    */
   public async preloadIfNeeded(): Promise<void> {
     try {
-      // Don't preload if already loading or we have very recent data
-      if (this.loadingPromise) return;
-
-      const serverTimestamp = await this.checkBundleMetadata();
-      if (serverTimestamp && this.shouldFetchNewBundle(serverTimestamp)) {
-        this.loadingPromise = this.loadFreshBundle();
-        await this.loadingPromise;
-        this.loadingPromise = null;
-      }
+      await this.getData();
     } catch (error) {
-      this.loadingPromise = null;
       this.log(`Background preload failed: ${error}`);
       // Don't throw - this is a background operation
     }

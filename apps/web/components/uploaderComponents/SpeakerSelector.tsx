@@ -9,7 +9,8 @@ import TextField from '@mui/material/TextField';
 import Chip from '@mui/material/Chip';
 import { List, ListType, listConverter } from '../../types/List';
 import DOMPurify from 'dompurify';
-import { SearchClient, SearchResponse } from 'algoliasearch';
+import { SearchResponse } from 'algoliasearch';
+import type { LiteClient } from 'algoliasearch/lite';
 import { Sermon } from '../../types/SermonTypes';
 import { ImageType } from '../../types/Image';
 import { getErrorMessage, showError } from './utils';
@@ -20,6 +21,8 @@ import Box from '@mui/material/Box';
 import { useAlgoliaSearch } from '../../context/search/AlgoliaSearchContext';
 import { browseSpeakers, type BrowsePage } from '../../utils/algolia/browseRecords';
 import { applySpeakerImageDefaults, loadSpeakerImageDefaults } from '../../utils/speakerImageDefaults';
+
+type SearchClient = Pick<LiteClient, 'search' | 'clearCache'>;
 
 interface AlgoliaSpeaker extends ISpeaker {
   nbHits?: number;
@@ -90,7 +93,9 @@ function SpeakerSelector({
   showSpeakerRequestAction = false,
   onOpenSpeakerRequest,
 }: SpeakerSelectorProps) {
-  const { sharedSearchClient: client } = useAlgoliaSearch();
+  const [requested, setRequested] = useState(false);
+  const { sharedSearchClient: client, loading: gettingKey, error: keyError } = useAlgoliaSearch(requested);
+  const waitingForClient = !client && gettingKey && !keyError;
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestSearchRequestRef = useRef(0);
   const [speakersArray, setSpeakersArray] = useState<AlgoliaSpeaker[]>([]);
@@ -126,8 +131,8 @@ function SpeakerSelector({
   };
 
   useEffect(() => {
+    if (!requested || waitingForClient) return;
     setSpeakersArray([]);
-    setSearchInput('');
     browseInFlight.current = false;
     const fetchData = async () => {
       if (!client) {
@@ -136,7 +141,7 @@ function SpeakerSelector({
       }
       setSearchLoading(true);
       const requestId = ++latestSearchRequestRef.current;
-      const speakerResults = await fetchSpeakerResults('', 20, 0, client);
+      const speakerResults = await fetchSpeakerResults(searchInput, 20, 0, client);
       if (requestId !== latestSearchRequestRef.current) {
         return;
       }
@@ -152,7 +157,7 @@ function SpeakerSelector({
       if (timerRef.current) clearTimeout(timerRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client]);
+  }, [client, requested, waitingForClient]);
 
   useEffect(() => {
     mounted.current = true;
@@ -168,6 +173,7 @@ function SpeakerSelector({
   return (
     <>
       <Autocomplete
+        onOpen={() => setRequested(true)}
         fullWidth
         value={sermonSpeakers}
         onBlur={() => {
@@ -259,6 +265,7 @@ function SpeakerSelector({
           }
         }}
         onInputChange={(_, value) => {
+          if (value) setRequested(true);
           setSearchInput(value);
           if (!client) return; // MUI filters the loaded browse pages locally.
           setHasCompletedSearch(false);
@@ -279,7 +286,7 @@ function SpeakerSelector({
         }}
         id="speaker-input"
         options={getSpeakersUnion(sermonSpeakers, speakersArray)}
-        loading={searchLoading}
+        loading={searchLoading || (requested && waitingForClient)}
         loadingText="Searching speakers..."
         noOptionsText={
           showSpeakerRequestAction && hasCompletedSearch && searchInput.trim().length > 0 ? (
@@ -389,7 +396,7 @@ function SpeakerSelector({
           {defaultImageWarning}
         </Typography>
       )}
-      {!client && (
+      {requested && !waitingForClient && !client && (
         <Typography variant="caption">
           Search is unavailable. Filter the speakers loaded below, or load more.
         </Typography>

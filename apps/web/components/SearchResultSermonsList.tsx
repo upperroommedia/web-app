@@ -1,3 +1,4 @@
+import { phase, milestone } from '../utils/pageTiming';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useHits, useInstantSearch } from 'react-instantsearch';
 import List from '@mui/material/List';
@@ -18,7 +19,7 @@ import { normalizeAlgoliaSermonHit, type AlgoliaSermonHit } from '../utils/algol
 import { hasPendingSermonLeavingSearch, reconcileAdminSermonSearchResults } from '../utils/sermonSearchResults';
 import useAuth from '../context/user/UserContext';
 
-const FIRESTORE_IN_QUERY_LIMIT = 10;
+const FIRESTORE_IN_QUERY_LIMIT = 30;
 const HYDRATION_SKELETON_DELAY_MS = 1000;
 const UNAUTHENTICATED_UPLOADER_SENTINEL = '__unauthenticated__';
 
@@ -253,6 +254,28 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
   const isLoadingState =
     status === 'stalled' && !hasVisibleHits && !hasVisiblePending && unresolvedVisibleHitCount === 0;
   const shouldRenderHits = hasVisibleHits || hasSettledResults || hasVisiblePending;
+  useEffect(() => {
+    if (hasSettledResults) phase('search_hits');
+    if (verificationFailed || status === 'error' || pendingSermonsError) {
+      milestone('sermons', 'error', 'error');
+    } else if (
+      hasSettledResults &&
+      !hasUnresolvedVisibleHits &&
+      (!showPendingOverlay || pendingSermonsServerConfirmed)
+    ) {
+      milestone('sermons', 'ready', displayRows.length ? 'content' : 'empty');
+    }
+  }, [
+    hasSettledResults,
+    verificationFailed,
+    status,
+    pendingSermonsError,
+    hasUnresolvedVisibleHits,
+    showPendingOverlay,
+    pendingSermonsServerConfirmed,
+    displayRows.length,
+  ]);
+
   const shouldShowHydrationSkeletons = useDelayedTrue(
     shouldRenderHits && unresolvedVisibleHitCount > 0 && !verificationFailed,
     HYDRATION_SKELETON_DELAY_MS
