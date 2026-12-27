@@ -119,7 +119,7 @@ const TopicTable = ({
   handleSort,
   onSearchChange,
 }: TopicTableProps) => {
-  const { ref, returnToStart } = useResultsStart();
+  const { anchor, returnToStart } = useResultsStart();
   const compact = useCompactDirectory();
   const showInitialLoadingState = loading && topics.length === 0;
   const showBackgroundLoadingState = loading && topics.length > 0;
@@ -132,7 +132,7 @@ const TopicTable = ({
 
   return (
     <Box width={1} display="flex" justifyContent="center">
-      <Card tabIndex={-1} ref={ref} role="region" aria-labelledby="tableTitle" sx={{ width: 1 }}>
+      <Card {...anchor} aria-labelledby="tableTitle" sx={{ width: 1 }}>
         <DirectoryToolbar title="Topics" search={searchValue} onSearch={onSearchChange} />
         <Box position="relative">
           {showBackgroundLoadingState ? (

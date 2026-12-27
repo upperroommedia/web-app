@@ -101,7 +101,14 @@ test('account directory fits narrow screens and loads other sections only on dem
   await expect(main.getByText(/synthetic-directory-/)).toHaveCount(0);
   await main.getByRole('button', { name: 'Go to next page' }).click();
   await expect(main.getByText(address, { exact: true })).toHaveCount(0);
-  await expect(main.getByRole('heading', { name: 'Users', exact: true })).toBeInViewport();
+  const issueInvite = main.getByRole('button', { name: 'Issue Invite' });
+  await expect(issueInvite).toBeInViewport();
+  const bar = page.getByRole('banner');
+  await expect(bar).toBeVisible();
+  const headerBottom = await bar.evaluate((el) => el.getBoundingClientRect().bottom);
+  await expect
+    .poll(() => issueInvite.evaluate((el) => el.getBoundingClientRect().top))
+    .toBeGreaterThanOrEqual(headerBottom);
   await expect(main.getByRole('region', { name: 'Users', exact: true })).toBeFocused();
   await main.getByRole('searchbox', { name: 'Search users' }).fill('Alexandra');
   await expect(main.getByText(address, { exact: true })).toBeVisible();

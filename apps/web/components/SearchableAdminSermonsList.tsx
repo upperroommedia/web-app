@@ -92,7 +92,7 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
   } = useAlgoliaSearch();
   const theme = useTheme();
   const useMobileFilters = useMediaQuery(theme.breakpoints.down('lg'));
-  const { ref, returnToStart } = useResultsStart();
+  const { anchor, returnToStart } = useResultsStart();
   const [showFilters, setShowFilters] = useState<boolean>(false);
 
   if (!user) {
@@ -116,9 +116,7 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
         >
           <Configure maxValuesPerFacet={1000} />
           <Stack
-            ref={ref}
-            tabIndex={-1}
-            role="region"
+            {...anchor}
             aria-label="Sermon results"
             justifyContent="center"
             alignItems="center"

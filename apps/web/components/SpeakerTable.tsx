@@ -126,7 +126,7 @@ const SpeakerTable = ({
   loading = false,
 }: SpeakerTableProps) => {
   const router = useRouter();
-  const { ref, returnToStart } = useResultsStart();
+  const { anchor, returnToStart } = useResultsStart();
   const compact = useCompactDirectory();
   const showInitialLoadingState = loading && speakers.length === 0;
   const showBackgroundLoadingState = loading && speakers.length > 0;
@@ -145,7 +145,7 @@ const SpeakerTable = ({
 
   return (
     <Box width={1} display="flex" justifyContent="center">
-      <Card tabIndex={-1} ref={ref} role="region" aria-labelledby="tableTitle" sx={{ width: 1 }}>
+      <Card {...anchor} aria-labelledby="tableTitle" sx={{ width: 1 }}>
         <DirectoryToolbar
           title="Speakers"
           search={searchValue}
