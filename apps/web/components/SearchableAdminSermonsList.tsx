@@ -132,7 +132,14 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
           </Stack>
         </InstantSearch>
       ) : (
-        <Stack margin={3} width={1} display="flex" justifyContent="center" alignItems="center">
+        <Stack
+          py={3}
+          width={1}
+          sx={{ overflowWrap: 'anywhere' }}
+          display="flex"
+          justifyContent="center"
+          alignItems="center"
+        >
           <Typography variant="h6">{searchClientError ? 'Search unavailable' : 'Loading'}</Typography>
           {searchClientError ? (
             <Typography color="error">{searchClientError}</Typography>

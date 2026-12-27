@@ -91,6 +91,7 @@ const AdminSpeakers = () => {
   useEffect(() => {
     const timeoutId = window.setTimeout(() => {
       setDebouncedSpeakerInput(speakerInput);
+      setPage(0);
     }, 300);
 
     return () => {
@@ -129,6 +130,7 @@ const AdminSpeakers = () => {
           ? query(speakersCollection, orderBy('name', sortOrder), startAfter(previousCursor), limit(rowsPerPage))
           : query(speakersCollection, orderBy('name', sortOrder), limit(rowsPerPage));
         const pageSnapshot = await getDocs(pageQuery);
+        if (cancelled) return null;
         const lastVisibleDocument = pageSnapshot.docs.at(-1) ?? null;
         speakerNamePageCursorsRef.current[nextPageToHydrate] = lastVisibleDocument;
         previousCursor = lastVisibleDocument;
@@ -143,14 +145,15 @@ const AdminSpeakers = () => {
 
       try {
         if (isBrowsingByName) {
-          const [countSnapshot, cursor] = await Promise.all([
-            getCountFromServer(speakersCollection),
-            getNameBrowseCursor(page),
-          ]);
+          const cursor = await getNameBrowseCursor(page);
+          if (cancelled) return;
           const browseQuery = cursor
             ? query(speakersCollection, orderBy('name', sortOrder), startAfter(cursor), limit(rowsPerPage))
             : query(speakersCollection, orderBy('name', sortOrder), limit(rowsPerPage));
-          const browseSnapshot = await getDocs(browseQuery);
+          const [countSnapshot, browseSnapshot] = await Promise.all([
+            getCountFromServer(speakersCollection),
+            getDocs(browseQuery),
+          ]);
 
           if (cancelled) {
             return;
@@ -256,7 +259,6 @@ const AdminSpeakers = () => {
 
   const handleSearchChange = (value: string) => {
     setSpeakerInput(value);
-    setPage(0);
   };
 
   const handleCreateSpeaker = async (values: CreateSpeakerFormValues) => {
@@ -336,7 +338,7 @@ const AdminSpeakers = () => {
     }
   };
 
-  const isLoading = speakersLoading || searchClientLoading;
+  const isLoading = speakersLoading || (!isBrowsingByName && searchClientLoading);
   const handleCloseCreateSpeakerPopup = (open: boolean) => {
     setCreateSpeakerPopupOpen(open);
     if (!open) {
@@ -410,7 +412,7 @@ const AdminSpeakers = () => {
                         backgroundColor: 'background.default',
                       }}
                     />
-                    <Box sx={{ flex: 1 }}>
+                    <Box sx={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
                       <Typography variant="h6">{request.speakerName}</Typography>
                       <Typography variant="body2" color="text.secondary">
                         Requested by {request.requesterDisplayName || request.requesterEmail} on{' '}
@@ -420,7 +422,7 @@ const AdminSpeakers = () => {
                         {request.requesterEmail}
                       </Typography>
                     </Box>
-                    <Stack direction="row" spacing={1}>
+                    <Stack direction="row" useFlexGap spacing={1} flexWrap="wrap">
                       <Button
                         variant="contained"
                         onClick={() => handleOpenCreateSpeakerFromRequest(request)}
@@ -438,7 +440,7 @@ const AdminSpeakers = () => {
                       </Button>
                     </Stack>
                   </Stack>
-                  <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>
+                  <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                     {request.description}
                   </Typography>
                 </Stack>

@@ -1,3 +1,11 @@
+import {
+  DirectoryRows,
+  DirectoryRow,
+  DirectorySort,
+  DirectoryToolbar,
+  paginationStyles,
+  useCompactDirectory,
+} from './Directory';
 import { ChangeEvent, MouseEvent } from 'react';
 import { useRouter } from '../routing/useRouter';
 import Image from './Image';
@@ -7,7 +15,6 @@ import Card from '@mui/material/Card';
 import Chip from '@mui/material/Chip';
 import FormControl from '@mui/material/FormControl';
 import IconButton from '@mui/material/IconButton';
-import InputAdornment from '@mui/material/InputAdornment';
 import InputLabel from '@mui/material/InputLabel';
 import LinearProgress from '@mui/material/LinearProgress';
 import MenuItem from '@mui/material/MenuItem';
@@ -20,15 +27,12 @@ import TableHead from '@mui/material/TableHead';
 import TablePagination from '@mui/material/TablePagination';
 import TableRow from '@mui/material/TableRow';
 import TableSortLabel from '@mui/material/TableSortLabel';
-import TextField from '@mui/material/TextField';
-import Toolbar from '@mui/material/Toolbar';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import AddIcon from '@mui/icons-material/Add';
 import CircularProgress from '@mui/material/CircularProgress';
 import DeleteIcon from '@mui/icons-material/Delete';
 import EditIcon from '@mui/icons-material/Edit';
-import SearchIcon from '@mui/icons-material/Search';
 import { visuallyHidden } from '@mui/utils';
 import { Order } from '../context/types';
 import { List, ListType } from '../types/List';
@@ -142,6 +146,47 @@ const ListTable = ({
   listTypeOptions,
 }: ListTableProps) => {
   const router = useRouter();
+  const compact = useCompactDirectory();
+  const listActions = (list: List) => (
+    <Box sx={{ '& .MuiIconButton-root': { width: 44, height: 44 } }}>
+      {getListOverflowIndicator(list) ? (
+        <Typography variant="caption" color="warning.main" sx={{ display: 'block', fontWeight: 600, mb: 0.5 }}>
+          Delete blocked
+        </Typography>
+      ) : null}
+      <Tooltip title="Edit List">
+        <span>
+          <IconButton
+            aria-label={'Edit ' + list.name}
+            disabled={disableButtons}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onEditList(list);
+            }}
+          >
+            <EditIcon />
+          </IconButton>
+        </span>
+      </Tooltip>
+      <Tooltip title={getListOverflowIndicator(list) ? 'Delete blocked while overflow pages exist' : 'Delete List'}>
+        <span>
+          <IconButton
+            aria-label={'Delete ' + list.name}
+            disabled={disableButtons}
+            color={getListOverflowIndicator(list) ? 'warning' : 'error'}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onDeleteList(list);
+            }}
+          >
+            <DeleteIcon />
+          </IconButton>
+        </span>
+      </Tooltip>
+    </Box>
+  );
   const showInitialLoadingState = loading && lists.length === 0;
   const showBackgroundLoadingState = loading && lists.length > 0;
 
@@ -154,53 +199,36 @@ const ListTable = ({
   return (
     <Box width={1} display="flex" justifyContent="center">
       <Card sx={{ width: 1 }}>
-        <Toolbar
-          sx={{
-            pl: { sm: 2 },
-            pr: { xs: 1, sm: 2 },
-            gap: 2,
-            flexWrap: 'wrap',
-          }}
-        >
-          <Typography variant="h6" id="tableTitle" component="div" sx={{ flexShrink: 0 }}>
-            Lists
-          </Typography>
-          <TextField
-            placeholder="Search lists by name..."
-            value={searchValue}
-            onChange={(event) => onSearchChange(event.target.value)}
-            size="small"
-            sx={{ flex: 1, minWidth: 220, maxWidth: 360 }}
-            InputProps={{
-              startAdornment: (
-                <InputAdornment position="start">
-                  <SearchIcon color="action" />
-                </InputAdornment>
-              ),
-            }}
-          />
-          <FormControl size="small" sx={{ minWidth: 180 }}>
-            <InputLabel id="list-type-filter-label">Type</InputLabel>
-            <Select
-              labelId="list-type-filter-label"
-              label="Type"
-              value={listTypeFilter}
-              onChange={(event) => onFilterChange(event.target.value as ListType | '')}
-            >
-              <MenuItem value="">All Types</MenuItem>
-              {(Object.values(ListType) as Array<ListType>).map((listType) =>
-                listType !== ListType.LATEST ? (
-                  <MenuItem key={listType} value={listType}>
-                    {listTypeOptions[listType]}
-                  </MenuItem>
-                ) : null
-              )}
-            </Select>
-          </FormControl>
-          <Button variant="contained" startIcon={<AddIcon />} onClick={onAddList}>
-            Add List
-          </Button>
-        </Toolbar>
+        <DirectoryToolbar
+          title="Lists"
+          search={searchValue}
+          onSearch={onSearchChange}
+          actions={
+            <Button variant="contained" startIcon={<AddIcon />} onClick={onAddList}>
+              Add List
+            </Button>
+          }
+          filters={
+            <FormControl size="small" sx={{ order: { xs: 3, sm: 0 }, width: { xs: '100%', sm: 158 } }}>
+              <InputLabel id="list-type-filter-label">Type</InputLabel>
+              <Select
+                labelId="list-type-filter-label"
+                label="Type"
+                value={listTypeFilter}
+                onChange={(event) => onFilterChange(event.target.value as ListType | '')}
+              >
+                <MenuItem value="">All Types</MenuItem>
+                {(Object.values(ListType) as Array<ListType>).map((listType) =>
+                  listType !== ListType.LATEST ? (
+                    <MenuItem key={listType} value={listType}>
+                      {listTypeOptions[listType]}
+                    </MenuItem>
+                  ) : null
+                )}
+              </Select>
+            </FormControl>
+          }
+        />
         <Box position="relative">
           {showBackgroundLoadingState ? (
             <LinearProgress
@@ -214,159 +242,156 @@ const ListTable = ({
               }}
             />
           ) : null}
-          <TableContainer>
-            <Table sx={{ minWidth: 850, tableLayout: 'fixed' }} aria-labelledby="tableTitle" size="medium">
-              <ListTableHead order={sortOrder} orderBy={sortProperty} onRequestSort={handleRequestSort} />
-              <TableBody>
-                {showInitialLoadingState ? (
-                  <TableRow>
-                    <TableCell colSpan={5} align="center">
-                      <Box display="flex" justifyContent="center" py={4}>
-                        <CircularProgress />
-                      </Box>
-                    </TableCell>
-                  </TableRow>
-                ) : lists.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={5} align="center">
-                      <Typography color="text.secondary" py={4}>
-                        {searchValue || listTypeFilter
-                          ? 'No lists found matching the current filters'
-                          : 'No lists found'}
-                      </Typography>
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  lists.map((list) => (
-                    <TableRow
-                      hover
-                      key={list.id}
-                      onClick={() => router.push(`/admin/lists/${list.id}?count=${getListDiscoveryCount(list) || 20}`)}
-                      sx={{ cursor: 'pointer' }}
-                    >
-                      <TableCell
-                        align="center"
-                        sx={{
-                          width: headCells[0].width,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        <Box display="flex" justifyContent="center" alignItems="center" gap={1}>
-                          <Typography
-                            component="span"
-                            sx={{
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {list.name}
-                          </Typography>
-                          {getListOverflowIndicator(list) ? (
-                            <Chip label="Overflow" color="warning" size="small" variant="outlined" />
-                          ) : null}
+          {compact ? (
+            <>
+              <DirectorySort
+                options={[{ id: 'name', label: 'Name' }]}
+                field={sortProperty}
+                order={sortOrder}
+                onChange={handleSort}
+              />
+              <DirectoryRows
+                loading={showInitialLoadingState}
+                empty={searchValue || listTypeFilter ? 'No lists found matching the current filters' : 'No lists found'}
+              >
+                {lists.map((list) => (
+                  <DirectoryRow
+                    key={list.id}
+                    title={list.name}
+                    images={list.images}
+                    subtitle={
+                      <>
+                        {listTypeOptions[list.type] || list.type} · {getListDiscoveryCount(list)}{' '}
+                        {getListDiscoveryCount(list) === 1 ? 'item' : 'items'}
+                        {getListOverflowIndicator(list) && ' · Overflow'}
+                      </>
+                    }
+                    onOpen={() =>
+                      router.push('/admin/lists/' + list.id + '?count=' + (getListDiscoveryCount(list) || 20))
+                    }
+                    actions={listActions(list)}
+                  />
+                ))}
+              </DirectoryRows>
+            </>
+          ) : (
+            <TableContainer>
+              <Table sx={{ minWidth: 850, tableLayout: 'fixed' }} aria-labelledby="tableTitle" size="medium">
+                <ListTableHead order={sortOrder} orderBy={sortProperty} onRequestSort={handleRequestSort} />
+                <TableBody>
+                  {showInitialLoadingState ? (
+                    <TableRow>
+                      <TableCell colSpan={5} align="center">
+                        <Box display="flex" justifyContent="center" py={4}>
+                          <CircularProgress />
                         </Box>
-                      </TableCell>
-                      <TableCell align="center" sx={{ width: headCells[1].width }}>
-                        {getListDiscoveryCount(list)}
-                      </TableCell>
-                      <TableCell
-                        align="center"
-                        sx={{
-                          width: headCells[2].width,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {listTypeOptions[list.type] || list.type}
-                      </TableCell>
-                      <TableCell sx={{ width: headCells[3].width }}>
-                        <Box display="flex" justifyContent="center" gap={1}>
-                          {['square', 'wide', 'banner'].map((type, index) => {
-                            const image = list.images?.find((candidate) => candidate.type === type);
-                            return (
-                              <Box
-                                key={image?.id || `${list.id}-${type}-${index}`}
-                                sx={{
-                                  borderRadius: 1,
-                                  overflow: 'hidden',
-                                  position: 'relative',
-                                  width: 44,
-                                  height: 44,
-                                  bgcolor: image?.averageColorHex || 'background.default',
-                                  border: '1px solid',
-                                  borderColor: 'divider',
-                                }}
-                              >
-                                {image && (
-                                  <Image
-                                    src={image.downloadLink}
-                                    alt={`Image of ${image.name}`}
-                                    width={44}
-                                    height={44}
-                                    style={{ objectFit: 'contain' }}
-                                  />
-                                )}
-                              </Box>
-                            );
-                          })}
-                        </Box>
-                      </TableCell>
-                      <TableCell align="center" sx={{ width: headCells[4].width }}>
-                        {getListOverflowIndicator(list) ? (
-                          <Typography
-                            variant="caption"
-                            color="warning.main"
-                            sx={{ display: 'block', fontWeight: 600, mb: 0.5 }}
-                          >
-                            Delete blocked
-                          </Typography>
-                        ) : null}
-                        <Tooltip title="Edit List">
-                          <span>
-                            <IconButton
-                              disabled={disableButtons}
-                              onClick={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                onEditList(list);
-                              }}
-                            >
-                              <EditIcon />
-                            </IconButton>
-                          </span>
-                        </Tooltip>
-                        <Tooltip
-                          title={
-                            getListOverflowIndicator(list) ? 'Delete blocked while overflow pages exist' : 'Delete List'
-                          }
-                        >
-                          <span>
-                            <IconButton
-                              disabled={disableButtons}
-                              color={getListOverflowIndicator(list) ? 'warning' : 'error'}
-                              onClick={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                onDeleteList(list);
-                              }}
-                            >
-                              <DeleteIcon />
-                            </IconButton>
-                          </span>
-                        </Tooltip>
                       </TableCell>
                     </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </TableContainer>
+                  ) : lists.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={5} align="center">
+                        <Typography color="text.secondary" py={4}>
+                          {searchValue || listTypeFilter
+                            ? 'No lists found matching the current filters'
+                            : 'No lists found'}
+                        </Typography>
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    lists.map((list) => (
+                      <TableRow
+                        hover
+                        key={list.id}
+                        onClick={() =>
+                          router.push(`/admin/lists/${list.id}?count=${getListDiscoveryCount(list) || 20}`)
+                        }
+                        sx={{ cursor: 'pointer' }}
+                      >
+                        <TableCell
+                          align="center"
+                          sx={{
+                            width: headCells[0].width,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          <Box display="flex" justifyContent="center" alignItems="center" gap={1}>
+                            <Typography
+                              component="span"
+                              sx={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {list.name}
+                            </Typography>
+                            {getListOverflowIndicator(list) ? (
+                              <Chip label="Overflow" color="warning" size="small" variant="outlined" />
+                            ) : null}
+                          </Box>
+                        </TableCell>
+                        <TableCell align="center" sx={{ width: headCells[1].width }}>
+                          {getListDiscoveryCount(list)}
+                        </TableCell>
+                        <TableCell
+                          align="center"
+                          sx={{
+                            width: headCells[2].width,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {listTypeOptions[list.type] || list.type}
+                        </TableCell>
+                        <TableCell sx={{ width: headCells[3].width }}>
+                          <Box display="flex" justifyContent="center" gap={1}>
+                            {['square', 'wide', 'banner'].map((type, index) => {
+                              const image = list.images?.find((candidate) => candidate.type === type);
+                              return (
+                                <Box
+                                  key={image?.id || `${list.id}-${type}-${index}`}
+                                  sx={{
+                                    borderRadius: 1,
+                                    overflow: 'hidden',
+                                    position: 'relative',
+                                    width: 44,
+                                    height: 44,
+                                    bgcolor: image?.averageColorHex || 'background.default',
+                                    border: '1px solid',
+                                    borderColor: 'divider',
+                                  }}
+                                >
+                                  {image && (
+                                    <Image
+                                      src={image.downloadLink}
+                                      alt={`Image of ${image.name}`}
+                                      width={44}
+                                      height={44}
+                                      style={{ objectFit: 'contain' }}
+                                    />
+                                  )}
+                                </Box>
+                              );
+                            })}
+                          </Box>
+                        </TableCell>
+                        <TableCell align="center" sx={{ width: headCells[4].width }}>
+                          {listActions(list)}
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
         </Box>
         <TablePagination
+          labelRowsPerPage="Rows"
+          sx={paginationStyles}
           rowsPerPageOptions={[25, 50, 100]}
           component="div"
           count={totalLists}

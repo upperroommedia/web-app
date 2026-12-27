@@ -12,15 +12,18 @@ const CustomPagination = (props: UsePaginationProps) => {
   return (
     <Pagination
       sx={{
-        m: 2,
+        my: 2,
+        mx: { xs: 0, sm: 2 },
+        maxWidth: '100%',
         '& .MuiPagination-ul': {
-          flexWrap: 'nowrap',
+          flexWrap: 'wrap',
+          justifyContent: 'center',
         },
       }}
       variant="outlined"
       shape="rounded"
       color="primary"
-      boundaryCount={isMobile ? 1 : 1}
+      size={isMobile ? 'small' : 'medium'}
       siblingCount={isMobile ? 0 : 1}
       count={nbPages}
       page={currentRefinement + 1}
