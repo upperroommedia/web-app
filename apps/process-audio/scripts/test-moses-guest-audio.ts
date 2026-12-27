@@ -11,6 +11,7 @@ import {
   downloadMosesGuestAudio,
   getMosesGuestSection,
   readMosesGuestAudioConfig,
+  MosesUnavailable,
   type MosesGuestAudioFallbackReason,
 } from '../src/mosesGuestAudio';
 
@@ -213,7 +214,13 @@ async function main() {
       assert.equal(signal?.aborted, true);
       assert.deepEqual(await readdir(tempDir), []);
     }
+    await expectFallback(async () => new Response(null, {
+      status: 425, headers: { 'x-moses-download': 'format_pending' },
+    }), 'format_pending');
+    assert.match(new MosesUnavailable('format_pending').message, /YouTube/);
+    assert.doesNotMatch(new MosesUnavailable('remote_error').message, /offline|come online/);
     for (const [status, reason] of [
+      [425, 'remote_refused'],
       [302, 'invalid_response'],
       [206, 'invalid_response'],
       [401, 'remote_refused'],

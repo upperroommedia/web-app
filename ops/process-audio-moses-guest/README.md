@@ -57,3 +57,19 @@ curl -fsS https://yt-worker.upperroommedia.org/healthz
 ```
 
 The Pi checks every 15 seconds. It checks local liveness before restarting an unresponsive guest and requires sustained host failure plus LAN checks before power recovery. A failing YouTube readiness check alone does not justify a power cycle. Firmware must restore power after an AC interruption for unattended hardware recovery. Queue durability is independent of the Pi. Check the active schedule, task queue and saved request if the host is healthy but processing has not resumed after the next pass.
+
+## Recently ended livestreams
+
+A post-live archive can expose fragmented DASH audio before a progressive file
+exists. Prefer the HTTPS audio track and accept audio-only DASH with up to 24
+parallel fragment downloads. Keep the same byte and time ceilings. A missing
+fragment invalidates the file. Require the complete single-stream probe and
+digest before processing. The whole-file endpoint reports 425 with
+`X-Moses-Download: format_pending` when no eligible format is available.
+The queue retains the request for the next scheduled retry.
+
+For a guest update, install this directory's `acquire.mjs` in the pinned
+media runtime at `/opt/urm-moses-guest/acquire.mjs`. Keep Node as the entry
+point, verify the new image in isolation, then rotate the staging and production
+guests separately while idle. Check both the public readiness probe and the
+watchdog after rotation. Updating Cloud Run does not replace either local guest.

@@ -334,7 +334,7 @@ const trimAndTranscode = async (
               }
             } else {
               if (mosesOnly()) {
-                if (['remote_busy', 'remote_error', 'transfer_interrupted', 'timeout'].includes(result.reason)) {
+                if (['format_pending', 'remote_busy', 'remote_error', 'transfer_interrupted', 'timeout'].includes(result.reason)) {
                   throw new MosesUnavailable(result.reason);
                 }
                 throw new Error(`Moses could not acquire this YouTube video (${result.reason})`);

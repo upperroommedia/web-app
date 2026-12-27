@@ -1210,27 +1210,27 @@ app.post('/process-audio', processAudioRateLimit, async (request: Request<{}, {}
     }
 
     if (exclusive && taskId) {
-      // A disconnected tunnel is independent of video validity. Only confirmed
+      // Temporary source availability and transfer failures keep their queued request. Only confirmed
       // acquisition/processing failures spend the bounded Cloud Tasks retry budget.
-      const offline = e instanceof MosesUnavailable;
+      const deferred = e instanceof MosesUnavailable;
       const retryCount = Number(request.headers['x-cloudtasks-taskretrycount'] ?? 0);
       try {
         const outcome = await settleMosesAttempt({
           database: realtimeDB, sermonId: data.id, taskId, requestId: ctx.requestId,
-          terminal: !offline && retryCount >= 2,
+          terminal: !deferred && retryCount >= 2,
           writeStatus: async terminal => {
             await updateUnreservedAudioDocument(docRef, {
               'status.audioStatus': terminal ? sermonStatusType.ERROR : sermonStatusType.PENDING,
               'status.message': terminal ? 'Moses could not process this video. Check the source and retry.' :
-                offline ? 'Waiting for MosesTheStrong to come online' : 'Retrying audio processing',
+                deferred ? e.message : 'Retrying audio processing',
             });
           },
         });
-        const reason = offline ? e.reason : 'processing_failed';
+        const reason = deferred ? e.reason : 'processing_failed';
         if (outcome === 'terminal') log.error('Moses processing failed', { sermonId: data.id, taskId, retryCount, reason });
         else log.info('Moses delivery retained or superseded', { sermonId: data.id, taskId, outcome, reason });
         // Offline work is durable in RTDB. Let the scheduler wake it when Moses is ready.
-        res.status(outcome === 'retry' && !offline ? 503 : 200).json({ outcome, reason });
+        res.status(outcome === 'retry' && !deferred ? 503 : 200).json({ outcome, reason });
       } catch {
         log.error('Moses delivery settlement unconfirmed', { taskId });
         res.status(503).json({ reason: 'settlement_unconfirmed' });

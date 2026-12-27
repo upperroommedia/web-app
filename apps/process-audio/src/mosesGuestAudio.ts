@@ -7,7 +7,9 @@ export const mosesOnly = () => process.env.MOSES_GUEST_AUDIO_ONLY === 'true';
 
 export class MosesUnavailable extends Error {
   constructor(readonly reason: MosesGuestAudioFallbackReason) {
-    super('Waiting for MosesTheStrong to become available');
+    super(reason === 'format_pending' ? 'Waiting for YouTube to make the audio available'
+      : reason === 'remote_busy' ? 'MosesTheStrong is busy. Retrying automatically'
+      : 'Audio transfer interrupted. Retrying through MosesTheStrong');
   }
 }
 
@@ -51,6 +53,7 @@ export function readMosesGuestAudioConfig(env: NodeJS.ProcessEnv = process.env):
 export type MosesGuestAudioFallbackReason =
   | 'ineligible_video'
   | 'invalid_section'
+  | 'format_pending'
   | 'remote_busy'
   | 'remote_refused'
   | 'remote_error'
@@ -98,6 +101,9 @@ class DownloadFailure extends Error {
 function readAudioHeaders(response: Response, section?: GuestAudioSection): { length: number; digest: string } {
   if (response.redirected || (response.status >= 300 && response.status < 400))
     throw new DownloadFailure('invalid_response');
+  if (!section && response.status === 425 && response.headers.get('x-moses-download') === 'format_pending') {
+    throw new DownloadFailure('format_pending');
+  }
   if (response.status === 429) throw new DownloadFailure('remote_busy');
   if (response.status >= 400 && response.status < 500) {
     // A gateway timeout or disconnect can arrive while section capture is still active.
