@@ -30,14 +30,15 @@ describe('release ownership and admission pause', () => {
     ).rejects.toMatchObject({ code: 'failed-precondition' });
   });
   it('pauses new Temporal work while allowing admitted child continuations', async () => {
+    const paused = { ...control('temporal', 'paused'), mediaWorkflowReleaseId: 'test' };
     await expect(
-      assertAdmissionReleaseInTransaction(transaction(control('temporal', 'paused')), firestore, 'audio.process')
+      assertAdmissionReleaseInTransaction(transaction(paused), firestore, 'audio.process')
     ).rejects.toMatchObject({ code: 'unavailable' });
     await expect(
-      assertAdmissionReleaseInTransaction(transaction(control('temporal', 'paused')), firestore, 'audio.process', {
+      assertAdmissionReleaseInTransaction(transaction(paused), firestore, 'audio.process', {
         continuation: true,
       })
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual(paused);
   });
   it('does not permit a continuation to cross an ownership rollback', async () => {
     await expect(
