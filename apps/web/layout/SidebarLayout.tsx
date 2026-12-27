@@ -460,7 +460,14 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
   );
 
   return (
-    <Box sx={{ display: 'flex', flex: 1, flexDirection: { xs: 'column', lg: 'row' }, bgcolor: 'background.default' }}>
+    <Box
+      sx={{
+        display: 'flex',
+        flex: 1,
+        flexDirection: sidebarCollapsed ? 'column' : 'row',
+        bgcolor: 'background.default',
+      }}
+    >
       {/* Mobile App Bar */}
       {sidebarCollapsed && (
         <AppBar

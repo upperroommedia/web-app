@@ -47,6 +47,8 @@ import Link from '../../../routing/Link';
 import { alpha, useTheme } from '@mui/material/styles';
 
 import AppLayout from '../../../layout/AppLayout';
+import SeriesCover from '../../../components/SeriesCover';
+import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import AvatarWithDefaultImage from '../../../components/AvatarWithDefaultImage';
 import DeleteEntityPopup from '../../../components/DeleteEntityPopup';
 import SermonPublishPanel from '../../../components/SermonPublishPanel';
@@ -386,11 +388,6 @@ const SermonDetailsPage = () => {
     canPublish && sermon?.status.audioStatus === sermonStatusType.PROCESSED
       ? publicationStatus(sermon, publishingJob(sermonJobs, sermon), sermonJobsStale)
       : undefined;
-  const derivedSeriesSubtitle = series ? `${series.publishedItemCount || 0} part series` : null;
-  const seriesCardImage =
-    series?.images?.find((img) => img.type === 'wide') ||
-    series?.images?.find((img) => img.type === 'banner') ||
-    series?.images?.find((img) => img.type === 'square');
 
   // Check if user can edit/delete
   const canEdit = sermon && (canPublish || user?.canUpload()) && canEditSermonMetadata(sermon);
@@ -888,51 +885,53 @@ const SermonDetailsPage = () => {
                   >
                     Series
                   </Typography>
-                  <Link href={`/admin/series/${series.id}`} style={{ textDecoration: 'none' }}>
-                    <Card
-                      variant="outlined"
-                      sx={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: { xs: 1, sm: 2 },
-                        p: { xs: 1, sm: 2 },
-                        cursor: 'pointer',
-                        transition: 'all 0.15s',
-                        '&:hover': { borderColor: 'primary.main', bgcolor: alpha(theme.palette.primary.main, 0.04) },
-                      }}
-                    >
-                      <AvatarWithDefaultImage
-                        width={104}
-                        height={58}
-                        altName={series.name}
-                        borderRadius={6}
-                        image={seriesCardImage}
-                      />
-                      <Box sx={{ flex: 1, minWidth: 0 }}>
-                        <Typography
-                          variant="subtitle1"
-                          fontWeight={600}
-                          sx={{ fontSize: { xs: '0.85rem', sm: '1rem' } }}
-                        >
-                          {series.name}
-                        </Typography>
-                        <Typography
-                          variant="body2"
-                          color="text.secondary"
-                          sx={{ fontSize: { xs: '0.75rem', sm: '0.85rem' } }}
-                        >
-                          {derivedSeriesSubtitle}
-                        </Typography>
-                        <Typography
-                          variant="caption"
-                          color="text.secondary"
-                          sx={{ fontSize: { xs: '0.7rem', sm: '0.75rem' } }}
-                        >
-                          {series.itemCount} items
-                        </Typography>
-                      </Box>
-                    </Card>
-                  </Link>
+                  <Card
+                    component={Link}
+                    href={'/admin/series/' + series.id}
+                    aria-label={'View series ' + series.name}
+                    variant="outlined"
+                    sx={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: { xs: 1.25, sm: 2 },
+                      pr: 1.25,
+                      borderRadius: '12px',
+                      color: 'inherit',
+                      textDecoration: 'none',
+                      '&:hover': { borderColor: 'primary.main', bgcolor: alpha(theme.palette.primary.main, 0.04) },
+                      '&:focus-visible': { outline: '3px solid', outlineColor: 'primary.main', outlineOffset: 2 },
+                    }}
+                  >
+                    <Box sx={{ width: 'clamp(80px, 31%, 160px)', flexShrink: 0 }}>
+                      <SeriesCover series={series} sizes="(max-width: 600px) 30vw, 160px" />
+                    </Box>
+                    <Box sx={{ flex: 1, minWidth: 0, py: 1.25 }}>
+                      <Typography
+                        dir="auto"
+                        sx={{
+                          fontWeight: 700,
+                          fontSize: { xs: '0.9375rem', sm: '1.0625rem' },
+                          lineHeight: 1.3,
+                          overflowWrap: 'anywhere',
+                          overflow: 'hidden',
+                          display: '-webkit-box',
+                          WebkitBoxOrient: 'vertical',
+                          WebkitLineClamp: 2,
+                        }}
+                      >
+                        {series.name}
+                      </Typography>
+                      <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, fontSize: '0.8125rem' }}>
+                        {series.itemCount
+                          ? series.itemCount === 1
+                            ? '1 sermon'
+                            : series.itemCount + ' sermons'
+                          : 'View series'}
+                        {series.publishedItemCount > 0 ? ' · ' + series.publishedItemCount + ' published' : ''}
+                      </Typography>
+                    </Box>
+                    <ChevronRightIcon sx={{ color: 'text.secondary', fontSize: 22 }} />
+                  </Card>
                 </Box>
               </>
             )}

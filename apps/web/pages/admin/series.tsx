@@ -20,8 +20,9 @@ import firestore, {
   startAfter,
   type QueryDocumentSnapshot,
 } from '../../firebase/firestore';
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
-import AvatarWithDefaultImage from '../../components/AvatarWithDefaultImage';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import SeriesCard from '../../components/SeriesCard';
+import Skeleton from '@mui/material/Skeleton';
 import Typography from '@mui/material/Typography';
 import CircularProgress from '@mui/material/CircularProgress';
 import { createFunctionV2 } from '../../utils/createFunction';
@@ -29,15 +30,7 @@ import Alert from '@mui/material/Alert';
 import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
 import { useDurableJob, useVisibleJobs } from '../../hooks/useDurableJobs';
 import { submitDurableIntent } from '../../utils/durableJobs';
-import Link from '../../routing/Link';
 import Card from '@mui/material/Card';
-import Divider from '@mui/material/Divider';
-import IconButton from '@mui/material/IconButton';
-import Tooltip from '@mui/material/Tooltip';
-import DeleteIcon from '@mui/icons-material/Delete';
-import EditIcon from '@mui/icons-material/Edit';
-import CheckCircleIcon from '@mui/icons-material/CheckCircle';
-import PendingIcon from '@mui/icons-material/Pending';
 import AddIcon from '@mui/icons-material/Add';
 import CollectionsIcon from '@mui/icons-material/Collections';
 import { Series, seriesConverter } from '../../types/Series';
@@ -46,13 +39,9 @@ import Select from '@mui/material/Select';
 import MenuItem from '@mui/material/MenuItem';
 import InputLabel from '@mui/material/InputLabel';
 import FormControl from '@mui/material/FormControl';
-import Chip from '@mui/material/Chip';
-import Stack from '@mui/material/Stack';
 import InputAdornment from '@mui/material/InputAdornment';
 import SearchIcon from '@mui/icons-material/Search';
 import useAuth from '../../context/user/UserContext';
-import { alpha, useTheme } from '@mui/material/styles';
-import UserAvatar from '../../components/UserAvatar';
 import type { DirectoryUser as AppUser } from '../../types/User';
 import type { GetUsersByIdsInputType, GetUsersByIdsOutputType } from '@upperroom/contracts/getUsersByIds';
 import { formatLockBusyRetryMessage, parseLockBusyDetails } from '../../utils/callableConcurrency';
@@ -63,6 +52,13 @@ const EntityJobHistory = deferred(() => import('../../components/jobs/EntityJobH
 const DeleteEntityPopup = deferred(() => import('../../components/DeleteEntityPopup'));
 
 const ITEMS_PER_PAGE = 20;
+const seriesGrid = {
+  display: 'grid',
+  gridTemplateColumns: 'minmax(0, 1fr)',
+  gap: { xs: 2, md: 2.5 },
+  '@media (min-width: 600px)': { gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' },
+  '@media (min-width: 960px)': { gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' },
+};
 
 type FilterType = 'all' | 'published' | 'draft';
 
@@ -116,328 +112,6 @@ function SeriesDeleteStatus({
     </Alert>
   );
 }
-
-interface SeriesListItemRowProps {
-  deletionPending: boolean;
-  series: Series;
-  isAdmin: boolean;
-  currentUserId: string | undefined;
-  owner?: AppUser;
-  disableButtons: boolean;
-  onEdit: (series: Series) => void;
-  onDelete: (series: Series) => void;
-}
-
-const SeriesListItemRow = memo(function SeriesListItemRow({
-  series,
-  isAdmin,
-  currentUserId,
-  owner,
-  disableButtons,
-  deletionPending,
-  onEdit,
-  onDelete,
-}: SeriesListItemRowProps) {
-  const theme = useTheme();
-  const compactSeriesRow = theme.breakpoints.down(750);
-  const seriesImage =
-    series.images?.find((image) => image.type === 'wide') ||
-    series.images?.find((image) => image.type === 'banner') ||
-    series.images?.find((image) => image.type === 'square');
-  const ownerDisplayName = owner
-    ? `${owner.firstName ?? ''} ${owner.lastName ?? ''}`.trim() || owner.displayName || owner.email || owner.uid
-    : series.ownerId;
-  return (
-    <Box>
-      <Link href={`/admin/series/${series.id}`} style={{ textDecoration: 'none' }}>
-        <Box
-          sx={{
-            display: 'flex',
-            flexDirection: 'row',
-            alignItems: 'stretch',
-            justifyContent: 'space-between',
-            minHeight: { xs: 88, sm: 96 },
-            gap: 0,
-            cursor: 'pointer',
-            transition: 'background-color 0.15s ease',
-            '&:hover': { bgcolor: 'action.hover' },
-            [compactSeriesRow]: {
-              flexDirection: 'column',
-            },
-          }}
-        >
-          <Box
-            sx={{
-              display: 'flex',
-              alignItems: 'stretch',
-              gap: 0,
-              flex: 1,
-              minWidth: 0,
-            }}
-          >
-            <AvatarWithDefaultImage
-              image={seriesImage}
-              altName={`Image of Series: ${series.name}`}
-              width={1}
-              height={1}
-              sizes="(max-width: 750px) 135px, 170px"
-              borderRadius={0}
-              sx={{
-                flexShrink: 0,
-                width: 'auto',
-                height: '100%',
-                aspectRatio: '16 / 9',
-                [compactSeriesRow]: {
-                  height: 76,
-                },
-              }}
-            />
-            <Box
-              sx={{
-                minWidth: 0,
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'center',
-                px: { xs: 1.5, sm: 2 },
-                py: { xs: 1.25, sm: 1.5 },
-                [compactSeriesRow]: {
-                  py: 0.75,
-                  px: 1,
-                },
-              }}
-            >
-              <Typography
-                variant="subtitle1"
-                fontWeight={600}
-                sx={{
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  [compactSeriesRow]: {
-                    fontSize: '0.84rem',
-                    lineHeight: 1.2,
-                  },
-                }}
-              >
-                {series.name}
-              </Typography>
-              {deletionPending && (
-                <Typography role="status" variant="caption" color="text.secondary">
-                  Deletion pending
-                </Typography>
-              )}
-              <Box
-                sx={{
-                  display: 'flex',
-                  gap: { xs: 0.75, sm: 1 },
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  mt: 0.5,
-                  [compactSeriesRow]: {
-                    gap: 0.5,
-                    mt: 0.35,
-                  },
-                }}
-              >
-                <Typography
-                  variant="body2"
-                  color="text.secondary"
-                  sx={{
-                    [compactSeriesRow]: {
-                      fontSize: '0.72rem',
-                      lineHeight: 1.2,
-                    },
-                  }}
-                >
-                  {series.itemCount || 0} items
-                </Typography>
-                {series.subsplashId ? (
-                  <Chip
-                    icon={<CheckCircleIcon />}
-                    label="Published"
-                    size="small"
-                    color="success"
-                    variant="outlined"
-                    sx={{
-                      height: 22,
-                      [compactSeriesRow]: {
-                        height: 18,
-                        '& .MuiChip-icon': {
-                          fontSize: '0.8rem',
-                          ml: '5px',
-                          mr: '-3px',
-                        },
-                        '& .MuiChip-label': {
-                          fontSize: '0.64rem',
-                          px: 0.5,
-                        },
-                      },
-                      '& .MuiChip-label': {
-                        px: 0.75,
-                      },
-                    }}
-                  />
-                ) : (
-                  <Chip
-                    icon={<PendingIcon />}
-                    label="Draft"
-                    size="small"
-                    color="warning"
-                    variant="outlined"
-                    sx={{
-                      height: 22,
-                      [compactSeriesRow]: {
-                        height: 18,
-                        '& .MuiChip-icon': {
-                          fontSize: '0.8rem',
-                          ml: '5px',
-                          mr: '-3px',
-                        },
-                        '& .MuiChip-label': {
-                          fontSize: '0.64rem',
-                          px: 0.5,
-                        },
-                      },
-                      '& .MuiChip-label': {
-                        px: 0.75,
-                      },
-                    }}
-                  />
-                )}
-                {isAdmin && series.ownerId !== currentUserId && (
-                  <Chip
-                    avatar={
-                      <UserAvatar
-                        user={owner}
-                        fallbackLabel={ownerDisplayName}
-                        sx={{ width: { xs: 18, sm: 20 }, height: { xs: 18, sm: 20 } }}
-                      />
-                    }
-                    label={ownerDisplayName}
-                    size="small"
-                    variant="outlined"
-                    sx={{
-                      height: { xs: 22, sm: 26 },
-                      borderRadius: 999,
-                      pl: { xs: '1px', sm: '2px' },
-                      bgcolor: alpha(theme.palette.primary.main, 0.08),
-                      maxWidth: {
-                        xs: '100%',
-                        sm: 'min(100%, 240px)',
-                      },
-                      [compactSeriesRow]: {
-                        height: 18,
-                        minWidth: 0,
-                        maxWidth: '100%',
-                        pl: '1px',
-                      },
-                      '& .MuiChip-label': {
-                        fontSize: { xs: '0.6rem', sm: '0.7rem' },
-                        fontWeight: 700,
-                        px: { xs: '5px', sm: '8px' },
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                        [compactSeriesRow]: {
-                          fontSize: '0.58rem',
-                          px: '4px',
-                        },
-                      },
-                      '& .MuiChip-avatar': {
-                        ml: 0,
-                        mr: { xs: '3px', sm: '4px' },
-                        width: { xs: 18, sm: 20 },
-                        height: { xs: 18, sm: 20 },
-                        [compactSeriesRow]: {
-                          width: 16,
-                          height: 16,
-                          mr: '2px',
-                        },
-                      },
-                    }}
-                  />
-                )}
-              </Box>
-            </Box>
-          </Box>
-
-          <Stack
-            direction="row"
-            spacing={0.5}
-            sx={{
-              flexShrink: 0,
-              alignItems: 'center',
-              px: { xs: 1, sm: 1.5 },
-              [compactSeriesRow]: {
-                justifyContent: 'flex-end',
-                px: 1,
-                pb: 0.75,
-                pt: 0,
-              },
-            }}
-          >
-            <Tooltip title="Edit Series">
-              <span>
-                <IconButton
-                  disabled={disableButtons}
-                  aria-label="edit series"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onEdit(series);
-                  }}
-                  sx={{
-                    '&:hover': {
-                      bgcolor: alpha(theme.palette.primary.main, 0.15),
-                      color: 'primary.main',
-                    },
-                    [compactSeriesRow]: {
-                      width: 28,
-                      height: 28,
-                      '& svg': {
-                        fontSize: '1rem',
-                      },
-                    },
-                  }}
-                >
-                  <EditIcon />
-                </IconButton>
-              </span>
-            </Tooltip>
-            <Tooltip title="Delete Series">
-              <span>
-                <IconButton
-                  disabled={disableButtons}
-                  aria-label="delete series"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onDelete(series);
-                  }}
-                  sx={{
-                    color: 'error.main',
-                    '&:hover': {
-                      bgcolor: alpha(theme.palette.error.main, 0.15),
-                    },
-                    [compactSeriesRow]: {
-                      width: 28,
-                      height: 28,
-                      '& svg': {
-                        fontSize: '1rem',
-                      },
-                    },
-                  }}
-                >
-                  <DeleteIcon />
-                </IconButton>
-              </span>
-            </Tooltip>
-          </Stack>
-        </Box>
-      </Link>
-    </Box>
-  );
-});
 
 const AdminSeriesPage = () => {
   const { user } = useAuth();
@@ -691,34 +365,32 @@ const AdminSeriesPage = () => {
           <Box sx={{ textAlign: 'center', py: 4 }}>
             <Typography color="error">{`Error: ${error}`}</Typography>
           </Box>
-        ) : loading ? (
-          <Box
-            sx={{
-              display: 'flex',
-              justifyContent: 'center',
-              alignItems: 'center',
-              minHeight: '50vh',
-            }}
-          >
-            <CircularProgress />
-          </Box>
         ) : (
           <>
             {/* Header */}
             <Box
               sx={{
                 display: 'flex',
-                flexDirection: { xs: 'column', sm: 'row' },
                 justifyContent: 'space-between',
-                alignItems: { xs: 'flex-start', sm: 'center' },
-                gap: 2,
-                mb: 4,
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 1,
+                mb: 2.5,
               }}
             >
-              <Typography variant="h4" fontWeight={700}>
+              <Typography
+                component="h1"
+                variant="h4"
+                sx={{ fontWeight: 700, fontSize: { xs: '1.15rem', sm: '1.5rem' }, letterSpacing: '-.02em' }}
+              >
                 Manage Series
               </Typography>
-              <Button variant="contained" startIcon={<AddIcon />} onClick={() => setNewSeriesPopup(true)}>
+              <Button
+                variant="contained"
+                sx={{ minHeight: 42, px: { xs: 1.25, sm: 2 } }}
+                startIcon={<AddIcon />}
+                onClick={() => setNewSeriesPopup(true)}
+              >
                 Add Series
               </Button>
             </Box>
@@ -727,17 +399,18 @@ const AdminSeriesPage = () => {
             <Box
               sx={{
                 display: 'flex',
-                flexDirection: { xs: 'column', sm: 'row' },
-                gap: 2,
-                mb: 3,
+                gap: { xs: 1, sm: 1.5 },
+                mb: { xs: 2, sm: 3 },
+                '@media (max-width: 359px)': { flexDirection: 'column' },
               }}
             >
               <TextField
-                placeholder="Search series by name..."
+                placeholder="Search series"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 size="small"
-                sx={{ flex: 2 }}
+                sx={{ flex: 1, minWidth: 0, '& input': { textOverflow: 'ellipsis' } }}
+                inputProps={{ 'aria-label': 'Search series' }}
                 InputProps={{
                   startAdornment: (
                     <InputAdornment position="start">
@@ -746,11 +419,15 @@ const AdminSeriesPage = () => {
                   ),
                 }}
               />
-              <FormControl size="small" sx={{ flex: 1, minWidth: { xs: 0, sm: 160 } }}>
+              <FormControl
+                size="small"
+                sx={{ width: { xs: 118, sm: 200 }, flexShrink: 0, '@media (max-width: 359px)': { width: '100%' } }}
+              >
                 <InputLabel id="status-filter-label">Status</InputLabel>
                 <Select
                   value={filter}
                   label="Status"
+                  renderValue={(value) => ({ all: 'All', published: 'Published', draft: 'Draft' }[value])}
                   labelId="status-filter-label"
                   onChange={(e) => setFilter(e.target.value as FilterType)}
                 >
@@ -793,8 +470,20 @@ const AdminSeriesPage = () => {
             ) : filtering && cursor ? (
               <Typography role="status">Checking older series…</Typography>
             ) : null}
-            {filteredSeries.length === 0 &&
-            ((filtering && cursor) || pendingCreates.length > 0) ? null : filteredSeries.length === 0 ? (
+            {loading ? (
+              <Box sx={seriesGrid} role="status" aria-label="Loading series">
+                {Array.from({ length: 6 }, (_, index) => (
+                  <Card key={index} aria-hidden="true" sx={{ borderRadius: '14px' }}>
+                    <Skeleton variant="rectangular" sx={{ aspectRatio: '16 / 9', height: 'auto' }} />
+                    <Box sx={{ p: 2 }}>
+                      <Skeleton width="72%" />
+                      <Skeleton width="45%" />
+                    </Box>
+                  </Card>
+                ))}
+              </Box>
+            ) : filteredSeries.length === 0 &&
+              ((filtering && cursor) || pendingCreates.length > 0) ? null : filteredSeries.length === 0 ? (
               <Card
                 sx={{
                   borderRadius: 1,
@@ -816,31 +505,32 @@ const AdminSeriesPage = () => {
                     : 'Create your first series to organize your content'}
                 </Typography>
                 {!searchQuery && filter === 'all' && (
-                  <Button variant="contained" startIcon={<AddIcon />} onClick={() => setNewSeriesPopup(true)}>
+                  <Button
+                    variant="contained"
+                    sx={{ minHeight: 42, px: { xs: 1.25, sm: 2 } }}
+                    startIcon={<AddIcon />}
+                    onClick={() => setNewSeriesPopup(true)}
+                  >
                     Create Your First Series
                   </Button>
                 )}
               </Card>
             ) : (
-              <Card sx={{ borderRadius: 1 }}>
-                {filteredSeries.map((series, index) => (
-                  <Box key={series.id}>
-                    <SeriesListItemRow
-                      series={series}
-                      isAdmin={isAdmin}
-                      currentUserId={user?.uid}
-                      owner={series.ownerId ? ownerById[series.ownerId] : undefined}
-                      disableButtons={
-                        pendingDeleteIds.has(series.id) || (isDeleting && selectedSeries?.id === series.id)
-                      }
-                      deletionPending={pendingDeleteIds.has(series.id)}
-                      onEdit={handleEditSeries}
-                      onDelete={handleDeleteSeriesClick}
-                    />
-                    {index < filteredSeries.length - 1 && <Divider />}
-                  </Box>
+              <Box component="section" aria-label="Series" sx={seriesGrid}>
+                {filteredSeries.map((series) => (
+                  <SeriesCard
+                    key={series.id}
+                    series={series}
+                    owner={
+                      isAdmin && series.ownerId && series.ownerId !== user.uid ? ownerById[series.ownerId] : undefined
+                    }
+                    disableButtons={pendingDeleteIds.has(series.id) || (isDeleting && selectedSeries?.id === series.id)}
+                    deletionPending={pendingDeleteIds.has(series.id)}
+                    onEdit={handleEditSeries}
+                    onDelete={handleDeleteSeriesClick}
+                  />
                 ))}
-              </Card>
+              </Box>
             )}
           </>
         )}
