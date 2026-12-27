@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { SearchClient } from 'algoliasearch';
 import useAuth from '../user/UserContext';
 import { createFunction } from '../../utils/createFunction';
@@ -15,6 +15,7 @@ import {
 } from '../../utils/algolia/browserSearch';
 
 type AlgoliaSearchContextValue = {
+  subscribe: () => () => void;
   appId: string | null;
   searchClient: SearchClient | null;
   sharedSearchClient: SearchClient | null;
@@ -73,22 +74,47 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(!isEmulatorMode && !appId ? browserSearchUnavailableMessage : null);
   const [sermonSearchRevision, setSermonSearchRevision] = useState(0);
-  const [refreshRevision, setRefreshRevision] = useState(0);
+  const [consumers, setConsumers] = useState(0);
+  const requested = consumers > 0;
+  const ownerUid = user?.uid;
+  const ownerRole = user?.role;
+  const allowed = Boolean(user?.canUpload());
+  const currentUser = useRef(user);
+  useEffect(() => {
+    currentUser.current = user;
+  }, [user]);
+  const subscribe = useCallback(() => {
+    setConsumers((count) => count + 1);
+    return () => setConsumers((count) => count - 1);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-    if (isEmulatorMode || !appId || externalSearchDisabled || !user?.canUpload()) {
+    if (!requested || isEmulatorMode || !appId || externalSearchDisabled || !allowed || !ownerUid) {
       setCredentials(null);
       setLoading(false);
       setError(!isEmulatorMode && (!appId || externalSearchDisabled) ? browserSearchUnavailableMessage : null);
       return;
     }
-    const ownerUid = user.uid;
-    const ownerRole = user.role;
-    setLoading(true);
-    setError(null);
+    // A visible search view gets one initial request. Timers can renew only after
+    // real activity. A background tab or an abandoned retry must never keep a service warm.
+    let due = true;
+    let pending = false;
+    let lastInput = -Infinity;
+    const schedule = (delay: number) => {
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        due = true;
+        if (Date.now() - lastInput <= 90_000) void init();
+      }, delay);
+    };
     const init = async () => {
+      if (cancelled || pending || !due || document.visibilityState !== 'visible') return;
+      pending = true;
+      due = false;
+      setLoading(true);
+      setError(null);
       try {
         const generate = createFunction<GenerateSecuredApiKeyInputType, GenerateSecuredApiKeyOutputType>(
           'generatesecuredapikey'
@@ -97,8 +123,14 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
         try {
           result = await generate({});
         } catch (error) {
-          if (getCallableErrorCode(error) !== 'functions/unauthenticated') throw error;
-          await user.getIdToken(true);
+          if (cancelled || getCallableErrorCode(error) !== 'functions/unauthenticated') throw error;
+          const account = currentUser.current;
+          if (!account || account.uid !== ownerUid || account.role !== ownerRole) return;
+          await account.getIdToken(true);
+          if (cancelled || document.visibilityState !== 'visible') {
+            due = true;
+            return;
+          }
           result = await generate({});
         }
         if (cancelled) return;
@@ -133,33 +165,34 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
             shared: rotatingClient(nextShared),
           };
         });
-        refreshTimer = setTimeout(
-          () => setRefreshRevision((n) => n + 1),
-          Math.max(1000, result.expiresAt - Date.now() - 60_000)
-        );
+        schedule(Math.max(1000, result.expiresAt - Date.now() - 60_000));
       } catch (error) {
         if (!cancelled) {
           setCredentials(null);
           setError(error instanceof Error ? error.message : 'Failed to initialize Algolia search.');
-          refreshTimer = setTimeout(() => setRefreshRevision((n) => n + 1), 30_000);
+          schedule(30_000);
         }
       } finally {
+        pending = false;
         if (!cancelled) setLoading(false);
       }
     };
     void init();
-    const onForeground = () => {
-      if (document.visibilityState === 'visible') setRefreshRevision((n) => n + 1);
+    const onActivity = () => {
+      if (document.visibilityState !== 'visible') return;
+      lastInput = Date.now();
+      if (due) void init();
     };
-    window.addEventListener('focus', onForeground);
-    document.addEventListener('visibilitychange', onForeground);
+    const events = ['focus', 'pointerdown', 'keydown', 'wheel'] as const;
+    for (const event of events) window.addEventListener(event, onActivity, { passive: true });
+    document.addEventListener('visibilitychange', onActivity);
     return () => {
       cancelled = true;
       clearTimeout(refreshTimer);
-      window.removeEventListener('focus', onForeground);
-      document.removeEventListener('visibilitychange', onForeground);
+      for (const event of events) window.removeEventListener(event, onActivity);
+      document.removeEventListener('visibilitychange', onActivity);
     };
-  }, [appId, user, user?.role, refreshRevision]);
+  }, [appId, ownerUid, ownerRole, allowed, requested]);
 
   // Renewal can be slow or stall. The previous key must still expire on time.
   useEffect(() => {
@@ -204,15 +237,29 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
   const value = useMemo<AlgoliaSearchContextValue>(
     () => ({
       appId,
+      subscribe,
       searchClient,
       sharedSearchClient,
-      loading: loading && !searchClient,
+      loading:
+        !searchClient && (loading || (!requested && !!appId && !externalSearchDisabled && !isEmulatorMode && allowed)),
       error,
       clearCache,
       sermonSearchRevision,
       invalidateSermonSearch,
     }),
-    [appId, clearCache, error, invalidateSermonSearch, loading, searchClient, sharedSearchClient, sermonSearchRevision]
+    [
+      appId,
+      clearCache,
+      error,
+      invalidateSermonSearch,
+      loading,
+      searchClient,
+      sharedSearchClient,
+      sermonSearchRevision,
+      subscribe,
+      requested,
+      allowed,
+    ]
   );
 
   return <AlgoliaSearchContext.Provider value={value}>{children}</AlgoliaSearchContext.Provider>;
@@ -220,6 +267,9 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
 
 export const useAlgoliaSearch = (): AlgoliaSearchContextValue => {
   const context = useContext(AlgoliaSearchContext);
+
+  const subscribe = context?.subscribe;
+  useEffect(() => subscribe?.(), [subscribe]);
 
   if (!context) {
     throw new Error('useAlgoliaSearch must be used within an AlgoliaSearchProvider');

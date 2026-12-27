@@ -79,6 +79,8 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
           });
           setUser({
             ...user,
+            // The Firebase SDK defines this on the prototype, so object spread drops it.
+            getIdToken: (forceRefresh) => user.getIdToken(forceRefresh),
             firstName: user.displayName ?? '',
             lastName: '',
             role,
