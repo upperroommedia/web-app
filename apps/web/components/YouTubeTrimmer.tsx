@@ -69,7 +69,7 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
   const [savedTrimStart] = useState(initialTrimStart);
   const [savedTrimEnd] = useState(initialTrimDuration > 0 ? initialTrimStart + initialTrimDuration : undefined);
   const [inputText, setInputText] = useState(initialUrl ?? '');
-  const [hasUserTappedToLoad, setHasUserTappedToLoad] = useState(false);
+  const [tappedVideoId, setTappedVideoId] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const [isIframeVisible, setIsIframeVisible] = useState(false);
   const [previewAttempt, setPreviewAttempt] = useState(0);
@@ -109,7 +109,8 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
   const setStoreDuration = useTrimmerStore((state) => state.setDuration);
   const reset = useTrimmerStore((state) => state.reset);
 
-  const shouldLoad = Boolean(videoId) && (!isIOS() || hasUserTappedToLoad);
+  // A tap only applies to the video that was visible at the time of the gesture.
+  const shouldLoad = Boolean(videoId) && (!isIOS() || tappedVideoId === videoId);
   const shouldLoadRef = useRef(shouldLoad);
 
   useEffect(() => {
@@ -216,12 +217,6 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
   }, [handleDurationChange, setAudioSource, setAudioSourceError, setBufferedEnd, setStoreIsLoading, setStoreIsReady]);
 
   useEffect(() => {
-    queueMicrotask(() => {
-      setHasUserTappedToLoad(false);
-    });
-  }, [videoId]);
-
-  useEffect(() => {
     handleErrorRef.current = (message, code) => {
       logTrimmerDebug('youtube-iframe.player-error', { message, code });
       setAudioSource(undefined);
@@ -268,33 +263,26 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
     }
   }, [isReady, storeTrimStart, storeTrimEnd, setDuration]);
 
-  // Reset state when URL is cleared or invalid.
+  // Changing just the URL format keeps the current preview and edit. A new
+  // video must never inherit the old player, pending source or trim bounds.
   useEffect(() => {
-    if (!debouncedInput.trim() || !videoId) {
-      setAudioSource(undefined);
-      queueMicrotask(() => {
-        setHasUserTappedToLoad(false);
-        setIsMuted(false);
-        setPlayheadTime(0);
-        setMediaDuration(0);
-        setIsIframeVisible(false);
-      });
-      setStoreIsReady(false);
-      setStoreIsLoading(false);
-      setBufferedEnd(0);
-      lastMediaTimeRef.current = 0;
-      lastReadyRef.current = false;
-      lastLoadingRef.current = false;
-      lastIsPlayingRef.current = false;
-      lastMutedRef.current = false;
-      latestSnapshotRef.current = null;
-      adapterRef.current?.destroy();
-      reset();
-    } else {
-      setStoreIsReady(false);
-      setStoreIsLoading(shouldLoad);
-    }
-  }, [debouncedInput, reset, setAudioSource, setBufferedEnd, setStoreIsLoading, setStoreIsReady, shouldLoad, videoId]);
+    setAudioSource(undefined);
+    queueMicrotask(() => {
+      setTappedVideoId(null);
+      setIsMuted(false);
+      setPlayheadTime(0);
+      setMediaDuration(0);
+      setIsIframeVisible(false);
+    });
+    lastMediaTimeRef.current = 0;
+    lastReadyRef.current = false;
+    lastLoadingRef.current = false;
+    lastIsPlayingRef.current = false;
+    lastMutedRef.current = false;
+    latestSnapshotRef.current = null;
+    adapterRef.current?.destroy();
+    reset();
+  }, [videoId, reset, setAudioSource]);
 
   // Load/cue video when valid and allowed to load.
   useEffect(() => {
@@ -450,6 +438,13 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
     adapterRef.current?.setMuted(nextMuted);
   }, []);
 
+  // iPhone Safari can play inline video without supporting fullscreen on a div.
+  const canFullscreen =
+    typeof document !== 'undefined' &&
+    document.fullscreenEnabled &&
+    typeof HTMLElement.prototype.requestFullscreen === 'function' &&
+    typeof document.exitFullscreen === 'function';
+
   const handleToggleFullscreen = useCallback(() => {
     const shell = playerShellRef.current;
     if (!shell) return;
@@ -482,12 +477,12 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
     logTrimmerDebug('youtube-iframe.tap-to-load');
     if (videoId) {
       setStoreIsLoading(true);
-      setHasUserTappedToLoad(true);
+      setTappedVideoId(videoId);
     }
   }, [setStoreIsLoading, videoId]);
 
   const showPlayer = Boolean(videoId);
-  const showTapToLoadOverlay = showPlayer && isIOS() && !hasUserTappedToLoad;
+  const showTapToLoadOverlay = showPlayer && !shouldLoad;
   const previewFailed = showPlayer && shouldLoad && showError(audioSourceError);
   const showLoading = showPlayer && !previewFailed && !showTapToLoadOverlay && (!isIframeVisible || isLoading);
 
@@ -577,7 +572,7 @@ const YouTubeTrimmer: FunctionComponent<YouTubeTrimmerProps> = ({
                 onSkipToEnd={handleSkipToEnd}
                 onPlayPause={togglePlayPause}
                 onToggleMute={handleToggleMute}
-                onToggleFullscreen={handleToggleFullscreen}
+                onToggleFullscreen={canFullscreen ? handleToggleFullscreen : undefined}
               />
             </Box>
           </Box>

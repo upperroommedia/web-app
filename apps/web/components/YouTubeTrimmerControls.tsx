@@ -18,7 +18,7 @@ export interface YouTubeTrimmerControlsProps {
   onSkipToEnd: () => void;
   onPlayPause: () => void;
   onToggleMute: () => void;
-  onToggleFullscreen: () => void;
+  onToggleFullscreen?: () => void;
 }
 
 function formatClock(seconds: number): string {
@@ -49,51 +49,24 @@ function YouTubeTrimmerControls({
 }: YouTubeTrimmerControlsProps) {
   return (
     <>
-      <button
-        className={styles.controlButton}
-        onClick={onSkipToStart}
-        title="Skip to trim start"
-        type="button"
-      >
+      <button className={styles.controlButton} onClick={onSkipToStart} title="Skip to trim start" type="button">
         <SkipPreviousIcon sx={{ fontSize: 20 }} />
       </button>
 
-      <button
-        className={styles.controlButton}
-        onClick={onPlayPause}
-        title={isPaused ? 'Play' : 'Pause'}
-        type="button"
-      >
-        {isPaused ? (
-          <PlayArrowIcon sx={{ fontSize: 20 }} />
-        ) : (
-          <PauseIcon sx={{ fontSize: 20 }} />
-        )}
+      <button className={styles.controlButton} onClick={onPlayPause} title={isPaused ? 'Play' : 'Pause'} type="button">
+        {isPaused ? <PlayArrowIcon sx={{ fontSize: 20 }} /> : <PauseIcon sx={{ fontSize: 20 }} />}
       </button>
 
-      <button
-        className={styles.controlButton}
-        onClick={onSkipToEnd}
-        title="Skip to trim end"
-        type="button"
-      >
+      <button className={styles.controlButton} onClick={onSkipToEnd} title="Skip to trim end" type="button">
         <SkipNextIcon sx={{ fontSize: 20 }} />
       </button>
 
-      <button
-        className={styles.controlButton}
-        onClick={onToggleMute}
-        title={isMuted ? 'Unmute' : 'Mute'}
-        type="button"
-      >
-        {isMuted ? (
-          <VolumeOffIcon sx={{ fontSize: 20 }} />
-        ) : (
-          <VolumeUpIcon sx={{ fontSize: 20 }} />
-        )}
+      <button className={styles.controlButton} onClick={onToggleMute} title={isMuted ? 'Unmute' : 'Mute'} type="button">
+        {isMuted ? <VolumeOffIcon sx={{ fontSize: 20 }} /> : <VolumeUpIcon sx={{ fontSize: 20 }} />}
       </button>
 
       <Box
+        className={styles.controlsTime}
         sx={{
           display: 'flex',
           alignItems: 'center',
@@ -101,7 +74,6 @@ function YouTubeTrimmerControls({
           color: 'white',
           fontSize: '0.8rem',
           fontFamily: 'monospace',
-          ml: 1,
         }}
       >
         <span>{formatClock(currentTime)}</span>
@@ -109,16 +81,11 @@ function YouTubeTrimmerControls({
         <span>{formatClock(duration)}</span>
       </Box>
 
-      <Box sx={{ flex: 1 }} />
-
-      <button
-        className={styles.controlButton}
-        onClick={onToggleFullscreen}
-        title="Toggle fullscreen"
-        type="button"
-      >
-        <FullscreenIcon sx={{ fontSize: 20 }} />
-      </button>
+      {onToggleFullscreen && (
+        <button className={styles.controlButton} onClick={onToggleFullscreen} title="Toggle fullscreen" type="button">
+          <FullscreenIcon sx={{ fontSize: 20 }} />
+        </button>
+      )}
     </>
   );
 }

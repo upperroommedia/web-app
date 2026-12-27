@@ -171,6 +171,13 @@ test.describe('Audio trimmer', () => {
     browserName,
     isMobile,
   }) => {
+    if (isMobile) {
+      await page.setViewportSize({ width: 320, height: 568 });
+      // Exercise the missing Element Fullscreen API even in mobile Chromium CI.
+      await page.evaluate(() => {
+        Object.defineProperty(Element.prototype, 'requestFullscreen', { value: undefined, configurable: true });
+      });
+    }
     let requests = 0;
     await page.route('https://www.youtube.com/iframe_api', async (route) => {
       if (++requests === 1) return route.abort();
@@ -188,11 +195,13 @@ test.describe('Audio trimmer', () => {
                 queueMicrotask(() => events.onReady({ target: this }));
               }
               cueVideoById({ videoId }) {
-                if (++cues === 1) return this.events.onError({ target: this, data: 153 });
-                this.ready = videoId === 'axvWJfDgsi4';
+                document.documentElement.dataset.previewCue = String(++cues);
+                if (cues === 1) return this.events.onError({ target: this, data: 153 });
+                this.duration = videoId === 'axvWJfDgsi4' ? 655 : 720;
+                this.ready = true;
                 this.events.onStateChange({ target: this, data: this.getPlayerState() });
               }
-              getDuration() { return this.ready ? 655 : 0; }
+              getDuration() { return this.ready ? this.duration : 0; }
               getPlayerState() { return this.ready ? 5 : -1; }
               getCurrentTime() { return 0; }
               getVideoLoadedFraction() { return 0; }
@@ -207,7 +216,7 @@ test.describe('Audio trimmer', () => {
 
     const toggle = page.getByRole('switch', { name: 'Upload from Youtube Url' });
     if (!(await toggle.isChecked())) await toggle.click();
-    const link = 'https://www.youtube.com/watch?v=axvWJfDgsi4';
+    const link = 'https://m.youtube.com/watch?v=axvWJfDgsi4';
     const input = page.getByLabel('Youtube Link');
     await input.fill(link);
     if (browserName === 'webkit' && isMobile) await page.getByRole('button', { name: 'Tap to load video' }).click();
@@ -222,6 +231,39 @@ test.describe('Audio trimmer', () => {
     await expect(retry).toHaveCount(0);
     await expect(page.getByText(/verify the uploader site.*153/i)).toHaveCount(0);
     expect(requests).toBe(2);
+
+    const player = page.locator('.media-player[data-view-type="video"]');
+    const supportsFullscreen = await player.evaluate(
+      (el) => !!document.fullscreenEnabled && !!el.requestFullscreen && !!document.exitFullscreen
+    );
+    await expect(player.getByTitle('Toggle fullscreen')).toHaveCount(supportsFullscreen ? 1 : 0);
+    const buttons = player.locator('button');
+    await expect(buttons).toHaveCount(supportsFullscreen ? 5 : 4);
+    expect(
+      await player.evaluate((el) => {
+        const bounds = el.getBoundingClientRect();
+        return [...el.querySelectorAll('button')].every((button) => {
+          const rect = button.getBoundingClientRect();
+          return (
+            rect.left >= bounds.left &&
+            rect.right <= bounds.right &&
+            rect.bottom <= bounds.bottom &&
+            rect.top >= bounds.top
+          );
+        });
+      })
+    ).toBe(true);
+
+    await expect(page.locator('html')).toHaveAttribute('data-preview-cue', '2');
+    await input.fill('https://youtu.be/Wx2zxYrStQ6');
+    if (browserName === 'webkit' && isMobile) {
+      const tap = page.getByRole('button', { name: 'Tap to load video' });
+      await expect(tap).toBeVisible();
+      await expect(page.locator('html')).toHaveAttribute('data-preview-cue', '2');
+      await tap.click();
+    }
+    await expect(page.getByRole('textbox', { name: 'End', exact: true })).toHaveValue('00:12:00.0');
+    await expect(page.locator('html')).toHaveAttribute('data-preview-cue', '3');
   });
 
   test('scrub, trim end, and reset without console errors', async ({ authenticatedMedia: { page } }) => {

@@ -12,6 +12,7 @@ const extractYouTubeVideoIdFromUrl = (value: string): string | null => {
 
     switch (host) {
       case 'youtube.com':
+      case 'm.youtube.com':
       case 'youtube-nocookie.com':
         if (url.pathname === '/watch') {
           videoId = url.searchParams.get('v');
