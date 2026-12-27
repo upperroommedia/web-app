@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareCloudRunIdentity } from './temporal-prepare-cloud-identity.mjs';
-import { serverlessResourceNames } from './temporal-serverless-platform.mjs';
+import { serverlessResourceNames as currentNames, legacyServerlessResourceNames as serverlessResourceNames } from './temporal-serverless-platform.mjs';
 import { dispatchResourceNames } from './temporal-serverless-dispatch-resources.mjs';
 const buildId = 'a'.repeat(40), image = `us-central1-docker.pkg.dev/urm-app-staging/urm-temporal/worker@sha256:${'b'.repeat(64)}`;
 function platform() {
@@ -146,3 +146,58 @@ test('definite rejection remains recorded and cannot be resubmitted', async () =
   await assert.rejects(prepareCloudRunIdentity({ ...f.options, saved: f.saved }));
   assert.equal(f.events.filter(e => e.startsWith('save:rejected')).length, 1);
 });
+
+import { pinnedPrincipal, stagingDispatchAccounts } from './temporal-staging-identities.mjs';
+
+for (const kind of ['runner', 'scaler']) {
+  test(`reuses the original ${kind} across builds, re-reading the UID and key policy on resume`, async () => {
+    const f = fixture();
+    const binding = f.options.platform.roleBindings[1];
+    Object.assign(binding, currentNames(buildId, 'controls'));
+    const user = { ...pinnedPrincipal('controls', kind), projectId: 'urm-app-staging' };
+    let keys = [];
+    const api = async (url, method = 'GET') => {
+      assert.equal(method, 'GET');
+      assert.ok(url.includes('/serviceAccounts/' + user.email));
+      return url.endsWith('/keys?keyTypes=USER_MANAGED') ? { keys } : structuredClone(user);
+    };
+    const invoke = () => prepareCloudRunIdentity({ ...f.options, kind, api, saved: f.saved });
+    const first = await invoke();
+    assert.equal(first.account.uniqueId, user.uniqueId);
+    assert.equal((await invoke()).verifiedAt, first.verifiedAt);
+    assert.deepEqual(f.states.map(s => s.stage), ['planned','completed']);
+    keys = [{ name: 'unexpected' }];
+    await assert.rejects(invoke);
+    keys = [];
+    for (const change of [{disabled:true},{projectId:'urm-app'},{uniqueId:'111111111111111111111'},{description:'foreign'}]) {
+      const original = {...user};
+      Object.assign(user, change);
+      await assert.rejects(invoke);
+      Object.assign(user, original);
+    }
+    await assert.rejects(() => prepareCloudRunIdentity({...f.options,kind,api:async()=>{throw Object.assign(new Error(),{status:404})}}));
+    assert.equal(f.postCount, 0);
+  });
+}
+
+
+for (const kind of ['runner', 'event', 'scheduler']) {
+  test(`dispatch ${kind} reuses only its approved original unique ID without IAM writes`, async () => {
+    const f = fixture();
+    Object.assign(f.options.platform.dispatch, stagingDispatchAccounts());
+    const account = { projectId: 'urm-app-staging', ...pinnedPrincipal('dispatch', kind) };
+    const calls = [];
+    const api = async (url, method = 'GET') => {
+      calls.push(method);
+      assert(url.includes('/serviceAccounts/' + account.email));
+      return url.includes('/keys?') ? {} : { ...account };
+    };
+    const run = () => prepareCloudRunIdentity({ ...f.options, role: 'dispatch', kind, api, saved: f.saved });
+    const first = await run();
+    assert.equal(first.account.uniqueId, account.uniqueId);
+    assert.deepEqual(await run(), first);
+    account.uniqueId = '999999999999999999999';
+    await assert.rejects(run);
+    assert(calls.every(method => method === 'GET'));
+  });
+}

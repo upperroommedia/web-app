@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { prepareCloudRunRuntimeRole } from './temporal-prepare-runtime-role.mjs';
-import { serverlessResourceNames } from './temporal-serverless-platform.mjs';
+import { runtimeRolePreparationPlan, prepareCloudRunRuntimeRole } from './temporal-prepare-runtime-role.mjs';
+import { legacyServerlessResourceNames as serverlessResourceNames } from './temporal-serverless-platform.mjs';
 import { dispatchResourceNames } from './temporal-serverless-dispatch-resources.mjs';
 const buildId = 'a'.repeat(40), image = `us-central1-docker.pkg.dev/urm-app-staging/urm-temporal/worker@sha256:${'b'.repeat(64)}`;
 function platform() {
@@ -92,3 +92,29 @@ test('definite create rejection is retained and cannot be retried', async () => 
   await assert.rejects(prepareCloudRunRuntimeRole(f.options)); assert.equal(f.state.stage, 'rejected');
   await assert.rejects(prepareCloudRunRuntimeRole({ ...f.options, saved: f.state })); assert.equal(attempts, 1);
 });
+
+import { pinnedPrincipal, stagingRolePair } from './temporal-staging-identities.mjs';
+
+for (const role of ['controls', 'orchestration', 'search', 'images', 'email']) {
+  for (const surface of ['project', ...(['controls','orchestration','images'].includes(role) ? ['storage'] : [])]) {
+    test(`reuse ${role} ${surface} only on exact pinned definition and matching readback`, async () => {
+      const f = fixture(role, surface);
+      const binding = f.options.platform.roleBindings.find(b => b.role === role);
+      Object.assign(binding, stagingRolePair(role));
+      const identity = f.options.identityReceipt.identityState;
+      identity.account = pinnedPrincipal(role, 'runner');
+      identity.plan.email = identity.account.email;
+      const plan = runtimeRolePreparationPlan(f.options);
+      assert.equal(plan.schemaVersion, 2);
+      assert.equal(plan.request.roleId, `tw_${role}_${surface}_44e714d222eabd42114c`);
+      f.native = { name: 'projects/urm-app-staging/roles/' + plan.request.roleId, ...structuredClone(plan.request.role), etag: 'pinned' };
+      const first = await prepareCloudRunRuntimeRole(f.options);
+      assert.equal(first.stage, 'completed');
+      assert.deepEqual(await prepareCloudRunRuntimeRole({ ...f.options, saved: f.state }), first);
+      f.native.includedPermissions.push('iam.serviceAccounts.actAs');
+      await assert.rejects(prepareCloudRunRuntimeRole({ ...f.options, saved: f.state }));
+      await assert.rejects(prepareCloudRunRuntimeRole(f.options));
+      assert.equal(f.creates, 0);
+    });
+  }
+}

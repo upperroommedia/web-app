@@ -1,5 +1,7 @@
 # Temporal platform
 
+For the current serverless staging setup, see [worker service accounts and quota checks](../../docs/temporal/STAGING_SERVICE_ACCOUNTS.md).
+
 ## Hosting comparison, checked 2026-10-12
 
 Temporal Cloud is the selected orchestration service. Production and staging namespaces are active in GCP `us-central1`, matching both Firebase App Hosting backends. Each namespace uses a single region with no disaster-recovery replica. The staging worker server and all five enabled worker roles are deployed. Original-run restart, zero-activity history replay, routing and live monitoring verification pass; application dispatch remains disabled pending application cutover. Production worker infrastructure has not yet been provisioned.

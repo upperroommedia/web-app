@@ -1,9 +1,10 @@
+import { pinnedPrincipal } from './temporal-staging-identities.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { verifyCloudRunDispatchConfiguration } from './temporal-release-dispatch.mjs';
 import { serverlessResourceNames } from './temporal-serverless-platform.mjs';
 import {
-  dispatchResourceNames,
+  dispatchResourceNames, stagingDispatchResourceNames, dispatchIdentityOptions,
   renderServerlessDispatchService,
   renderServerlessDispatchWakeups,
 } from './temporal-serverless-dispatch-resources.mjs';
@@ -50,16 +51,18 @@ function profile() {
   };
 }
 
-function fixture() {
+function fixture(fixed=false) {
   const platform = profile();
+  if(fixed)Object.assign(platform.dispatch,stagingDispatchResourceNames(buildId));
   const config = {
     projectId: platform.firebaseProjectId,
     region: 'us-central1',
     buildId,
     image,
     apiKeyVersion: platform.dispatch.apiKeyVersion,
+    ...dispatchIdentityOptions(platform),
   };
-  const service = renderServerlessDispatchService(config, 'enabled', { audience: `https://${platform.dispatch.serviceId}-251680231116.us-central1.run.app`, eventSubject: '12345678901234567891', schedulerSubject: '12345678901234567892' });
+  const service = renderServerlessDispatchService(config, 'enabled', { audience: `https://${platform.dispatch.serviceId}-251680231116.us-central1.run.app`, eventSubject: fixed ? pinnedPrincipal('dispatch','event').uniqueId : '12345678901234567891', schedulerSubject: fixed ? pinnedPrincipal('dispatch','scheduler').uniqueId : '12345678901234567892' });
   Object.assign(service, {
     uid: 'service-uid',
     etag: 'service-etag',
@@ -106,6 +109,10 @@ function fixture() {
     if (url.startsWith('https://cloudresourcemanager.')) { assert.equal(method,'POST'); assert.deepEqual(body,{options:{requestedPolicyVersion:3}}); return managedPolicy; }
     assert.equal(method, 'GET');
     assert.equal(body, undefined);
+    if (fixed) for (const kind of ['runner','event','scheduler']) {
+      const account = pinnedPrincipal('dispatch',kind);
+      if(url.endsWith('/serviceAccounts/'+account.email)) return {...account,projectId:'urm-app-staging'};
+    }
     for (const [email, uniqueId] of [[platform.dispatch.eventServiceAccount, '12345678901234567891'], [platform.dispatch.schedulerServiceAccount, '12345678901234567892']])
       if (url === `https://iam.googleapis.com/v1/projects/urm-app-staging/serviceAccounts/${email}`) return { email, uniqueId, projectId: 'urm-app-staging' };
     if (url.includes(':getIamPolicy')) return policy;
@@ -262,4 +269,20 @@ test('Scheduler attempts can advance while the exact enabled job configuration s
   f.scheduler.description = 'A different ownership annotation';
   const changed = await verifyCloudRunDispatchConfiguration(f.platform, f.api);
   assert.notEqual(changed.scheduler.configurationSHA256, second.scheduler.configurationSHA256);
+});
+
+test('versioned service uses all three original principals with the new audience',async()=>{
+  const f=fixture(true);
+  const proof=await verifyCloudRunDispatchConfiguration(f.platform,f.api);
+  assert.equal(proof.triggers.length,2);
+  assert.equal(f.service.template.serviceAccount,pinnedPrincipal('dispatch','runner').email);
+  for(const kind of ['runner','event','scheduler']){
+    const wrong=async(...args)=>{
+      const value=await f.api(...args);
+      return args[0].endsWith('/serviceAccounts/'+pinnedPrincipal('dispatch',kind).email) ? {...value,uniqueId:'000000000000000000000'} : value;
+    };
+    await assert.rejects(verifyCloudRunDispatchConfiguration(f.platform,wrong));
+  }
+  f.platform.dispatch.eventServiceAccount=dispatchResourceNames(buildId).eventServiceAccount;
+  await assert.rejects(verifyCloudRunDispatchConfiguration(f.platform,f.api));
 });

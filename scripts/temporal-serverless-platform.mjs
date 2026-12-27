@@ -1,10 +1,11 @@
+import { stagingRolePair, usesStagingRolePair } from './temporal-staging-identities.mjs';
 // Offline construction only. The release controller must prove native handoff,
 // exact CI/image provenance and IAM before executing any returned command.
 const projectId = 'urm-app-staging';
 const region = 'us-central1';
 const commit = /^[a-f0-9]{40}$/;
 const roles = { orchestration: 'o', controls: 'c', media: 'm', email: 'e', images: 'i', search: 's' };
-export function serverlessResourceNames(buildId, role) {
+export function legacyServerlessResourceNames(buildId, role) {
   if (typeof buildId !== 'string' || !commit.test(buildId)) throw new Error('A full source commit is required');
   if (typeof role !== 'string' || !Object.hasOwn(roles, role))
     throw new Error('An explicit reviewed worker role is required');
@@ -16,8 +17,15 @@ export function serverlessResourceNames(buildId, role) {
     invokerServiceAccount: `ts-${roles[role]}-${buildId.slice(0, 20)}@${projectId}.iam.gserviceaccount.com`,
   };
 }
+export function serverlessResourceNames(buildId, role) {
+  return { ...legacyServerlessResourceNames(buildId, role), ...stagingRolePair(role) };
+}
 function validateBinding(config) {
-  const names = serverlessResourceNames(config.buildId, config.role);
+  // Describing an incumbent still needs the original, complete pair. Never
+  // accept mixed generations, unrelated accounts or a caller-supplied suffix.
+  const names = usesStagingRolePair(config)
+    ? serverlessResourceNames(config.buildId, config.role)
+    : legacyServerlessResourceNames(config.buildId, config.role);
   const fields = [
     'projectId',
     'region',
