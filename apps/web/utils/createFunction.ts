@@ -1,5 +1,6 @@
 import * as Sentry from '@sentry/react';
-import functions, { httpsCallable } from '../firebase/functions';
+import { stagingReadUrl } from './stagingRead';
+import functions, { httpsCallable, httpsCallableFromURL } from '../firebase/functions';
 import { SUBSPLASH_MEDIA_ITEM_NOT_FOUND_CODE } from '@upperroom/contracts/addToList';
 import { parseLockBusyDetails } from './callableConcurrency';
 
@@ -179,11 +180,31 @@ const mergeCallableDataWithMetadata = <T, M extends object>(data: T, options?: C
 export const createFunctionV2 = <T = unknown, R = unknown, M extends object = CallableMutationMetadata>(
   name: string
 ): ((data: T, options?: CallableCallOptions<M>) => Promise<R>) => {
-  const callable = httpsCallable<T, R>(
+  const readUrl = stagingReadUrl(
+    name,
+    functions?.app?.options?.projectId,
+    typeof window === 'undefined' ? '' : window.location.origin,
+    process.env.NODE_ENV === 'development' || process.env.NEXT_PUBLIC_FIREBASE_DEMO_EMULATORS === 'true'
+  );
+  const sharedRead = readUrl ? httpsCallableFromURL<T, R>(functions, readUrl) : undefined;
+  const original = httpsCallable<T, R>(
     functions,
     name,
     name === 'uploadtosoundcloud' ? { timeout: 600_000 } : name === 'addtolist' ? { timeout: 195_000 } : undefined
   );
+  const callable = sharedRead
+    ? async (data: T) => {
+        try {
+          return await sharedRead(data);
+        } catch (error) {
+          // A stale page can outlive a Hosting rollback. Never retry a denial or a mutation.
+          const code = getErrorCode(error);
+          if (code !== 'functions/not-found' && code !== 'functions/unavailable') throw error;
+          return original(data);
+        }
+      }
+    : original;
+
   return async (data: T, options?: CallableCallOptions<M>) => {
     const payload = mergeCallableDataWithMetadata(data, options);
     return Sentry.startSpan({ name: `firebase.callable.${name}`, op: 'firebase.callable' }, async () => {

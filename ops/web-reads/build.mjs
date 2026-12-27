@@ -1,5 +1,4 @@
 import { createRequire } from 'node:module';
-
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 
@@ -23,7 +22,15 @@ await build({
       setup(ctx) {
         // Keep error reporting and the Firestore transport off the Auth-only startup path.
         ctx.onResolve({ filter: /[/]handleError$/ }, ({ importer }) => {
-          if (importer.startsWith(root + 'functions/src/') && !importer.endsWith('/handleError.ts')) {
+          if (
+            [
+              'listUsers',
+              'getUsersByIds',
+              'roleRequests/listRoleRequests',
+              'speakerRequests/listSpeakerRequests',
+              'invites/listInvites',
+            ].some((name) => importer === root + 'functions/src/' + name + '.ts')
+          ) {
             return { path: local.resolve('./lazyError.ts') };
           }
         });

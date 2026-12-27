@@ -9,6 +9,7 @@ commit=$(git rev-parse HEAD)
 [[ "${GITHUB_SHA:-$commit}" == "$commit" ]]
 npm ci --prefix ops/web-reads --ignore-scripts --no-audit --no-fund
 node ops/web-reads/build.mjs
+node --test ops/web-reads/startup.test.cjs
 # Ignore unrelated web changes. Include the deployment settings in the revision identity.
 digest=$(cat ops/web-reads/{Dockerfile,.dockerignore,package*.json,dist/index.cjs,deploy.sh} | sha256sum | cut -c1-40)
 if [[ "$(gcloud run services describe web-reads --region="$region" --project="$project" --format='value(metadata.labels.web-reads-source)' 2>/dev/null || true)" == "$digest" ]]; then

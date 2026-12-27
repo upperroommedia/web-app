@@ -26,6 +26,13 @@ read_secret() {
   gcloud secrets versions access latest --project="$project" --secret="$1"
 }
 pnpm run build:packages
+config=firebase.web.json
+if [[ "$project" == "urm-app-staging" ]]; then
+  bash ops/web-reads/deploy.sh
+  config=firebase.web.staging.generated.json
+  trap 'rm -f -- "$config"' EXIT
+  node ops/web-reads/hosting.cjs > "$config"
+fi
 (
   NEXT_PUBLIC_ALGOLIA_APP_ID=$(read_secret ALGOLIA_APP_ID)
   NEXT_PUBLIC_SENTRY_DSN=$(read_secret WEB_APP_SENTRY_DSN)
@@ -45,4 +52,4 @@ fi
 pnpm exec firebase emulators:exec --only hosting --project demo-temporal-ci --config firebase.web.json \
   'node scripts/tests/static-web-smoke.mjs --hosting-emulator'
 GITHUB_SHA="$commit" node scripts/temporal-deploy-guard.mjs --project "$project" -- \
-  pnpm exec firebase deploy --only hosting --config firebase.web.json --project "$project" --non-interactive
+  pnpm exec firebase deploy --only hosting --config "$config" --project "$project" --non-interactive
