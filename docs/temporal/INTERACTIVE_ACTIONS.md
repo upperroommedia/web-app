@@ -15,7 +15,7 @@ The staging entry point is `submitDurableJob`. It verifies the actor, canonicali
 | Invitations, claims, role changes, speaker resolution and mutation | Durable account, identity and provider work | Wait for authoritative permissions and identity changes. Avoid granting access from a pending result. |
 | Indexing, catalog generation, email, backfills, maintenance and orphan review | Durable background work | Keep these off the page load path. Surface failures to the appropriate operator. |
 
-The table distinguishes existing routing from the recommended feedback for each action. The current change covers draft saves, completion feedback and Series visibility. It does not rewrite all of the other screens.
+The table distinguishes existing routing from the recommended feedback for each action. The current change covers draft saves, completion feedback, Series visibility and queued Series deletion. The Series page follows the submitted delete by ID, marks a pending row on return and keeps other rows usable. It does not rewrite all of the other screens.
 
 ## Decision rules
 
@@ -30,3 +30,11 @@ The table distinguishes existing routing from the recommended feedback for each 
 On December 27, 2026, the first Series create reached Temporal at 06:12:18 UTC. The first workflow task started at 06:13:14, and its first activity started at 06:14:33. The Series write finished at 06:14:36. A second create reached Temporal at 06:13:16 and finished at the same time. Both writes succeeded. The previous UI attached the listener to the dialog and read the list once. A closed dialog could leave the empty state visible indefinitely.
 
 For a new local draft, verify one canonical record, one succeeded activity and no corresponding outbox dispatch. Retry the same request, then test a different payload with the same request ID. For a linked edit, check that the previous local record stays intact until the workflow settles. The tests live in `functions/src/temporal/admission.integration.test.ts` and `apps/web/tests/player-clear-on-upload.spec.ts`.
+
+### Hosted verification on December 27
+
+The hosted staging test created one empty draft in 2.27 seconds from click to visible row, including a 1.83 second callable POST. Firestore confirmed one document and one completed job at the same commit time with no dispatch. A reload showed exactly one matching row. This was one warm request.
+
+The subsequent delete waited 33 seconds for the workflow worker and 96 seconds for the controls worker. The local deletion finished in about two seconds. Its success step was recorded before validation rejected the deletion count, so the workflow reported a failure even though the draft was gone. Check the actual record and provider evidence before resubmitting any such request.
+
+The job store validates each additional publishing summary against its action and scalar type. The cases in `packages/orchestration/src/job-store.test.ts` exercise a successful step followed by the result and final status. This fix needs to be in the running worker image. Deploying Hosting or a callable alone does not update a worker or rewrite prior workflow history.

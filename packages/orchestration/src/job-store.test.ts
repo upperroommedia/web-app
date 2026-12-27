@@ -1087,3 +1087,54 @@ describe('private staging email capture projection through the real store valida
     await expect(store.project(captureRef, { state: 'succeeded' })).rejects.toThrow('provenance');
   });
 });
+
+describe('publishing entity outcomes', () => {
+  const forKind = async (kind: CreateDurableJobInput['kind']) => {
+    const { firestore } = memoryFirestore();
+    const store = createDurableJobStore({ firestore, projectId: 'staging' });
+    await firestore.runTransaction(async (tx) => {
+      store.createInTransaction(tx, admission({ kind }));
+    });
+    await store.project(ref, { state: 'running' });
+    await store.recordStep(ref, { id: 'entity', label: 'entity', state: 'succeeded', attempt: 1 });
+    return store;
+  };
+  test.each([
+    ['series.delete', { seriesId: 's', deletedCount: 0 }],
+    ['list.delete', { listId: 'l', deletedCount: 2 }],
+    ['list.reconcile', { listId: 'l', marked: true }],
+    ['list.reconcile', { listId: 'l', hasDrift: false }],
+    ['list.reconcile', { listId: 'l', updatedCount: 1, importedCount: 2 }],
+    ['speaker.mutate', { speakerId: 'sp', removedFromSermonsCount: 3 }],
+    ['series.membership', { seriesId: 's', addedCount: 3 }],
+    ['series.membership', { seriesId: 's', removedCount: 7 }],
+    ['series.membership', { seriesId: 's', processed: 8 }],
+    ['list.membership', { listId: 'l', processed: 1 }],
+    ['list.publish', { listId: 'l', processed: 1 }],
+    ['series.publish', { seriesId: 's', processed: 0 }],
+  ] as const)('records the completed entity step and %s result', async (kind, result) => {
+    const store = await forKind(kind);
+    await store.project(ref, { result });
+    await expect(store.project(ref, { state: 'succeeded', result })).resolves.toMatchObject({
+      state: 'succeeded',
+      result,
+    });
+  });
+  test.each([
+    ['series.delete', { deletedCount: -1 }],
+    ['series.delete', { deletedCount: 0.5 }],
+    ['series.delete', { deletedCount: '0' }],
+    ['series.delete', { deletedCount: Number.MAX_SAFE_INTEGER + 1 }],
+    ['series.create', { deletedCount: 0 }],
+    ['series.delete', { hasDrift: true }],
+    ['list.reconcile', { hasDrift: 'false' }],
+    ['list.reconcile', { marked: false }],
+    ['list.reconcile', { importedCount: null }],
+    ['series.membership', { processed: { raw: 'private' } }],
+    ['series.publish', { rawResponse: 'private' }],
+  ] as const)('rejects unexpected or malformed %s results', async (kind, result) => {
+    const store = await forKind(kind);
+    await expect(store.project(ref, { result })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    expect((await store.loadJob(ref)).result).toBeUndefined();
+  });
+});

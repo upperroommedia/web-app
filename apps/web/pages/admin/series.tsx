@@ -26,7 +26,8 @@ import Typography from '@mui/material/Typography';
 import CircularProgress from '@mui/material/CircularProgress';
 import { createFunctionV2 } from '../../utils/createFunction';
 import Alert from '@mui/material/Alert';
-import { useVisibleJobs } from '../../hooks/useDurableJobs';
+import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
+import { useDurableJob, useVisibleJobs } from '../../hooks/useDurableJobs';
 import { submitDurableIntent } from '../../utils/durableJobs';
 import Link from '../../routing/Link';
 import Card from '@mui/material/Card';
@@ -81,7 +82,43 @@ const getErrorMessage = (error: unknown, fallbackMessage: string): string => {
   return fallbackMessage;
 };
 
+type SeriesDeletion = { uid: string; jobId: string; seriesId: string; name: string };
+
+// Follow the exact accepted request until it settles. A removed row or a job
+// falling out of the shared active window does not prove the cleanup succeeded.
+function SeriesDeleteStatus({
+  request,
+  onSettled,
+}: {
+  request: SeriesDeletion;
+  onSettled: (request: SeriesDeletion, succeeded: boolean) => void;
+}) {
+  const { job, stale, error, loading } = useDurableJob(request.jobId);
+  const matching =
+    job?.kind === 'series.delete' &&
+    job.entity.type === 'series' &&
+    job.entity.id === request.seriesId &&
+    job.requestedBy === request.uid;
+  useEffect(() => {
+    if (!stale && !error && matching && job && isDurableJobTerminal(job.state)) {
+      onSettled(request, job.state === 'succeeded');
+    }
+  }, [job, matching, stale, error, request, onSettled]);
+  const uncertain = error || (!loading && (stale || !matching));
+  const attention = job?.state === 'needs_attention' || job?.state === 'waiting_for_auth';
+  return (
+    <Alert role="status" severity={uncertain || attention ? 'warning' : 'info'} sx={{ mb: 1 }}>
+      {uncertain
+        ? 'Checking deletion status for “' + request.name + '”. Please don’t submit again.'
+        : attention
+        ? 'Deletion of “' + request.name + '” needs review.'
+        : 'Deleting “' + request.name + '”… You can leave this page.'}
+    </Alert>
+  );
+}
+
 interface SeriesListItemRowProps {
+  deletionPending: boolean;
   series: Series;
   isAdmin: boolean;
   currentUserId: string | undefined;
@@ -97,6 +134,7 @@ const SeriesListItemRow = memo(function SeriesListItemRow({
   currentUserId,
   owner,
   disableButtons,
+  deletionPending,
   onEdit,
   onDelete,
 }: SeriesListItemRowProps) {
@@ -183,6 +221,11 @@ const SeriesListItemRow = memo(function SeriesListItemRow({
               >
                 {series.name}
               </Typography>
+              {deletionPending && (
+                <Typography role="status" variant="caption" color="text.secondary">
+                  Deletion pending
+                </Typography>
+              )}
               <Box
                 sx={{
                   display: 'flex',
@@ -409,13 +452,30 @@ const AdminSeriesPage = () => {
   const [deleteSeriesPopup, setDeleteSeriesPopup] = useState<boolean>(false);
   const [selectedSeries, setSelectedSeries] = useState<Series | undefined>();
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
-  const disableButtons = isDeleting;
+  const [deletions, setDeletions] = useState<SeriesDeletion[]>([]);
+  const [unconfirmed, setUnconfirmed] = useState<SeriesDeletion[]>([]);
+  const settleDelete = useCallback((request: SeriesDeletion, succeeded: boolean) => {
+    setDeletions((previous) => previous.filter((item) => item.jobId !== request.jobId));
+    if (succeeded) {
+      // Filter results after the first page are fetched once and have no listener.
+      setSeriesList((previous) => previous.filter((item) => item.id !== request.seriesId));
+    } else {
+      setUnconfirmed((previous) => [...previous.filter((item) => item.jobId !== request.jobId), request]);
+    }
+  }, []);
 
   const isAdmin = user?.isAdmin() ?? false;
 
   // Share the existing bounded activity stream. A draft accepted by an older
   // backend remains visible even when its dialog closes during a worker start.
   const { jobs: activeJobs } = useVisibleJobs(true);
+  const myDeletions = deletions.filter((request) => request.uid === user?.uid);
+  const pendingDeleteIds = new Set([
+    ...myDeletions.map((request) => request.seriesId),
+    ...activeJobs
+      .filter((job) => job.kind === 'series.delete' && job.entity.type === 'series')
+      .map((job) => job.entity.id),
+  ]);
   const pendingCreates = activeJobs.filter(
     (job) =>
       job.kind === 'series.create' &&
@@ -563,16 +623,19 @@ const AdminSeriesPage = () => {
   }, [isAdmin, filteredSeries, user?.uid]);
 
   const handleSeriesDelete = async () => {
-    if (!selectedSeries) return;
+    if (!selectedSeries || !user || isDeleting || pendingDeleteIds.has(selectedSeries.id)) return;
 
     try {
       setIsDeleting(true);
 
-      await submitDurableIntent({
+      const receipt = await submitDurableIntent({
         kind: 'series.delete',
         entity: { type: 'series', id: selectedSeries.id },
         payload: { input: {} },
       });
+      const request = { uid: user.uid, jobId: receipt.jobId, seriesId: selectedSeries.id, name: selectedSeries.name };
+      setDeletions((previous) => [...previous.filter((item) => item.jobId !== request.jobId), request]);
+      setUnconfirmed((previous) => previous.filter((item) => item.seriesId !== request.seriesId));
       setDeleteSeriesPopup(false);
     } catch (err: unknown) {
       console.error('Error deleting series:', err);
@@ -698,6 +761,21 @@ const AdminSeriesPage = () => {
               </FormControl>
             </Box>
 
+            {myDeletions.map((request) => (
+              <SeriesDeleteStatus key={request.jobId} request={request} onSettled={settleDelete} />
+            ))}
+            {unconfirmed
+              .filter((request) => request.uid === user.uid)
+              .map((request) => (
+                <Alert
+                  key={request.jobId}
+                  severity="warning"
+                  sx={{ mb: 1 }}
+                  onClose={() => setUnconfirmed((previous) => previous.filter((item) => item.jobId !== request.jobId))}
+                >
+                  Couldn’t confirm deletion of “{request.name}”. Check the Series before trying again.
+                </Alert>
+              ))}
             {pendingCreates.map((job) => (
               <Alert
                 key={job.jobId}
@@ -752,7 +830,10 @@ const AdminSeriesPage = () => {
                       isAdmin={isAdmin}
                       currentUserId={user?.uid}
                       owner={series.ownerId ? ownerById[series.ownerId] : undefined}
-                      disableButtons={disableButtons}
+                      disableButtons={
+                        pendingDeleteIds.has(series.id) || (isDeleting && selectedSeries?.id === series.id)
+                      }
+                      deletionPending={pendingDeleteIds.has(series.id)}
                       onEdit={handleEditSeries}
                       onDelete={handleDeleteSeriesClick}
                     />
@@ -768,6 +849,7 @@ const AdminSeriesPage = () => {
       {deleteSeriesPopup && (
         <DeleteEntityPopup
           entityBeingDeleted="series"
+          itemName={selectedSeries?.name}
           handleDelete={handleSeriesDelete}
           deleteConfirmationPopup={deleteSeriesPopup}
           setDeleteConfirmationPopup={setDeleteSeriesPopup}

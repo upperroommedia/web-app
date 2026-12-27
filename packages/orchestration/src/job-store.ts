@@ -421,6 +421,20 @@ const SAFE_RESULT_KEYS = new Set([
   'deliveryTransport',
   'externalDelivery',
 ]);
+// These are public, action-specific summaries from publishing/entityMutations.
+// Keep them out of the generic scalar allowlist. A malformed count, a boolean
+// in the wrong job or any arbitrary provider data must still be rejected.
+const ENTITY_RESULT_FIELDS: Partial<Record<DurableJobKind, Record<string, 'count' | 'boolean' | 'true'>>> = {
+  'list.delete': { deletedCount: 'count' },
+  'series.delete': { deletedCount: 'count' },
+  'speaker.mutate': { removedFromSermonsCount: 'count' },
+  'list.reconcile': { marked: 'true', hasDrift: 'boolean', updatedCount: 'count', importedCount: 'count' },
+  'series.membership': { addedCount: 'count', removedCount: 'count', processed: 'count' },
+  'list.membership': { processed: 'count' },
+  'list.publish': { processed: 'count' },
+  'series.publish': { processed: 'count' },
+};
+
 const UNSAFE_KEYS =
   /(?:password|secret|token|credential|cookie|authorization|signed.?url|smtp|private.?key|body|html|plaintext|buffer|bytes|stack|response)/i;
 function invalid(message: string): never {
@@ -685,7 +699,13 @@ function validatePatch(patch: DurableJobPatch, job: DurableJob): void {
     )
       invalid('Invalid stopped result descriptor');
     for (const [key, value] of Object.entries(patch.result)) {
-      if (!SAFE_RESULT_KEYS.has(key) || UNSAFE_KEYS.test(key)) invalid(`Unsafe result field ${key}`);
+      const fields = ENTITY_RESULT_FIELDS[job.kind];
+      const type = fields && Object.prototype.hasOwnProperty.call(fields, key) ? fields[key] : undefined;
+      if ((!type && !SAFE_RESULT_KEYS.has(key)) || UNSAFE_KEYS.test(key)) invalid(`Unsafe result field ${key}`);
+      if (type === 'count' && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0))
+        invalid(`Invalid result count ${key}`);
+      if (type === 'boolean' && typeof value !== 'boolean') invalid(`Invalid result flag ${key}`);
+      if (type === 'true' && value !== true) invalid(`Invalid result marker ${key}`);
       if (key === 'sourceJobId' && (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)))
         invalid('Invalid source job id');
       if (
