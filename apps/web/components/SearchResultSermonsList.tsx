@@ -16,7 +16,11 @@ import { sermonConverter } from '../types/Sermon';
 import { Sermon } from '../types/SermonTypes';
 import { useCollection } from 'react-firebase-hooks/firestore';
 import { normalizeAlgoliaSermonHit, type AlgoliaSermonHit } from '../utils/algolia/searchRecords';
-import { hasPendingSermonLeavingSearch, reconcileAdminSermonSearchResults } from '../utils/sermonSearchResults';
+import {
+  hasPendingSermonLeavingSearch,
+  reconcileAdminSermonSearchResults,
+  sermonResultCount,
+} from '../utils/sermonSearchResults';
 import { useVisibleJobs } from '../hooks/useDurableJobs';
 import { trackedSermons } from '../utils/sermonActivity';
 import useAuth from '../context/user/UserContext';
@@ -199,12 +203,9 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
     [hiddenSermonIdSet, hits]
   );
   const visibleHitIds = useMemo(() => normalizedHits.map((hit) => hit.id), [normalizedHits]);
-  const refinementList = (indexUiState as { refinementList?: Record<string, string[]> }).refinementList ?? {};
-  const hasActiveRefinements = Object.values(refinementList).some((values) => values.length > 0);
-  const currentPage = typeof indexUiState.page === 'number' ? indexUiState.page : 0;
-  const showPendingOverlay = !indexUiState.query && !hasActiveRefinements && currentPage === 0;
-  // Both windows share the existing sidebar and card listeners. Only the first
-  // unfiltered page needs the extra bounded set of verified sermon documents.
+  const { query: searchText, refinementList } = indexUiState;
+  // Filtering the already verified first page must not resubscribe on each keystroke.
+  const showPendingOverlay = results.page === 0;
   const active = useVisibleJobs(true);
   const recent = useVisibleJobs();
   const [clock, setClock] = useState(() => Date.now());
@@ -262,6 +263,8 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
     () =>
       reconcileAdminSermonSearchResults({
         algoliaHits: normalizedHits,
+        searchText,
+        filters: refinementList,
         tracked,
         pendingSermons: (pendingSermons ?? []).filter((sermon) => !hiddenSermonIdSet.has(sermon.id)),
         pendingSermonsServerConfirmed,
@@ -275,6 +278,8 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
       hiddenSermonIdSet,
       liveSermonsById,
       normalizedHits,
+      searchText,
+      refinementList,
       tracked,
       pendingSermons,
       pendingSermonsServerConfirmed,
@@ -315,13 +320,30 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
     HYDRATION_SKELETON_DELAY_MS
   );
   const shouldShowEmptyState =
-    shouldRenderHits &&
+    hasSettledResults &&
+    (!showPendingOverlay || pendingSermonsServerConfirmed) &&
+    !verificationFailed &&
+    !trackedLive.verificationFailed &&
     !isHydratingVisibleHits &&
     visibleAlgoliaHits.length === 0 &&
     (!showPendingOverlay || visiblePendingSermons.length === 0);
 
+  const extraRows = visiblePendingSermons.filter(({ id }) => !visibleHitIds.includes(id)).length;
+  const waiting =
+    !hasSettledResults ||
+    (!displayRows.length && (!shouldShowEmptyState || trackedIds.some((id) => !trackedLive.resolvedIds.has(id))));
   return (
-    <Box display="flex" justifyContent="start" flex={3} overflow="hidden" {...props}>
+    <Box display="flex" flexDirection="column" justifyContent="start" flex={3} overflow="hidden" {...props}>
+      <Typography
+        variant="subtitle1"
+        sx={{ px: { xs: 1, sm: 1.5 }, fontSize: { xs: '0.65rem', sm: '0.8rem' }, color: 'text.secondary' }}
+      >
+        {status === 'error' || verificationFailed || pendingSermonsError || trackedLive.verificationFailed
+          ? 'Search incomplete'
+          : waiting
+          ? 'Loading...'
+          : sermonResultCount(results.nbHits, hits.length, displayRows.length, extraRows)}
+      </Typography>
       <List
         sx={{
           maxWidth: '1200px',
@@ -375,9 +397,9 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
           ))}
         {shouldShowHydrationSkeletons &&
           unresolvedVisibleHitIds.map((sermonId) => <SermonListCardSkeloten key={`hydrating-sermon-${sermonId}`} />)}
-        {shouldShowEmptyState && (
+        {shouldShowEmptyState && !waiting && (
           <Typography sx={{ px: { xs: 0.5, sm: 1 } }} color="text.secondary">
-            No sermons found. Upload a sermon to get started.
+            {searchText ? `No results for "${searchText}".` : 'No sermons found. Upload a sermon to get started.'}
           </Typography>
         )}
       </List>

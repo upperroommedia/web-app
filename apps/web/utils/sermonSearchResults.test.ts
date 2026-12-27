@@ -1,6 +1,10 @@
 import { createSermon } from '../types/Sermon';
 import { sermonStatusType } from '../types/SermonTypes';
-import { hasPendingSermonLeavingSearch, reconcileAdminSermonSearchResults } from './sermonSearchResults';
+import {
+  hasPendingSermonLeavingSearch,
+  reconcileAdminSermonSearchResults,
+  sermonResultCount,
+} from './sermonSearchResults';
 
 describe('reconcileAdminSermonSearchResults', () => {
   it('hides skeletal media recovery probes even when a stale index hit exists', () => {
@@ -272,4 +276,66 @@ test('refreshes a mounted search only for a removed pending sermon absent from i
   expect(hasPendingSermonLeavingSearch(earlier, now, ['new-sermon'], new Set())).toBe(false);
   expect(hasPendingSermonLeavingSearch(earlier, now, [], new Set(['new-sermon']))).toBe(false);
   expect(hasPendingSermonLeavingSearch(now, now, [], new Set())).toBe(false);
+});
+
+describe('server-confirmed uploads during search', () => {
+  const pending = createSermon({
+    id: 'pending',
+    title: 'A Time of Prière',
+    description: 'Waiting patiently',
+    subtitle: 'Morning',
+    speakers: [{ id: 's', name: 'David Aboud', images: [], sermonCount: 1 }],
+    topics: ['Faith'],
+    searchPending: true,
+  });
+  const other = createSermon({ id: 'other', title: 'Another sermon' });
+  const input = {
+    algoliaHits: [],
+    pendingSermons: [pending],
+    tracked: [other],
+    pendingSermonsServerConfirmed: true,
+    showPendingOverlay: true,
+    hasSettledResults: true,
+    liveSermonsById: {},
+    resolvedLiveSermonIds: new Set<string>(),
+  };
+  it.each(['a  TIME of priere', 'prière', 'waiting', 'Morning', 'David Abou', 'faith', 'priere David'])(
+    'matches %s without unrelated pinned work',
+    (searchText) => {
+      expect(reconcileAdminSermonSearchResults({ ...input, searchText }).visiblePendingSermons).toEqual([pending]);
+    }
+  );
+  it('respects all selected facets, exclusions and server verification', () => {
+    const filters = {
+      'speakers.name': ['Other', 'David Aboud'],
+      'status.soundCloud': [pending.status.soundCloud],
+      'status.subsplash': [pending.status.subsplash],
+    };
+    const filtered = { ...input, filters, searchText: 'time' };
+    expect(reconcileAdminSermonSearchResults(filtered).visiblePendingSermons).toEqual([pending]);
+    for (const field of [...Object.keys(filters), 'unsupported']) {
+      expect(
+        reconcileAdminSermonSearchResults({ ...filtered, filters: { ...filters, [field]: ['unrelated'] } }).displayRows
+      ).toEqual([]);
+    }
+    expect(
+      reconcileAdminSermonSearchResults({ ...filtered, pendingSermonsServerConfirmed: false }).displayRows
+    ).toEqual([]);
+    expect(reconcileAdminSermonSearchResults({ ...filtered, showPendingOverlay: false }).displayRows).toEqual([]);
+    expect(
+      reconcileAdminSermonSearchResults({
+        ...filtered,
+        tracked: [pending],
+        resolvedLiveSermonIds: new Set(['pending']),
+        liveSermonsById: { pending },
+        algoliaHits: [pending],
+      }).displayRows
+    ).toHaveLength(1);
+  });
+  it('counts verified matches without adding a pinned result to an unknown later page', () => {
+    expect(sermonResultCount(0, 0, 1, 1)).toBe('1 result found');
+    expect(sermonResultCount(1, 1, 1, 0)).toBe('1 result found');
+    expect(sermonResultCount(2, 2, 3, 1)).toBe('3 results found');
+    expect(sermonResultCount(32, 20, 21, 1)).toBe('32 indexed · 1 recent shown first');
+  });
 });

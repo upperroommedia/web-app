@@ -1,6 +1,43 @@
 import { Sermon, sermonStatusType } from '../types/SermonTypes';
 
+type SermonFilters = Record<string, readonly string[]>;
+
+function normalizeSearch(text: string) {
+  return text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().trim().replace(/\s+/g, ' ');
+}
+
+// The first page can include server-confirmed uploads before the search index
+// catches up. Never put unrelated recent activity into a filtered result.
+function matchesRecent(sermon: Sermon, terms: string[], filters: SermonFilters) {
+  const speakers = (sermon.speakers ?? []).map((speaker) => speaker.name);
+  for (const [field, values] of Object.entries(filters)) {
+    if (!values.length) continue;
+    if (field === 'speakers.name') {
+      if (!speakers.some((name) => values.includes(name))) return false;
+    } else if (field === 'status.subsplash') {
+      if (!values.includes(sermon.status.subsplash)) return false;
+    } else if (field === 'status.soundCloud') {
+      if (!values.includes(sermon.status.soundCloud)) return false;
+    } else return false;
+  }
+  if (!terms.length) return true;
+  const text = normalizeSearch(
+    [sermon.title, sermon.subtitle, sermon.description, ...speakers, ...(sermon.topics ?? [])].join(' ')
+  );
+  return terms.every((term) => text.includes(term));
+}
+
+export function sermonResultCount(total: number, pageHits: number, rows: number, additional: number) {
+  // With multiple pages a pinned sermon might already be indexed on another
+  // page. Only report a combined total when we can deduplicate the whole set.
+  if (total > pageHits && additional) return `${total} indexed · ${additional} recent shown first`;
+  const count = total <= pageHits ? rows : total;
+  return `${count} ${count === 1 ? 'result' : 'results'} found`;
+}
+
 interface ReconcileAdminSermonSearchResultsInput {
+  searchText?: string;
+  filters?: SermonFilters;
   algoliaHits: Sermon[];
   pendingSermons: Sermon[];
   tracked?: Sermon[];
@@ -31,6 +68,8 @@ export const reconcileAdminSermonSearchResults = ({
   algoliaHits,
   pendingSermons,
   tracked = [],
+  searchText = '',
+  filters = {},
   pendingSermonsServerConfirmed,
   showPendingOverlay,
   hasSettledResults,
@@ -51,11 +90,14 @@ export const reconcileAdminSermonSearchResults = ({
       .map((sermon) => sermon.id)
   );
 
+  const terms = normalizeSearch(searchText).split(' ').filter(Boolean);
+  const matches = (sermon: Sermon) => matchesRecent(sermon, terms, filters);
   const pending =
     showPendingOverlay && pendingSermonsServerConfirmed
       ? pendingSermons
           .map((sermon) => (resolvedLiveSermonIds.has(sermon.id) ? liveSermonsById[sermon.id] : sermon))
           .filter(isVisibleSermon)
+          .filter(matches)
           .filter((sermon) => {
             if (!hasSettledResults) {
               return true;
@@ -70,7 +112,7 @@ export const reconcileAdminSermonSearchResults = ({
           })
       : [];
 
-  const pinned = showPendingOverlay ? tracked.filter(isVisibleSermon) : [];
+  const pinned = showPendingOverlay ? tracked.filter(isVisibleSermon).filter(matches) : [];
   const pinnedIds = new Set(pinned.map((item) => item.id));
   const visiblePendingSermons = [...pinned, ...pending.filter((item) => !pinnedIds.has(item.id))];
   const visiblePendingIds = new Set(visiblePendingSermons.map((sermon) => sermon.id));
