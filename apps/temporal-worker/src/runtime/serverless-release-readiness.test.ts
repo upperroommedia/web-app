@@ -159,3 +159,30 @@ test('the reconciled pool and serving revision accept the documented numbered wo
     verifyServerlessPool(binding, dotted, { ...revision, name: name.replace('/revisions/', '/foreign/') })
   ).toThrow();
 });
+
+test('a native split leaf belongs to the exact verified staging revision', () => {
+  const { binding, pool, revision } = fixture();
+  const leaf = revision.name.split('/').at(-1)!;
+  pool.instanceSplitStatuses[0].revision = leaf;
+  expect(verifyServerlessPool(binding, pool, revision).revisionUid).toBe(revision.uid);
+  for (const name of [leaf + '-other', 'foreign/' + leaf, revision.name.replace('urm-app-staging', 'urm-app')]) {
+    pool.instanceSplitStatuses[0].revision = name;
+    expect(() => verifyServerlessPool(binding, pool, revision)).toThrow();
+  }
+});
+
+test('stable staging runners stay role scoped and cannot stand in for a media build', () => {
+  const { binding, pool, revision } = fixture();
+  const runnerServiceAccount = 'tw-c-44e714d222eabd42114c@urm-app-staging.iam.gserviceaccount.com';
+  const fixed = { ...binding, runnerServiceAccount };
+  expect(() => verifyServerlessPool(fixed, pool, revision)).toThrow();
+  expect(verifyServerlessPool(fixed, pool, { ...revision, serviceAccount: runnerServiceAccount }).revisionUid).toBe(revision.uid);
+  expect(() => validateServerlessRoleBinding({ ...fixed, runnerServiceAccount: runnerServiceAccount.replace('tw-c-', 'tw-e-') })).toThrow();
+  const media = {
+    ...fixed, role: 'media' as const, poolName: binding.poolName.replace('controls', 'media'),
+    deploymentName: binding.deploymentName.replace('controls', 'media'),
+    runnerServiceAccount: runnerServiceAccount.replace('tw-c-', 'tw-m-'),
+  };
+  expect(() => validateServerlessRoleBinding(media)).toThrow();
+  expect(() => validateServerlessRoleBinding({ ...media, runnerServiceAccount: binding.runnerServiceAccount.replace('tw-c-', 'tw-m-') })).not.toThrow();
+});

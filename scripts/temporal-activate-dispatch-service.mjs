@@ -5,7 +5,7 @@ import { dispatchPreparationAuthority } from './temporal-dispatch-authority.mjs'
 import { normalizeStagingResourceName as normalize } from './temporal-preparation-resources.mjs';
 import { observeCloudRunDispatchService } from './temporal-release-dispatch.mjs';
 import { verifyDispatchManagedAgents } from './temporal-dispatch-managed-agents.mjs';
-import { renderServerlessDispatchService, renderServerlessDispatchWakeups } from './temporal-serverless-dispatch-resources.mjs';
+import { dispatchIdentityOptions, renderServerlessDispatchService, renderServerlessDispatchWakeups } from './temporal-serverless-dispatch-resources.mjs';
 const fail = () => { throw new Error('CLOUD_RUN_DISPATCH_ACTIVATION_UNCONFIRMED'); };
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const hash = /^[a-f0-9]{64}$/;
@@ -35,7 +35,7 @@ export async function activateCloudRunDispatchService(options) {
     deploymentName, runnerServiceAccount, image }) => ({ projectId, region, namespace, role, buildId, poolName,
     deploymentName, runnerServiceAccount, image }));
   const config = { projectId: 'urm-app-staging', region: 'us-central1', buildId: platform.workerBuildId,
-    image: platform.workerImage, apiKeyVersion: settings.apiKeyVersion };
+    image: platform.workerImage, ...dispatchIdentityOptions(platform), apiKeyVersion: settings.apiKeyVersion };
   const desired = renderServerlessDispatchService(config, 'enabled', { audience: authority.original.service.uri,
     eventSubject: options.eventReceipt.identityState.account.uniqueId, schedulerSubject: options.schedulerReceipt.identityState.account.uniqueId });
   desired.annotations = { ...authority.original.plan.body.annotations, 'urm.upperroom.media/activation': operationId };

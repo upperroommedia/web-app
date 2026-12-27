@@ -1,3 +1,4 @@
+import { usesStagingRolePair, pinnedRuntimeRole } from './temporal-staging-identities.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { proofDigest } from './temporal-release-runtime.mjs';
 import { validateCloudRunReleasePlatform } from './temporal-release-cloud-run.mjs';
@@ -64,10 +65,16 @@ export function runtimeRolePreparationPlan({ platform, role, surface, settings, 
       title: `Temporal staging ${role} ${surface}`, stage: 'GA', includedPermissions,
       description: `urm-runtime-role:${operationId}:${proofDigest({ releaseId, evidenceDigest, build: platform.workerBuildId, role, surface, includedPermissions })}`,
     } } };
+  if (usesStagingRolePair(binding)) {
+    const pinned = pinnedRuntimeRole(role, surface);
+    plan.schemaVersion = 2;
+    plan.request.roleId = pinned.roleId;
+    plan.request.role.description = pinned.description;
+  }
   return plan;
 }
 
-/** Create-only definition. No IAM binding is installed here. Unknown create ACK
+/** Pinned role definitions are read only. New definitions are create-only. Unknown create ACK
  * remains fenced; a matching role name or body is never creation authority.
  */
 export async function prepareCloudRunRuntimeRole({ platform, role, surface, settings, operationId, releaseId,
@@ -90,8 +97,20 @@ export async function prepareCloudRunRuntimeRole({ platform, role, surface, sett
       !['planned', 'attempted', 'acknowledged', 'rejected', 'completed'].includes(state.stage))) fail();
     if (state === undefined) { state = { plan, stage: 'planned' }; await save(state); }
     if (state.stage === 'rejected' || state.stage === 'attempted') fail(); // No inferred create ACK or automatic resend.
-    await verify(state.stage === 'planned');
+    const initial = await verify(state.stage === 'planned');
     const url = `https://iam.googleapis.com/v1/${project}/roles/${plan.request.roleId}`;
+    if (plan.schemaVersion === 2) {
+      if (!['planned','completed'].includes(state.stage)) fail();
+      const prerequisites = initial;
+      const observed = nativeRole(plan, await api(url));
+      if (state.stage === 'planned') {
+        state = {plan, stage:'completed', prerequisites, nativeRole:observed,
+          scope:'read-only verification of pinned role definition', verifiedAt:new Date().toISOString()};
+        await save(state);
+      } else if (state.prerequisites?.runnerUniqueId !== prerequisites.runnerUniqueId ||
+          !isDeepStrictEqual(state.nativeRole, observed) || !Number.isFinite(Date.parse(state.verifiedAt))) fail();
+      return state;
+    }
     if (state.stage === 'planned') {
       try { await api(url); fail(); } catch (error) { if (error?.status !== 404) throw error; }
       const prerequisites = await verify(true);

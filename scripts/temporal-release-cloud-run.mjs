@@ -1,3 +1,4 @@
+import { usesStagingDispatch, usesStagingRolePair, verifyPinnedPrincipal } from './temporal-staging-identities.mjs';
 import {
   mediaRecoveryAttestationCommitIsTimely,
   mediaRecoveryAttestedWorkExpiry,
@@ -55,7 +56,7 @@ import { verifyWorkerWake } from './temporal-verify-worker-wake.mjs';
 import { observeTraditionalKubernetes } from './temporal-traditional-kubernetes.mjs';
 import { attachWorkerCompute } from './temporal-attach-worker-compute.mjs';
 import { observeNamespaceComputeIsolation, observeNamespaceWorkerCompute } from './temporal-compute-isolation.mjs';
-import { dispatchResourceNames } from './temporal-serverless-dispatch-resources.mjs';
+import { dispatchResourceNames, stagingDispatchResourceNames } from './temporal-serverless-dispatch-resources.mjs';
 
 
 const roles = ['orchestration', 'controls', 'media', 'email', 'images', 'search'];
@@ -89,7 +90,7 @@ export function validateCloudRunReleasePlatform(platform, peer) {
       !platform.workerRoles.includes(binding.role) || seen.has(binding.role)) fail();
     seen.add(binding.role);
   }
-  const names = dispatchResourceNames(platform.workerBuildId);
+  const names = usesStagingDispatch(platform.dispatch) ? stagingDispatchResourceNames(platform.workerBuildId) : dispatchResourceNames(platform.workerBuildId);
   if (!platform.dispatch || Object.keys(platform.dispatch).sort().join(',') !== [...Object.keys(names), 'apiKeyVersion'].sort().join(',') ||
     typeof platform.dispatch.apiKeyVersion !== 'string' || !/^[1-9][0-9]{0,18}$/.test(platform.dispatch.apiKeyVersion) ||
     Object.entries(names).some(([key, value]) => platform.dispatch[key] !== value)) fail();
@@ -851,6 +852,7 @@ export async function verifyCloudRunScalerPolicies(platform, api, selectedRoles)
           identities.has(account.uniqueId)
         )
           throw new Error('invalid account');
+        if (usesStagingRolePair(binding)) verifyPinnedPrincipal(binding.role, kind, account);
         identities.add(account.uniqueId);
         observed[kind] = { email, uniqueId: account.uniqueId };
       }

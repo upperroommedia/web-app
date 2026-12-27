@@ -132,8 +132,10 @@ export function validateServerlessRoleBinding(binding: ServerlessRoleBinding): v
     binding.poolName !== `urm-worker-${binding.role}-${binding.buildId.slice(0, 20)}` ||
     binding.deploymentName !==
       (binding.role === 'orchestration' ? 'urm-worker-staging' : `urm-worker-${binding.role}-staging`) ||
-    binding.runnerServiceAccount !==
-      `tw-${short[binding.role]}-${binding.buildId.slice(0, 20)}@urm-app-staging.iam.gserviceaccount.com` ||
+    (binding.runnerServiceAccount !==
+      `tw-${short[binding.role]}-${binding.buildId.slice(0, 20)}@urm-app-staging.iam.gserviceaccount.com` &&
+      (binding.role === 'media' || binding.runnerServiceAccount !==
+        `tw-${short[binding.role]}-44e714d222eabd42114c@urm-app-staging.iam.gserviceaccount.com`)) ||
     !/^us-central1-docker\.pkg\.dev\/urm-app-staging\/urm-temporal\/worker@sha256:[a-f0-9]{64}$/.test(binding.image)
   )
     fail();
@@ -175,7 +177,7 @@ export function verifyServerlessPool(binding: ServerlessRoleBinding, rawPool: un
     )
       fail();
     if (split.type === 'INSTANCE_SPLIT_ALLOCATION_TYPE_REVISION' || !allowDefault || split.revision)
-      if (normalize(split.revision) !== revisionName) fail();
+      if (normalize(split.revision) !== revisionName && split.revision !== revisionName.slice(revisionParent.length)) fail();
   };
   if (!Array.isArray(desired) || desired.length > 1) fail();
   if (desired.length) oneSplit(desired[0], true);

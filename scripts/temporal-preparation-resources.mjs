@@ -1,6 +1,6 @@
 import { validateCloudRunReleasePlatform } from './temporal-release-cloud-run.mjs';
 import { renderServerlessWorkerPool } from './temporal-serverless-resources.mjs';
-import { renderServerlessDispatchService } from './temporal-serverless-dispatch-resources.mjs';
+import { dispatchIdentityOptions, renderServerlessDispatchService } from './temporal-serverless-dispatch-resources.mjs';
 /** Native metadata helpers shared by guarded workload preparation paths.
  * Receipts are private immutable operation records, not descriptor assertions.
  */
@@ -25,7 +25,7 @@ export function renderPreparationWorkload(platform, role, settings) {
       !Array.isArray(settings.runtimeSecrets) || settings.runtimeSecrets.length) fail();
     return { type: 'service', runner: platform.dispatch.runnerServiceAccount,
       body: renderServerlessDispatchService({ projectId: platform.firebaseProjectId, region: platform.cloudRegion,
-        buildId: platform.workerBuildId, image: platform.workerImage, apiKeyVersion: settings.apiKeyVersion }, 'disabled') };
+        buildId: platform.workerBuildId, image: platform.workerImage, ...dispatchIdentityOptions(platform), apiKeyVersion: settings.apiKeyVersion }, 'disabled') };
   }
   const binding = platform.roleBindings.find(binding => binding.role === role);
   if (!binding) fail();

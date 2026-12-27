@@ -1,3 +1,4 @@
+import { pinnedPrincipal, usesStagingRolePair } from '../../temporal-staging-identities.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { serverlessResourceNames } from '../../temporal-serverless-platform.mjs';
 import { dispatchResourceNames } from '../../temporal-serverless-dispatch-resources.mjs';
@@ -68,7 +69,7 @@ export function controlsBootstrapFixture(role='controls',scope={}) {
     ['scaler', b.invokerServiceAccount, '22222222222222222222'],
   ]) {
     const plan = { operationId: randomUUID(), releaseId, evidenceDigest, kind, email, role, buildId };
-    receipts[kind] = receipt(plan, { account: { email, uniqueId, description: `owned-${kind}` } });
+    receipts[kind] = receipt(plan, { account: usesStagingRolePair(b) ? pinnedPrincipal(role, kind) : { email, uniqueId, description: `owned-${kind}` } });
   }
   const body = renderServerlessWorkerPool(b, settings),
     poolId = randomUUID();

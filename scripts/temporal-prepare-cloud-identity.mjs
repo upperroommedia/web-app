@@ -1,3 +1,4 @@
+import { usesStagingDispatch, usesStagingRolePair, pinnedPrincipal, verifyPinnedPrincipal } from './temporal-staging-identities.mjs';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -14,6 +15,13 @@ function identityPlan({ platform, role, kind, operationId, creator, evidenceDige
     !/^[a-f0-9]{64}$/.test(evidenceDigest ?? '')) fail();
   const email = preparationIdentityEmail(platform, role, kind);
   const accountId = email.split('@')[0];
+  const binding = platform.roleBindings.find(item => item.role === role);
+  if (role === 'dispatch' ? usesStagingDispatch(platform.dispatch) : binding && usesStagingRolePair(binding)) {
+    const expected = pinnedPrincipal(role, kind);
+    if (expected.email !== email) fail();
+    return {schemaVersion: 2, operationId, creator, buildId: platform.workerBuildId, role, kind, email, evidenceDigest,
+      resource: `projects/urm-app-staging/serviceAccounts/${email}`, expected};
+  }
   const marker = digest({ operationId, build: platform.workerBuildId, image: platform.workerImage, role, kind, evidenceDigest });
   return { schemaVersion: 1, operationId, creator, buildId: platform.workerBuildId, role, kind, email, evidenceDigest,
     resource: `projects/urm-app-staging/serviceAccounts/${email}`,
@@ -57,7 +65,7 @@ async function creationAudit(plan, attempt, current, api) {
   return { insertId: matches[0].insertId, timestamp: matches[0].timestamp, auditSHA256: digest(matches[0]) };
 }
 
-/** Connected account-only preparation. It creates no key, grant, pool, worker,
+/** Verify an existing role identity or create a dedicated build account. No key, grant, pool, worker,
  * compute association, dispatch wake or phase transition. Save callbacks are the
  * release operator's snapshot-fenced transactions, not caller-supplied descriptor code.
  */
@@ -77,6 +85,19 @@ export async function prepareCloudRunIdentity(options) {
       try { return await api(`https://iam.googleapis.com/v1/${plan.resource}`); }
       catch (error) { if (error?.status === 404) return null; throw error; }
     };
+    if (plan.schemaVersion === 2) {
+      if (!['planned','completed'].includes(state.stage)) fail();
+      const account = verifyPinnedPrincipal(plan.role, plan.kind, await read());
+      const keys = await api(`https://iam.googleapis.com/v1/${plan.resource}/keys?keyTypes=USER_MANAGED`);
+      if (!keys || keys.nextPageToken || !Array.isArray(keys.keys ?? []) || keys.keys?.length) fail();
+      if (state.stage === 'planned') {
+        state = {plan, stage: 'completed', account, verifiedAt: new Date().toISOString()};
+        await save(state);
+      } else if (!isDeepStrictEqual(state.account, account) || !Number.isFinite(Date.parse(state.verifiedAt))) fail();
+      return {schemaVersion: 2, operationId: plan.operationId, role: plan.role, kind: plan.kind, account,
+        evidenceDigest: plan.evidenceDigest, verifiedAt: state.verifiedAt, identitySHA256: digest(plan.expected),
+        scope: 'read-only verification of pinned role identity'};
+    }
     if (state.stage === 'planned') {
       if (await read()) fail(); // Never adopt a pre-existing similarly named identity.
       state = { plan, stage: 'attempted', attemptedAt: new Date().toISOString() };

@@ -1,3 +1,4 @@
+import { pinnedPrincipal, stagingRolePair, stagingDispatchAccounts } from '../temporal-staging-identities.mjs';
 import test from 'node:test';
 import { saveDiagnosticWakeCheckpoint,pulseDiagnosticOutbox,pulseDiagnosticWake } from '../temporal-diagnostic-wake.mjs';
 import { armCloudRunDispatchDiagnostic } from '../temporal-dispatch-diagnostic.mjs';
@@ -9,7 +10,7 @@ import { prepareCloudRunIdentity } from '../temporal-prepare-cloud-identity.mjs'
 import { mediaPoolPreSendAbortReason, mediaPoolSendFenceVersion } from '../temporal-prepare-cloud-pool.mjs';
 import { saveDispatchActivationCheckpoint, saveDispatchEventarcCycleCheckpoint, saveDispatchSchedulerCycleCheckpoint, saveEventarcAuditPreparationCheckpoint, saveDispatchWakeStopCheckpoint, saveDispatchAccessPreparationCheckpoint, saveDispatchServicePreparationCheckpoint, saveIdentityPreparationCheckpoint, savePoolPreparationCheckpoint, saveSecretAccessPreparationCheckpoint, saveScalerAccessPreparationCheckpoint, saveFirestoreAccessPreparationCheckpoint, saveRuntimeRolePreparationCheckpoint, saveRuntimeAccessPreparationCheckpoint } from '../temporal-preparation-checkpoint.mjs';
 import { assertNativeSnapshot,nativeSnapshotProof } from '../temporal-release-runtime.mjs';
-import { serverlessResourceNames } from '../temporal-serverless-platform.mjs';
+import { legacyServerlessResourceNames as serverlessResourceNames } from '../temporal-serverless-platform.mjs';
 import { dispatchResourceNames } from '../temporal-serverless-dispatch-resources.mjs';
 const harness = JSON.parse(readFileSync(new URL('../../firebase.test.json', import.meta.url)));
 if (process.env.FIRESTORE_EMULATOR_HOST !== `127.0.0.1:${harness.emulators.firestore.port}`) throw new Error('DEDICATED_TEST_EMULATOR_REQUIRED');
@@ -26,7 +27,8 @@ function platform() {
     roleBindings: workerRoles.map(role => ({ projectId: 'urm-app-staging', region: 'us-central1', namespace: 'urm-app-staging.qwejt', buildId, role, ...serverlessResourceNames(buildId, role), image, maxInstances: 1, stabilizationSeconds: 180 })) };
 }
 
-for (const subject of [{ role: 'controls', kind: 'runner' }, { role: 'dispatch', kind: 'event' }]) test(`${subject.role}/${subject.kind} native checkpoint fences control/state drift before create and preserves completed identity receipt`, async () => {
+for (const reuse of [false, true])
+for (const subject of [{ role: 'controls', kind: 'runner' }, { role: 'dispatch', kind: 'event' }]) test(`${subject.role}/${subject.kind} native checkpoint fences drift before ${reuse?'reuse':'create'} and preserves the identity receipt`, async () => {
   const app = initializeApp({ projectId: 'demo-preparation-checkpoint' }, randomUUID()), db = getFirestore(app);
   try {
     for (const drift of ['control', 'state', 'none']) {
@@ -40,13 +42,20 @@ for (const subject of [{ role: 'controls', kind: 'runner' }, { role: 'dispatch',
       let ownedOperation = nativeSnapshotProof(await lockRef.get());
       const expectedAuthority = { control: nativeSnapshotProof(await controlRef.get()), state: nativeSnapshotProof(await stateRef.get()) };
       let posts = 0, account, saves = 0;
-      const options = { platform: platform(), ...subject, creator: operatorPrincipal.email, operationId: id, evidenceDigest: 'f'.repeat(64),
+      const candidate = platform();
+      if (reuse) {
+        Object.assign(candidate.dispatch,stagingDispatchAccounts());
+        candidate.roleBindings.forEach(b=>Object.assign(b,stagingRolePair(b.role)));
+        account = {projectId:'urm-app-staging', ...pinnedPrincipal(subject.role,subject.kind)};
+      }
+      const options = { platform: candidate, ...subject, creator: operatorPrincipal.email, operationId: id, evidenceDigest: 'f'.repeat(64),
         save: async identityState => {
           // Race after the planned transaction but before the HTTP-authorizing attempted checkpoint.
           if (++saves === 2 && drift !== 'none') await (drift === 'control' ? controlRef : stateRef).update({ changedDuringEvidence: true });
           ownedOperation = await saveIdentityPreparationCheckpoint({ firestore: db, lockRef, controlRef, stateRef, immutableReceipt: receipt, ownedOperation, expectedAuthority, config, operationId: id, bindingDigest, operatorPrincipal, identityState });
         },
         api: async (url, method = 'GET', body) => {
+          if (reuse && method === 'GET' && url.endsWith('/keys?keyTypes=USER_MANAGED')) return {};
           if (method === 'GET') { if (!account) throw Object.assign(new Error('absent'), { status: 404 }); return account; }
           posts++;
           assert.equal((await lockRef.get()).get('cloudIdentityPreparation.stage'), 'attempted');
@@ -60,7 +69,7 @@ for (const subject of [{ role: 'controls', kind: 'runner' }, { role: 'dispatch',
         assert.equal((await receipt.get()).exists, false);
       } else {
         await prepareCloudRunIdentity(options);
-        assert.equal(posts, 1);
+        assert.equal(posts, reuse ? 0 : 1);
         const original = await receipt.get();
         assert.equal(original.get('identityState.stage'), 'completed');
         assert.equal(original.get('identityState.account.uniqueId'), account.uniqueId);

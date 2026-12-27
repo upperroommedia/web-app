@@ -26,6 +26,7 @@ import { createReleaseApi } from './temporal-release-api.mjs';
 import { verifyDispatchTemporalKeyIdentity } from './temporal-dispatch-key-identity.mjs';
 import { verifyCloudRunDispatchConfiguration } from './temporal-release-dispatch.mjs';
 import { verifyPreparationEvidence } from './temporal-preparation-evidence.mjs';
+import { checkStagingAccountCapacity } from './temporal-staging-quota.mjs';
 import { prepareCloudRunIdentity } from './temporal-prepare-cloud-identity.mjs';
 import { prepareCloudRunScalerAccess } from './temporal-prepare-scaler-access.mjs';
 import { prepareCloudRunRuntimeAccess } from './temporal-prepare-runtime-access.mjs';
@@ -1505,12 +1506,14 @@ await runWithCleanup(
             const currentOperation = await lockRef.get();
             assertNativeSnapshot(ownedOperation, currentOperation);
             const hasSaved = Object.prototype.hasOwnProperty.call(currentOperation.data(), 'cloudIdentityPreparation');
+            const savedIdentity = hasSaved ? currentOperation.get('cloudIdentityPreparation') : undefined;
+            if (!hasSaved || savedIdentity?.stage === 'planned') await checkStagingAccountCapacity(platform, api);
             if (hasSaved) cloudIdentityPending = true;
             const immutableReceipt = firestore.doc(`_control/temporalCloudIdentityPreparation-${operationId}`);
             const result = await prepareCloudRunIdentity({ platform, role: preparationArguments.role,
               kind: preparationArguments.kind, operationId, creator: operatorPrincipal.email,
               evidenceDigest: preparationArguments.digest, api,
-              saved: hasSaved ? currentOperation.get('cloudIdentityPreparation') : undefined,
+              saved: savedIdentity,
               save: async (identityState) => {
                 cloudIdentityPending = true;
                 ownedOperation = await saveIdentityPreparationCheckpoint({ firestore, lockRef, controlRef, stateRef,
@@ -1523,7 +1526,7 @@ await runWithCleanup(
               receipt.get('identityState.account.uniqueId') !== result.account.uniqueId)
               throw new Error('IDENTITY_PREPARATION_RECEIPT_UNCONFIRMED');
             cloudIdentityPending = false;
-            console.log(`Dedicated identity preparation recorded at ${immutableReceipt.path}; no grants or compute activation.`);
+            console.log(`Worker identity verification recorded at ${immutableReceipt.path}; no grants or compute activation.`);
           } else if (diagnosticStorageAction) {
             requirePhase(state, ['provider-usage-ready']);
             if (config.environment !== 'staging' || config.projectId !== 'urm-app-staging' ||
