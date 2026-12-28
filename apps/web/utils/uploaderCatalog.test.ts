@@ -80,14 +80,23 @@ describe('recoverable complete uploader catalog lookup', () => {
     });
     expect(data).toHaveLength(10000);
   });
+  it('produces the same destinations whether Latest or the category and topic arrive first', () => {
+    const defaults = [{ id: 'latest' }];
+    const derived = [{ id: 'category' }, { id: 'topic' }];
+    const late = applyLatestUploaderDefault(derived, defaults, true, false);
+    const early = [...applyLatestUploaderDefault([], defaults, true, false), ...derived];
+    expect(late).toEqual(early);
+    expect(applyLatestUploaderDefault(late, [{ id: 'latest' }], true, false)).toBe(late);
+    expect(applyLatestUploaderDefault(derived, defaults, true, true)).toBe(derived);
+  });
   it('never overwrites manual selection or clearing, including late defaults and retries', () => {
-    const defaults = ['latest'];
-    const manual = ['chosen'];
-    const cleared: string[] = [];
+    const defaults = [{ id: 'latest' }];
+    const manual = [{ id: 'chosen' }];
+    const cleared: typeof defaults = [];
     expect(applyLatestUploaderDefault(manual, defaults, true, true)).toBe(manual);
     expect(applyLatestUploaderDefault(cleared, defaults, true, true)).toBe(cleared);
     expect(applyLatestUploaderDefault(cleared, defaults, false, false)).toBe(cleared);
-    expect(applyLatestUploaderDefault(manual, defaults, true, false)).toBe(manual);
+    expect(applyLatestUploaderDefault(manual, defaults, false, false)).toBe(manual);
     expect(applyLatestUploaderDefault([], defaults, true, false)).toBe(defaults);
     expect(applyLatestUploaderDefault([], [], true, false)).toEqual([]);
   });

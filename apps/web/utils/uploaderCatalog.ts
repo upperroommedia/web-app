@@ -40,14 +40,18 @@ export async function readCompleteUploaderCatalog<T, Cursor>(
   }
 }
 
-/** Initial defaults may fill an untouched empty selection, but never undo an explicit clear. */
-export function applyLatestUploaderDefault<T>(
+/** Category, speaker and topic choices may arrive before Latest. Only a direct list edit overrides the default. */
+export function applyLatestUploaderDefault<T extends { id: string }>(
   previous: T[],
   defaults: T[],
   firstResolvedLoad: boolean,
   destinationsEdited: boolean
 ): T[] {
-  return firstResolvedLoad && !destinationsEdited && previous.length === 0 ? defaults : previous;
+  if (!firstResolvedLoad || destinationsEdited || !defaults.length) return previous;
+  if (!previous.length) return defaults;
+  const selected = new Set(previous.map((list) => list.id));
+  const missing = defaults.filter((list) => !selected.has(list.id));
+  return missing.length ? [...missing, ...previous] : previous;
 }
 
 /** An admitted upload keeps its server-owned intent and source-recovery path. */
