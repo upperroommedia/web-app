@@ -2,6 +2,7 @@ import { phase, milestone } from '../utils/pageTiming';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useHits, useInstantSearch } from 'react-instantsearch';
 import List from '@mui/material/List';
+import Button from '@mui/material/Button';
 import Box from '@mui/material/Box';
 import { BoxProps } from '@mui/system/Box';
 import useAudioPlayer from '../context/audio/audioPlayerContext';
@@ -163,7 +164,7 @@ interface SearchResultSermonListProps extends BoxProps {
 
 const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResultSermonListProps) => {
   const { hits } = useHits();
-  const { status, results, indexUiState, refresh } = useInstantSearch();
+  const { status, results, indexUiState, refresh } = useInstantSearch({ catchError: true });
   const { currentSermonId, setCurrentSermon } = useAudioPlayer();
   const { user } = useAuth();
   const playing = usePlaybackPlaying();
@@ -326,11 +327,12 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
       </Typography>
       <List aria-busy={waiting} sx={sermonListSx}>
         {status === 'error' && (
-          <Typography component="div">
-            <Box fontWeight="bold" display="inline">
-              Error: Algolia search errored please try again later
-            </Box>
-          </Typography>
+          <Box component="li" role="alert" sx={{ listStyle: 'none', px: 1 }}>
+            Search results couldn’t load.{' '}
+            <Button onClick={() => refresh()} size="small">
+              Retry search
+            </Button>
+          </Box>
         )}
         {pendingSermonsError && (
           <Typography color="error.main" sx={{ px: { xs: 0.5, sm: 1 } }}>
