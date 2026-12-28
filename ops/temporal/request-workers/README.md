@@ -1,0 +1,19 @@
+# Staging request workers
+
+The Firestore outbox and Temporal Cloud retain ownership of dispatch and workflow state. A separate Eventarc creation event asks the private router to wake the roles needed for the job. The router validates the event against the live job and outbox, then queues short, deduplicated Cloud Tasks requests. No user data is sent to Cloud Tasks. Search and its coordinator can start concurrently. The media queue hosts the audio coordinator, FFmpeg and its activities. Only YouTube acquisition calls the existing authenticated Moses renderer.
+
+Every minute Cloud Scheduler asks the router to check the current build's workflow and activity backlogs in Temporal. This catches dropped events, due timers, signals and retries. An empty report creates no tasks and invokes no workers. Recovery has the cost of a scheduled job, a small request and six version queries per minute. No instance reservations or idle worker polls are needed.
+
+## Deployment
+
+Use the staging release's verified role plans, immutable worker digest and actual release ID with `resources.cjs`. Generate separate Cloud Run v2 services from `worker(plan, releaseId, false)`. Pin each service to the same account, secret versions, provider sandbox and compute limits as that role. Do not deploy with public invocation. Give each role viewer access only on its own service to check native revision identity. The v1 execution record's compute group field is called `pool`. The `urm-http-` prefix identifies the actual service, and the UID and digest come from its native revision.
+
+Use the inherited dispatcher identity for the router. Give it invoker on the role services, enqueuer on the generated wake queue and act-as on itself for OIDC. Give only the existing Eventarc and Scheduler identities invoker on the router. Use the generated trigger, queue and scheduler job, bound to the verified service URLs. Send authenticated POST /check to each worker before enabling. The media check converts and probes a synthetic 22-second file. POST /wake holds a request through polling, in-flight work and drain. Default idle drain is 12 seconds. Service request deadlines are one hour, Cloud Tasks delivery deadlines are 30 minutes. An expired delivery can cause another wake. Temporal owns activity retries and the existing application fences still apply.
+
+## Transition and rollback
+
+While native autoscaling is attached, both paths can start. Never leave this overlap as the normal configuration. Verify the current deployment versions, protected reviews, IAM, event delivery, scheduler runs and backlog visibility before detaching the current build's default scaling groups. Wait for the old pools to reach zero. Preserve the pool templates and previous deployment versions. Check the regional ephemeral disk quota before any media rollout. Staging can hold one full media workspace. Drain and release an old allocation before relying on the new one.
+
+Before a pool-based successor or rollback, stop new admissions under the release guard, let service polls drain, ensure disk capacity is free and restore the exact recorded native compute bindings using the release plan. Verify queue types, build routing, timer and retry wakes before retiring the corresponding router. These additive services are tied to a completed staging release and refuse work after its release ID or compatibility build changes. The existing pool-based upgrade procedure requires the old bindings to be restored first.
+
+Run `node --test ops/temporal/request-workers/router.test.cjs` for routing, deduplication and resource guards. Exercise WorkerWakeProbe with all six roles without a Firestore event, then verify workflow histories, job projections, search receipts, private invocation, drained polls and zero allocation on the previous pools.
