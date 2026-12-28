@@ -5,13 +5,14 @@ import { Configure, InstantSearch } from 'react-instantsearch';
 import Stack from '@mui/material/Stack';
 import Button from '@mui/material/Button';
 import CustomPagination from './algoliaComponents/CustomPagination';
-import SearchResultSermonList from './SearchResultSermonsList';
+import SearchResultSermonList, { SermonRowsLoading, sermonListSx } from './SearchResultSermonsList';
 import CustomSearchBox from './algoliaComponents/CustomSearchBox';
 import Box from '@mui/material/Box';
 import CustomRefinementList from './algoliaComponents/CustomRefinementList';
 import useAuth from '../context/user/UserContext';
 import Typography from '@mui/material/Typography';
-import CircularProgress from '@mui/material/CircularProgress';
+import List from '@mui/material/List';
+import Skeleton from '@mui/material/Skeleton';
 import IconButton from '@mui/material/IconButton';
 import FilterIcon from '@mui/icons-material/FilterAlt';
 import AnimateHeight from 'react-animate-height';
@@ -118,6 +119,27 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
   const scope = JSON.stringify([user.uid, user.role, sermonSearchRevision]);
   const handleFilterToggle = useCallback(() => setShowFilters((prev) => !prev), []);
 
+  if (!searchClient && searchClientLoading && !searchClientError) {
+    return (
+      <Stack aria-label="Loading sermons" aria-busy="true" alignItems="center" gap={{ xs: 0.5, sm: 1 }}>
+        <Box sx={{ maxWidth: 1200, width: 1, pt: { xs: 0.5, sm: 1 }, px: { xs: 0, sm: 1 } }}>
+          <Skeleton variant="rounded" sx={{ height: { xs: 40, sm: 56 } }} />
+        </Box>
+        <Box sx={{ width: 1, pr: (theme) => ({ lg: `calc(300px + ${theme.spacing(1)})` }) }}>
+          <Typography
+            variant="subtitle1"
+            sx={{ px: { xs: 1, sm: 1.5 }, fontSize: { xs: '0.65rem', sm: '0.8rem' }, color: 'text.secondary' }}
+          >
+            Loading...
+          </Typography>
+          <List sx={sermonListSx}>
+            <SermonRowsLoading />
+          </List>
+        </Box>
+      </Stack>
+    );
+  }
+
   return (
     <>
       {searchClient ? (
@@ -173,13 +195,9 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
           justifyContent="center"
           alignItems="center"
         >
-          <Typography variant="h6">
-            {searchClientError ? 'Search unavailable' : searchClientLoading ? 'Loading' : 'Search paused'}
-          </Typography>
+          <Typography variant="h6">{searchClientError ? 'Search unavailable' : 'Search paused'}</Typography>
           {searchClientError ? (
             <Typography color="error">{searchClientError}</Typography>
-          ) : searchClientLoading ? (
-            <CircularProgress />
           ) : (
             <Button onClick={resume}>Resume search</Button>
           )}

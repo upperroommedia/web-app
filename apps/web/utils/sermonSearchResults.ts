@@ -30,7 +30,7 @@ function matchesRecent(sermon: Sermon, terms: string[], filters: SermonFilters) 
 export function sermonResultCount(total: number, pageHits: number, rows: number, additional: number) {
   // With multiple pages a pinned sermon might already be indexed on another
   // page. Only report a combined total when we can deduplicate the whole set.
-  if (total > pageHits && additional) return `${total} indexed · ${additional} recent shown first`;
+  if (total > pageHits && additional) return `${total} indexed · ${additional} recent outside this page`;
   const count = total <= pageHits ? rows : total;
   return `${count} ${count === 1 ? 'result' : 'results'} found`;
 }
@@ -112,27 +112,31 @@ export const reconcileAdminSermonSearchResults = ({
           })
       : [];
 
-  const pinned = showPendingOverlay ? tracked.filter(isVisibleSermon).filter(matches) : [];
-  const pinnedIds = new Set(pinned.map((item) => item.id));
-  const visiblePendingSermons = [...pinned, ...pending.filter((item) => !pinnedIds.has(item.id))];
-  const visiblePendingIds = new Set(visiblePendingSermons.map((sermon) => sermon.id));
+  // A job is evidence of recent activity, not a new upload. An indexed
+  // sermon keeps its verified document and rank even if its job arrives last.
+  const extras = new Map<string, Sermon>();
+  for (const sermon of pending) extras.set(sermon.id, sermon);
+  if (showPendingOverlay) {
+    for (const sermon of tracked) {
+      if (!resolvedLiveSermonIds.has(sermon.id) && !extras.has(sermon.id) && isVisibleSermon(sermon) && matches(sermon))
+        extras.set(sermon.id, sermon);
+    }
+  }
+  const visiblePendingSermons = [...extras.values()];
+  const visibleAlgoliaHits = hydratedAlgoliaHits.filter(({ id }) => !extras.has(id));
+  const rows = [...visiblePendingSermons.filter(({ id }) => !confirmedVisibleHitIds.has(id)), ...hydratedAlgoliaHits];
+  // Mirror the index's creation-time tie-breaker for unindexed uploads.
+  // Keep relevance ordering for actual searches.
+  if (!terms.length) rows.sort((a, b) => (b.createdAtMillis ?? 0) - (a.createdAtMillis ?? 0));
 
   return {
     confirmedVisibleHitIds,
     visiblePendingSermons,
-    visibleAlgoliaHits: hydratedAlgoliaHits.filter((sermon) => !visiblePendingIds.has(sermon.id)),
-    displayRows: [
-      ...visiblePendingSermons.map((sermon) => ({
-        sermon,
-        enableProcessingProgress: sermon.status.audioStatus === sermonStatusType.PROCESSING,
-      })),
-      ...hydratedAlgoliaHits
-        .filter((sermon) => !visiblePendingIds.has(sermon.id))
-        .map((sermon) => ({
-          sermon,
-          enableProcessingProgress: sermon.status.audioStatus === sermonStatusType.PROCESSING,
-        })),
-    ],
+    visibleAlgoliaHits,
+    displayRows: rows.map((sermon) => ({
+      sermon,
+      enableProcessingProgress: sermon.status.audioStatus === sermonStatusType.PROCESSING,
+    })),
   };
 };
 
@@ -146,4 +150,23 @@ export function hasPendingSermonLeavingSearch(
 ) {
   const hits = new Set(visibleHitIds);
   return [...previous].some((id) => !current.has(id) && !hits.has(id) && !hidden.has(id));
+}
+
+// Pending uploads and the viewer's job windows can change membership on page one.
+// Reveal them together with ranked rows, then allow background refreshes in place.
+export function sermonPageState(input: {
+  opened: boolean;
+  failed: boolean;
+  hasSettledResults: boolean;
+  artificial: boolean;
+  hitsVerified: boolean;
+  firstPage: boolean;
+  pendingVerified: boolean;
+  activityVerified: boolean;
+  trackedVerified: boolean;
+}) {
+  const overlaysReady = !input.firstPage || (input.pendingVerified && input.activityVerified && input.trackedVerified);
+  const ready = !input.failed && !input.artificial && input.hasSettledResults && input.hitsVerified && overlaysReady;
+  const waiting = !input.failed && !ready && (!input.opened || !input.hitsVerified || input.artificial);
+  return { ready, waiting };
 }
