@@ -165,7 +165,7 @@ const Uploader = (props: UploaderProps) => {
   const destinationEdited = useRef(false);
   const latestDefaultApplied = useRef(false);
   const [sermonList, setSermonListState] = useState<List[]>(props.existingList || []);
-  const setSermonList = useCallback<Dispatch<SetStateAction<List[]>>>((next) => {
+  const editDestinations = useCallback<Dispatch<SetStateAction<List[]>>>((next) => {
     // Explicit clearing is a choice too; neither a late default nor Retry may undo it.
     destinationEdited.current = true;
     setSermonListState(next);
@@ -360,8 +360,9 @@ const Uploader = (props: UploaderProps) => {
           setEmptyListWithLatest(defaults);
           const firstResolvedLoad = !latestDefaultApplied.current;
           latestDefaultApplied.current = true;
+          const manuallyEdited = destinationEdited.current;
           setSermonListState((previous) =>
-            applyLatestUploaderDefault(previous, defaults, firstResolvedLoad, destinationEdited.current)
+            applyLatestUploaderDefault(previous, defaults, firstResolvedLoad, manuallyEdited)
           );
         }
         setCatalogErrors((previous) => ({ ...previous, latest: !result.ok }));
@@ -707,7 +708,7 @@ const Uploader = (props: UploaderProps) => {
         updateSermon('subtitle', '');
         setSubtitleError(false, '');
         setSeriesError(false, '');
-        setSermonList((oldSermonList) => removeCategoryScopedLists(oldSermonList));
+        setSermonListState((oldSermonList) => removeCategoryScopedLists(oldSermonList));
       } else {
         setSelectedSeries(null);
         setSeriesError(false, '');
@@ -762,7 +763,7 @@ const Uploader = (props: UploaderProps) => {
     const latestListIds = new Set(emptyListWithLatest.map((list) => list.id));
     const nextDefaultLists = sermonList.filter((list) => latestListIds.has(list.id));
     setSermon(createEmptySermon(props.user.uid));
-    setSermonList(nextDefaultLists);
+    setSermonListState(nextDefaultLists);
     setSelectedSeries(null);
     setUploadAsSeries(false);
     setDate(new Date());
@@ -1194,7 +1195,7 @@ const Uploader = (props: UploaderProps) => {
           {/* <div style={{ width: '100%', display: 'flex', alignItems: 'center' }}>
             <ListSelector
               sermonList={sermonList}
-              setSermonList={setSermonList}
+              setSermonList={setSermonListState}
               listType={ListType.SERIES}
               subtitle={
                 sermon.subtitle !== '' ? subtitles.find((subtitle) => subtitle.name === sermon.subtitle) : undefined
@@ -1238,7 +1239,7 @@ const Uploader = (props: UploaderProps) => {
               <SubtitleSelector
                 subtitle={sermon.subtitle}
                 sermonList={sermonList}
-                setSermonList={setSermonList}
+                setSermonList={setSermonListState}
                 setSermon={setSermon}
                 subtitles={subtitles}
                 subtitleError={formErrors?.subtitle}
@@ -1257,7 +1258,7 @@ const Uploader = (props: UploaderProps) => {
                   <>
                     <BibleChapterSelector
                       sermonSubtitle={sermon.subtitle}
-                      setSermonList={setSermonList}
+                      setSermonList={setSermonListState}
                       selectedChapter={selectedChapter}
                       setSelectedChapter={setSelectedChapter}
                       bibleChapterError={formErrors?.bibleChapter}
@@ -1266,7 +1267,7 @@ const Uploader = (props: UploaderProps) => {
                     <SundayHomilyMonthSelector
                       sermonSubtitle={sermon.subtitle}
                       date={date}
-                      setSermonList={setSermonList}
+                      setSermonList={setSermonListState}
                       selectedSundayHomiliesMonth={selectedSundayHomiliesMonth}
                       setSelectedSundayHomiliesMonth={setSelectedSundayHomiliesMonth}
                       sundayHomiliesYear={sundayHomiliesYear}
@@ -1279,7 +1280,7 @@ const Uploader = (props: UploaderProps) => {
                 {sermon.subtitle === PASCHA_WEEK_STRING && (
                   <HolyWeekSelector
                     sermonSubtitle={sermon.subtitle}
-                    setSermonList={setSermonList}
+                    setSermonList={setSermonListState}
                     selectedHolyWeekYear={selectedHolyWeekYear}
                     setSelectedHolyWeekYear={setSelectedHolyWeekYear}
                     selectedHolyWeekDay={selectedHolyWeekDay}
@@ -1297,7 +1298,7 @@ const Uploader = (props: UploaderProps) => {
             sermonImages={sermon.images}
             updateSermon={updateSermon}
             setSermon={setSermon}
-            setSermonList={setSermonList}
+            setSermonList={setSermonListState}
             speakerError={formErrors?.speakers}
             setSpeakerError={setSpeakerError}
             showSpeakerRequestAction={!props.user.isAdmin()}
@@ -1309,7 +1310,7 @@ const Uploader = (props: UploaderProps) => {
           <div style={{ width: '100%', display: 'flex', alignItems: 'center' }}>
             <BundleListSelector
               sermonList={sermonList}
-              setSermonList={setSermonList}
+              setSermonList={setSermonListState}
               listType={ListType.TOPIC_LIST}
               error={formErrors?.topics}
               setError={setTopicsError}
@@ -1337,7 +1338,7 @@ const Uploader = (props: UploaderProps) => {
           </Box>
           {showAdvancedListConfig && (
             <div style={{ width: '100%', display: 'flex', alignItems: 'center' }}>
-              <ListSelector sermonList={sermonList} setSermonList={setSermonList} />
+              <ListSelector sermonList={sermonList} setSermonList={editDestinations} />
             </div>
           )}
         </Box>
