@@ -33,7 +33,7 @@ function memoryDb() {
         get: async (ref) => {
           assert.equal(wrote, false, 'all transaction reads precede writes');
           const data = records.get(ref.path);
-          return { exists: !!data, data: () => data };
+          return { ref, id: ref.path.split('/').at(-1), exists: !!data, data: () => data };
         },
         create(ref, data) {
           wrote = true;
@@ -120,6 +120,7 @@ function pauseSearch(db) {
 }
 test('trusted replacement-app staging document events durably converge during global/search pause', async () => {
   const db = memoryDb(); pauseSearch(db);
+  db.records.set(stagedDocument().documentPath,{title:'current'});
   await enqueueSearchIntent(db,stagedDocument());
   const job = [...db.records].find(([path])=>path.startsWith('durableJobs/'))[1];
   assert.equal(job.kind,'search.sync');
@@ -157,4 +158,43 @@ test('trusted document continuation does not broaden production pause behavior',
   const control=db.records.get('_control/temporalRelease'); control.admission='open';control.domains.search.admission='open';
   await enqueueSearchIntent(db,{...stagedDocument(),projectId:'urm-app',appId:'8OYPRODUCTION'});
   assert.equal([...db.records.keys()].filter(path=>path.startsWith('durableJobs/')).length,1);
+});
+
+test('burst of staging sermon writes reuses one queued sync, then fences the running generation', async () => {
+  const db = memoryDb();
+  const input = stagedDocument();
+  const jobs = () => [...db.records].filter(([key]) => key.startsWith('durableJobs/')).map(([, j]) => j);
+  async function admit(n, title, extra = {}) {
+    db.records.set(input.documentPath, {title, ...extra});
+    await enqueueSearchIntent(db, {...input,requestId:String(n)});
+  }
+  for(let i=0;i<9;i++) await admit(i,'version '+i);
+  assert.equal(jobs().length,1);
+  jobs()[0].state = 'running';
+  await admit(9, 'new edit');
+  assert.equal(jobs().length,2);
+  const active = jobs()[1];
+  active.state = 'succeeded';
+  const instance = require('../lib/staging-search.json').instances.find(row => row.instanceId === input.instanceId);
+  const hash = value => require('node:crypto').createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const id = input.documentPath.split('/')[1];
+  db.records.set('_algoliaSyncLocks/'+active.entity.id, {lastObjectId:id, confirmedSearchSave:{
+    schemaVersion:1, confirmedForJobId:active.jobId, objectId:id,
+    targetDigest:hash([input.projectId,input.appId,instance.indexName,input.instanceId,input.documentPath,
+      instance.collectionPath,instance.fields.join(','),'','',instance.recordPolicy]),
+    recordDigest:hash({objectID:id,path:input.documentPath,title:'new edit'}),
+  }});
+  await admit(11,'new edit',{searchPending:false});
+  assert.equal(jobs().length,2);
+  await admit(12,'new edit',{status:{audioStatus:'PROCESSED'}});
+  assert.equal(jobs().length,3);
+  db.records.delete(input.documentPath);
+  await enqueueSearchIntent(db,{...input,requestId:'deleted',previousObjectId:'current-document'});
+  assert.equal(jobs().length,4);
+  jobs()[3].state = 'running';
+  await admit(13,'recreated');
+  assert.equal(jobs().length,5);
+  jobs()[4].state = 'failed';
+  await admit(14,'recreated');
+  assert.equal(jobs().length,6);
 });

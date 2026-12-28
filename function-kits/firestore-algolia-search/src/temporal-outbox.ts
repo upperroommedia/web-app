@@ -1,6 +1,16 @@
 import { createHash } from 'node:crypto';
+import { extract } from './records';
 import stagingSearch from './staging-search.json';
 import type { Firestore } from 'firebase-admin/firestore';
+
+// Wire-compatible with the worker's confirmed Algolia task receipt.
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([key, child]) => [key, canonical(child)]));
+}
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
 
 export const temporalSearchEnabled = () => process.env.TASK_ORCHESTRATOR_SEARCH === 'temporal';
 export async function assertLegacySearchOwnership(
@@ -75,13 +85,50 @@ export async function enqueueSearchIntent(
       ['open', 'paused'].includes(control.admission) && ['open', 'paused'].includes(domain.admission);
     if ((control.admission !== 'open' || domain.admission !== 'open') && !pausedDocumentContinuation)
       throw new Error('New search admissions are paused');
+    // Only the reviewed staging sermon index uses the document ID without
+    // transformations. Read the live projection, never a possibly stale event.
+    // A queued sync persists "running" BEFORE reading the document. Reading
+    // both here makes a concurrent worker claim conflict and retry this tx.
+    const latest = entitySnapshot.data();
+    let previousObjectId = input.previousObjectId;
+    if (pausedDocumentContinuation && instance?.instanceId === 'sermons-index' &&
+        !instance.altObjectId && !instance.transformFunction && input.documentPath &&
+        (!previousObjectId || previousObjectId === documentSegments?.[1])) {
+      const source = await tx.get(db.doc(input.documentPath));
+      if (!source.exists) {
+        // A delayed create event after deletion must still remove the object.
+        previousObjectId = source.id;
+      } else if (latest?.activeJobId && latest.scope === 'search' && latest.projectId === input.projectId) {
+        const active = (await tx.get(db.collection('durableJobs').doc(latest.activeJobId))).data();
+        if (active?.projectId === input.projectId && active.kind === kind && active.jobId === latest.activeJobId &&
+            active.entity?.id === entity.id && active.generation === latest.generation) {
+          if (active.state === 'queued') return;
+          // Admission-time data can differ from what the worker actually read.
+          // Only skip completed work on an exact, settled provider receipt.
+          if (active.state === 'succeeded') {
+            const lock = (await tx.get(db.collection('_algoliaSyncLocks').doc(entity.id))).data();
+            const saved = lock?.confirmedSearchSave;
+            const fields = instance.fields.join(',');
+            const target = digest([input.projectId, input.appId, instance.indexName, input.instanceId,
+              input.documentPath, instance.collectionPath, fields, '', '', instance.recordPolicy]);
+            if (!lock?.owner && !lock?.pendingAlgoliaTask && !lock?.pendingObjectId &&
+                lock?.lastObjectId === source.id && saved?.schemaVersion === 1 &&
+                saved.confirmedForJobId === active.jobId && saved.targetDigest === target &&
+                saved.objectId === source.id && saved.recordDigest === digest(await extract(source, {
+                  fields, projectId: input.projectId, location: stagingSearch.location,
+                  altObjectId: '', transformFunction: '',
+                }))) return;
+          }
+        }
+      }
+    }
     const generation = Number(entitySnapshot.data()?.generation ?? 0) + 1;
     const createdAt = Date.now();
     const workflowId = `search:${input.projectId}:${jobId}`;
     const payload = {
       instanceId: input.instanceId,
       ...(input.documentPath ? { documentPath: input.documentPath } : {}),
-      ...(input.previousObjectId ? { previousObjectId: input.previousObjectId } : {}),
+      ...(previousObjectId ? { previousObjectId } : {}),
     };
     const dispatch = {
       workflowType: input.documentPath ? 'SearchDocument' : 'SearchBackfill',
