@@ -56,12 +56,13 @@ interface NavItem {
   label: string;
   path: string;
   icon: ReactNode;
+  requiresPublish?: boolean;
 }
 
 // Navigation items for publishers/uploaders
 const publisherNavItems: NavItem[] = [
   { label: 'Sermons', path: '/admin/sermons', icon: <MicIcon /> },
-  { label: 'Series', path: '/admin/series', icon: <CollectionsIcon /> },
+  { label: 'Series', path: '/admin/series', requiresPublish: true, icon: <CollectionsIcon /> },
 ];
 
 // Additional navigation items for admins only
@@ -332,7 +333,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
 
       {/* Publisher Nav Items (Sermons, Series) */}
       <List sx={{ py: 0, px: 0.5 }} dense>
-        {publisherNavItems.map(renderNavItem)}
+        {publisherNavItems.filter((item) => !item.requiresPublish || user?.canPublish()).map(renderNavItem)}
       </List>
 
       {/* Admin Only Section */}

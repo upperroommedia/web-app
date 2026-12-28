@@ -4,10 +4,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 let pathname = '/admin/activity';
 let count = 0;
 let admin = true;
+let publisher = true;
 let debugMode = false;
 const watchActivity = jest.fn();
 beforeEach(() => {
   debugMode = false;
+  publisher = true;
   watchActivity.mockClear();
 });
 jest.mock('../context/user/AdminDebugContext', () => ({
@@ -30,7 +32,14 @@ jest.mock('../hooks/useHydratedTheme', () => ({ useHydratedTheme: () => 'light' 
 jest.mock('@mui/material/useMediaQuery', () => ({ __esModule: true, default: () => false }));
 jest.mock('../context/user/UserContext', () => ({
   __esModule: true,
-  default: () => ({ user: { role: 'publisher', isAdmin: () => admin }, logoutUser: jest.fn() }),
+  default: () => ({
+    user: {
+      role: admin ? 'admin' : publisher ? 'publisher' : 'uploader',
+      isAdmin: () => admin,
+      canPublish: () => admin || publisher,
+    },
+    logoutUser: jest.fn(),
+  }),
 }));
 jest.mock('../hooks/useDurableJobs', () => ({
   useVisibleJobs: () => {
@@ -99,4 +108,12 @@ it('places Activity in Administration before the other admin destinations', () =
   expect(administration).toBeGreaterThan(-1);
   expect(activityLink).toBeGreaterThan(administration);
   expect(usersLink).toBeGreaterThan(activityLink);
+});
+
+it('keeps sermon access for uploaders without linking to restricted series management', () => {
+  admin = publisher = false;
+  pathname = '/';
+  const links = anchors();
+  namedLink(links, 'Sermons', '/admin/sermons');
+  expect(links.some((link) => link.includes('href="/admin/series"'))).toBe(false);
 });

@@ -497,7 +497,13 @@ export default function UploadProgressComponent({
               {/* Progress track */}
               <Box
                 role="progressbar"
-                aria-label={fileTransfer ? 'Audio file transfer' : 'Audio processing'}
+                aria-label={
+                  fileTransfer
+                    ? 'Audio file transfer'
+                    : isUploading || !sourceReceived
+                    ? statusTitle
+                    : 'Audio processing'
+                }
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-valuenow={percent}
@@ -549,6 +555,11 @@ export default function UploadProgressComponent({
               Reconnecting. Displayed status may be outdated.
             </Alert>
           )}
+          {isUploading && !isError && !stopped && (
+            <Typography role="status" variant="body2" sx={{ mt: 2, textAlign: 'center' }}>
+              Keep this page open until your upload is confirmed.
+            </Typography>
+          )}
           {receipt && !isUploading && !isComplete && !stale && (
             <Typography variant="body2" color="text.secondary" sx={{ mt: 2, textAlign: 'center' }} role="status">
               {job?.state === 'awaiting_source'
@@ -559,11 +570,17 @@ export default function UploadProgressComponent({
             </Typography>
           )}
           {publishAfterProcessing && isComplete && job && <AutomaticPublishingProgress sermonId={job.entity.id} />}
-          {publishAfterProcessing && !isComplete && sourceReceived && !isError && !stopped && !stale && (
-            <Typography variant="body2" sx={{ mt: 1, textAlign: 'center' }}>
-              Automatic publishing requested. You can close this page and check publishing status on the sermon later.
-            </Typography>
-          )}
+          {publishAfterProcessing &&
+            !isUploading &&
+            !isComplete &&
+            sourceReceived &&
+            !isError &&
+            !stopped &&
+            !stale && (
+              <Typography variant="body2" sx={{ mt: 1, textAlign: 'center' }}>
+                Automatic publishing requested. You can close this page and check publishing status on the sermon later.
+              </Typography>
+            )}
           {canRetrySource && (
             <Typography variant="body2" color="text.secondary" sx={{ mt: 2, textAlign: 'center' }}>
               Try this upload again with the same audio and saved settings. Your sermon details and lists will be kept.
