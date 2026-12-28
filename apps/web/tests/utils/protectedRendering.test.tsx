@@ -20,7 +20,9 @@ describe('protected initial rendering', () => {
       </AppLayout>
     );
     expect(html).not.toContain('Private sermon directory');
-    expect(html).toContain('progressbar');
+    expect(html).toContain('role="status"');
+    expect(html).toContain('aria-label="Loading Upper Room Media"');
+    expect(html).toContain('<img src="/URM_icon.png"');
     expect(replace).not.toHaveBeenCalled();
     expect(push).not.toHaveBeenCalled();
   });
