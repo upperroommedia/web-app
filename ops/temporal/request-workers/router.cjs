@@ -1,8 +1,12 @@
 'use strict';
 const assert = require('node:assert/strict');
-const project = 'urm-app-staging';
+const project = process.env.REQUEST_PROJECT ?? 'urm-app-staging';
+assert(['urm-app-staging', 'urm-app'].includes(project));
+const production = project === 'urm-app';
 const source = '//firestore.googleapis.com/projects/' + project + '/databases/(default)';
-const moses = 'https://yt-moses-staging.upperroommedia.org/internal/staging-youtube';
+const moses = production
+  ? 'https://moses-guest.upperroommedia.org/internal/production-youtube'
+  : 'https://yt-moses-staging.upperroommedia.org/internal/staging-youtube';
 function earlyFile(job, now) {
   const age = now - Number(job.createdAt?.integerValue ?? job.createdAt?.doubleValue);
   return (
@@ -77,11 +81,15 @@ async function handle(h, targets) {
 function wakeTask(role, uri, buildId, account, now) {
   assert(/^[a-f0-9]{40}$/.test(buildId));
   assert(['orchestration', 'controls', 'images', 'media', 'search', 'email', 'moses'].includes(role));
-  assert(/^td-r-[a-f0-9]{20}@urm-app-staging[.]iam[.]gserviceaccount[.]com$/.test(account));
+  assert(
+    production
+      ? account === 'td-r-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com'
+      : /^td-r-[a-f0-9]{20}@urm-app-staging[.]iam[.]gserviceaccount[.]com$/.test(account)
+  );
   const suffix = buildId.slice(0, 12);
   if (role === 'moses') assert.equal(uri, moses);
   else assert(new RegExp('^https://urm-http-' + role + '-' + suffix + '-[a-z0-9-]+[.]a[.]run[.]app$').test(uri));
-  const parent = 'projects/urm-app-staging/locations/us-central1/queues/urm-wake-' + suffix + '/tasks';
+  const parent = 'projects/' + project + '/locations/us-central1/queues/urm-wake-' + suffix + '/tasks';
   const name = parent + '/' + role + '-' + Math.floor(now / 5000);
   return {
     parent,
@@ -133,7 +141,7 @@ function mosesBacklog(q) {
 async function reconcile(targets) {
   const sdk = require('node:module').createRequire('/workspace/apps/temporal-worker/package.json');
   const { Connection } = sdk('@temporalio/client');
-  const namespace = 'urm-app-staging.qwejt',
+  const namespace = project + '.qwejt',
     buildId = process.env.REQUEST_BUILD;
   assert(/^[a-f0-9]{40}$/.test(buildId));
   const connection = await Connection.connect({
@@ -163,7 +171,8 @@ async function reconcile(targets) {
           if (mosesBacklog(q)) work.push(role);
           return;
         }
-        const deploymentName = role === 'orchestration' ? 'urm-worker-staging' : 'urm-worker-' + role + '-staging';
+        const deploymentName =
+          'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + (production ? 'production' : 'staging');
         const response = await connection.withDeadline(Date.now() + 6000, () =>
           connection.workflowService.describeWorkerDeploymentVersion({
             namespace,
@@ -191,6 +200,7 @@ if (require.main === module || !require.main) {
   require('node:http')
     .createServer(async (req, res) => {
       req.resume();
+      if (production && process.env.REQUEST_ENABLED !== 'true') return res.writeHead(503).end();
       if (req.method === 'POST' && req.url === '/reconcile') {
         try {
           await reconcile(targets);

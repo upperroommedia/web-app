@@ -97,8 +97,21 @@ test('limits the media projection override to the approved staging start argumen
   };
   expect(() => validateDispatch(direct)).not.toThrow();
   expect(() => validateDispatch({ ...direct, ref: { ...audio, projectId: 'urm-app' } })).toThrow();
+  const prod = { ...audio, projectId: 'urm-app' };
+  const production = {
+    ...direct,
+    ref: prod,
+    workflowId: 'audio:urm-app:sermon1',
+    startArgs: { ...direct.startArgs, initial: prod },
+    signal: { name: 'media.request', args: prod },
+  };
+  expect(() => validateDispatch(production)).not.toThrow();
+  expect(() => validateDispatch({ ...production, signal: direct.signal })).toThrow();
+  expect(() => validateDispatch({ ...production, startArgs: direct.startArgs })).toThrow();
   expect(() => validateDispatch({ ...direct, taskQueue: 'urm-media' })).toThrow();
-  expect(() => validateDispatch({ ...direct, startArgs: { ...direct.startArgs, mediaTaskQueue: 'urm-media' } })).toThrow();
+  expect(() =>
+    validateDispatch({ ...direct, startArgs: { ...direct.startArgs, mediaTaskQueue: 'urm-media' } })
+  ).toThrow();
   for (const override of [
     { ref: { ...audio, projectId: 'urm-app' } },
     { workflowType: 'PublishSermon' },
