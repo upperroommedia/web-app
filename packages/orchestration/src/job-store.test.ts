@@ -89,6 +89,16 @@ test('limits the media projection override to the approved staging start argumen
     signal: { name: 'media.request', args: audio },
   };
   expect(() => validateDispatch(dispatch)).not.toThrow();
+  const queue = 'urm-moses-youtube';
+  const direct = {
+    ...dispatch,
+    taskQueue: queue,
+    startArgs: { initial: audio, mediaTaskQueue: queue, controlTaskQueue: queue },
+  };
+  expect(() => validateDispatch(direct)).not.toThrow();
+  expect(() => validateDispatch({ ...direct, ref: { ...audio, projectId: 'urm-app' } })).toThrow();
+  expect(() => validateDispatch({ ...direct, taskQueue: 'urm-media' })).toThrow();
+  expect(() => validateDispatch({ ...direct, startArgs: { ...direct.startArgs, mediaTaskQueue: 'urm-media' } })).toThrow();
   for (const override of [
     { ref: { ...audio, projectId: 'urm-app' } },
     { workflowType: 'PublishSermon' },

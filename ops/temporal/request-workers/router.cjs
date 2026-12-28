@@ -2,7 +2,19 @@
 const assert = require('node:assert/strict');
 const project = 'urm-app-staging';
 const source = '//firestore.googleapis.com/projects/' + project + '/databases/(default)';
+const moses = 'https://yt-moses-staging.upperroommedia.org/internal/staging-youtube';
+function earlyFile(job, now) {
+  const age = now - Number(job.createdAt?.integerValue ?? job.createdAt?.doubleValue);
+  return (
+    job.kind?.stringValue === 'upload.create' &&
+    job.state?.stringValue === 'awaiting_source' &&
+    !!job.result?.mapValue?.fields?.sourceUpload?.mapValue?.fields?.storagePath?.stringValue &&
+    age >= -5000 &&
+    age < 30000
+  );
+}
 function roles(kind, queue) {
+  if (queue === 'urm-moses-youtube' && kind === 'audio.process') return ['moses'];
   if (queue === 'urm-media' && ['audio.process', 'youtube.authRecovery'].includes(kind)) return ['media'];
   if (queue !== 'urm-orchestration') return [];
   const family = kind.split('.')[0];
@@ -27,9 +39,9 @@ async function metadata(path) {
 }
 async function handle(h, targets) {
   assert(h['ce-source'] === source && h['ce-type'] === 'google.cloud.firestore.document.v1.created');
-  const match = /^documents\/durableJobOutbox\/([a-zA-Z0-9_-]{1,200})$/.exec(h['ce-subject']);
+  const match = /^documents\/(durableJobOutbox|durableUploadSessions)\/([a-zA-Z0-9_-]{1,200})$/.exec(h['ce-subject']);
   assert(match);
-  const id = match[1];
+  const id = match[2];
   const token = JSON.parse(await metadata('token')).access_token;
   async function read(collection) {
     const r = await fetch(
@@ -45,6 +57,14 @@ async function handle(h, targets) {
     assert(r.ok);
     return (await r.json()).fields;
   }
+  if (match[1] === 'durableUploadSessions') {
+    const job = await read('durableJobs');
+    if (job && job.projectId?.stringValue === project && job.jobId?.stringValue === id && earlyFile(job, Date.now())) {
+      console.log(JSON.stringify({ stage: 'file-accepted' }));
+      await wake(['media'], targets);
+    }
+    return;
+  }
   const [job, outbox] = await Promise.all([read('durableJobs'), read('durableJobOutbox')]);
   if (!job || !outbox || !['queued', 'running', 'retrying'].includes(job.state.stringValue)) return;
   for (const doc of [job, outbox]) assert(doc.projectId.stringValue === project && doc.jobId.stringValue === id);
@@ -56,10 +76,11 @@ async function handle(h, targets) {
 // a poller. No provider operation or workflow input is carried in the task.
 function wakeTask(role, uri, buildId, account, now) {
   assert(/^[a-f0-9]{40}$/.test(buildId));
-  assert(['orchestration', 'controls', 'images', 'media', 'search', 'email'].includes(role));
+  assert(['orchestration', 'controls', 'images', 'media', 'search', 'email', 'moses'].includes(role));
   assert(/^td-r-[a-f0-9]{20}@urm-app-staging[.]iam[.]gserviceaccount[.]com$/.test(account));
   const suffix = buildId.slice(0, 12);
-  assert(new RegExp('^https://urm-http-' + role + '-' + suffix + '-[a-z0-9-]+[.]a[.]run[.]app$').test(uri));
+  if (role === 'moses') assert.equal(uri, moses);
+  else assert(new RegExp('^https://urm-http-' + role + '-' + suffix + '-[a-z0-9-]+[.]a[.]run[.]app$').test(uri));
   const parent = 'projects/urm-app-staging/locations/us-central1/queues/urm-wake-' + suffix + '/tasks';
   const name = parent + '/' + role + '-' + Math.floor(now / 5000);
   return {
@@ -81,7 +102,13 @@ async function wake(work, targets) {
   const access = JSON.parse(token).access_token;
   const results = await Promise.allSettled(
     work.map(async (role) => {
-      const { parent, task } = wakeTask(role, targets[role], process.env.REQUEST_BUILD, account.trim(), Date.now());
+      const { parent, task } = wakeTask(
+        role,
+        role === 'moses' ? moses : targets[role],
+        process.env.REQUEST_BUILD,
+        account.trim(),
+        Date.now()
+      );
       const r = await fetch('https://cloudtasks.googleapis.com/v2/' + parent, {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + access, 'Content-Type': 'application/json' },
@@ -98,6 +125,11 @@ async function wake(work, targets) {
 }
 // No work is dispatched by this path. Read only version-specific backlog,
 // including due retries, timers and signals that produce no Firestore event.
+function mosesBacklog(q) {
+  const rows = q.versionsInfo?.['']?.typesInfo;
+  assert(rows?.[1]?.stats && rows?.[2]?.stats);
+  return [1, 2].some((k) => Number(rows[k].stats.approximateBacklogCount) > 0);
+}
 async function reconcile(targets) {
   const sdk = require('node:module').createRequire('/workspace/apps/temporal-worker/package.json');
   const { Connection } = sdk('@temporalio/client');
@@ -114,7 +146,23 @@ async function reconcile(targets) {
   let failed = false;
   try {
     const reports = await Promise.allSettled(
-      Object.keys(targets).map(async (role) => {
+      [...Object.keys(targets), 'moses'].map(async (role) => {
+        if (role === 'moses') {
+          // This queue belongs to the release-gated desktop only. Include
+          // timers and activity retries even when Firestore emits no event.
+          const q = await connection.withDeadline(Date.now() + 6000, () =>
+            connection.workflowService.describeTaskQueue({
+              namespace,
+              taskQueue: { name: 'urm-moses-youtube' },
+              apiMode: 1,
+              reportStats: true,
+              versions: { unversioned: true },
+              taskQueueTypes: [1, 2],
+            })
+          );
+          if (mosesBacklog(q)) work.push(role);
+          return;
+        }
         const deploymentName = role === 'orchestration' ? 'urm-worker-staging' : 'urm-worker-' + role + '-staging';
         const response = await connection.withDeadline(Date.now() + 6000, () =>
           connection.workflowService.describeWorkerDeploymentVersion({
@@ -164,4 +212,4 @@ if (require.main === module || !require.main) {
     })
     .listen(Number(process.env.PORT || 8080));
 }
-module.exports = { roles, wakeTask };
+module.exports = { roles, wakeTask, earlyFile, mosesBacklog };

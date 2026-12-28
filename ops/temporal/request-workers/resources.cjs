@@ -108,6 +108,12 @@ function router(plans, dispatch, targets) {
       serviceAccount: dispatch.eventServiceAccount,
       destination: { cloudRun: { service: id, region, path: '/created' } },
     },
+    get uploadTrigger() {
+      const upload = structuredClone(this.trigger);
+      upload.name = parent + '/triggers/urm-http-source-' + suffix;
+      upload.eventFilters.find((f) => f.attribute === 'document').value = 'durableUploadSessions/*';
+      return upload;
+    },
     recovery(uri) {
       assert(new RegExp('^https://' + id + '-[a-z0-9-]+[.]a[.]run[.]app$').test(uri));
       return {

@@ -36,7 +36,11 @@ export interface MediaOutboxAdmission {
     taskQueue: string;
     ref: MediaReference;
     signal: { name: 'media.request'; args: MediaReference };
-    startArgs: { initial: MediaReference; mediaTaskQueue: string; controlTaskQueue?: 'urm-media' };
+    startArgs: {
+      initial: MediaReference;
+      mediaTaskQueue: string;
+      controlTaskQueue?: 'urm-media' | 'urm-moses-youtube';
+    };
   };
   createdAt: number;
 }
@@ -221,6 +225,16 @@ export function createMediaAdmission(dependencies: Dependencies) {
         transaction,
         Boolean(args.sourceUploadJobId || args.parentJobRef)
       );
+      // Decide inside this transaction. An operator may withdraw routing
+      // without changing job ids, history or the queue of a running coordinator.
+      const directMoses =
+        projectId === 'urm-app-staging' &&
+        'youtubeUrl' in payload &&
+        dependencies.mediaTaskQueue === 'urm-media' &&
+        dependencies.coordinatorTaskQueue === 'urm-orchestration' &&
+        !!release?.releaseId &&
+        release.mediaWorkflowReleaseId === release.releaseId &&
+        (await transaction.get(db.collection('_control').doc('directMoses'))).get('releaseId') === release.releaseId;
       if (state.get('deletionParentRef'))
         throw new Error('Sermon deletion is in progress. Audio processing is unavailable.');
       // Cutover must drain legacy work before assigning this resource to Temporal.
@@ -357,13 +371,14 @@ export function createMediaAdmission(dependencies: Dependencies) {
           ref,
           workflowType: 'SermonAudioCoordinator',
           workflowId: `audio:${projectId}:${payload.id}`,
-          taskQueue: colocated ? 'urm-media' : dependencies.coordinatorTaskQueue,
+          taskQueue: directMoses ? 'urm-moses-youtube' : colocated ? 'urm-media' : dependencies.coordinatorTaskQueue,
           signal: { name: 'media.request', args: ref },
           // Pre-upgrade uploads still need the explicit projection override.
           // The colocated coordinator already routes all projections to media.
           startArgs: {
             initial: ref,
-            mediaTaskQueue: dependencies.mediaTaskQueue,
+            mediaTaskQueue: directMoses ? 'urm-moses-youtube' : dependencies.mediaTaskQueue,
+            ...(directMoses ? { controlTaskQueue: 'urm-moses-youtube' as const } : {}),
             ...(standardStaging && !colocated && args.sourceUploadJobId && !args.parentJobRef
               ? { controlTaskQueue: 'urm-media' as const }
               : {}),
