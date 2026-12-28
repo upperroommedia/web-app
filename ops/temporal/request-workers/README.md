@@ -55,3 +55,49 @@ To roll back observation, pause the follow queue and restore the previous pinned
 router revision. Keep ordinary wake and scheduled recovery running for admitted
 work. Drain or expire stale hints before retiring the observer queue and its IAM
 bindings. This changes no workflow ownership or provider state.
+
+## Verify a disabled generation
+
+Generate a private manifest from the reviewed role plans. Its fields are
+`projectId`, `buildId`, `image`, `releaseId` and `plans`. The plans array contains
+the six outputs from `worker(plan, releaseId, false)`. Use the reviewed file
+digest. The command uses the active gcloud account and prints a receipt
+containing revision IDs, service and IAM etags, and plan digests.
+
+```sh
+node scripts/temporal-release.mjs check-request-workers \
+  --manifest "$MANIFEST" --sha256 "$REVIEWED_SHA256"
+```
+
+The command checks all six services before sending private read-only runtime
+checks. It rechecks service and IAM versions after the probes. A missing or
+failed latest revision blocks the generation even when the previous revision
+still serves traffic. A disabled receipt grants no authority to poll, change
+routes, open admissions or promote production. Recheck the serving revisions
+after any change to startup arguments, credentials or enablement.
+
+A staging service whose build differs from the application compatibility
+checkpoint additionally requires a matching private generation binding.
+Registration authority expires. Keep the original release, desktop binding,
+dispatcher and existing wake queue intact. During a handoff the router uses
+`REQUEST_ACTIVE_BUILD` for new events and reconciles both the parent and
+successor. On rollback retain the successor in `REQUEST_DRAIN_BUILD` while it
+has pinned work. Never delete a pinned deployment to clear a review.
+
+## Rehearse routing locally
+
+```sh
+node scripts/rehearse-request-worker-routes.mjs "$OLD_BUILD" "$NEW_BUILD"
+```
+
+This starts an isolated Temporal development server with synthetic activities.
+It injects a lost response, resumes with compare-and-set, exercises the six
+role queues and rolls back while workflows remain pinned on each generation.
+Use the separate Firebase integration suite for application effects. This drill
+does not change Cloud Run, authorize a live switch or test the public domain.
+
+Before a live handoff, check the protected workflow inventory, ownership of
+active provider locks, outstanding work, both wake paths and dispatcher
+identity under the release operation lock. A committed session can leave
+reusable lock documents. An active session with missing or foreign locks
+requires investigation. Never recreate locks on top of another session.

@@ -270,3 +270,19 @@ test('a late first pickup and a retry beyond two quiet polls keep the history cu
     [26100, 'orchestration'],
   ]);
 });
+
+test('a retained route uses its own deduplication key and same-project OIDC audience', () => {
+  const { routedWakeTask } = require('./router.cjs');
+  const from = '1'.repeat(40),
+    to = '2'.repeat(40);
+  const uri = 'https://urm-http-media-111111111111-abc-uc.a.run.app';
+  const args = ['media', uri, from, 'td-r-' + 'a'.repeat(20) + '@urm-app-staging.iam.gserviceaccount.com', 10000];
+  const old = routedWakeTask(...args, from),
+    next = routedWakeTask(...args, to);
+  assert.equal(old.parent, next.parent);
+  assert.notEqual(old.task.name, next.task.name);
+  const expected = uri.replace(from.slice(0, 12), to.slice(0, 12));
+  assert.equal(next.task.httpRequest.url, expected + '/wake');
+  assert.equal(next.task.httpRequest.oidcToken.audience, expected);
+  assert.throws(() => routedWakeTask(...args, 'bad'));
+});

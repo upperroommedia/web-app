@@ -82,7 +82,7 @@ async function verifyService(config) {
     },
   };
 }
-async function gate(db, config) {
+async function gate(db, config, witness) {
   await db.runTransaction(
     async (tx) => {
       const [control, state, lock] = await tx.getAll(
@@ -93,7 +93,23 @@ async function gate(db, config) {
       assert(
         !lock.exists && c.admission === 'open' && c.releaseId === env.REQUEST_RELEASE_ID && c.releaseId === s.releaseId
       );
-      assert(s.phase === 'complete' && c.revision === s.controlRevision && s.compatibilityCommit === config.buildId);
+      assert(s.phase === 'complete' && c.revision === s.controlRevision);
+      if (s.compatibilityCommit !== config.buildId) {
+        // A separately released staging worker generation does not replace the
+        // application compatibility checkpoint or authorize a desktop release.
+        assert(!production);
+        const generation = (await tx.get(db.doc('_control/requestWorkers-' + config.buildId))).data();
+        assert(generation?.schemaVersion === 1 && generation.projectId === project);
+        assert(generation.releaseId === c.releaseId && generation.parentBuild === s.compatibilityCommit);
+        assert(generation.buildId === config.buildId && generation.image === env.TEMPORAL_WORKER_IMAGE);
+        assert(
+          generation.phase === 'serving' || (generation.phase === 'registering' && generation.expiresAt > Date.now())
+        );
+        const binding = generation.workers[role];
+        assert(binding.revision === env.K_REVISION && binding.revisionUid === witness.cloudRun.revisionUid);
+        assert(binding.account === witness.cloudRun.serviceAccount && binding.queue === config.queues[0]);
+        assert(binding.deploymentName === config.deploymentName);
+      }
       assert(
         Object.keys(c.domains).length === 7 &&
           Object.values(c.domains).every((d) => d.owner === 'temporal' && d.admission === 'open')
@@ -177,7 +193,7 @@ async function serveBatch(checkOnly) {
     const { db, queues } = runtime('activities').createRuntimeActivities(project, config.queues, client, witness);
     // A disabled candidate can verify its own runtime, codec and namespace.
     // No workflow or activity polling is started by the read-only check.
-    if (!checkOnly || !production || env.REQUEST_ENABLED !== 'false') await gate(db, config);
+    if (!checkOnly || env.REQUEST_ENABLED !== 'false') await gate(db, config, witness);
     await runtime('provider-sandbox-readiness').verifyProviderSandboxReadiness(db, project, config.queues, true);
     const bundle = runtime('queue-polling').queuePollsWorkflows(config.hosting, queue, project)
       ? await runtime('consumed-workflow-bundle').loadConsumedWorkflowBundle(config.workflowBundle, config.buildId)
@@ -188,7 +204,7 @@ async function serveBatch(checkOnly) {
       event('checked');
       return;
     }
-    await gate(db, config);
+    await gate(db, config, witness);
     if (stopping) return;
     const worker = await Worker.create({
       connection: native,

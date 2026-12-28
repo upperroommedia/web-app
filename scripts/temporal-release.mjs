@@ -149,6 +149,11 @@ import {
 } from './temporal-compatibility-cutoff.mjs';
 
 const [action, ...args] = process.argv.slice(2);
+if (action === 'check-request-workers') {
+  const { checkRequestServiceCandidate } = await import('./temporal-release-request-services.mjs');
+  console.log(JSON.stringify(await checkRequestServiceCandidate(args)));
+  process.exit(0);
+}
 const configPath = args[args.indexOf('--release') + 1];
 if (
   ![
