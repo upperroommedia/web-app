@@ -393,6 +393,27 @@ describe('rendered durable job tracking', () => {
     }
   );
 
+  it.each(['checking', 'admitting', 'transferring', 'confirming'] as const)(
+    'keeps the upload page open during %s even when an early server receipt arrives',
+    (phase) => {
+      const upload = job({ jobId: 'upload', kind: 'upload.create', state: 'succeeded' });
+      useDurableJobMock.mockImplementation((id?: string) => status(id === 'upload' ? upload : undefined));
+      const html = renderToStaticMarkup(
+        <UploadProgressComponent
+          isUploading
+          audioSource={{ type: 'File', source: new File(['audio'], 'sermon.wav') }}
+          uploadProgress={{ phase, percent: 100, message: '', error: false }}
+          receipt={receipt}
+          publishAfterProcessing
+          sermon={sermon}
+        />
+      );
+      expect(html).toContain('Keep this page open until your upload is confirmed.');
+      expect(html).not.toContain('aria-label="Audio processing"');
+      expect(html).not.toContain('You can close this page');
+    }
+  );
+
   it('shows measured file transfer without treating 100 percent sent as processing completion', () => {
     useDurableJobMock.mockReturnValue({ ...status(), stale: true });
     const html = renderToStaticMarkup(

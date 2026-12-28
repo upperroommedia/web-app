@@ -917,9 +917,13 @@ const SermonDetailsPage = () => {
                     Series
                   </Typography>
                   <Card
-                    component={Link}
-                    href={'/admin/series/' + series.id}
-                    aria-label={'View series ' + series.name}
+                    {...(canPublish
+                      ? {
+                          component: Link,
+                          href: '/admin/series/' + series.id,
+                          'aria-label': 'View series ' + series.name,
+                        }
+                      : {})}
                     variant="outlined"
                     sx={{
                       display: 'flex',
@@ -929,7 +933,9 @@ const SermonDetailsPage = () => {
                       borderRadius: '12px',
                       color: 'inherit',
                       textDecoration: 'none',
-                      '&:hover': { borderColor: 'primary.main', bgcolor: alpha(theme.palette.primary.main, 0.04) },
+                      '&:hover': canPublish
+                        ? { borderColor: 'primary.main', bgcolor: alpha(theme.palette.primary.main, 0.04) }
+                        : undefined,
                       '&:focus-visible': { outline: '3px solid', outlineColor: 'primary.main', outlineOffset: 2 },
                     }}
                   >
@@ -957,11 +963,13 @@ const SermonDetailsPage = () => {
                           ? series.itemCount === 1
                             ? '1 sermon'
                             : series.itemCount + ' sermons'
-                          : 'View series'}
+                          : canPublish
+                          ? 'View series'
+                          : 'Series'}
                         {series.publishedItemCount > 0 ? ' · ' + series.publishedItemCount + ' published' : ''}
                       </Typography>
                     </Box>
-                    <ChevronRightIcon sx={{ color: 'text.secondary', fontSize: 22 }} />
+                    {canPublish && <ChevronRightIcon sx={{ color: 'text.secondary', fontSize: 22 }} />}
                   </Card>
                 </Box>
               </>

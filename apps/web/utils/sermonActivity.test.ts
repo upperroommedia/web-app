@@ -65,6 +65,21 @@ it('keeps indexed activity at its browse position on every page', () => {
     reconcileAdminSermonSearchResults({ ...input, showPendingOverlay: false, algoliaHits: [] }).displayRows
   ).toEqual([]);
 });
+it('explains shared list contention without claiming completion or inviting another publish', () => {
+  const waiting: DurableJob = {
+    ...base,
+    state: 'retrying',
+    error: { code: 'PUBLISHING_LIST_RESOURCE_BUSY', message: 'Busy', retryable: true },
+  };
+  const status = publicationStatus(sermon, waiting, false);
+  expect(status).toMatchObject({ label: 'Waiting for a shared list…', warning: false, busy: true });
+  expect(status?.detail).toContain('2 of 3 lists confirmed');
+  expect(status?.detail).toContain('retry automatically');
+  expect(publicationStatus(sermon, waiting, true)?.detail).not.toContain('retry automatically');
+  expect(publicationStatus(sermon, { ...waiting, state: 'needs_attention' }, false)?.warning).toBe(true);
+  expect(publicationStatus(sermon, { ...waiting, error: undefined }, false)?.label).toBe('Retrying publishing…');
+});
+
 it('uses destination work for this sermon and never turns uncertainty into success', () => {
   const job: DurableJob = {
     ...base,

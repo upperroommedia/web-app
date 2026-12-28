@@ -626,91 +626,99 @@ const SermonListCard: FunctionComponent<Props> = ({
     </Tooltip>
   );
 
-  const renderSeriesTag = (compact: boolean) =>
-    series ? (
+  const renderSeriesTag = (compact: boolean) => {
+    if (!series) return null;
+    const tag = (
+      <Chip
+        avatar={
+          <AvatarWithDefaultImage
+            image={seriesImage}
+            altName={series.name}
+            width={compact ? 32 : 40}
+            height={compact ? 18 : 26}
+            borderRadius={0}
+          />
+        }
+        label={
+          <Stack direction="row" spacing={0.5} alignItems="center" sx={{ minWidth: 0 }}>
+            <Box
+              component="span"
+              sx={{
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {series.name}
+            </Box>
+            {seriesPublishing ? <CircularProgress size={compact ? 9 : 11} color="inherit" /> : null}
+          </Stack>
+        }
+        size="small"
+        variant="filled"
+        sx={{
+          height: compact ? 18 : { sm: 22, md: 26 },
+          cursor: canPublish ? 'pointer' : 'inherit',
+          overflow: 'hidden',
+          maxWidth: compact ? 120 : 'none',
+          bgcolor: seriesPublishing
+            ? alpha(theme.palette.info.main, 0.14)
+            : seriesPublishedToSubsplash
+            ? alpha(theme.palette.success.main, 0.12)
+            : alpha(theme.palette.warning.main, 0.16),
+          border: `1px solid ${
+            seriesPublishing
+              ? alpha(theme.palette.info.main, 0.34)
+              : seriesPublishedToSubsplash
+              ? alpha(theme.palette.success.main, 0.35)
+              : alpha(theme.palette.warning.main, 0.4)
+          }`,
+          '& .MuiChip-label': {
+            fontSize: compact ? '0.48rem' : { sm: '0.58rem', md: '0.68rem' },
+            pl: compact ? 0.2 : { sm: 0.35, md: 0.45 },
+            pr: compact ? 0.45 : { sm: 0.75, md: 1 },
+            fontWeight: 500,
+            color: seriesPublishing
+              ? theme.palette.info.dark
+              : seriesPublishedToSubsplash
+              ? theme.palette.success.dark
+              : theme.palette.warning.dark,
+          },
+          '& .MuiChip-avatar': {
+            ml: 0,
+            mr: compact ? 0.2 : { sm: 0.35, md: 0.45 },
+            width: compact ? 26 : { sm: 34, md: 40 },
+            height: compact ? 18 : { sm: 22, md: 26 },
+            borderRadius: 0,
+          },
+          '&:hover': canPublish
+            ? {
+                bgcolor: seriesPublishing
+                  ? alpha(theme.palette.info.main, 0.2)
+                  : seriesPublishedToSubsplash
+                  ? alpha(theme.palette.success.main, 0.18)
+                  : alpha(theme.palette.warning.main, 0.24),
+                borderColor: seriesPublishing
+                  ? theme.palette.info.main
+                  : seriesPublishedToSubsplash
+                  ? theme.palette.success.main
+                  : theme.palette.warning.main,
+              }
+            : undefined,
+        }}
+      />
+    );
+    if (!canPublish) return tag;
+    return (
       <Link
         href={`/admin/series/${series.id}`}
         onClick={(e) => e.stopPropagation()}
         style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
       >
-        <Chip
-          avatar={
-            <AvatarWithDefaultImage
-              image={seriesImage}
-              altName={series.name}
-              width={compact ? 32 : 40}
-              height={compact ? 18 : 26}
-              borderRadius={0}
-            />
-          }
-          label={
-            <Stack direction="row" spacing={0.5} alignItems="center" sx={{ minWidth: 0 }}>
-              <Box
-                component="span"
-                sx={{
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {series.name}
-              </Box>
-              {seriesPublishing ? <CircularProgress size={compact ? 9 : 11} color="inherit" /> : null}
-            </Stack>
-          }
-          size="small"
-          variant="filled"
-          sx={{
-            height: compact ? 18 : { sm: 22, md: 26 },
-            cursor: 'pointer',
-            overflow: 'hidden',
-            maxWidth: compact ? 120 : 'none',
-            bgcolor: seriesPublishing
-              ? alpha(theme.palette.info.main, 0.14)
-              : seriesPublishedToSubsplash
-              ? alpha(theme.palette.success.main, 0.12)
-              : alpha(theme.palette.warning.main, 0.16),
-            border: `1px solid ${
-              seriesPublishing
-                ? alpha(theme.palette.info.main, 0.34)
-                : seriesPublishedToSubsplash
-                ? alpha(theme.palette.success.main, 0.35)
-                : alpha(theme.palette.warning.main, 0.4)
-            }`,
-            '& .MuiChip-label': {
-              fontSize: compact ? '0.48rem' : { sm: '0.58rem', md: '0.68rem' },
-              pl: compact ? 0.2 : { sm: 0.35, md: 0.45 },
-              pr: compact ? 0.45 : { sm: 0.75, md: 1 },
-              fontWeight: 500,
-              color: seriesPublishing
-                ? theme.palette.info.dark
-                : seriesPublishedToSubsplash
-                ? theme.palette.success.dark
-                : theme.palette.warning.dark,
-            },
-            '& .MuiChip-avatar': {
-              ml: 0,
-              mr: compact ? 0.2 : { sm: 0.35, md: 0.45 },
-              width: compact ? 26 : { sm: 34, md: 40 },
-              height: compact ? 18 : { sm: 22, md: 26 },
-              borderRadius: 0,
-            },
-            '&:hover': {
-              bgcolor: seriesPublishing
-                ? alpha(theme.palette.info.main, 0.2)
-                : seriesPublishedToSubsplash
-                ? alpha(theme.palette.success.main, 0.18)
-                : alpha(theme.palette.warning.main, 0.24),
-              borderColor: seriesPublishing
-                ? theme.palette.info.main
-                : seriesPublishedToSubsplash
-                ? theme.palette.success.main
-                : theme.palette.warning.main,
-            },
-          }}
-        />
+        {tag}
       </Link>
-    ) : null;
+    );
+  };
 
   const renderProcessingChip = () =>
     isProcessing || isSourceStopped ? (
