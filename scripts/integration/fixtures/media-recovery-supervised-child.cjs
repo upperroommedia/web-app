@@ -43,6 +43,7 @@ let app,
   worker,
   running,
   stopping = false,
+  authorization,
   monitor,
   expiry;
 let cleanup;
@@ -58,6 +59,7 @@ async function stop() {
         if (worker && worker.getStatus().runState === 'RUNNING') worker.shutdown();
         await running;
       },
+      async () => authorization?.drain(),
       async () => native?.close(),
       async () => connection?.close(),
       async () => db?.terminate(),
@@ -235,8 +237,9 @@ for (const sig of ['SIGTERM', 'SIGINT', 'SIGQUIT', 'SIGUSR2']) process.on(sig, r
     requestStop();
   });
   expiry = setTimeout(requestStop, Math.max(0, r.cap.plan.expiresAt - Date.now()));
+  authorization = require('./media-authorization-monitor.cjs')(() => r.authorize(), requestStop);
   monitor = setInterval(() => {
-    void r.authorize().catch(requestStop);
+    if (!stopping) authorization.tick();
   }, 2000);
   monitor.unref();
   await running;
