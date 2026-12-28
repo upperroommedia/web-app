@@ -1,6 +1,10 @@
 import { FieldValue } from 'firebase-admin/firestore';
 import type { DocumentSnapshot } from 'firebase-admin/firestore';
-import { canonicalMirrorPatch, reconcileCurrentCanonicalMirrors } from '../currentCanonicalMirrors';
+import {
+  canonicalMirrorPatch,
+  reconcileCurrentCanonicalMirrors,
+  sermonDeletionInProgress,
+} from '../currentCanonicalMirrors';
 import { firestore } from 'firebase-functions/v2';
 import { isEqual } from 'lodash';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
@@ -66,6 +70,7 @@ async function acknowledgeAlgoliaSync(sermonId: string, timeoutSource?: Document
     if (!current.exists || !current.get('searchPending')) return false;
     // Timestamp equality also fences same-millisecond edits and delete/recreate cycles.
     if (!sameSourceRevision(source, current)) return Boolean(timeoutSource);
+    if (await sermonDeletionInProgress(tx, firestoreAdmin, sermonId)) return false;
     if (indexed) {
       tx.update(sermonRef, {
         searchPending: false,

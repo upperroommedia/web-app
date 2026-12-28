@@ -1,5 +1,5 @@
 import { FieldPath, FieldValue } from 'firebase-admin/firestore';
-import type { DocumentData, Firestore, QueryDocumentSnapshot } from 'firebase-admin/firestore';
+import type { DocumentData, Firestore, QueryDocumentSnapshot, Transaction } from 'firebase-admin/firestore';
 import { isEqual } from 'lodash';
 import { withProviderIndexedTransaction } from '@upperroom/orchestration/provider-transaction';
 import { extractProviderResources, PROVIDER_USAGE_CONTROL } from '@upperroom/orchestration/provider-usage';
@@ -8,6 +8,20 @@ import { getFirebaseProjectId } from '@upperroom/shared/shared/firebaseProjectCo
 // Leave room for reference edges and aggregate updates alongside mirror writes.
 export const MIRROR_PAGE_SIZE = 40;
 export const MIRROR_WRITE_BUDGET = 400;
+
+// Provider cleanup clears pointers before removing the frozen sermon and mirrors.
+// Every delayed listener must check this guard in its write transaction.
+export async function sermonDeletionInProgress(tx: Transaction, db: Firestore, id: string): Promise<boolean> {
+  const state = await tx.get(db.doc(`temporalMediaState/${id}`));
+  const jobId = state.get('deletionParentRef.jobId');
+  if (!jobId) return false;
+  const job = await tx.get(db.doc(`durableJobs/${jobId}`));
+  return (
+    job.get('kind') === 'sermon.delete' &&
+    job.get('entity.id') === id &&
+    !['succeeded', 'failed', 'cancelled', 'superseded'].includes(job.get('state'))
+  );
+}
 
 /** Reconcile each bounded page from canonical truth inside the same transaction as its writes. */
 export async function reconcileCurrentCanonicalMirrors(
@@ -34,20 +48,7 @@ export async function reconcileCurrentCanonicalMirrors(
       const reconcile = async (tx: typeof transaction) => {
         const canonical = await tx.get(db.doc(input.sourcePath));
         if (!canonical.exists) return undefined;
-        // Provider cleanup clears the root pointers before deleting the frozen
-        // mirror pages. A delayed listener must not rewrite either side of a
-        // membership during that interval. Read the guard in the write transaction.
-        const deleting = async (id: string) => {
-          const state = await tx.get(db.doc(`temporalMediaState/${id}`));
-          const jobId = state.get('deletionParentRef.jobId');
-          if (!jobId) return false;
-          const job = await tx.get(db.doc(`durableJobs/${jobId}`));
-          return (
-            job.get('kind') === 'sermon.delete' &&
-            job.get('entity.id') === id &&
-            !['succeeded', 'failed', 'cancelled', 'superseded'].includes(job.get('state'))
-          );
-        };
+        const deleting = (id: string) => sermonDeletionInProgress(tx, db, id);
         if (input.collectionGroup === 'listItems' && (await deleting(input.id))) return undefined;
         const rows = await tx.get(query);
         // Read every parent before writing. Never recreate a projection under an absent parent.

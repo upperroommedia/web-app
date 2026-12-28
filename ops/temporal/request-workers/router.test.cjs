@@ -123,3 +123,99 @@ test('Moses has a fixed authenticated route and independent recovery for both qu
   }
   assert.throws(() => mosesBacklog({}));
 });
+test('long-poll handoffs wake only pending work and do not wake the desktop', async () => {
+  const { observe, pendingRoles } = require('./router.cjs');
+  const activity = (name) => ({
+    eventId: 12,
+    activityTaskScheduledEventAttributes: { activityId: 'a', taskQueue: { name } },
+  });
+  const schedule = { workflowTaskScheduledEventAttributes: {} };
+  assert.deepEqual(
+    pendingRoles([activity('urm-moses-youtube'), schedule, { workflowTaskStartedEventAttributes: {} }]),
+    []
+  );
+  assert.deepEqual(
+    pendingRoles([activity('urm-controls'), { activityTaskStartedEventAttributes: { scheduledEventId: 12 } }]),
+    []
+  );
+  const pages = [[schedule], [activity('urm-controls')], [], [schedule], []];
+  let time = 0;
+  const work = [];
+  const connection = {
+    withDeadline: (_, fn) => fn(),
+    workflowService: {
+      getWorkflowExecutionHistory: async (req) => {
+        assert(req.waitNewEvent);
+        time += 15000;
+        const events = pages.shift();
+        return { history: { events }, nextPageToken: pages.length ? [1] : [] };
+      },
+      describeWorkflowExecution: async () => ({
+        pendingActivities: [{ activityId: 'a', state: 1, scheduledTime: { seconds: 42 } }],
+      }),
+    },
+  };
+  await observe(
+    connection,
+    'fixture',
+    async (roles) => work.push(roles),
+    () => time
+  );
+  assert.deepEqual(work, [['orchestration'], ['controls'], ['controls'], ['orchestration']]);
+});
+test('observer stops after two empty polls without waking future retries or running activities', async () => {
+  const { observe } = require('./router.cjs');
+  let calls = 0;
+  const scheduled = { activityTaskScheduledEventAttributes: { taskQueue: { name: 'urm-search' }, activityId: 'a' } };
+  const connection = {
+    withDeadline: (_, fn) => fn(),
+    workflowService: {
+      getWorkflowExecutionHistory: async () => ({
+        history: { events: calls++ ? [] : [scheduled] },
+        nextPageToken: [1],
+      }),
+      describeWorkflowExecution: async () => ({
+        pendingActivities: [
+          { activityId: 'a', state: 1, nextAttemptScheduleTime: { seconds: 100 } },
+          { activityId: 'a', state: 2, scheduledTime: { seconds: 0 } },
+        ],
+      }),
+    },
+  };
+  const sends = [];
+  await observe(
+    connection,
+    'fixture',
+    async (roles) => sends.push(roles),
+    () => 1
+  );
+  assert.equal(calls, 3);
+  assert.deepEqual(sends, [['search']]);
+});
+test('watch task uses only the pinned router, an opaque job ID and a deterministic name', () => {
+  const { followTask } = require('./router.cjs'),
+    build = 'a'.repeat(40),
+    account = 'td-r-' + '1'.repeat(20) + '@urm-app-staging.iam.gserviceaccount.com';
+  const make = (id) =>
+    followTask(id, { orchestration: 'https://urm-http-orchestration-aaaaaaaaaaaa-qa-uc.a.run.app' }, build, account)
+      .task;
+  const t = make('job-123');
+  assert.deepEqual(t, make('job-123'));
+  assert(!t.name.includes('job-123'));
+  assert.equal(t.httpRequest.url, 'https://urm-http-router-aaaaaaaaaaaa-qa-uc.a.run.app/follow');
+  for (const bad of [null, undefined, '../other', 'x?y', 'x%2fy', 'a#b']) assert.throws(() => make(bad));
+});
+test('observers cannot starve the wake queue or fan out over a search batch', () => {
+  const { needsObservation, followTask } = require('./router.cjs');
+  assert.equal(needsObservation('search.sync', 'urm-orchestration'), false);
+  assert.equal(needsObservation('audio.process', 'urm-moses-youtube'), false);
+  assert.equal(needsObservation('sermon.delete', 'urm-orchestration'), true);
+  const request = followTask(
+    'job-abc',
+    { orchestration: 'https://urm-http-orchestration-aaaaaaaaaaaa-qa-uc.a.run.app' },
+    'a'.repeat(40),
+    'td-r-' + '1'.repeat(20) + '@urm-app-staging.iam.gserviceaccount.com'
+  );
+  assert.match(request.parent, /queues\/urm-follow-/);
+  assert(request.task.name.startsWith(request.parent + '/'));
+});

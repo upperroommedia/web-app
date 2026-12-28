@@ -36,3 +36,25 @@ test('production candidates cannot wake, cross projects or reserve instances', (
   assert.throws(() => prepare({ ...input, accounts: { ...accounts, media: accounts.email } }));
   assert.throws(() => prepare({ ...input, versions: { ...input.versions, TEMPORAL_WORKER_API_KEY: 'latest' } }));
 });
+test('prepared dispatcher cannot poll or dispatch and has no provider secrets', () => {
+  const {
+    dispatcher: { body, id },
+  } = prepare(input);
+  assert.equal(id, 'urm-dispatch-' + 'a'.repeat(20));
+  const t = body.template,
+    c = t.containers[0],
+    env = Object.fromEntries(c.env.map((e) => [e.name, e.value]));
+  assert.equal(env.TEMPORAL_DISPATCH_ADMISSION, 'disabled');
+  assert.equal(env.TEMPORAL_DISPATCHER_ENABLED, 'false');
+  assert.equal(env.TEMPORAL_NAMESPACE, 'urm-app.qwejt');
+  assert.equal(env.TEMPORAL_WORKER_HOSTING, 'traditional');
+  assert.equal(t.serviceAccount, accounts.router.email);
+  assert.deepEqual(
+    t.volumes.map((v) => v.secret.secret),
+    ['TEMPORAL_WORKER_API_KEY']
+  );
+  assert(!c.env.some((e) => e.valueSource));
+  assert.equal(t.scaling.minInstanceCount, 0);
+  assert.equal(body.scaling.minInstanceCount, 0);
+  assert(c.resources.cpuIdle);
+});

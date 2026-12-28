@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { firebaseResourceEnvironment } from '../../../scripts/temporal-platform.mjs';
 const require = createRequire(import.meta.url);
-const { worker, router, wakeQueue } = require('./resources.cjs');
+const { worker, router, wakeQueue, followQueue } = require('./resources.cjs');
 const identities = require('./production-identities.json');
 const projectId = 'urm-app';
 const region = 'us-central1';
@@ -108,8 +108,12 @@ export function prepare({ image, buildId, releaseId, versions, accounts }) {
     return { binding, body: { template: { serviceAccount: runnerServiceAccount, volumes, containers: [container] } } };
   });
   return {
+    // Reuse only non-secret connection settings. Never inherit provider credentials,
+    // worker polling, request-worker arguments or admission from the coordinator.
+    dispatcher: disabledDispatcher(plans.find((p) => p.binding.role === 'orchestration')),
     workers: plans.map((p) => worker(p, releaseId)),
     queue: wakeQueue(plans[0].binding),
+    followQueue: followQueue(plans[0].binding),
     router(targets) {
       return router(
         plans,
@@ -120,6 +124,52 @@ export function prepare({ image, buildId, releaseId, versions, accounts }) {
         },
         targets
       );
+    },
+  };
+}
+
+function disabledDispatcher(plan) {
+  const { buildId, image } = plan.binding;
+  const id = 'urm-dispatch-' + buildId.slice(0, 20);
+  const { containers, volumes } = plan.body.template;
+  const env = containers[0].env.filter(
+    (e) =>
+      e.value !== undefined &&
+      !['TEMPORAL_WORKER_HOSTING', 'TEMPORAL_WORKER_IMAGE', 'TEMPORAL_CLOUD_RUN_SERVICE_ACCOUNT'].includes(e.name)
+  );
+  env.push(
+    { name: 'TEMPORAL_WORKER_HOSTING', value: 'traditional' },
+    { name: 'TEMPORAL_DISPATCH_ADMISSION', value: 'disabled' },
+    {
+      name: 'TEMPORAL_DISPATCH_RECONCILE_JOB',
+      value: 'projects/' + projectId + '/locations/' + region + '/jobs/urm-dispatch-reconcile-' + buildId.slice(0, 20),
+    }
+  );
+  const scaling = { minInstanceCount: 0, maxInstanceCount: 1 };
+  return {
+    id,
+    body: {
+      labels: { purpose: 'production-dispatch-preparation' },
+      ingress: 'INGRESS_TRAFFIC_ALL',
+      scaling,
+      template: {
+        serviceAccount: identities.router.email,
+        executionEnvironment: 'EXECUTION_ENVIRONMENT_GEN2',
+        scaling,
+        timeout: '60s',
+        maxInstanceRequestConcurrency: 8,
+        volumes: volumes.filter((v) => v.name === 'temporal-api'),
+        containers: [
+          {
+            name: 'dispatcher',
+            image,
+            args: ['node', 'apps/temporal-worker/lib/apps/temporal-worker/src/dispatch.js'],
+            env,
+            resources: { limits: { cpu: '1', memory: '1Gi' }, cpuIdle: true },
+            volumeMounts: containers[0].volumeMounts.filter((v) => v.name === 'temporal-api'),
+          },
+        ],
+      },
     },
   };
 }
