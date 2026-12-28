@@ -35,3 +35,45 @@ test('cleanup kills an owned descendant even after the detached leader has exite
     await stopOwnedGroup({ child, exited });
   }
 });
+
+test('shutdown waits for an in-flight authorization and rejects late ticks', async () => {
+  const { default: monitor } = await import('./media-authorization-monitor.cjs');
+  const gate = Promise.withResolvers();
+  const events = [];
+  const probe = monitor(
+    async () => {
+      events.push('read');
+      await gate.promise;
+      events.push('settled');
+    },
+    () => events.push('stop')
+  );
+  probe.tick();
+  probe.tick();
+  await Promise.resolve();
+  const close = probe.drain().then(() => events.push('terminate'));
+  probe.tick();
+  await Promise.resolve();
+  assert.deepEqual(events, ['read']);
+  gate.resolve();
+  await close;
+  probe.tick();
+  await Promise.resolve();
+  assert.deepEqual(events, ['read', 'settled', 'terminate']);
+});
+
+test('a rejected authorization still requests shutdown before cleanup', async () => {
+  const { default: monitor } = await import('./media-authorization-monitor.cjs');
+  let stopped = 0;
+  const probe = monitor(
+    async () => {
+      throw new Error('revoked');
+    },
+    () => {
+      stopped++;
+    }
+  );
+  probe.tick();
+  await probe.drain();
+  assert.equal(stopped, 1);
+});
