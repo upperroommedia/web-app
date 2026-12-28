@@ -9,7 +9,7 @@ const input = {
   image: 'us-central1-docker.pkg.dev/urm-app/urm-temporal/worker@sha256:' + '1'.repeat(64),
   releaseId: '00000000-0000-4000-a000-000000000001',
   versions: Object.fromEntries(
-    'ADMIN_BASE_URL RUNTIME_ALERT_RECIPIENTS TEMPORAL_SEARCH_CONFIG DEFAULT_FROM SMTP_CONNECTION_URI firestore-send-email-SMTP_PASSWORD TEMPORAL_WORKER_API_KEY TEMPORAL_EMAIL_EGRESS_DESCRIPTOR'
+    'SUBSPLASH_EMAIL SUBSPLASH_PASSWORD SOUNDCLOUD_CLIENT_ID SOUNDCLOUD_CLIENT_SECRET ADMIN_BASE_URL RUNTIME_ALERT_RECIPIENTS TEMPORAL_SEARCH_CONFIG DEFAULT_FROM SMTP_CONNECTION_URI firestore-send-email-SMTP_PASSWORD TEMPORAL_WORKER_API_KEY TEMPORAL_EMAIL_EGRESS_DESCRIPTOR'
       .split(' ')
       .map((k) => [k, '1'])
   ),
@@ -57,4 +57,21 @@ test('prepared dispatcher cannot poll or dispatch and has no provider secrets', 
   assert.equal(t.scaling.minInstanceCount, 0);
   assert.equal(body.scaling.minInstanceCount, 0);
   assert(c.resources.cpuIdle);
+});
+
+test('only provider roles mount pinned production credentials', () => {
+  const { workers, dispatcher } = prepare(input);
+  const shared = ['SUBSPLASH_EMAIL', 'SUBSPLASH_PASSWORD'];
+  const sound = ['SOUNDCLOUD_CLIENT_ID', 'SOUNDCLOUD_CLIENT_SECRET'];
+  for (const { body } of [...workers, dispatcher]) {
+    const role = body.labels['urm-role'];
+    const provider = body.template.containers[0].env.filter((e) => /^(SUBSPLASH|SOUNDCLOUD)_/.test(e.name));
+    assert.deepEqual(
+      provider.map((e) => e.name),
+      role === 'orchestration' ? [...shared, ...sound] : role === 'images' ? shared : []
+    );
+    for (const e of provider) assert.deepEqual(e.valueSource.secretKeyRef, { secret: e.name, version: '1' });
+  }
+  for (const name of [...shared, ...sound])
+    assert.throws(() => prepare({ ...input, versions: { ...input.versions, [name]: undefined } }));
 });

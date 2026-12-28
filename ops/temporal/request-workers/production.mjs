@@ -15,11 +15,18 @@ const firebase = firebaseResourceEnvironment({
     databaseUrl: 'https://urm-app-default-rtdb.firebaseio.com/',
   },
 });
+const subsplash = { SUBSPLASH_EMAIL: 'SUBSPLASH_EMAIL', SUBSPLASH_PASSWORD: 'SUBSPLASH_PASSWORD' };
 const bindings = {
-  orchestration: { ADMIN_BASE_URL: 'ADMIN_BASE_URL', RUNTIME_ALERT_RECIPIENTS: 'RUNTIME_ALERT_RECIPIENTS' },
+  orchestration: {
+    ...subsplash,
+    SOUNDCLOUD_CLIENT_ID: 'SOUNDCLOUD_CLIENT_ID',
+    SOUNDCLOUD_CLIENT_SECRET: 'SOUNDCLOUD_CLIENT_SECRET',
+    ADMIN_BASE_URL: 'ADMIN_BASE_URL',
+    RUNTIME_ALERT_RECIPIENTS: 'RUNTIME_ALERT_RECIPIENTS',
+  },
   media: {},
   controls: {},
-  images: {},
+  images: subsplash,
   search: { TEMPORAL_SEARCH_CONFIG_JSON: 'TEMPORAL_SEARCH_CONFIG' },
   email: {
     DEFAULT_FROM: 'DEFAULT_FROM',
