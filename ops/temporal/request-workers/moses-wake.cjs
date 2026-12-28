@@ -3,14 +3,12 @@
 // and the release-bound worker reads work exclusively from Temporal.
 const { createServer } = require('node:http');
 const { execFile } = require('node:child_process');
-const { OAuth2Client } = require('google-auth-library');
 const production = process.env.REQUEST_PROJECT === 'urm-app';
 if (process.env.REQUEST_PROJECT && !production && process.env.REQUEST_PROJECT !== 'urm-app-staging')
   throw Error('Unknown wake project');
 const audience = production
   ? 'https://moses-guest.upperroommedia.org/internal/production-youtube'
   : 'https://yt-moses-staging.upperroommedia.org/internal/staging-youtube';
-const client = new OAuth2Client();
 const account = process.env.WAKE_ACCOUNT;
 function permitted(p, expected) {
   return (
@@ -24,6 +22,8 @@ function permitted(p, expected) {
   );
 }
 if (require.main === module) {
+  const { OAuth2Client } = require('google-auth-library');
+  const client = new OAuth2Client();
   let timer;
   const drain = () => {
     clearTimeout(timer);

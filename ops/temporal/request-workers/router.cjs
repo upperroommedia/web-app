@@ -107,7 +107,20 @@ function wakeTask(role, uri, buildId, account, now) {
     },
   };
 }
-async function wake(work, targets, followId) {
+// Keep the existing private Eventarc, scheduler, follow and task identities.
+// Only substitute the build component on the same project's worker hostname.
+function routedWakeTask(role, uri, routerBuild, account, now, workerBuild) {
+  const request = wakeTask(role, uri, routerBuild, account, now);
+  if (!workerBuild || workerBuild === routerBuild || role === 'moses') return request;
+  assert(!production && /^[a-f0-9]{40}$/.test(workerBuild));
+  const routed = uri.replace('-' + routerBuild.slice(0, 12) + '-', '-' + workerBuild.slice(0, 12) + '-');
+  assert.notEqual(routed, uri);
+  const target = wakeTask(role, routed, workerBuild, account, now);
+  request.task.httpRequest = target.task.httpRequest;
+  request.task.name += '-' + workerBuild.slice(0, 12);
+  return request;
+}
+async function wake(work, targets, followId, workerBuild = process.env.REQUEST_ACTIVE_BUILD) {
   if (!work.length) return;
   const [token, account] = await Promise.all([metadata('token'), metadata('email')]);
   const access = JSON.parse(token).access_token;
@@ -116,12 +129,13 @@ async function wake(work, targets, followId) {
       const { parent, task } =
         role === 'follow'
           ? followTask(followId, targets, process.env.REQUEST_BUILD, account.trim())
-          : wakeTask(
+          : routedWakeTask(
               role,
               role === 'moses' ? moses : targets[role],
               process.env.REQUEST_BUILD,
               account.trim(),
-              Date.now()
+              Date.now(),
+              workerBuild
             );
       const r = await fetch('https://cloudtasks.googleapis.com/v2/' + parent, {
         method: 'POST',
@@ -306,9 +320,8 @@ async function connect() {
   });
   return connection;
 }
-async function reconcile(targets) {
-  const namespace = project + '.qwejt',
-    buildId = process.env.REQUEST_BUILD;
+async function reconcile(targets, buildId) {
+  const namespace = project + '.qwejt';
   const connection = await connect();
   const work = [];
   let failed = false;
@@ -316,6 +329,7 @@ async function reconcile(targets) {
     const reports = await Promise.allSettled(
       [...Object.keys(targets), 'moses'].map(async (role) => {
         if (role === 'moses') {
+          if (buildId !== process.env.REQUEST_BUILD) return;
           // This queue belongs to the release-gated desktop only. Include
           // timers and activity retries even when Firestore emits no event.
           const q = await connection.withDeadline(Date.now() + 6000, () =>
@@ -352,7 +366,7 @@ async function reconcile(targets) {
     await connection.close();
   }
   console.log(JSON.stringify({ stage: 'backlog', work, failed }));
-  await wake(work, targets);
+  await wake(work, targets, undefined, buildId);
   assert(!failed);
 }
 if (require.main === module || !require.main) {
@@ -360,7 +374,8 @@ if (require.main === module || !require.main) {
   require('node:http')
     .createServer(async (req, res) => {
       req.resume();
-      if (production && process.env.REQUEST_ENABLED !== 'true') return res.writeHead(503).end();
+      if ((production || process.env.REQUEST_ENABLED !== undefined) && process.env.REQUEST_ENABLED !== 'true')
+        return res.writeHead(503).end();
       if (req.method === 'POST' && req.url === '/follow') {
         try {
           await follow(req.headers['x-job-id'], targets);
@@ -372,7 +387,14 @@ if (require.main === module || !require.main) {
       }
       if (req.method === 'POST' && req.url === '/reconcile') {
         try {
-          await reconcile(targets);
+          const builds = new Set([process.env.REQUEST_BUILD]);
+          for (const id of [process.env.REQUEST_ACTIVE_BUILD, process.env.REQUEST_DRAIN_BUILD]) {
+            if (!id) continue;
+            assert(!production && /^[a-f0-9]{40}$/.test(id));
+            builds.add(id);
+          }
+          const results = await Promise.allSettled([...builds].map((id) => reconcile(targets, id)));
+          assert(results.every((r) => r.status === 'fulfilled'));
           return res.writeHead(204).end();
         } catch {
           console.error(JSON.stringify({ stage: 'reconcile-failed' }));
@@ -391,4 +413,14 @@ if (require.main === module || !require.main) {
     })
     .listen(Number(process.env.PORT || 8080));
 }
-module.exports = { needsObservation, pendingRoles, followTask, observe, roles, wakeTask, earlyFile, mosesBacklog };
+module.exports = {
+  routedWakeTask,
+  needsObservation,
+  pendingRoles,
+  followTask,
+  observe,
+  roles,
+  wakeTask,
+  earlyFile,
+  mosesBacklog,
+};
