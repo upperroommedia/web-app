@@ -36,13 +36,15 @@ let transaction: jest.Mock;
 beforeAll(() => {
   const ref = { get: (...args: unknown[]) => docRead(...args) };
   jest.mocked(firebaseAdmin.firestore).mockReturnValue({
-    doc: () => ref,
+    doc: (path: string) => (path.startsWith('sermons/') ? ref : path),
     runTransaction: (...args: unknown[]) => transaction(...args),
   } as unknown as ReturnType<typeof firebaseAdmin.firestore>);
   jest.requireActual('../../DocumentListeners/Sermons/sermonWriteTrigger');
   runHandler = jest.mocked(firestore.onDocumentWritten).mock.calls[0][1] as unknown as typeof runHandler;
 });
+let guard: Record<string, Record<string, string>>;
 beforeEach(() => {
+  guard = {};
   sourceTime = new Timestamp(10, 1);
   currentTime = sourceTime;
   currentExists = true;
@@ -53,7 +55,10 @@ beforeEach(() => {
   docRead = jest.fn(async () => ({ data: () => sourceData, updateTime: sourceTime }));
   transaction = jest.fn(async (run) =>
     run({
-      get: async () => ({ exists: currentExists, updateTime: currentTime, get: () => pending }),
+      get: async (ref: unknown) =>
+        typeof ref === 'string'
+          ? { get: (key: string) => guard[ref]?.[key] }
+          : { exists: currentExists, updateTime: currentTime, get: () => pending },
       update: (_ref: unknown, patch: object) => writes.push(patch),
     })
   );
@@ -193,4 +198,21 @@ describe('late Algolia publication', () => {
     });
     expect(writes).toMatchObject([{ searchPending: false }]);
   });
+});
+
+it.each([true, false])('protects frozen deletion proof when the search wait settles with %s', async (indexed) => {
+  jest.mocked(waitForSermonToReachAlgolia).mockImplementation(async () => {
+    guard['temporalMediaState/sermon-1'] = { 'deletionParentRef.jobId': 'del' };
+    guard['durableJobs/del'] = { kind: 'sermon.delete', 'entity.id': 'sermon-1', state: 'running' };
+    return indexed;
+  });
+  await runHandler(event(undefined, sourceData));
+  expect(transaction).toHaveBeenCalled();
+  expect(writes).toEqual([]);
+});
+it('allows search acknowledgement after cancellation', async () => {
+  guard['temporalMediaState/sermon-1'] = { 'deletionParentRef.jobId': 'del' };
+  guard['durableJobs/del'] = { kind: 'sermon.delete', 'entity.id': 'sermon-1', state: 'cancelled' };
+  await runHandler(event(undefined, sourceData));
+  expect(writes).toMatchObject([{ searchPending: false }]);
 });

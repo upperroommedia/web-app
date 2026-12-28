@@ -41,26 +41,27 @@ async function metadata(path) {
   assert(result.ok && result.headers.get('metadata-flavor') === 'Google');
   return result.text();
 }
+async function readDoc(collection, id, token) {
+  const r = await fetch(
+    'https://firestore.googleapis.com/v1/projects/' +
+      project +
+      '/databases/(default)/documents/' +
+      collection +
+      '/' +
+      id,
+    { headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(5000) }
+  );
+  if (r.status === 404) return;
+  assert(r.ok);
+  return (await r.json()).fields;
+}
 async function handle(h, targets) {
   assert(h['ce-source'] === source && h['ce-type'] === 'google.cloud.firestore.document.v1.created');
   const match = /^documents\/(durableJobOutbox|durableUploadSessions)\/([a-zA-Z0-9_-]{1,200})$/.exec(h['ce-subject']);
   assert(match);
   const id = match[2];
   const token = JSON.parse(await metadata('token')).access_token;
-  async function read(collection) {
-    const r = await fetch(
-      'https://firestore.googleapis.com/v1/projects/' +
-        project +
-        '/databases/(default)/documents/' +
-        collection +
-        '/' +
-        id,
-      { headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(5000) }
-    );
-    if (r.status === 404) return;
-    assert(r.ok);
-    return (await r.json()).fields;
-  }
+  const read = (collection) => readDoc(collection, id, token);
   if (match[1] === 'durableUploadSessions') {
     const job = await read('durableJobs');
     if (job && job.projectId?.stringValue === project && job.jobId?.stringValue === id && earlyFile(job, Date.now())) {
@@ -74,7 +75,7 @@ async function handle(h, targets) {
   for (const doc of [job, outbox]) assert(doc.projectId.stringValue === project && doc.jobId.stringValue === id);
   const queue = outbox.dispatch.mapValue.fields.taskQueue.stringValue;
   const work = roles(job.kind.stringValue, queue);
-  await wake(work, targets);
+  await wake(work, targets, needsObservation(job.kind.stringValue, queue) ? id : undefined);
 }
 // One named request per role per five-second burst. The task only wakes
 // a poller. No provider operation or workflow input is carried in the task.
@@ -104,19 +105,22 @@ function wakeTask(role, uri, buildId, account, now) {
     },
   };
 }
-async function wake(work, targets) {
+async function wake(work, targets, followId) {
   if (!work.length) return;
   const [token, account] = await Promise.all([metadata('token'), metadata('email')]);
   const access = JSON.parse(token).access_token;
   const results = await Promise.allSettled(
-    work.map(async (role) => {
-      const { parent, task } = wakeTask(
-        role,
-        role === 'moses' ? moses : targets[role],
-        process.env.REQUEST_BUILD,
-        account.trim(),
-        Date.now()
-      );
+    [...work, ...(followId ? ['follow'] : [])].map(async (role) => {
+      const { parent, task } =
+        role === 'follow'
+          ? followTask(followId, targets, process.env.REQUEST_BUILD, account.trim())
+          : wakeTask(
+              role,
+              role === 'moses' ? moses : targets[role],
+              process.env.REQUEST_BUILD,
+              account.trim(),
+              Date.now()
+            );
       const r = await fetch('https://cloudtasks.googleapis.com/v2/' + parent, {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + access, 'Content-Type': 'application/json' },
@@ -138,7 +142,138 @@ function mosesBacklog(q) {
   assert(rows?.[1]?.stats && rows?.[2]?.stats);
   return [1, 2].some((k) => Number(rows[k].stats.approximateBacklogCount) > 0);
 }
-async function reconcile(targets) {
+// Scheduling a remote activity and returning to the coordinator can both occur
+// after the original worker request drained. Observe committed Temporal events,
+// never issue workflow commands or use activity input as a destination.
+function pendingRoles(events) {
+  const pending = new Map();
+  for (const e of events) {
+    if (e.workflowTaskScheduledEventAttributes) pending.set('workflow', 'orchestration');
+    if (e.workflowTaskStartedEventAttributes) pending.delete('workflow');
+    const a = e.activityTaskScheduledEventAttributes;
+    if (a) {
+      const role = a.taskQueue?.name?.replace(/^urm-/, '');
+      if (
+        a.taskQueue?.name === 'urm-' + role &&
+        ['controls', 'images', 'search', 'email', 'media', 'orchestration'].includes(role)
+      )
+        pending.set(String(e.eventId), role);
+    }
+    for (const name of ['Started', 'Completed', 'Failed', 'TimedOut', 'Canceled']) {
+      const attr = e['activityTask' + name + 'EventAttributes'];
+      if (attr) pending.delete(String(attr.scheduledEventId));
+    }
+  }
+  return [...new Set(pending.values())];
+}
+// Search uses persistent, signalled workflows shared by many outbox records.
+// Never replay one shared history per indexed document.
+function needsObservation(kind, queue) {
+  return queue === 'urm-orchestration' && !kind.startsWith('search.') && roles(kind, queue).length > 1;
+}
+function followTask(id, targets, buildId, account) {
+  assert(/^[a-zA-Z0-9_-]{1,200}$/.test(id));
+  const { parent: wakeParent, task } = wakeTask('orchestration', targets.orchestration, buildId, account, 0);
+  const parent = wakeParent.replace('/queues/urm-wake-', '/queues/urm-follow-');
+  const uri = targets.orchestration.replace('https://urm-http-orchestration-', 'https://urm-http-router-');
+  const key = require('node:crypto').createHash('sha256').update(id).digest('hex');
+  task.name = parent + '/follow-' + key;
+  task.dispatchDeadline = '240s';
+  task.httpRequest = {
+    httpMethod: 'POST',
+    url: uri + '/follow',
+    oidcToken: { serviceAccountEmail: account, audience: uri },
+    headers: { 'X-Job-Id': id },
+  };
+  return { parent, task };
+}
+async function observe(connection, workflowId, send, now = Date.now) {
+  const started = now(),
+    expires = started + 180000;
+  let token,
+    empty = 0;
+  const sent = new Map(),
+    scheduled = new Map();
+  for (let i = 0; i < 250 && now() < expires; i++) {
+    let page;
+    try {
+      page = await connection.withDeadline(Math.min(expires, now() + 30000), () =>
+        connection.workflowService.getWorkflowExecutionHistory({
+          namespace: project + '.qwejt',
+          execution: { workflowId },
+          nextPageToken: token,
+          maximumPageSize: 128,
+          waitNewEvent: true,
+        })
+      );
+    } catch (e) {
+      if (!token && e.code === 5 && now() - started < 15000) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        continue;
+      }
+      if (e.code === 4 && now() >= expires) return;
+      throw e;
+    }
+    const events = page.history?.events ?? [];
+    token = page.nextPageToken;
+    if (!token?.length) return;
+    for (const e of events) {
+      const a = e.activityTaskScheduledEventAttributes;
+      if (a && a.activityId) scheduled.set(a.activityId, pendingRoles([e])[0]);
+    }
+    if (!events.length) {
+      // Intermediate retry attempts need not appear in workflow history.
+      // Check only outstanding scheduled activities after a quiet long poll.
+      if (scheduled.size) {
+        const state = await connection.withDeadline(now() + 5000, () =>
+          connection.workflowService.describeWorkflowExecution({
+            namespace: project + '.qwejt',
+            execution: { workflowId },
+          })
+        );
+        const due = new Set();
+        for (const a of state.pendingActivities ?? []) {
+          const role = scheduled.get(a.activityId);
+          const when = a.nextAttemptScheduleTime ?? a.scheduledTime;
+          if (role && a.state === 1 && when && Number(when.seconds) * 1000 + Number(when.nanos ?? 0) / 1e6 <= now())
+            due.add(role);
+        }
+        if (due.size) await send([...due]);
+      }
+      if (++empty >= 2) return;
+      continue;
+    }
+    empty = 0;
+    const time = now();
+    const work = pendingRoles(events).filter((role) => time - (sent.get(role) ?? -Infinity) >= 8000);
+    if (work.length) {
+      await send(work);
+      for (const role of work) sent.set(role, time);
+    }
+  }
+}
+async function follow(id, targets) {
+  assert(typeof id === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(id));
+  let workflowId;
+  if (!production && /^worker-wake-[a-f0-9]{32}$/.test(id)) workflowId = id;
+  else {
+    const access = JSON.parse(await metadata('token')).access_token;
+    const job = await readDoc('durableJobs', id, access);
+    if (!job || !['queued', 'running', 'retrying'].includes(job.state?.stringValue)) return;
+    assert(job.projectId.stringValue === project && job.jobId.stringValue === id);
+    if (job.kind.stringValue.startsWith('search.')) return;
+    workflowId = job.workflowId.stringValue;
+    assert(workflowId && workflowId.length <= 1024);
+  }
+  const connection = await connect();
+  try {
+    await observe(connection, workflowId, (roles) => wake(roles, targets));
+  } finally {
+    await connection.close();
+  }
+}
+
+async function connect() {
   const sdk = require('node:module').createRequire('/workspace/apps/temporal-worker/package.json');
   const { Connection } = sdk('@temporalio/client');
   const namespace = project + '.qwejt',
@@ -150,6 +285,12 @@ async function reconcile(targets) {
     apiKey: require('node:fs').readFileSync('/run/temporal-cloud/api-key', 'utf8').trim(),
     metadata: { 'temporal-namespace': namespace },
   });
+  return connection;
+}
+async function reconcile(targets) {
+  const namespace = project + '.qwejt',
+    buildId = process.env.REQUEST_BUILD;
+  const connection = await connect();
   const work = [];
   let failed = false;
   try {
@@ -201,6 +342,15 @@ if (require.main === module || !require.main) {
     .createServer(async (req, res) => {
       req.resume();
       if (production && process.env.REQUEST_ENABLED !== 'true') return res.writeHead(503).end();
+      if (req.method === 'POST' && req.url === '/follow') {
+        try {
+          await follow(req.headers['x-job-id'], targets);
+          return res.writeHead(204).end();
+        } catch (e) {
+          console.error(JSON.stringify({ stage: 'follow-failed', code: e.code }));
+          return res.writeHead(503).end();
+        }
+      }
       if (req.method === 'POST' && req.url === '/reconcile') {
         try {
           await reconcile(targets);
@@ -222,4 +372,4 @@ if (require.main === module || !require.main) {
     })
     .listen(Number(process.env.PORT || 8080));
 }
-module.exports = { roles, wakeTask, earlyFile, mosesBacklog };
+module.exports = { needsObservation, pendingRoles, followTask, observe, roles, wakeTask, earlyFile, mosesBacklog };

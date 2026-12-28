@@ -172,3 +172,14 @@ module.exports.wakeQueue = function wakeQueue(binding) {
     retryConfig: { maxAttempts: 4, minBackoff: '2s', maxBackoff: '20s', maxDoublings: 3 },
   };
 };
+
+// Observers can remain in flight during a long poll. Isolate their capacity
+// from role wake requests, which must never queue behind the observers.
+module.exports.followQueue = function followQueue(binding) {
+  const wake = module.exports.wakeQueue(binding);
+  return {
+    name: wake.name.replace('/queues/urm-wake-', '/queues/urm-follow-'),
+    rateLimits: { maxDispatchesPerSecond: 8, maxConcurrentDispatches: 12 },
+    retryConfig: { maxAttempts: 2, minBackoff: '2s', maxBackoff: '10s' },
+  };
+};

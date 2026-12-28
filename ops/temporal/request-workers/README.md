@@ -31,3 +31,27 @@ Deploy the router with both `trigger` and `uploadTrigger` from resources.cjs. Th
 3. Install the five user units, enable lingering and enable only the wake socket. Route exactly /internal/staging-youtube/wake on yt-moses-staging.upperroommedia.org to loopback port 18743 via the staging tunnel. Require the pinned Google OIDC audience and dispatcher account. Unsigned POST must return 401. The socket starts a short-lived verifier. A valid request starts a single systemd worker with a single named container. No credentials or sermon IDs arrive in the POST. The credential refresh timer runs only during worker execution.
 4. Enable the route only on a complete, unlocked release by writing its releaseId to _control/directMoses. Verify an unpublished YouTube draft and a file draft. Check histories for queue, activity attempts and host identity. Stop only the staging wake socket, submit a test draft, observe the pending task, restore the socket and verify automatic completion. The scheduled backlog check covers both workflow and activity queues. It can take a minute or more after reconnect. The worker exits after 12.5 seconds without in-flight work. A due workflow timer can wake it again.
 5. Before rollback or a successor, pause admissions and drain all desktop workflows, including delayed work, while the compatible consumer remains available. Remove the route only after drain. Restore the release-bound service configuration, remove the desktop binding when retired and resume under the release guard. Do not change a live execution's queue or start a second copy.
+
+## Recovering cross-worker handoffs
+
+For a multi-role orchestration job the router also submits one named Cloud Task to
+`urm-follow-<build prefix>`. The task calls the private router's `/follow` endpoint
+with an opaque job ID. The handler reads the trusted job, long-polls its Temporal
+history and issues ordinary deduplicated wake hints for pending tasks. Quiet polls
+also check for due intermediate activity retries. Observation ends on close, two
+empty polls, 250 pages or three minutes. Search batches, colocated file processing
+and desktop acquisition do not need per-document observers. Scheduled backlog
+recovery remains independent and handles missed events and later retries.
+
+Provision `followQueue(binding)` separately from the wake queue. Grant the router
+account Cloud Tasks Enqueuer on that queue and Cloud Run Invoker on its own service.
+Verify both grants with a real test dispatch before admitting traffic. A queue IAM
+change can take time to propagate. Look for successful follow enqueue and HTTP 204
+on /follow, then check the workflow task wait in history. A 204 on /created alone
+does not prove that a hint was enqueued. Keep both queues paused for disabled
+production candidates. Preserve zero minimums and request billing.
+
+To roll back observation, pause the follow queue and restore the previous pinned
+router revision. Keep ordinary wake and scheduled recovery running for admitted
+work. Drain or expire stale hints before retiring the observer queue and its IAM
+bindings. This changes no workflow ownership or provider state.
