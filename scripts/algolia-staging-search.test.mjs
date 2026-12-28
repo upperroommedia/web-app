@@ -97,3 +97,10 @@ test('verifiedAt is sampled only after every task completes and absent on failed
   assert.equal(completed, plan.length);
   assert.equal(failedReceipt, undefined);
 });
+
+test('sermons use upload time after relevance for consistent default pagination', () => {
+  const sermons = stagingSearchSettingsPlan(target).find(row => row.indexName === 'sermons').indexSettings;
+  assert.equal(sermons.ranking.at(-1), 'custom');
+  assert.deepEqual(sermons.customRanking, ['desc(createdAtMillis)']);
+  assert.ok(sermons.attributesToRetrieve.includes('createdAtMillis'));
+});

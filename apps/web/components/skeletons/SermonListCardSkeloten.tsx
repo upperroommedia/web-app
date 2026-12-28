@@ -17,7 +17,7 @@ export default function SermonListCardSkeloten({ minimal = false }: SermonListCa
   const isDesktop = useMediaQuery(theme.breakpoints.up('md'));
   const isTablet = useMediaQuery(theme.breakpoints.up('sm'));
   
-  const imageSize = isDesktop ? 150 : isTablet ? 90 : 64;
+  const imageSize = isDesktop ? 150 : isTablet ? 90 : 70;
 
   return (
     <Card

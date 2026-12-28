@@ -1,4 +1,5 @@
 import './styles/globals.css';
+import AppLoading from './components/AppLoading';
 import { Outlet, useMatches, useMatch } from 'react-router';
 import { UserProvider } from './context/user/UserContext';
 import { ThemeProvider as MuiThemeProvider } from '@mui/material/styles';
@@ -54,13 +55,7 @@ function AppContent() {
       {login ? (
         page
       ) : (
-        <Suspense
-          fallback={
-            <div className="app-loading" role="status">
-              Loading Upper Room Media…
-            </div>
-          }
-        >
+        <Suspense fallback={<AppLoading />}>
           <WorkspaceProviders>{page}</WorkspaceProviders>
         </Suspense>
       )}

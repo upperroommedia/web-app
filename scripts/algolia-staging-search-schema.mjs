@@ -47,7 +47,8 @@ export function stagingSearchSettingsPlan(target) {
       searchableAttributes: search[row.indexName], attributesForFaceting: facets[row.indexName],
       attributesToRetrieve: row.recordPolicy === 'empty-private' ? ['objectID'] : ['objectID', ...new Set(row.fields.map(field => field.split('.')[0]))],
       attributesToHighlight: row.recordPolicy === 'empty-private' ? [] : [row.indexName === 'sermons' ? 'title' : 'name'],
-      ranking, customRanking: [], replicas: children.map(([name]) => name),
+      // Break relevance ties by upload time across all pages, including empty queries.
+      ranking, customRanking: row.indexName === 'sermons' ? ['desc(createdAtMillis)'] : [], replicas: children.map(([name]) => name),
     };
     updates.push({ indexName: row.indexName, indexSettings });
     for (const [indexName, sort] of children) updates.push({ indexName, indexSettings: { ...indexSettings, replicas: undefined, ...sort } });
