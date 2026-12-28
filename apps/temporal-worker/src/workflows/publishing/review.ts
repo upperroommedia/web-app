@@ -4,6 +4,7 @@ import {
   condition,
   defineSignal,
   isCancellation,
+  patched,
   proxyActivities,
   setHandler,
   sleep,
@@ -60,9 +61,20 @@ export async function awaitPublishingReview(
       result = await compilation.compilePublishingCriticalRepairEvidence(ref);
     } catch (error) {
       if (isCancellation(error)) throw error;
-      await sleep('30 seconds');
-      pages++;
-      continue;
+      const cause = (error as { cause?: { type?: string; nonRetryable?: boolean } })?.cause;
+      if (
+        cause?.type !== 'PERMISSION_CHANGED' ||
+        cause.nonRetryable !== true ||
+        !patched('publishing-review-authority-backoff-v1')
+      ) {
+        await sleep('30 seconds');
+        pages++;
+        continue;
+      }
+      // Redelivering the same frozen proof cannot restore authority. Wait for
+      // evidence or explicit resume, retaining the normal missed-signal timer.
+      // Never retry the mutation or convert this refusal into an approval.
+      result = { state: 'unavailable' };
     }
     pages++;
     if (pages >= 100 || workflowInfo().continueAsNewSuggested || workflowInfo().targetWorkerDeploymentVersionChanged)
