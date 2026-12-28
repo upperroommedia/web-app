@@ -150,7 +150,10 @@ export function publicationStatus(sermon: Sermon, job: DurableJob | undefined, s
         ? 'Reconnect the requested account to continue.'
         : 'Ask an administrator to check the unconfirmed changes before trying again.';
   } else if (job?.state === 'cancel_requested') label = 'Stopping ' + verb.toLowerCase() + '…';
-  else if (job?.state === 'retrying') label = 'Retrying ' + verb.toLowerCase() + '…';
+  else if (job?.state === 'retrying' && job.error?.code === 'PUBLISHING_LIST_RESOURCE_BUSY') {
+    label = 'Waiting for a shared list…';
+    hint = 'Another task is using this list. We’ll retry automatically. You can leave this page.';
+  } else if (job?.state === 'retrying') label = 'Retrying ' + verb.toLowerCase() + '…';
   else if (job?.state === 'reconciling') label = 'Verifying changes…';
   else if (!active || job.state === 'queued') label = verb + ' queued';
   else if (lists) label = unpublish ? 'Removing from lists…' : 'Publishing to lists…';
