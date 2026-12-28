@@ -57,6 +57,24 @@ describe('shared durable job observations', () => {
     next([], false);
     expect(registry.snapshot('uid:scope').jobs).toHaveLength(0);
   });
+  it('keeps confirmed membership during partial cache updates until the server replaces it', () => {
+    const registry = new JobRegistry();
+    let next!: JobObserver;
+    registry.subscribe(
+      'mine',
+      (observer) => {
+        next = observer;
+        return () => undefined;
+      },
+      jest.fn()
+    );
+    const publish = { ...job(1), kind: 'sermon.publish' as const, jobId: 'publish' };
+    next([publish, job(2)], false);
+    next([job(3, 'succeeded'), { ...job(1), jobId: 'old' }], true);
+    expect(registry.snapshot('mine')).toMatchObject({ stale: true, jobs: [publish, job(3, 'succeeded')] });
+    next([job(3, 'succeeded')], false);
+    expect(registry.snapshot('mine')).toMatchObject({ stale: false, jobs: [job(3, 'succeeded')] });
+  });
   it('preserves outcome on read failure and clears identity data on logout', () => {
     const registry = new JobRegistry();
     let next!: JobObserver;

@@ -10,6 +10,29 @@ const input = {
 };
 const db = { collection: jest.fn(() => ({ doc: jest.fn((id: string) => ({ id })) })) } as unknown as Firestore;
 describe('durable upload source admission', () => {
+  it.each(['s'.repeat(201), 'a/b', '   ', 123])('rejects an unsupported series ID %p before admission', (seriesId) => {
+    expect(() =>
+      normalizeUploadSource(
+        { ...input, sermon: { ...input.sermon, seriesId }, publishAfterProcessing: true },
+        'owner',
+        'job-123',
+        db,
+        { actorRole: 'publisher' }
+      )
+    ).toThrow('Invalid series ID');
+  });
+  it('preserves the longest supported series ID through automatic publishing', () => {
+    const seriesId = 's'.repeat(200);
+    const plan = normalizeUploadSource(
+      { ...input, sermon: { ...input.sermon, seriesId }, publishAfterProcessing: true },
+      'owner',
+      'job-123',
+      db,
+      { actorRole: 'publisher' }
+    );
+    expect(plan.sermon.seriesId).toBe(seriesId);
+    expect(plan.payload.publication).toMatchObject({ seriesId });
+  });
   it('derives immutable server path and canonical identity rather than trusting provider identifiers', () => {
     const plan = normalizeUploadSource(input, 'owner', 'job-123', db);
     expect(plan.sermon.uploaderId).toBe('owner');

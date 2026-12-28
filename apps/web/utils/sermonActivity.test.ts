@@ -116,3 +116,16 @@ it('confirms deletion only from fresh, matching server evidence', () => {
   expect(sermonDeletionStatus([{ ...job, state: 'needs_attention' }], 'one', false)?.blocked).toBe(true);
   expect(sermonDeletionStatus([job], 'other', false)).toBeUndefined();
 });
+
+it('follows newer publishing generations across listener skew without reviving older work', () => {
+  const previous: DurableJob = { ...base, state: 'succeeded' };
+  const current: DurableJob = { ...base, jobId: 'next', kind: 'sermon.unpublish', generation: 2 };
+  const snapshot = {
+    ...sermon,
+    activeDurableJobs: { publishing: { jobId: previous.jobId, projectId: previous.projectId } },
+  };
+  expect(publishingJob([previous, current], snapshot)).toBe(current);
+  expect(publishingJob([{ ...current, projectId: 'other' }, previous], snapshot)).toBe(previous);
+  const done: DurableJob = { ...current, state: 'succeeded' };
+  expect(publishingJob([base, done], snapshot)).toBe(done);
+});

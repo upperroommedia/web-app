@@ -75,6 +75,20 @@ describe('buildListOverflowChainView', () => {
     expect(view.isReadOnly).toBe(false);
   });
 
+  it('reports missing placed rows on the node and its boundary without permitting reordering', () => {
+    const view = buildListOverflowChainView(buildChain(), {
+      'root-list': ['root-list', 'root-list', 'overflow-list'].map((firestoreListId, position) => ({
+        id: String(position),
+        title: 'Sermon',
+        position,
+        physicalPlacement: { firestoreListId },
+      })),
+    });
+    expect(view.nodes[1].missingMirroredCount).toBe(1);
+    expect(view.boundaryMarkers[0].missingMirroredCount).toBe(1);
+    expect(view.canSaveOrder).toBe(false);
+  });
+
   it('degrades to read-only when local mirror coverage does not match the physical chain', () => {
     const view = buildListOverflowChainView<TestItem>(buildChain(), {
       'root-list': [
