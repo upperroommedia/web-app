@@ -34,9 +34,28 @@ export async function reconcileCurrentCanonicalMirrors(
       const reconcile = async (tx: typeof transaction) => {
         const canonical = await tx.get(db.doc(input.sourcePath));
         if (!canonical.exists) return undefined;
+        // Provider cleanup clears the root pointers before deleting the frozen
+        // mirror pages. A delayed listener must not rewrite either side of a
+        // membership during that interval. Read the guard in the write transaction.
+        const deleting = async (id: string) => {
+          const state = await tx.get(db.collection('temporalMediaState').doc(id));
+          const jobId = state.get('deletionParentRef.jobId');
+          if (!jobId) return false;
+          const job = await tx.get(db.collection('durableJobs').doc(jobId));
+          return (
+            job.get('kind') === 'sermon.delete' &&
+            job.get('entity.id') === id &&
+            !['succeeded', 'failed', 'cancelled', 'superseded'].includes(job.get('state'))
+          );
+        };
+        if (input.collectionGroup === 'listItems' && (await deleting(input.id))) return undefined;
         const rows = await tx.get(query);
         // Read every parent before writing. Never recreate a projection under an absent parent.
         const parents = await Promise.all(rows.docs.map((row) => tx.get(row.ref.parent.parent!)));
+        const frozen =
+          input.collectionGroup === 'sermonLists'
+            ? await Promise.all(parents.map((parent) => parent.exists && deleting(parent.id)))
+            : [];
         let writeBudget = 0;
         let consumed = 0;
         for (const [index, row] of rows.docs.entries()) {
@@ -45,6 +64,7 @@ export async function reconcileCurrentCanonicalMirrors(
             parts.length !== 4 ||
             parts[0] !== input.parentCollection ||
             parts[2] !== input.collectionGroup ||
+            frozen[index] ||
             !parents[index].exists
           ) {
             consumed++;

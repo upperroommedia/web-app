@@ -70,6 +70,40 @@ const enabled =
       });
     return { source, mirror, refs, run };
   }
+  it('keeps both mirror snapshots frozen during provider cleanup and resumes after cancellation', async () => {
+    const f = await fixture();
+    await f.run();
+    const id = db.doc(f.source).id;
+    const list = db.doc(f.mirror).parent.parent!;
+    const reverse = db.doc(f.source).collection('sermonLists').doc(list.id);
+    await reverse.set({ id: list.id, name: 'before' });
+    const guard = db.collection('temporalMediaState').doc(id);
+    const job = db.collection('durableJobs').doc(randomUUID());
+    owned.add(guard.path);
+    owned.add(job.path);
+    await guard.set({ deletionParentRef: { jobId: job.id } });
+    await job.set({ kind: 'sermon.delete', entity: { id }, state: 'running' });
+    const before = (await db.doc(f.mirror).get()).data();
+    await db.doc(f.source).update({ subsplashId: FieldValue.delete(), soundCloudTrackId: FieldValue.delete() });
+    const syncList = () =>
+      reconcileCurrentCanonicalMirrors(db, {
+        sourcePath: list.path,
+        collectionGroup: 'sermonLists',
+        parentCollection: 'sermons',
+        id: list.id,
+        project: (canonical) => ({ name: canonical.name }),
+      });
+    await f.run();
+    await syncList();
+    expect((await db.doc(f.mirror).get()).data()).toEqual(before);
+    expect((await reverse.get()).get('name')).toBe('before');
+    await job.update({ state: 'cancelled' });
+    await f.run();
+    await syncList();
+    expect((await db.doc(f.mirror).get()).get('subsplashId')).toBeUndefined();
+    expect((await reverse.get()).get('name')).toBe('owned list');
+  });
+
   it('propagates both acknowledged allocations and their edges before a later list projection; replay has no duplicate counts', async () => {
     const f = await fixture();
     await f.run();
