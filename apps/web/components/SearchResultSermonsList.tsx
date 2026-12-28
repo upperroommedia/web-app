@@ -18,6 +18,7 @@ import { useCollection } from 'react-firebase-hooks/firestore';
 import { normalizeAlgoliaSermonHit, type AlgoliaSermonHit } from '../utils/algolia/searchRecords';
 import {
   hasPendingSermonLeavingSearch,
+  sermonPageState,
   reconcileAdminSermonSearchResults,
   sermonResultCount,
 } from '../utils/sermonSearchResults';
@@ -26,7 +27,7 @@ import { trackedSermons } from '../utils/sermonActivity';
 import useAuth from '../context/user/UserContext';
 
 const FIRESTORE_IN_QUERY_LIMIT = 30;
-const HYDRATION_SKELETON_DELAY_MS = 1000;
+
 const UNAUTHENTICATED_UPLOADER_SENTINEL = '__unauthenticated__';
 
 const chunkIds = (ids: string[], chunkSize: number): string[][] => {
@@ -39,24 +40,21 @@ const chunkIds = (ids: string[], chunkSize: number): string[][] => {
   return chunks;
 };
 
-const useDelayedTrue = (value: boolean, delayMs: number): boolean => {
-  const [delayedValue, setDelayedValue] = useState(false);
-
-  useEffect(() => {
-    const timeoutId = window.setTimeout(
-      () => {
-        setDelayedValue(value);
-      },
-      value ? delayMs : 0
-    );
-
-    return () => {
-      window.clearTimeout(timeoutId);
-    };
-  }, [delayMs, value]);
-
-  return value && delayedValue;
+export const sermonListSx = {
+  maxWidth: 1200,
+  width: '100%',
+  overflow: 'hidden',
+  px: { xs: 0, sm: 1 },
+  py: { xs: 0.5, sm: 1 },
 };
+
+export const SermonRowsLoading = () => (
+  <Box component="li" aria-label="Loading sermons" sx={{ listStyle: 'none' }}>
+    {Array.from({ length: 8 }, (_, index) => (
+      <SermonListCardSkeloten key={index} />
+    ))}
+  </Box>
+);
 
 const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAdmin: boolean }) => {
   const [state, setState] = useState<{
@@ -70,7 +68,7 @@ const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAd
     resolvedIds: new Set<string>(),
     verificationFailed: false,
   });
-  const sermonIdsKey = useMemo(() => sermonIds.join('\u0000'), [sermonIds]);
+  const sermonIdsKey = useMemo(() => [...new Set(sermonIds)].sort().join('\u0000'), [sermonIds]);
   const viewerKey = viewer.isAdmin
     ? `admin:${viewer.uid}`
     : `uploader:${viewer.uid ?? UNAUTHENTICATED_UPLOADER_SENTINEL}`;
@@ -223,7 +221,13 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
     const timeout = window.setTimeout(() => setClock(Date.now()), Math.max(0, nextExpiry - Date.now()));
     return () => window.clearTimeout(timeout);
   }, [nextExpiry]);
-  const trackedLive = useLiveVisibleSermons(trackedIds, { uid: userUid, isAdmin });
+  // Indexed rows already have a server-scoped listener. Activity updates
+  // should never trigger a second read of those same documents.
+  const extraTrackedIds =
+    results.__isArtificial && status !== 'error'
+      ? []
+      : trackedIds.filter((id) => !visibleHitIds.includes(id) && !hiddenSermonIdSet.has(id));
+  const trackedLive = useLiveVisibleSermons(extraTrackedIds, { uid: userUid, isAdmin });
   const tracked = useMemo(
     () =>
       trackedIds.flatMap((id) => {
@@ -253,13 +257,8 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
     uid: userUid,
     isAdmin,
   });
-  const unresolvedVisibleHitIds = useMemo(
-    () => visibleHitIds.filter((sermonId) => !resolvedLiveSermonIds.has(sermonId)),
-    [resolvedLiveSermonIds, visibleHitIds]
-  );
-  const unresolvedVisibleHitCount = unresolvedVisibleHitIds.length;
-  const hasUnresolvedVisibleHits = unresolvedVisibleHitCount > 0;
-  const { visiblePendingSermons, visibleAlgoliaHits, displayRows } = useMemo(
+  const hasUnresolvedVisibleHits = visibleHitIds.some((id) => !resolvedLiveSermonIds.has(id));
+  const { visiblePendingSermons, displayRows } = useMemo(
     () =>
       reconcileAdminSermonSearchResults({
         algoliaHits: normalizedHits,
@@ -287,72 +286,45 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
       showPendingOverlay,
     ]
   );
-  const hasVisibleHits = visibleAlgoliaHits.length > 0;
-  const hasVisiblePending = showPendingOverlay && visiblePendingSermons.length > 0;
-  const isHydratingVisibleHits = hasSettledResults && visibleHitIds.length > 0 && hasUnresolvedVisibleHits;
-  const isLoadingState =
-    status === 'stalled' && !hasVisibleHits && !hasVisiblePending && unresolvedVisibleHitCount === 0;
-  const shouldRenderHits = hasVisibleHits || hasSettledResults || hasVisiblePending;
+  const jobsFailed = showPendingOverlay && Boolean(active.error || recent.error);
+  const failed = Boolean(
+    status === 'error' || verificationFailed || pendingSermonsError || trackedLive.verificationFailed || jobsFailed
+  );
+  const [opened, setOpened] = useState(false);
+  const { ready, waiting } = sermonPageState({
+    opened,
+    failed,
+    hasSettledResults,
+    artificial: Boolean(results.__isArtificial),
+    hitsVerified: !hasUnresolvedVisibleHits,
+    firstPage: showPendingOverlay,
+    pendingVerified: pendingSermonsServerConfirmed,
+    activityVerified: !active.loading && !active.stale && !recent.loading && !recent.stale,
+    trackedVerified: extraTrackedIds.every((id) => trackedLive.resolvedIds.has(id)),
+  });
   useEffect(() => {
     if (hasSettledResults) phase('search_hits');
-    if (verificationFailed || status === 'error' || pendingSermonsError) {
-      milestone('sermons', 'error', 'error');
-    } else if (
-      hasSettledResults &&
-      !hasUnresolvedVisibleHits &&
-      (!showPendingOverlay || pendingSermonsServerConfirmed)
-    ) {
+    if (failed) milestone('sermons', 'error', 'error');
+    else if (ready) {
+      setOpened(true);
       milestone('sermons', 'ready', displayRows.length ? 'content' : 'empty');
     }
-  }, [
-    hasSettledResults,
-    verificationFailed,
-    status,
-    pendingSermonsError,
-    hasUnresolvedVisibleHits,
-    showPendingOverlay,
-    pendingSermonsServerConfirmed,
-    displayRows.length,
-  ]);
-
-  const shouldShowHydrationSkeletons = useDelayedTrue(
-    shouldRenderHits && unresolvedVisibleHitCount > 0 && !verificationFailed,
-    HYDRATION_SKELETON_DELAY_MS
-  );
-  const shouldShowEmptyState =
-    hasSettledResults &&
-    (!showPendingOverlay || pendingSermonsServerConfirmed) &&
-    !verificationFailed &&
-    !trackedLive.verificationFailed &&
-    !isHydratingVisibleHits &&
-    visibleAlgoliaHits.length === 0 &&
-    (!showPendingOverlay || visiblePendingSermons.length === 0);
+  }, [hasSettledResults, failed, ready, displayRows.length]);
 
   const extraRows = visiblePendingSermons.filter(({ id }) => !visibleHitIds.includes(id)).length;
-  const waiting =
-    !hasSettledResults ||
-    (!displayRows.length && (!shouldShowEmptyState || trackedIds.some((id) => !trackedLive.resolvedIds.has(id))));
   return (
     <Box display="flex" flexDirection="column" justifyContent="start" flex={3} overflow="hidden" {...props}>
       <Typography
         variant="subtitle1"
         sx={{ px: { xs: 1, sm: 1.5 }, fontSize: { xs: '0.65rem', sm: '0.8rem' }, color: 'text.secondary' }}
       >
-        {status === 'error' || verificationFailed || pendingSermonsError || trackedLive.verificationFailed
+        {failed
           ? 'Search incomplete'
-          : waiting
+          : !ready
           ? 'Loading...'
           : sermonResultCount(results.nbHits, hits.length, displayRows.length, extraRows)}
       </Typography>
-      <List
-        sx={{
-          maxWidth: '1200px',
-          width: '100%',
-          overflow: 'hidden',
-          px: { xs: 0, sm: 1 },
-          py: { xs: 0.5, sm: 1 },
-        }}
-      >
+      <List aria-busy={waiting} sx={sermonListSx}>
         {status === 'error' && (
           <Typography component="div">
             <Box fontWeight="bold" display="inline">
@@ -370,8 +342,10 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
             Sermon upload status could not be verified. Reload this page to retry.
           </Typography>
         )}
-        {isLoadingState && [...Array(20)].map((_, i) => <SermonListCardSkeloten key={`sermonListCardSkeloten_${i}`} />)}
-        {shouldRenderHits &&
+        {jobsFailed && <Typography color="error.main">Recent activity could not be refreshed.</Typography>}
+        {waiting ? (
+          <SermonRowsLoading />
+        ) : (
           displayRows.map(({ sermon, enableProcessingProgress }) => (
             <SermonListCard
               key={sermon.id}
@@ -394,10 +368,9 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
               subscriptionOwnedByParent
               enableProcessingProgress={enableProcessingProgress}
             />
-          ))}
-        {shouldShowHydrationSkeletons &&
-          unresolvedVisibleHitIds.map((sermonId) => <SermonListCardSkeloten key={`hydrating-sermon-${sermonId}`} />)}
-        {shouldShowEmptyState && !waiting && (
+          ))
+        )}
+        {ready && !failed && !displayRows.length && (
           <Typography sx={{ px: { xs: 0.5, sm: 1 } }} color="text.secondary">
             {searchText ? `No results for "${searchText}".` : 'No sermons found. Upload a sermon to get started.'}
           </Typography>

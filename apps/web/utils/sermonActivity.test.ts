@@ -44,8 +44,8 @@ it('bridges the gap from audio to publication and releases completed pins withou
   expect(trackedSermons([{ ...base, state: 'needs_attention' }], 'me', now + 86400000).ids).toEqual([]);
   expect(trackedSermons([{ ...base, state: 'running' }], 'me', now + 86400000).ids).toEqual(['s']);
 });
-it('pins verified activity even after search has caught up and respects filtered views', () => {
-  const first = createSermon({ id: 'first' });
+it('keeps indexed activity at its browse position on every page', () => {
+  const first = createSermon({ id: 'first', createdAtMillis: sermon.createdAtMillis + 1 });
   const input = {
     tracked: [sermon],
     algoliaHits: [first, sermon],
@@ -57,7 +57,7 @@ it('pins verified activity even after search has caught up and respects filtered
   };
   expect(
     reconcileAdminSermonSearchResults({ ...input, showPendingOverlay: true }).displayRows.map((x) => x.sermon.id)
-  ).toEqual(['s', 'first']);
+  ).toEqual(['first', 's']);
   expect(
     reconcileAdminSermonSearchResults({ ...input, showPendingOverlay: false }).displayRows.map((x) => x.sermon.id)
   ).toEqual(['first', 's']);

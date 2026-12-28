@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { createBrowserRouter, Navigate, RouterProvider, useRouteError } from 'react-router';
 import * as Sentry from '@sentry/react';
 import App from './App';
+import AppLoading from './components/AppLoading';
 import auth from './firebase/auth';
 import { initialLogin } from './routing/initialRoute';
 import { routes } from './routing/routes';
@@ -42,11 +43,7 @@ async function start() {
       path: '/',
       Component: App,
       ErrorBoundary: RouteError,
-      HydrateFallback: () => (
-        <div className="app-loading" role="status">
-          Loading Upper Room Media…
-        </div>
-      ),
+      HydrateFallback: AppLoading,
       children: [
         ...routes,
         { path: '/admin', element: <Navigate replace to="/admin/sermons" /> },

@@ -9,7 +9,7 @@ import Card from '@mui/material/Card';
 import { useRouter } from '../routing/useRouter';
 import useAuth from '../context/user/UserContext';
 import Stack from '@mui/material/Stack';
-import CircularProgress from '@mui/material/CircularProgress';
+import AppLoading from '../components/AppLoading';
 import Typography from '@mui/material/Typography';
 import LogoutIcon from '@mui/icons-material/Logout';
 import RequestRoleChange from '../components/RequestUploadPrivalige';
@@ -29,20 +29,7 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
     if (!loading && !user) void router.replace(`/login?callbackurl=${encodeURIComponent(router.asPath)}`);
   }, [loading, user, router]);
 
-  if (loading || !user) {
-    return (
-      <Stack
-        sx={{
-          justifyContent: 'center',
-          alignItems: 'center',
-          flex: 1,
-          bgcolor: 'background.default',
-        }}
-      >
-        <CircularProgress color="primary" />
-      </Stack>
-    );
-  }
+  if (loading || !user) return <AppLoading />;
 
   const role = user.canUpload() && user.role ? user.role : 'user';
   const withGuides = (content: React.ReactNode) => (

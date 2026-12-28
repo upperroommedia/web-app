@@ -4,6 +4,7 @@ import {
   hasPendingSermonLeavingSearch,
   reconcileAdminSermonSearchResults,
   sermonResultCount,
+  sermonPageState,
 } from './sermonSearchResults';
 
 describe('reconcileAdminSermonSearchResults', () => {
@@ -186,6 +187,7 @@ describe('reconcileAdminSermonSearchResults', () => {
   it('builds a single stable row list with pending sermons first and indexed sermons after', () => {
     const pendingSermon = createSermon({
       id: 'pending-sermon',
+      createdAtMillis: 20,
       searchPending: true,
       status: {
         ...createSermon().status,
@@ -194,6 +196,7 @@ describe('reconcileAdminSermonSearchResults', () => {
     });
     const indexedSermon = createSermon({
       id: 'indexed-sermon',
+      createdAtMillis: 10,
     });
 
     const result = reconcileAdminSermonSearchResults({
@@ -336,6 +339,72 @@ describe('server-confirmed uploads during search', () => {
     expect(sermonResultCount(0, 0, 1, 1)).toBe('1 result found');
     expect(sermonResultCount(1, 1, 1, 0)).toBe('1 result found');
     expect(sermonResultCount(2, 2, 3, 1)).toBe('3 results found');
-    expect(sermonResultCount(32, 20, 21, 1)).toBe('32 indexed · 1 recent shown first');
+    expect(sermonResultCount(32, 20, 21, 1)).toBe('32 indexed · 1 recent outside this page');
+  });
+});
+
+describe('first sermon page', () => {
+  const complete = {
+    opened: false,
+    failed: false,
+    hasSettledResults: true,
+    artificial: false,
+    hitsVerified: true,
+    firstPage: true,
+    pendingVerified: true,
+    activityVerified: true,
+    trackedVerified: true,
+  };
+  it.each(['hasSettledResults', 'hitsVerified', 'pendingVerified', 'activityVerified', 'trackedVerified'])(
+    'does not expose partial rows if %s arrives last',
+    (key) => {
+      expect(sermonPageState({ ...complete, [key]: false })).toEqual({ ready: false, waiting: true });
+      expect(sermonPageState(complete)).toEqual({ ready: true, waiting: false });
+    }
+  );
+  it('keeps refreshes visible, degrades on error, and skips first-page subscriptions for later pages', () => {
+    expect(sermonPageState({ ...complete, artificial: true }).waiting).toBe(true);
+    expect(sermonPageState({ ...complete, opened: true, hasSettledResults: false }).waiting).toBe(false);
+    expect(sermonPageState({ ...complete, failed: true, hitsVerified: false })).toEqual({
+      ready: false,
+      waiting: false,
+    });
+    expect(
+      sermonPageState({
+        ...complete,
+        firstPage: false,
+        activityVerified: false,
+        pendingVerified: false,
+        trackedVerified: false,
+      }).ready
+    ).toBe(true);
+  });
+  it('merges by upload time regardless of edit and job order, preserving text relevance and verified deletions', () => {
+    const old = createSermon({ id: 'old', title: 'Match', createdAtMillis: 10, editedAtMillis: 500 });
+    const newer = createSermon({ id: 'newer', title: 'Match', createdAtMillis: 20 });
+    const upload = createSermon({ id: 'upload', title: 'Match', createdAtMillis: 30 });
+    const gone = createSermon({ id: 'deleted', title: 'Match', createdAtMillis: 50 });
+    const input = {
+      tracked: [old, gone, upload],
+      algoliaHits: [old, newer, gone],
+      pendingSermons: [upload],
+      pendingSermonsServerConfirmed: true,
+      showPendingOverlay: true,
+      hasSettledResults: true,
+      liveSermonsById: { old, newer },
+      resolvedLiveSermonIds: new Set(['old', 'newer', 'deleted']),
+    };
+    const ids = (searchText: string) =>
+      reconcileAdminSermonSearchResults({ ...input, searchText }).displayRows.map(({ sermon }) => sermon.id);
+    expect(ids('')).toEqual(['upload', 'newer', 'old']);
+    expect(ids('match')).toEqual(['upload', 'old', 'newer']);
+    const indexed = reconcileAdminSermonSearchResults({
+      ...input,
+      algoliaHits: [upload, old, newer, gone],
+      pendingSermons: [],
+      liveSermonsById: { old, newer, upload },
+      resolvedLiveSermonIds: new Set(['upload', 'old', 'newer', 'deleted']),
+    });
+    expect(indexed.displayRows.map(({ sermon }) => sermon.id)).toEqual(ids(''));
   });
 });
