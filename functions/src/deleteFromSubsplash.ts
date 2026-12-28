@@ -1,5 +1,5 @@
 import {assertSynchronousProviderMutationCompleted} from './temporal/publishing/providerMutationCompletion';
-import axios from './providerSandbox/http';
+import axios, { currentSandboxProfile } from './providerSandbox/http';
 import { isAxiosError } from 'axios';
 import { logger } from 'firebase-functions/v2';
 import { CallableRequest, HttpsError, FunctionsErrorCode, onCall } from 'firebase-functions/v2/https';
@@ -37,8 +37,12 @@ export const deleteFromSubsplashDomain = async (
     throw new HttpsError('invalid-argument', 'operationKey is required.');
   }
 
-  // Environment validation
-  if (process.env.SUBSPLASH_EMAIL == undefined || process.env.SUBSPLASH_PASSWORD == undefined) {
+  // Staging deliberately has no live credentials. Resolve the server-owned
+  // profile exactly as we do for create and edit, before attempting transport.
+  if (
+    !currentSandboxProfile() &&
+    (process.env.SUBSPLASH_EMAIL == undefined || process.env.SUBSPLASH_PASSWORD == undefined)
+  ) {
     throw new HttpsError('failed-precondition', 'SUBSPLASH_EMAIL or SUBSPLASH_PASSWORD is not set.');
   }
 

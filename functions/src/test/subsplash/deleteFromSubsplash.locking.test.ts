@@ -5,6 +5,8 @@ import { HttpsError } from 'firebase-functions/v2/https';
 import { buildSubsplashLockBusyError } from '../../locks/contentionError';
 import { withIdempotency } from '../../locks/withIdempotency';
 import { withSubsplashLocks } from '../../locks/withSubsplashLocks';
+import * as providerHttp from '../../providerSandbox/http';
+import { STAGING_SANDBOX_PROFILE } from '../../providerSandbox/profile';
 import deleteFromSubsplash from '../../deleteFromSubsplash';
 import { authenticateSubsplash } from '../../subsplashUtils';
 
@@ -70,6 +72,34 @@ describe('deleteFromSubsplash lock contract', () => {
     mockAuthenticateSubsplash.mockResolvedValue('fake-token');
     mockWithIdempotency.mockImplementation(async (_operationKey, run) => run());
     mockWithSubsplashLocks.mockImplementation(async (_lockKeys, run) => run());
+  });
+
+  it('deletes simulated media without requiring production credentials', async () => {
+    delete process.env.SUBSPLASH_EMAIL;
+    delete process.env.SUBSPLASH_PASSWORD;
+    const profile = jest.spyOn(providerHttp, 'currentSandboxProfile').mockReturnValue(STAGING_SANDBOX_PROFILE);
+    const transport = jest.spyOn(providerHttp, 'default').mockResolvedValue({ status: 204, data: null });
+    try {
+      await deleteHandler({ auth: testCallableAuth('publisher'), data: buildValidPayload() });
+      expect(transport).toHaveBeenCalledWith(expect.objectContaining({ method: 'DELETE' }));
+    } finally {
+      transport.mockRestore();
+      profile.mockRestore();
+    }
+  });
+
+  it('rejects missing live credentials before locking or sending a delete', async () => {
+    delete process.env.SUBSPLASH_PASSWORD;
+    const profile = jest.spyOn(providerHttp, 'currentSandboxProfile').mockReturnValue(undefined);
+    try {
+      await expect(deleteHandler({ auth: testCallableAuth('admin'), data: buildValidPayload() })).rejects.toMatchObject({
+        code: 'failed-precondition',
+      });
+      expect(mockWithIdempotency).not.toHaveBeenCalled();
+      expect(mockAxios).not.toHaveBeenCalled();
+    } finally {
+      profile.mockRestore();
+    }
   });
 
   it('throws HttpsError for unauthorized callers', async () => {
