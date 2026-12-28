@@ -1,0 +1,5 @@
+[Service]
+Environment=NODE_PATH=%h/.local/share/urm-direct-staging/node_modules
+Environment=WAKE_ACCOUNT=td-r-efb4c0d578e9aa4b7a89@urm-app-staging.iam.gserviceaccount.com
+ExecStart=%h/.local/share/urm-direct-staging/node %h/.local/share/urm-direct-staging/moses-wake.cjs
+NoNewPrivileges=true

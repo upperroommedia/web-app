@@ -1,0 +1,9 @@
+[Unit]
+Description=On-demand Temporal YouTube consumer (staging)
+After=docker.service
+Wants=urm-direct-staging-token.timer
+[Service]
+Type=exec
+ExecStartPre=/usr/bin/python3 %h/.local/share/urm-direct-staging/fed.py refresh --key %h/.local/share/urm-direct-staging/local.pem --token-dir %h/.local/share/urm-direct-staging/federation
+ExecStart=%h/.local/share/urm-direct-staging/run
+TimeoutStopSec=120

@@ -253,3 +253,21 @@ test('re-trimming accepts only the generation recorded for the retained source',
     generation: '7',
   });
 });
+
+test.each([
+  ['urm-app-staging', 'active', 'urm-moses-youtube'],
+  ['urm-app-staging', 'old', 'urm-media'],
+  ['urm-app', 'active', 'urm-orchestration'],
+])('YouTube routing for %s with Moses release %s', async (projectId, releaseId, expected) => {
+  const { database, admit, args } = fixture(projectId, { releaseId: 'active', mediaWorkflowReleaseId: 'active' });
+  database.records.set('_control/directMoses', { releaseId });
+  const { ref } = await admit({
+    ...args,
+    expectedSourceGeneration: undefined,
+    payload: { id: 'sermon', startTime: 0, duration: 30, youtubeUrl: 'axvWJfDgsi4' },
+  });
+  const dispatch = database.records.get('outbox/' + ref.jobId)!.dispatch;
+  expect(dispatch.taskQueue).toBe(expected);
+  expect(dispatch.startArgs.mediaTaskQueue).toBe(expected === 'urm-moses-youtube' ? expected : 'urm-media');
+  if (expected === 'urm-moses-youtube') expect(dispatch.startArgs.controlTaskQueue).toBe(expected);
+});

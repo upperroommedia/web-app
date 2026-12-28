@@ -65,6 +65,8 @@ test('release templates preserve boundaries and reject cross-project substitutio
   const r = router([plan], dispatch, targets);
   assert.equal(r.body.scaling.minInstanceCount, 0);
   assert.equal(r.trigger.eventFilters[2].value, 'google.cloud.firestore.document.v1.created');
+  assert.equal(r.uploadTrigger.eventFilters[0].value, 'durableUploadSessions/*');
+  assert.equal(r.trigger.eventFilters[0].value, 'durableJobOutbox/*');
   assert.throws(() => router([plan], dispatch, { ...targets, media: 'https://other.invalid' }));
   assert.throws(() => worker({ ...plan, binding: { ...binding, projectId: 'urm-app' } }, release));
   assert.throws(() => worker({ ...plan, binding: { ...binding, taskQueue: 'urm-media' } }, release));
@@ -80,4 +82,44 @@ test('coalesces bursts by role and never forwards credentials to an unbound targ
   assert.equal(make(0).httpRequest.oidcToken.audience, uri);
   assert.throws(() => wakeTask('search', uri, build, account, 0));
   assert.throws(() => wakeTask('media', uri, build, account.replace('-staging', ''), 0));
+});
+
+test('only a fresh accepted file creates a speculative media wake', () => {
+  const { earlyFile } = require('./router.cjs');
+  const j = {
+    kind: { stringValue: 'upload.create' },
+    state: { stringValue: 'awaiting_source' },
+    createdAt: { integerValue: '2000' },
+    result: {
+      mapValue: { fields: { sourceUpload: { mapValue: { fields: { storagePath: { stringValue: 'uploads/id' } } } } } },
+    },
+  };
+  assert(earlyFile(j, 2500));
+  assert(!earlyFile({ ...j, result: undefined }, 2500));
+  assert(!earlyFile({ ...j, state: { stringValue: 'cancelled' } }, 2500));
+  assert(!earlyFile(j, 32000));
+});
+test('Moses has a fixed authenticated route and independent recovery for both queue types', () => {
+  const { wakeTask, mosesBacklog } = require('./router.cjs');
+  const { permitted } = require('./moses-wake.cjs');
+  const account = 'td-r-' + 'a'.repeat(20) + '@urm-app-staging.iam.gserviceaccount.com';
+  const aud = 'https://yt-moses-staging.upperroommedia.org/internal/staging-youtube';
+  const p = { aud, iss: 'https://accounts.google.com', email: account, email_verified: true };
+  assert(permitted(p, account));
+  assert(!permitted({ ...p, email_verified: false }, account));
+  assert(!permitted({ ...p, aud: 'other' }, account));
+  assert(!permitted({ ...p, email: 'another' }, account));
+  assert.deepEqual(roles('audio.process', 'urm-moses-youtube'), ['moses']);
+  assert.deepEqual(roles('search.sync', 'urm-moses-youtube'), []);
+  assert.throws(() => wakeTask('moses', aud + '/redirect', 'a'.repeat(40), account, 5000));
+  assert.equal(wakeTask('moses', aud, 'a'.repeat(40), account, 5000).task.httpRequest.url, aud + '/wake');
+  for (const [a, b] of [
+    [0, 0],
+    [1, 0],
+    [0, 1],
+  ]) {
+    const row = (n) => ({ stats: { approximateBacklogCount: n } });
+    assert.equal(mosesBacklog({ versionsInfo: { '': { typesInfo: { 1: row(a), 2: row(b) } } } }), !!(a + b));
+  }
+  assert.throws(() => mosesBacklog({}));
 });

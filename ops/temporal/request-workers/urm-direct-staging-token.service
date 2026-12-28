@@ -1,0 +1,5 @@
+[Unit]
+Requisite=urm-direct-staging-youtube.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/urm-direct-staging/fed.py refresh --key %h/.local/share/urm-direct-staging/local.pem --token-dir %h/.local/share/urm-direct-staging/federation

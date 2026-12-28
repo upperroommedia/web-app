@@ -813,10 +813,15 @@ export function validateDispatch(dispatch: DurableWorkflowDispatch): void {
       if (
         dispatch.ref.projectId !== 'urm-app-staging' ||
         dispatch.workflowType !== 'SermonAudioCoordinator' ||
-        dispatch.taskQueue !== 'urm-orchestration' ||
         dispatch.signal?.name !== 'media.request' ||
-        references.mediaTaskQueue !== 'urm-media' ||
-        controlTaskQueue !== 'urm-media'
+        !(
+          (dispatch.taskQueue === 'urm-orchestration' &&
+            references.mediaTaskQueue === 'urm-media' &&
+            controlTaskQueue === 'urm-media') ||
+          (dispatch.taskQueue === 'urm-moses-youtube' &&
+            references.mediaTaskQueue === 'urm-moses-youtube' &&
+            controlTaskQueue === 'urm-moses-youtube')
+        )
       )
         invalid('Invalid audio projection queue');
       visit(references);
