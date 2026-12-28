@@ -42,13 +42,15 @@ async function metadata(path) {
   return result.text();
 }
 async function readDoc(collection, id, token) {
+  assert(['durableJobs', 'durableJobOutbox'].includes(collection));
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(id)) throw Error('Invalid document ID');
   const r = await fetch(
     'https://firestore.googleapis.com/v1/projects/' +
       project +
       '/databases/(default)/documents/' +
       collection +
       '/' +
-      id,
+      encodeURIComponent(id),
     { headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(5000) }
   );
   if (r.status === 404) return;
@@ -172,7 +174,7 @@ function needsObservation(kind, queue) {
   return queue === 'urm-orchestration' && !kind.startsWith('search.') && roles(kind, queue).length > 1;
 }
 function followTask(id, targets, buildId, account) {
-  assert(/^[a-zA-Z0-9_-]{1,200}$/.test(id));
+  assert(typeof id === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(id));
   const { parent: wakeParent, task } = wakeTask('orchestration', targets.orchestration, buildId, account, 0);
   const parent = wakeParent.replace('/queues/urm-wake-', '/queues/urm-follow-');
   const uri = targets.orchestration.replace('https://urm-http-orchestration-', 'https://urm-http-router-');

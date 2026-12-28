@@ -203,7 +203,7 @@ test('watch task uses only the pinned router, an opaque job ID and a determinist
   assert.deepEqual(t, make('job-123'));
   assert(!t.name.includes('job-123'));
   assert.equal(t.httpRequest.url, 'https://urm-http-router-aaaaaaaaaaaa-qa-uc.a.run.app/follow');
-  assert.throws(() => make('../other'));
+  for (const bad of [null, undefined, '../other', 'x?y', 'x%2fy', 'a#b']) assert.throws(() => make(bad));
 });
 test('observers cannot starve the wake queue or fan out over a search batch', () => {
   const { needsObservation, followTask } = require('./router.cjs');
