@@ -38,10 +38,10 @@ export async function reconcileCurrentCanonicalMirrors(
         // mirror pages. A delayed listener must not rewrite either side of a
         // membership during that interval. Read the guard in the write transaction.
         const deleting = async (id: string) => {
-          const state = await tx.get(db.collection('temporalMediaState').doc(id));
+          const state = await tx.get(db.doc(`temporalMediaState/${id}`));
           const jobId = state.get('deletionParentRef.jobId');
           if (!jobId) return false;
-          const job = await tx.get(db.collection('durableJobs').doc(jobId));
+          const job = await tx.get(db.doc(`durableJobs/${jobId}`));
           return (
             job.get('kind') === 'sermon.delete' &&
             job.get('entity.id') === id &&
