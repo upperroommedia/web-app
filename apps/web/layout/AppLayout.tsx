@@ -16,6 +16,7 @@ import RequestRoleChange from '../components/RequestUploadPrivalige';
 import UserAvatar from '../components/UserAvatar';
 import SidebarLayout from './SidebarLayout';
 import { useEffect } from 'react';
+import GuideStage from '../guides/GuideStage';
 import GuideProvider from '../guides/GuideProvider';
 import { GuideButton, GuideInvitation } from '../guides/GuideContext';
 
@@ -170,8 +171,10 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
             }}
           >
             <ProviderSimulationBanner />
-            {(router.pathname === '/' || router.pathname === '/admin/sermons') && <GuideInvitation />}
-            {children}
+            <GuideStage>
+              {(router.pathname === '/' || router.pathname === '/admin/sermons') && <GuideInvitation />}
+              {children}
+            </GuideStage>
           </Box>
         </Box>
       </SidebarLayout>

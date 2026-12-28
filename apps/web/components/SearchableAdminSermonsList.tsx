@@ -72,7 +72,11 @@ function AdminSermonFilters({ sx }: { sx?: SxProps<Theme> }) {
 }
 
 function MobileFilterSection({ onToggle }: { onToggle: () => void }) {
-  return <CustomSearchBox TextFieldEndAdornment={<FilterButton onToggle={onToggle} />} />;
+  return (
+    <Box data-guide="search" sx={{ width: 1, maxWidth: 1200 }}>
+      <CustomSearchBox TextFieldEndAdornment={<FilterButton onToggle={onToggle} />} />
+    </Box>
+  );
 }
 
 function MobileFilterDrawer({ show }: { show: boolean }) {

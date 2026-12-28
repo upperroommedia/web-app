@@ -39,7 +39,7 @@ const formatStatus = (value: string): string =>
 
 const REQUESTABLE_ROLES: UserRoleType[] = [UserRole.UPLOADER, UserRole.PUBLISHER];
 
-const RequestRoleChange = () => {
+const RequestRoleChange = ({ preview = false }: { preview?: boolean }) => {
   const { user } = useAuth();
   const defaultValue = UserRole.UPLOADER;
   const [role, setRole] = useState<UserRoleType>(defaultValue);
@@ -48,7 +48,7 @@ const RequestRoleChange = () => {
   const [loadingRequests, setLoadingRequests] = useState(false);
   const [requests, setRequests] = useState<RoleRequestSummary[]>([]);
   const [feedback, setFeedback] = useState<{ severity: AlertColor; message: string } | null>(null);
-  const { jobs: accountJobs } = useEntityJobs({ type: 'user', id: user?.uid ?? '' });
+  const { jobs: accountJobs } = useEntityJobs({ type: 'user', id: preview ? '' : user?.uid ?? '' });
   const refreshedRoleJobs = useRef(new Set<string>());
   const completedRoleJob = accountJobs.find(
     (job) => ['role.resolve', 'role.assign'].includes(job.kind) && job.state === 'succeeded'
@@ -96,11 +96,12 @@ const RequestRoleChange = () => {
   }, []);
 
   useEffect(() => {
-    fetchRequests().catch(() => undefined);
-  }, [fetchRequests]);
+    if (!preview) fetchRequests().catch(() => undefined);
+  }, [fetchRequests, preview]);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (preview) return;
     setSubmitting(true);
     setFeedback(null);
 
@@ -172,18 +173,23 @@ const RequestRoleChange = () => {
           disabled={submitting}
           onChange={(event) => setReason(event.target.value)}
         />
-        <Button type="submit" variant="contained" disabled={submitting || reason.trim().length === 0}>
+        <Button type="submit" variant="contained" disabled={preview || submitting || reason.trim().length === 0}>
           {submitting ? <CircularProgress size={20} color="inherit" /> : 'Submit Request'}
         </Button>
       </FormControl>
       {feedback && <Alert severity={feedback.severity}>{feedback.message}</Alert>}
-      {user && <EntityJobHistory entity={{ type: 'user', id: user.uid }} />}
+      {!preview && user && <EntityJobHistory entity={{ type: 'user', id: user.uid }} />}
       <Stack spacing={1}>
         <Stack direction="row" justifyContent="space-between" alignItems="center">
           <Typography data-guide="requests" variant="h6">
             Open Requests
           </Typography>
-          <Button size="small" onClick={fetchRequests} disabled={loadingRequests || submitting} sx={{ minWidth: 76 }}>
+          <Button
+            size="small"
+            onClick={fetchRequests}
+            disabled={preview || loadingRequests || submitting}
+            sx={{ minWidth: 76 }}
+          >
             {loadingRequests ? <CircularProgress size={16} color="inherit" /> : 'Refresh'}
           </Button>
         </Stack>
