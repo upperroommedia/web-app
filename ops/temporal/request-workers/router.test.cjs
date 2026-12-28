@@ -219,3 +219,54 @@ test('observers cannot starve the wake queue or fan out over a search batch', ()
   assert.match(request.parent, /queues\/urm-follow-/);
   assert(request.task.name.startsWith(request.parent + '/'));
 });
+test('a late first pickup and a retry beyond two quiet polls keep the history cursor alive', async () => {
+  const { observe } = require('./router.cjs');
+  let time = 0,
+    calls = 0;
+  const sends = [];
+  const connection = {
+    withDeadline: (deadline, fn) => fn(deadline),
+    workflowService: {
+      getWorkflowExecutionHistory: async (req) => {
+        calls++;
+        if (calls === 1)
+          return {
+            history: {
+              events: [{ activityTaskScheduledEventAttributes: { activityId: 'a', taskQueue: { name: 'urm-email' } } }],
+            },
+            nextPageToken: [9],
+          };
+        assert.deepEqual(req.nextPageToken, calls === 6 ? [10] : [9]);
+        if (calls === 2) {
+          time = 10000;
+          throw Object.assign(Error(), { code: 4 });
+        }
+        if (calls === 3) {
+          time = 20000;
+          return { nextPageToken: [9] };
+        }
+        if (calls === 4) {
+          time = 26100;
+          throw Object.assign(Error(), { code: 4 });
+        }
+        if (calls === 5)
+          return { history: { events: [{ workflowTaskScheduledEventAttributes: {} }] }, nextPageToken: [10] };
+        return {};
+      },
+      describeWorkflowExecution: async () => ({
+        pendingActivities: [{ activityId: 'a', state: 1, attempt: 2, scheduledTime: { seconds: 26 } }],
+      }),
+    },
+  };
+  await observe(
+    connection,
+    'test',
+    async (roles) => sends.push([time, ...roles]),
+    () => time
+  );
+  assert.deepEqual(sends, [
+    [0, 'email'],
+    [26100, 'email'],
+    [26100, 'orchestration'],
+  ]);
+});

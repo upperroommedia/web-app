@@ -193,13 +193,14 @@ async function observe(connection, workflowId, send, now = Date.now) {
   const started = now(),
     expires = started + 180000;
   let token,
-    empty = 0;
+    empty = 0,
+    pollMs = 30000;
   const sent = new Map(),
     scheduled = new Map();
   for (let i = 0; i < 250 && now() < expires; i++) {
     let page;
     try {
-      page = await connection.withDeadline(Math.min(expires, now() + 30000), () =>
+      page = await connection.withDeadline(Math.min(expires, now() + pollMs), () =>
         connection.workflowService.getWorkflowExecutionHistory({
           namespace: project + '.qwejt',
           execution: { workflowId },
@@ -214,7 +215,10 @@ async function observe(connection, workflowId, send, now = Date.now) {
         continue;
       }
       if (e.code === 4 && now() >= expires) return;
-      throw e;
+      // A deadline on an established cursor is a quiet poll, not lost history.
+      // Keep the cursor so events racing cancellation are read on the next pass.
+      if (e.code !== 4 || !token?.length) throw e;
+      page = { nextPageToken: token };
     }
     const events = page.history?.events ?? [];
     token = page.nextPageToken;
@@ -226,6 +230,8 @@ async function observe(connection, workflowId, send, now = Date.now) {
     if (!events.length) {
       // Intermediate retry attempts need not appear in workflow history.
       // Check only outstanding scheduled activities after a quiet long poll.
+      let nearRetry = false;
+      pollMs = 30000;
       if (scheduled.size) {
         const state = await connection.withDeadline(now() + 5000, () =>
           connection.workflowService.describeWorkflowExecution({
@@ -237,15 +243,26 @@ async function observe(connection, workflowId, send, now = Date.now) {
         for (const a of state.pendingActivities ?? []) {
           const role = scheduled.get(a.activityId);
           const when = a.nextAttemptScheduleTime ?? a.scheduledTime;
-          if (role && a.state === 1 && when && Number(when.seconds) * 1000 + Number(when.nanos ?? 0) / 1e6 <= now())
-            due.add(role);
+          if (!role || a.state !== 1 || !when) continue;
+          const remaining = Number(when.seconds) * 1000 + Number(when.nanos ?? 0) / 1e6 - now();
+          // A cold first pickup can consume most of two normal history polls.
+          // Do not abandon a retry due just after that window or wake it early.
+          if (remaining > 30000 || !Number.isFinite(remaining)) continue;
+          nearRetry = true;
+          pollMs = Math.min(pollMs, remaining > 0 ? Math.max(500, Math.ceil(remaining) + 100) : 10000);
+          if (remaining <= 0 && now() - (sent.get(role) ?? -Infinity) >= 10000) due.add(role);
         }
-        if (due.size) await send([...due]);
+        if (due.size) {
+          await send([...due]);
+          for (const role of due) sent.set(role, now());
+        }
       }
-      if (++empty >= 2) return;
+      if (nearRetry) empty = 0;
+      else if (++empty >= 2) return;
       continue;
     }
     empty = 0;
+    pollMs = events.some((e) => e.activityTaskScheduledEventAttributes) ? 10000 : 30000;
     const time = now();
     const work = pendingRoles(events).filter((role) => time - (sent.get(role) ?? -Infinity) >= 8000);
     if (work.length) {
