@@ -414,6 +414,7 @@ const AdminUsers = ({ user }: { user: User }) => {
         {(['Users', 'Requests', 'Invites', 'Activity'] as const).map((name) => (
           <Button
             key={name}
+            data-guide={name === 'Requests' ? 'requests-tab' : undefined}
             aria-pressed={name === section}
             onClick={() => setSection(name)}
             sx={{

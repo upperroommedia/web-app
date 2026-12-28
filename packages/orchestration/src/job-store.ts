@@ -152,12 +152,20 @@ function validateExecution(value: DurableActivityExecution, projectId: string): 
         'imageDigest',
         'instanceId',
       ] as const;
-      if(Object.keys(job).some(key=>!fields.includes(key as (typeof fields)[number])&&key!=='taskUid'&&key!=='taskCreateTime'))
+      if (
+        Object.keys(job).some(
+          (key) => !fields.includes(key as (typeof fields)[number]) && key !== 'taskUid' && key !== 'taskCreateTime'
+        )
+      )
         invalid('Unexpected recovery Job identity detail');
       for (const key of fields) boundedString(job[key], key);
-      const hasTaskUid=Object.hasOwn(job,'taskUid'),hasTaskCreateTime=Object.hasOwn(job,'taskCreateTime');
-      if((hasTaskUid&&(typeof job.taskUid!=='string'||!uuid.test(job.taskUid)))||
-         (hasTaskCreateTime&&!isMediaRecoveryTaskCreateTime(job.taskCreateTime))||(!hasTaskUid&&!hasTaskCreateTime))
+      const hasTaskUid = Object.hasOwn(job, 'taskUid'),
+        hasTaskCreateTime = Object.hasOwn(job, 'taskCreateTime');
+      if (
+        (hasTaskUid && (typeof job.taskUid !== 'string' || !uuid.test(job.taskUid))) ||
+        (hasTaskCreateTime && !isMediaRecoveryTaskCreateTime(job.taskCreateTime)) ||
+        (!hasTaskUid && !hasTaskCreateTime)
+      )
         invalid('Invalid recovery Job task creation identity');
       if (
         !uuid.test(operation) ||
@@ -811,11 +819,17 @@ export function validateDispatch(dispatch: DurableWorkflowDispatch): void {
     if (Object.hasOwn(dispatch.startArgs, 'controlTaskQueue')) {
       const { controlTaskQueue, ...references } = dispatch.startArgs;
       if (
-        dispatch.ref.projectId !== 'urm-app-staging' ||
+        !['urm-app-staging', 'urm-app'].includes(dispatch.ref.projectId) ||
+        !dispatch.workflowId.startsWith('audio:' + dispatch.ref.projectId + ':') ||
+        (references.initial as DurableJobRef | undefined)?.projectId !== dispatch.ref.projectId ||
+        (references.initial as DurableJobRef | undefined)?.jobId !== dispatch.ref.jobId ||
+        (dispatch.signal?.args as DurableJobRef | undefined)?.projectId !== dispatch.ref.projectId ||
+        (dispatch.signal?.args as DurableJobRef | undefined)?.jobId !== dispatch.ref.jobId ||
         dispatch.workflowType !== 'SermonAudioCoordinator' ||
         dispatch.signal?.name !== 'media.request' ||
         !(
-          (dispatch.taskQueue === 'urm-orchestration' &&
+          (dispatch.ref.projectId === 'urm-app-staging' &&
+            dispatch.taskQueue === 'urm-orchestration' &&
             references.mediaTaskQueue === 'urm-media' &&
             controlTaskQueue === 'urm-media') ||
           (dispatch.taskQueue === 'urm-moses-youtube' &&

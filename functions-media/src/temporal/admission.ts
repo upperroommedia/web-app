@@ -227,13 +227,15 @@ export function createMediaAdmission(dependencies: Dependencies) {
       );
       // Decide inside this transaction. An operator may withdraw routing
       // without changing job ids, history or the queue of a running coordinator.
-      const directMoses =
-        projectId === 'urm-app-staging' &&
-        'youtubeUrl' in payload &&
+      const managedMedia =
+        (projectId === 'urm-app-staging' || projectId === 'urm-app') &&
         dependencies.mediaTaskQueue === 'urm-media' &&
         dependencies.coordinatorTaskQueue === 'urm-orchestration' &&
         !!release?.releaseId &&
-        release.mediaWorkflowReleaseId === release.releaseId &&
+        release.mediaWorkflowReleaseId === release.releaseId;
+      const directMoses =
+        managedMedia &&
+        'youtubeUrl' in payload &&
         (await transaction.get(db.collection('_control').doc('directMoses'))).get('releaseId') === release.releaseId;
       if (state.get('deletionParentRef'))
         throw new Error('Sermon deletion is in progress. Audio processing is unavailable.');
@@ -353,8 +355,7 @@ export function createMediaAdmission(dependencies: Dependencies) {
         projectId === 'urm-app-staging' &&
         dependencies.mediaTaskQueue === 'urm-media' &&
         dependencies.coordinatorTaskQueue === 'urm-orchestration';
-      const colocated =
-        standardStaging && Boolean(release?.releaseId) && release?.mediaWorkflowReleaseId === release?.releaseId;
+      const colocated = managedMedia;
       dependencies.enqueueInTransaction(transaction, {
         ref,
         kind: 'audio.process',

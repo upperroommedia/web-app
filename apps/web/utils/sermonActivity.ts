@@ -103,11 +103,17 @@ export function publishingJob(jobs: readonly DurableJob[], sermon: Sermon) {
       (job.kind === 'sermon.publish' || job.kind === 'sermon.unpublish')
   );
   const ref = sermon.activeDurableJobs?.publishing;
-  return (
-    (ref && publication.find((job) => job.jobId === ref.jobId && job.projectId === ref.projectId)) ??
-    publication.find((job) => !isDurableJobTerminal(job.state)) ??
-    publication[0]
-  );
+  // Job and sermon listeners advance independently. A later generation in the
+  // same publishing scope supersedes the referenced job even if it just finished.
+  const referenced = ref && publication.find((job) => job.jobId === ref.jobId && job.projectId === ref.projectId);
+  if (referenced) {
+    let latest = referenced;
+    for (const job of publication) {
+      if (job.projectId === referenced.projectId && job.generation > latest.generation) latest = job;
+    }
+    return latest;
+  }
+  return publication.find((job) => !isDurableJobTerminal(job.state)) ?? publication[0];
 }
 
 export function publicationStatus(sermon: Sermon, job: DurableJob | undefined, stale: boolean) {

@@ -1,0 +1,125 @@
+// Production preparation only. No triggers, polling, admission changes or provider writes.
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { firebaseResourceEnvironment } from '../../../scripts/temporal-platform.mjs';
+const require = createRequire(import.meta.url);
+const { worker, router, wakeQueue } = require('./resources.cjs');
+const identities = require('./production-identities.json');
+const projectId = 'urm-app';
+const region = 'us-central1';
+const firebase = firebaseResourceEnvironment({
+  firebaseProjectId: projectId,
+  firebaseResources: {
+    storageBucket: 'urm-app.appspot.com',
+    imagesBucket: 'urm-app-images',
+    databaseUrl: 'https://urm-app-default-rtdb.firebaseio.com/',
+  },
+});
+const bindings = {
+  orchestration: { ADMIN_BASE_URL: 'ADMIN_BASE_URL', RUNTIME_ALERT_RECIPIENTS: 'RUNTIME_ALERT_RECIPIENTS' },
+  media: {},
+  controls: {},
+  images: {},
+  search: { TEMPORAL_SEARCH_CONFIG_JSON: 'TEMPORAL_SEARCH_CONFIG' },
+  email: {
+    DEFAULT_FROM: 'DEFAULT_FROM',
+    SMTP_CONNECTION_URI: 'SMTP_CONNECTION_URI',
+    SMTP_PASSWORD: 'firestore-send-email-SMTP_PASSWORD',
+  },
+};
+export function prepare({ image, buildId, releaseId, versions, accounts }) {
+  assert.deepEqual(accounts, identities, 'Production IAM identity drift');
+  assert(/^[a-f0-9]{40}$/.test(buildId));
+  assert(/^us-central1-docker[.]pkg[.]dev\/urm-app\/urm-temporal\/worker@sha256:[a-f0-9]{64}$/.test(image));
+  assert(/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(releaseId));
+  function pin(secret) {
+    const version = versions[secret];
+    assert(typeof version === 'string' && /^[1-9][0-9]*$/.test(version), 'Missing numeric version for ' + secret);
+    return version;
+  }
+  const plans = Object.entries(bindings).map(([role, secrets]) => {
+    const media = role === 'media',
+      email = role === 'email';
+    const runnerServiceAccount = identities[role].email;
+    const taskQueue = 'urm-' + role,
+      namespace = projectId + '.qwejt';
+    const binding = { projectId, region, namespace, buildId, role, taskQueue, image, runnerServiceAccount };
+    const env = {
+      ...firebase,
+      NODE_ENV: 'production',
+      NODE_OPTIONS: '--max-old-space-size=1536',
+      TEMPORAL_CONNECTION_MODE: 'temporal-cloud',
+      TEMPORAL_CLOUD_ACCOUNT_ID: 'qwejt',
+      TEMPORAL_CLOUD_PROVIDER: 'gcp',
+      TEMPORAL_CLOUD_REGION: region,
+      TEMPORAL_ADDRESS: 'us-central1.gcp.api.temporal.io:7233',
+      TEMPORAL_NAMESPACE: namespace,
+      TEMPORAL_DEPLOYMENT_NAME: 'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + 'production',
+      TEMPORAL_BUILD_ID: buildId,
+      TEMPORAL_WORKER_HOSTING: 'cloud-run',
+      TEMPORAL_WORKER_IMAGE: image,
+      TEMPORAL_CLOUD_RUN_SERVICE_ACCOUNT: runnerServiceAccount,
+      TEMPORAL_API_KEY_FILE: '/run/temporal-cloud/api-key',
+      TEMPORAL_TASK_QUEUES: taskQueue,
+      TEMPORAL_DISPATCHER_ENABLED: 'false',
+      TEMPORAL_MEDIA_CONCURRENCY: '1',
+      TMPDIR: '/tmp',
+      ...(media
+        ? {
+            TEMPORAL_MEDIA_MAX_SOURCE_BYTES: String(20 * 2 ** 30),
+            TEMPORAL_MEDIA_MAX_OUTPUT_BYTES: String(20 * 2 ** 30),
+            TEMPORAL_MEDIA_WORKSPACE_MAX_BYTES: String(64 * 2 ** 30),
+            TEMPORAL_MEDIA_DISK_HEADROOM_BYTES: String(16 * 2 ** 30),
+          }
+        : {}),
+      ...(email
+        ? {
+            AUTH_TYPE: 'UsernamePassword',
+            MAIL_COLLECTION: 'mail',
+            EMAIL_EGRESS_DESCRIPTOR_PATH: '/run/email/egress.json',
+          }
+        : {}),
+    };
+    const volumes = [],
+      volumeMounts = [];
+    function mount(name, secret, mountPath, path) {
+      volumes.push({ name, secret: { secret, defaultMode: 292, items: [{ version: pin(secret), path }] } });
+      volumeMounts.push({ name, mountPath });
+    }
+    mount('temporal-api', 'TEMPORAL_WORKER_API_KEY', '/run/temporal-cloud', 'api-key');
+    if (email) mount('email-egress', 'TEMPORAL_EMAIL_EGRESS_DESCRIPTOR', '/run/email', 'egress.json');
+    if (media) {
+      volumes.push({ name: 'scratch', emptyDir: { medium: 'DISK', sizeLimit: '100Gi' } });
+      volumeMounts.push({ name: 'scratch', mountPath: '/tmp' });
+    }
+    const container = {
+      image,
+      name: 'worker',
+      volumeMounts,
+      resources: { limits: media ? { cpu: '2', memory: '4Gi' } : { cpu: '1', memory: '2Gi' } },
+      env: [
+        ...Object.entries(env).map(([name, value]) => ({ name, value })),
+        ...Object.entries(secrets).map(([name, secret]) => ({
+          name,
+          valueSource: { secretKeyRef: { secret, version: pin(secret) } },
+        })),
+      ],
+    };
+    return { binding, body: { template: { serviceAccount: runnerServiceAccount, volumes, containers: [container] } } };
+  });
+  return {
+    workers: plans.map((p) => worker(p, releaseId)),
+    queue: wakeQueue(plans[0].binding),
+    router(targets) {
+      return router(
+        plans,
+        {
+          runnerServiceAccount: identities.router.email,
+          eventServiceAccount: identities.event.email,
+          schedulerServiceAccount: identities.scheduler.email,
+        },
+        targets
+      );
+    },
+  };
+}

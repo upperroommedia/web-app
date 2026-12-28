@@ -144,7 +144,9 @@ test.each([
   ['urm-app-staging', 'active', 'active', 'urm-media'],
   ['urm-app-staging', 'active', 'old', 'urm-orchestration'],
   ['urm-app-staging', '', '', 'urm-orchestration'],
-  ['urm-app', 'active', 'active', 'urm-orchestration'],
+  ['urm-app', 'active', 'active', 'urm-media'],
+  ['urm-app', 'active', 'old', 'urm-orchestration'],
+  ['other', 'active', 'active', 'urm-orchestration'],
 ])(
   'audio routing for %s on release "%s" with capability "%s"',
   async (projectId, releaseId, mediaWorkflowReleaseId, expected) => {
@@ -257,7 +259,9 @@ test('re-trimming accepts only the generation recorded for the retained source',
 test.each([
   ['urm-app-staging', 'active', 'urm-moses-youtube'],
   ['urm-app-staging', 'old', 'urm-media'],
-  ['urm-app', 'active', 'urm-orchestration'],
+  ['urm-app', 'active', 'urm-moses-youtube'],
+  ['urm-app', 'old', 'urm-media'],
+  ['other', 'active', 'urm-orchestration'],
 ])('YouTube routing for %s with Moses release %s', async (projectId, releaseId, expected) => {
   const { database, admit, args } = fixture(projectId, { releaseId: 'active', mediaWorkflowReleaseId: 'active' });
   database.records.set('_control/directMoses', { releaseId });

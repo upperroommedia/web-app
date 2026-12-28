@@ -1,5 +1,5 @@
 'use strict';
-// Run only inside the pinned staging image, on demand. No request payload,
+// Run only inside the pinned release image, on demand. No request payload,
 // browser profile, Cloud Run identity or fallback queue is accepted.
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
@@ -8,13 +8,16 @@ const { setTimeout: delay } = require('node:timers/promises');
 const sdk = require('node:module').createRequire('/workspace/apps/temporal-worker/package.json');
 const runtime = (name) => sdk('./lib/apps/temporal-worker/src/runtime/' + name);
 const env = process.env,
-  project = 'urm-app-staging',
+  project = env.FIREBASE_PROJECT_ID,
   namespace = project + '.qwejt',
   queue = 'urm-moses-youtube';
 async function run() {
   const buildId = env.TEMPORAL_BUILD_ID;
+  assert(['urm-app-staging', 'urm-app'].includes(project));
+  if (project === 'urm-app' && process.argv[2] !== 'check') assert.equal(env.REQUEST_ENABLED, 'true');
   assert(
-    env.NODE_ENV === 'production' && env.STAGING_PROVIDER_MODE === 'sandbox' && env.FIREBASE_PROJECT_ID === project
+    env.NODE_ENV === 'production' &&
+      (project === 'urm-app' ? !Object.hasOwn(env, 'STAGING_PROVIDER_MODE') : env.STAGING_PROVIDER_MODE === 'sandbox')
   );
   assert(env.TEMPORAL_NAMESPACE === namespace && env.TEMPORAL_ADDRESS === 'us-central1.gcp.api.temporal.io:7233');
   assert(

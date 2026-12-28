@@ -8,7 +8,9 @@ const { createServer } = require('node:http');
 const sdk = require('node:module').createRequire('/workspace/apps/temporal-worker/package.json');
 const runtime = (name) => sdk('./lib/apps/temporal-worker/src/runtime/' + name);
 const env = process.env;
-const project = 'urm-app-staging';
+const project = env.FIREBASE_PROJECT_ID;
+assert(['urm-app-staging', 'urm-app'].includes(project));
+const production = project === 'urm-app';
 const role = env.TEMPORAL_TASK_QUEUES?.slice(4);
 const region = 'us-central1';
 const boot = randomUUID();
@@ -24,7 +26,11 @@ async function metadata(path) {
 }
 async function verifyService(config) {
   assert(config.projectId === project && config.namespace === project + '.qwejt' && config.hosting === 'cloud-run');
-  assert(env.NODE_ENV === 'production' && env.STAGING_PROVIDER_MODE === 'sandbox' && !env.CLOUD_RUN_WORKER_POOL);
+  assert(
+    env.NODE_ENV === 'production' &&
+      (production ? !Object.hasOwn(env, 'STAGING_PROVIDER_MODE') : env.STAGING_PROVIDER_MODE === 'sandbox') &&
+      !env.CLOUD_RUN_WORKER_POOL
+  );
   assert(/^[0-9a-f]{40}$/.test(config.buildId));
   const group = 'urm-http-' + role + '-' + config.buildId.slice(0, 12);
   assert(env.K_SERVICE === group && env.K_REVISION.startsWith(group + '-') && /^[a-z0-9-]+$/.test(env.K_REVISION));
@@ -37,7 +43,12 @@ async function verifyService(config) {
       'instance/service-accounts/default/token',
     ].map(metadata)
   );
-  assert(id === project && number === '251680231116' && account === env.TEMPORAL_CLOUD_RUN_SERVICE_ACCOUNT && instance);
+  assert(
+    id === project &&
+      number === (production ? '747878690617' : '251680231116') &&
+      account === env.TEMPORAL_CLOUD_RUN_SERVICE_ACCOUNT &&
+      instance
+  );
   const path = '/locations/' + region + '/services/' + group + '/revisions/' + env.K_REVISION;
   const response = await fetch('https://run.googleapis.com/v2/projects/' + project + path, {
     headers: { Authorization: 'Bearer ' + JSON.parse(token).access_token },
@@ -164,7 +175,9 @@ async function serveBatch(checkOnly) {
     const app = sdk('@upperroom/shared/firebase/firebaseAdminOwnership').getSharedFirebaseAppOwnership();
     assert(app?.isRegistered() && app.app.name === '[DEFAULT]' && app.app.options.projectId === project);
     const { db, queues } = runtime('activities').createRuntimeActivities(project, config.queues, client, witness);
-    await gate(db, config);
+    // A disabled candidate can verify its own runtime, codec and namespace.
+    // No workflow or activity polling is started by the read-only check.
+    if (!checkOnly || !production || env.REQUEST_ENABLED !== 'false') await gate(db, config);
     await runtime('provider-sandbox-readiness').verifyProviderSandboxReadiness(db, project, config.queues, true);
     const bundle = runtime('queue-polling').queuePollsWorkflows(config.hosting, queue, project)
       ? await runtime('consumed-workflow-bundle').loadConsumedWorkflowBundle(config.workflowBundle, config.buildId)

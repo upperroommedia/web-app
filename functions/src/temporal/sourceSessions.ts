@@ -239,7 +239,16 @@ export function normalizeUploadSource(
     uploaderId: actorUid,
     status: { audioStatus: 'PENDING', subsplash: 'NOT_UPLOADED', soundCloud: 'NOT_UPLOADED' } as Sermon['status'],
   };
-  if (typeof raw.seriesId === 'string' && /^[^/]{1,200}$/.test(raw.seriesId)) sermon.seriesId = raw.seriesId;
+  if (raw.seriesId != null) {
+    if (
+      typeof raw.seriesId !== 'string' ||
+      !raw.seriesId.trim() ||
+      raw.seriesId.includes('/') ||
+      raw.seriesId.length > 200
+    )
+      invalid('Invalid series ID. Select a valid series or remove the selection.');
+    sermon.seriesId = raw.seriesId;
+  }
   let sourceUpload: UploadSourcePlan['sourceUpload'];
   if (source!.type === 'file') {
     const fingerprint = source!.fingerprint as

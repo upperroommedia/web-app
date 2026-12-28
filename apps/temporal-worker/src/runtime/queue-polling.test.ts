@@ -1,10 +1,10 @@
 import { queuePollsWorkflows } from './queue-polling';
 
-test('only normal staging Cloud Run media workers can poll audio workflows', () => {
+test('only normal managed Cloud Run media workers can poll audio workflows', () => {
   for (const project of ['urm-app-staging', 'urm-app', 'demo-other']) {
     for (const hosting of ['cloud-run', 'traditional']) {
       expect(queuePollsWorkflows(hosting, 'urm-media', project)).toBe(
-        project === 'urm-app-staging' && hosting === 'cloud-run'
+        ['urm-app-staging', 'urm-app'].includes(project) && hosting === 'cloud-run'
       );
       expect(queuePollsWorkflows(hosting, 'urm-media', project, true)).toBe(false);
       expect(queuePollsWorkflows(hosting, 'urm-orchestration', project)).toBe(true);

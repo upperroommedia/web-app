@@ -40,6 +40,7 @@ export default function GuideProvider({ uid, role, createdAt, path, children }: 
   const [library, setLibrary] = useState<LibraryTab>();
   const [preview, setPreview] = useState<Role>();
   const [playing, setPlaying] = useState<{ guide: Guide; path: string; preview?: Role }>();
+  const [stage, setStage] = useState<{ screen?: string; showMenu?: boolean }>({});
   const [failed, setFailed] = useState(false);
   const key = 'urm.guides.' + encodeURIComponent(uid) + '.' + role;
   const latest = releasesFor(role)[0].version;
@@ -103,9 +104,14 @@ export default function GuideProvider({ uid, role, createdAt, path, children }: 
     void import('./tour')
       .then(({ startTour }) => {
         if (disposed) return;
-        stop = startTour(playing.guide, Boolean(playing.preview), () => {
-          if (!disposed) setPlaying(undefined);
-        });
+        stop = startTour(
+          playing.guide,
+          Boolean(playing.preview),
+          () => {
+            if (!disposed) setPlaying(undefined);
+          },
+          setStage
+        );
       })
       .catch(() => {
         if (!disposed) {
@@ -116,6 +122,7 @@ export default function GuideProvider({ uid, role, createdAt, path, children }: 
     return () => {
       disposed = true;
       stop?.();
+      setStage({});
     };
   }, [playing, path, canPreview]);
 
@@ -127,6 +134,7 @@ export default function GuideProvider({ uid, role, createdAt, path, children }: 
   return (
     <GuideContext.Provider
       value={{
+        ...stage,
         invite,
         dismiss,
         start: (guide) => start(guide),

@@ -11,6 +11,8 @@ import type { Guide } from './catalog';
 export type Invitation = { welcome: boolean; guide: Guide; version: number };
 export type LibraryTab = 'guides' | 'updates';
 interface GuideActions {
+  screen?: string;
+  showMenu?: boolean;
   invite?: Invitation;
   dismiss: () => void;
   browse: (tab: LibraryTab) => void;

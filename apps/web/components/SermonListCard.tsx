@@ -808,6 +808,8 @@ const SermonListCard: FunctionComponent<Props> = ({
   return (
     <ErrorBoundary fallback={<Box>Error Loading Card</Box>}>
       <Card
+        data-guide={isProcessed ? 'ready-sermon' : undefined}
+        data-sermon-id={currentSermon.id}
         onClick={handleCardClick}
         sx={{
           display: 'flex',

@@ -3,9 +3,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const program = (name) => fs.readFileSync(path.join(__dirname, name + '.cjs'), 'utf8');
-const project = 'urm-app-staging',
-  region = 'us-central1';
-const parent = 'projects/' + project + '/locations/' + region;
+const identities = require('./production-identities.json');
+const region = 'us-central1';
+function location(project) {
+  assert(['urm-app', 'urm-app-staging'].includes(project));
+  return 'projects/' + project + '/locations/' + region;
+}
 const roles = ['orchestration', 'controls', 'media', 'images', 'email', 'search'];
 function scaling(maxInstanceCount = 1) {
   return { minInstanceCount: 0, maxInstanceCount };
@@ -25,14 +28,21 @@ function envelope(purpose, template, max = 1) {
   };
 }
 function checkBinding(b) {
-  assert(b.projectId === project && b.region === region && b.namespace === project + '.qwejt');
+  const project = b.projectId;
+  location(project);
+  assert(b.region === region && b.namespace === project + '.qwejt');
   assert(/^[0-9a-f]{40}$/.test(b.buildId) && roles.includes(b.role) && b.taskQueue === 'urm-' + b.role);
-  assert(/^us-central1-docker[.]pkg[.]dev\/urm-app-staging\/urm-temporal\/worker@sha256:[a-f0-9]{64}$/.test(b.image));
+  assert(
+    new RegExp('^us-central1-docker[.]pkg[.]dev/' + project + '/urm-temporal/worker@sha256:[a-f0-9]{64}$').test(b.image)
+  );
+  if (project === 'urm-app') assert.equal(b.runnerServiceAccount, identities[b.role].email);
   assert(b.runnerServiceAccount.endsWith('@' + project + '.iam.gserviceaccount.com'));
 }
 function worker(plan, releaseId, enabled = false) {
   const b = plan.binding;
   checkBinding(b);
+  const project = b.projectId,
+    production = project === 'urm-app';
   assert(/^[a-f0-9-]{36}$/.test(releaseId) && typeof enabled === 'boolean');
   const template = structuredClone(plan.body.template);
   assert(template.serviceAccount === b.runnerServiceAccount && template.containers.length === 1);
@@ -45,14 +55,20 @@ function worker(plan, releaseId, enabled = false) {
       vars.TEMPORAL_WORKER_IMAGE === b.image &&
       vars.TEMPORAL_TASK_QUEUES === b.taskQueue
   );
-  assert(vars.STAGING_PROVIDER_MODE === 'sandbox' && vars.FIREBASE_PROJECT_ID === project);
+  assert.equal(vars.FIREBASE_PROJECT_ID, project);
+  if (production) {
+    assert(!enabled && !Object.hasOwn(vars, 'STAGING_PROVIDER_MODE'));
+    assert.equal(vars.TEMPORAL_NAMESPACE, b.namespace);
+    assert.equal(vars.TEMPORAL_CLOUD_RUN_SERVICE_ACCOUNT, b.runnerServiceAccount);
+    assert(!JSON.stringify(template).includes('urm-app-staging'));
+  } else assert.equal(vars.STAGING_PROVIDER_MODE, 'sandbox');
   assert(!c.env.some((e) => /^(REQUEST_|K_|CLOUD_RUN_|GOOGLE_APPLICATION_CREDENTIALS)/.test(e.name)));
   delete c.startupProbe;
   c.command = ['node'];
   c.args = ['-e', program('service')];
   c.env.push({ name: 'REQUEST_RELEASE_ID', value: releaseId }, { name: 'REQUEST_ENABLED', value: String(enabled) });
   Object.assign(c.resources, { cpuIdle: true, startupCpuBoost: true });
-  const body = envelope('staging-request-worker', template);
+  const body = envelope(production ? 'production-request-worker' : 'staging-request-worker', template);
   body.labels['urm-role'] = b.role;
   return { id: 'urm-http-' + b.role + '-' + b.buildId.slice(0, 12), body };
 }
@@ -60,6 +76,19 @@ function router(plans, dispatch, targets) {
   const plan = plans.find((p) => p.binding.role === 'orchestration');
   const b = plan.binding;
   checkBinding(b);
+  const project = b.projectId,
+    production = project === 'urm-app';
+  const parent = location(project);
+  if (production) {
+    assert.equal(dispatch.runnerServiceAccount, identities.router.email);
+    assert.equal(dispatch.eventServiceAccount, identities.event.email);
+    assert.equal(dispatch.schedulerServiceAccount, identities.scheduler.email);
+    for (const role of roles) {
+      const candidate = plans.find((p) => p.binding.role === role)?.binding;
+      checkBinding(candidate);
+      assert(candidate.projectId === project && candidate.buildId === b.buildId && candidate.image === b.image);
+    }
+  }
   const suffix = b.buildId.slice(0, 12);
   assert.deepEqual(Object.keys(targets).sort(), [...roles].sort());
   for (const role of roles) {
@@ -71,7 +100,7 @@ function router(plans, dispatch, targets) {
   const volumes = t.volumes.filter((v) => v.name === 'temporal-api');
   assert.equal(volumes[0].secret.secret, 'TEMPORAL_WORKER_API_KEY');
   const body = envelope(
-    'staging-wake-router',
+    production ? 'production-wake-router' : 'staging-wake-router',
     {
       serviceAccount: dispatch.runnerServiceAccount,
       volumes,
@@ -81,6 +110,8 @@ function router(plans, dispatch, targets) {
           command: ['node'],
           args: ['-e', program('router')],
           env: [
+            { name: 'REQUEST_PROJECT', value: project },
+            ...(production ? [{ name: 'REQUEST_ENABLED', value: 'false' }] : []),
             { name: 'REQUEST_TARGETS', value: JSON.stringify(targets) },
             { name: 'REQUEST_BUILD', value: b.buildId },
           ],
@@ -136,7 +167,7 @@ module.exports = { worker, router };
 module.exports.wakeQueue = function wakeQueue(binding) {
   checkBinding(binding);
   return {
-    name: parent + '/queues/urm-wake-' + binding.buildId.slice(0, 12),
+    name: location(binding.projectId) + '/queues/urm-wake-' + binding.buildId.slice(0, 12),
     rateLimits: { maxDispatchesPerSecond: 12, maxConcurrentDispatches: 48 },
     retryConfig: { maxAttempts: 4, minBackoff: '2s', maxBackoff: '20s', maxDoublings: 3 },
   };

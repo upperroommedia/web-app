@@ -72,16 +72,25 @@ export class JobRegistry {
     entry.listeners.add(listener);
     if (!entry.stop) {
       const current = entry;
+      let confirmed = false;
       current.stop = source(
         (incoming, fromCache) => {
-          const previous = new Map(current.snapshot.jobs.map((job) => [job.jobId, job]));
-          const jobs = incoming.map((job) => {
-            const prior = previous.get(job.jobId);
-            return prior && prior.revision >= job.revision ? prior : job;
+          // Only a server snapshot can replace confirmed query membership and order.
+          // Cached windows can be partial. Keep the subscription bounded while reconnecting.
+          const previous = current.snapshot.jobs;
+          const preserveWindow = fromCache && (confirmed || incoming.length === 0);
+          const window = preserveWindow ? previous : incoming;
+          const other = new Map((preserveWindow ? incoming : previous).map((job) => [job.jobId, job]));
+          const jobs = window.map((job) => {
+            const match = other.get(job.jobId);
+            if (!match) return job;
+            const prior = preserveWindow ? job : match;
+            const next = preserveWindow ? match : job;
+            return prior.revision >= next.revision ? prior : next;
           });
-          // A cached empty window must not erase known server state on reconnect.
+          if (!fromCache) confirmed = true;
           current.snapshot = {
-            jobs: fromCache && incoming.length === 0 && previous.size ? current.snapshot.jobs : jobs,
+            jobs,
             loading: false,
             stale: fromCache,
             error: null,

@@ -171,6 +171,7 @@ const AdminSermons = () => {
           </Typography>
           <Button
             variant="contained"
+            data-guide="new-sermon"
             startIcon={<AddIcon />}
             onClick={() => router.push('/')}
             size="small"

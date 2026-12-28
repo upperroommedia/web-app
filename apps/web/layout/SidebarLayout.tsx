@@ -1,4 +1,4 @@
-import { GuideButton } from '../guides/GuideContext';
+import { GuideButton, GuideContext } from '../guides/GuideContext';
 import { useAdminDebug } from '../context/user/AdminDebugContext';
 /**
  * SidebarLayout - Modern sidebar navigation
@@ -7,7 +7,7 @@ import { useAdminDebug } from '../context/user/AdminDebugContext';
  * - Role-based navigation (Publishers vs Admins)
  * - Light/Dark mode toggle
  */
-import { useState, ReactNode, useCallback, memo } from 'react';
+import { useState, useContext, ReactNode, useCallback, memo } from 'react';
 import { useRouter } from '../routing/useRouter';
 import Link from '../routing/Link';
 import Image from '../components/Image';
@@ -98,6 +98,7 @@ const MainContentSlot = memo(function MainContentSlot({ children }: { children: 
       sx={{
         flexGrow: 1,
         minWidth: 0,
+        minHeight: 0,
         display: 'flex',
         flexDirection: 'column',
         bgcolor: 'background.default',
@@ -115,6 +116,8 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
   const router = useRouter();
   const { user, logoutUser } = useAuth();
   const sidebarCollapsed = useMediaQuery(muiTheme.breakpoints.down('lg'));
+  const { screen, showMenu } = useContext(GuideContext);
+  const visiblePath = screen ?? router.pathname;
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const isAdmin = user?.isAdmin() ?? false;
@@ -137,11 +140,11 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
 
   const isActivePath = useCallback(
     (path: string) => {
-      if (path === '/') return router.pathname === '/';
-      if (path === '/admin/sermons' && router.pathname === '/admin') return true;
-      return router.pathname === path || router.pathname.startsWith(path + '/');
+      if (path === '/') return visiblePath === '/';
+      if (path === '/admin/sermons' && visiblePath === '/admin') return true;
+      return visiblePath === path || visiblePath.startsWith(path + '/');
     },
-    [router.pathname]
+    [visiblePath]
   );
 
   const closeDrawerIfMobile = useCallback(() => {
@@ -263,6 +266,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
         <ListItemButton
           component={Link}
           href="/"
+          data-guide="upload-link"
           aria-label="Upload Sermon"
           selected={isActivePath('/')}
           aria-current={isActivePath('/') ? 'page' : undefined}
@@ -466,15 +470,22 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
         display: 'flex',
         flex: 1,
         flexDirection: sidebarCollapsed ? 'column' : 'row',
+        ...(sidebarCollapsed && {
+          flex: 'none',
+          height: '100vh',
+          '@supports (height: 100dvh)': { height: '100dvh' },
+          overflow: 'hidden',
+        }),
         bgcolor: 'background.default',
       }}
     >
       {/* Mobile App Bar */}
       {sidebarCollapsed && (
         <AppBar
-          position="sticky"
+          position="static"
           sx={{
-            top: 0,
+            flexShrink: 0,
+            zIndex: (theme) => theme.zIndex.appBar,
             pt: 'env(safe-area-inset-top, 0px)',
             bgcolor: 'background.paper',
             borderBottom: 1,
@@ -484,8 +495,9 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
           <Toolbar sx={{ gap: 1 }}>
             <IconButton
               color="inherit"
+              data-guide="menu"
               aria-label="open drawer"
-              aria-expanded={mobileOpen}
+              aria-expanded={mobileOpen || !!showMenu}
               aria-controls="mobile-navigation"
               edge="start"
               onClick={handleDrawerToggle}
@@ -559,8 +571,8 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
       {/* Mobile Drawer (Temporary) */}
       {sidebarCollapsed && (
         <Drawer
-          variant="temporary"
-          open={mobileOpen}
+          variant={showMenu ? 'persistent' : 'temporary'}
+          open={mobileOpen || !!showMenu}
           onClose={closeDrawer}
           slotProps={{ paper: { id: 'mobile-navigation', component: 'nav', 'aria-label': 'Main navigation' } }}
           ModalProps={{

@@ -1,0 +1,38 @@
+{
+  "orchestration": {
+    "email": "tw-o-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com",
+    "uniqueId": "103998198381551646542"
+  },
+  "controls": {
+    "email": "tw-c-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com",
+    "uniqueId": "108914563972817422790"
+  },
+  "media": {
+    "email": "tw-m-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com",
+    "uniqueId": "116383247982113093376"
+  },
+  "images": {
+    "email": "tw-i-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com",
+    "uniqueId": "110297366417518268687"
+  },
+  "search": {
+    "email": "tw-s-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com",
+    "uniqueId": "115432591809269159663"
+  },
+  "email": {
+    "email": "tw-e-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com",
+    "uniqueId": "114395023033789214790"
+  },
+  "router": {
+    "email": "td-r-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com",
+    "uniqueId": "112761266808149693170"
+  },
+  "event": {
+    "email": "td-e-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com",
+    "uniqueId": "112107151319619844897"
+  },
+  "scheduler": {
+    "email": "td-s-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com",
+    "uniqueId": "107148443351625188909"
+  }
+}
