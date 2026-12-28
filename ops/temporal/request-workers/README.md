@@ -39,7 +39,7 @@ For a multi-role orchestration job the router also submits one named Cloud Task 
 with an opaque job ID. The handler reads the trusted job, long-polls its Temporal
 history and issues ordinary deduplicated wake hints for pending tasks. Quiet polls
 also check for due intermediate activity retries. Observation ends on close, two
-empty polls, 250 pages or three minutes. Search batches, colocated file processing
+empty polls without an imminent retry, 250 pages or three minutes. Search batches, colocated file processing
 and desktop acquisition do not need per-document observers. Scheduled backlog
 recovery remains independent and handles missed events and later retries.
 
