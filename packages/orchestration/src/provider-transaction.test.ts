@@ -15,7 +15,9 @@ function setup() {
       if (events.some((event) => event.startsWith('write:'))) throw new Error('Read after write');
       return { data: () => docs.get(target.path) };
     }),
-    getAll: jest.fn(),
+    getAll: jest.fn(async (...refs: Parameters<Transaction['delete']>[0][]) =>
+      Promise.all(refs.map((ref) => tx.get(ref)))
+    ),
     set: jest.fn((...args) => {
       events.push('write:set');
       actual.push(args);
@@ -53,6 +55,7 @@ test('batches concrete edges for repeated canonical writes and performs all read
     return 7;
   });
   expect(result).toBe(7);
+  expect(tx.getAll).toHaveBeenCalledWith(ref('sermons/a'), ref('lists/b'));
   expect(prepare).toHaveBeenCalledTimes(1);
   expect(prepare.mock.calls[0][2]).toEqual([
     {

@@ -9,6 +9,7 @@ import {
   readFrozenSubsplashMetadata,
   prepareAcknowledgedProjectionPlan,
   prepareAcknowledgedProjectionSeal,
+  prepareSealedSessionCommit,
   prepareAcknowledgedRepair as prepareSourceRepair,
   commitAcknowledgedRepair as commitSourceRepair,
   readAcknowledgedRepairRequiredVerifications,
@@ -1040,6 +1041,24 @@ describe('original acknowledgement backed critical projection', () => {
     seal.commit();
     f.flush();
     expect((await prepareAcknowledgedRepair(f.tx, f.db, f.ref, f.session.id)).partialStop).toBe(false);
+  });
+  test('combined settlement verifies immutable facts and request index before writing', async () => {
+    const f = fixture();
+    await f.freeze();
+    f.complete();
+    const prepare = () => prepareSealedSessionCommit(f.tx, f.session, { completesActivity: true });
+    const fact = [...f.rows.keys()].find((path) => path.startsWith('temporalProviderMutationFacts/'))!;
+    const value = f.rows.get(fact)!;
+    f.rows.delete(fact);
+    await expect(prepare()).rejects.toMatchObject({ code: 'PROVIDER_MUTATION_UNRESOLVED' });
+    expect(f.writes).toHaveLength(0);
+    f.rows.set(fact, value);
+    const settlement = await prepare();
+    expect(f.writes).toHaveLength(0);
+    expect(settlement.alreadyCommitted).toBe(false);
+    settlement.commit();
+    f.flush();
+    expect(f.rows.get('temporalProviderMutationSessions/' + f.session.id)).toMatchObject({ state: 'committed' });
   });
   test('idempotent public settlement still requires immutable original HTTP facts', async () => {
     const f = fixture();

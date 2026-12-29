@@ -122,11 +122,15 @@ export async function publishListDestinations({
   // Other callers acquire lists before media. While holding media, try list
   // leases without waiting, so an opposing caller can always finish on release.
   let enteredMediaLock = false;
-  const busyKeys = new WeakMap<Error, string>();
+  const busyErrors = new WeakSet<Error>();
+  const busyKeys = new Set<string>();
   function busy(error: unknown) {
     const next = failure('PUBLISHING_LIST_RESOURCE_BUSY');
     const key = (error as { details?: { locked_keys?: string[] } })?.details?.locked_keys?.[0];
-    if (typeof key === 'string') busyKeys.set(next, key);
+    if (typeof key === 'string') {
+      busyErrors.add(next);
+      busyKeys.add(key);
+    }
     return next;
   }
   const attempt = () =>
@@ -262,11 +266,12 @@ export async function publishListDestinations({
   await attempt().catch(async (error: unknown) => {
     // Observe only confirmed, unsent RTDB contention, after all sibling
     // destinations finished and the outer media lease has been released.
-    const key = error instanceof Error ? busyKeys.get(error) : undefined;
-    if (key) {
+    if (error instanceof Error && busyErrors.has(error)) {
       try {
         const { observeBusyList } = await import('../../locks/subsplashLockStore');
-        await observeBusyList(key);
+        // One shared timeout window. Waking on the first release alone
+        // can strand the remaining siblings until another workflow retry.
+        await Promise.all([...busyKeys].slice(0, 10).map((key) => observeBusyList(key)));
       } catch {
         throw error;
       }

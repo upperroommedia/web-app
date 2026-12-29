@@ -1,3 +1,4 @@
+import { readDocuments } from './read-documents';
 import { isMediaRecoveryTaskCreateTime } from './media-recovery-task-identity';
 import { createHash } from 'node:crypto';
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
@@ -939,13 +940,23 @@ export function createDurableJobStore(options: {
     if (!execution) return undefined;
     const head = (await tx.get(executionDoc(ref, execution.activityType))).data() as DurableExecutionHead | undefined;
     checkExecution(execution, head);
-    const boundSteps = await Promise.all((head!.stepIds ?? []).map((stepId) => tx.get(stepExecutionDoc(ref, stepId))));
+    const boundSteps = await readDocuments(
+      tx,
+      (head!.stepIds ?? []).map((stepId) => stepExecutionDoc(ref, stepId))
+    );
+    checkBoundSteps(execution, head!, boundSteps);
+    return head;
+  }
+  function checkBoundSteps(
+    execution: DurableActivityExecution,
+    head: DurableExecutionHead,
+    boundSteps: Awaited<ReturnType<typeof readDocuments>>
+  ) {
     for (const snapshot of boundSteps) {
       const step = snapshot.data() as DurableStepExecutionHead | undefined;
-      if (!step || step.executionId !== head!.executionId || step.attempt !== execution.attempt)
+      if (!step || step.executionId !== head.executionId || step.attempt !== execution.attempt)
         throw new DurableJobStoreError('STALE_EXECUTION', 'A newer execution owns this activity step');
     }
-    return head;
   }
   function nextStepHead(
     ref: DurableJobRef,
@@ -1095,13 +1106,23 @@ export function createDurableJobStore(options: {
     return job;
   }
   async function assertCurrentInTransaction(tx: Transaction, ref: DurableJobRef): Promise<DurableJobIntent<unknown>> {
-    const snapshot = await tx.get(intentDoc(ref));
+    const execution = currentExecution();
+    const [snapshot, activity] = await readDocuments(tx, [
+      intentDoc(ref),
+      ...(execution ? [executionDoc(ref, execution.activityType)] : []),
+    ]);
     if (!snapshot.exists) throw new DurableJobStoreError('NOT_FOUND', 'Job intent was not found');
     const intent = snapshot.data() as DurableJobIntent<unknown>;
     if (intent.projectId !== projectId || intent.jobId !== ref.jobId)
       throw new DurableJobStoreError('PROJECT_MISMATCH', 'Invalid intent identity');
-    checkCurrent(intent, (await tx.get(entityDoc(intent))).data() as DurableEntityState | undefined);
-    await assertExecutionInTransaction(tx, ref);
+    const head = activity?.data() as DurableExecutionHead | undefined;
+    if (execution) checkExecution(execution, head);
+    const [entity, ...steps] = await readDocuments(tx, [
+      entityDoc(intent),
+      ...(head?.stepIds ?? []).map((id) => stepExecutionDoc(ref, id)),
+    ]);
+    checkCurrent(intent, entity.data() as DurableEntityState | undefined);
+    if (execution) checkBoundSteps(execution, head!, steps);
     return intent;
   }
   async function assertCurrent(ref: DurableJobRef): Promise<DurableJobIntent<unknown>> {

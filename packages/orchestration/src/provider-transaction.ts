@@ -1,3 +1,4 @@
+import { readDocuments } from './read-documents';
 import { FieldValue, type Firestore, type Transaction } from 'firebase-admin/firestore';
 import {
   prepareProviderUsageChanges,
@@ -149,8 +150,12 @@ export async function withProviderIndexedTransaction<T>(
       groups.set(write.ref.path, group);
     }
   const changes: ProviderUsageChange[] = [];
+  const images = await readDocuments(
+    tx,
+    Array.from(groups.values(), (group) => group.ref)
+  );
   for (const [canonicalPath, group] of groups) {
-    const before = (await tx.get(group.ref)).data() as Data | undefined;
+    const before = images[changes.length].data() as Data | undefined;
     const after = group.writes.reduce((value, write) => project(value, write), before);
     changes.push({ projectId, canonicalPath, before, after });
   }

@@ -402,7 +402,7 @@ export function createRuntimeActivities(
           await store.assertCurrent(ref);
         },
         commitCurrent: async (ref, mutate) => {
-          await store.assertCurrent(ref);
+          // Recheck identity, execution and live permissions on every transaction attempt.
           await db.runTransaction(async (tx) => {
             const intent = await store.assertCurrentInTransaction(tx, ref);
             await authorizeActor(intent, tx);

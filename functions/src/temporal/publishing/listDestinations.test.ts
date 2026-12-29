@@ -227,6 +227,8 @@ test('sibling ownership, committed projections and original unknown requests sur
   });
   records.delete(sessionPath(operationFor('d')));
   claims.delete(sessionPath(operationFor('d')));
+  records.delete(sessionPath(operationFor('c')));
+  claims.delete(sessionPath(operationFor('c')));
   let held = false,
     busy = true;
   jest.mocked(withSubsplashLocks).mockImplementation(async (keys, run) => {
@@ -238,15 +240,22 @@ test('sibling ownership, committed projections and original unknown requests sur
         held = false;
       }
     }
-    if (keys[0] === 'list:remote-d' && busy) throw { details: { code: 'SUBSPLASH_LOCK_BUSY', locked_keys: keys } };
+    if (['list:remote-c', 'list:remote-d'].includes(keys[0]) && busy)
+      throw { details: { code: 'SUBSPLASH_LOCK_BUSY', locked_keys: keys } };
     return run();
   });
   jest.mocked(observeBusyList).mockImplementation(async (key) => {
     expect(held).toBe(false);
-    expect(key).toBe('list:remote-d');
-    busy = false;
+    expect(['list:remote-c', 'list:remote-d']).toContain(key);
+    await Promise.resolve();
+    busy = jest.mocked(observeBusyList).mock.calls.length < 2;
   });
   await run();
-  expect(observeBusyList).toHaveBeenCalledTimes(1);
-  expect(writes.slice(4)).toEqual(['remote-d']);
+  expect(
+    jest
+      .mocked(observeBusyList)
+      .mock.calls.map(([key]) => key)
+      .sort()
+  ).toEqual(['list:remote-c', 'list:remote-d']);
+  expect(writes.slice(4).sort()).toEqual(['remote-c', 'remote-d']);
 });
