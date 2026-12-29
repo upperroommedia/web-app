@@ -286,3 +286,48 @@ test('a retained route uses its own deduplication key and same-project OIDC audi
   assert.equal(next.task.httpRequest.oidcToken.audience, expected);
   assert.throws(() => routedWakeTask(...args, 'bad'));
 });
+test('staging recovery checks coalesce without suppressing later checks or carrying job data', () => {
+  const { checkTask } = require('./router.cjs');
+  const targets = { orchestration: 'https://urm-http-orchestration-aaaaaaaaaaaa-qa-uc.a.run.app' };
+  const check = (t) =>
+    checkTask(targets, 'a'.repeat(40), 'td-r-' + 'a'.repeat(20) + '@urm-app-staging.iam.gserviceaccount.com', t).task;
+  assert.deepEqual(check(20001), check(29999));
+  assert.notEqual(check(30001).name, check(29999).name);
+  assert.equal(check(29999).scheduleTime, new Date(30000).toISOString());
+  assert.equal(check(29999).httpRequest.headers, undefined);
+  assert.equal(check(29999).httpRequest.url, check(29999).httpRequest.oidcToken.audience + '/reconcile');
+});
+test('committed timers defer checks only for quiet reviews with complete evidence', async () => {
+  const { reviewDeadline, nextCheck } = require('./router.cjs');
+  const timer = {
+    eventTime: { seconds: 10, nanos: 100 },
+    timerStartedEventAttributes: { timerId: '1', startToFireTimeout: { seconds: 3600 } },
+  };
+  const activity = { eventId: 3, activityTaskScheduledEventAttributes: {} };
+  const end = { activityTaskCompletedEventAttributes: { scheduledEventId: 3 } };
+  assert.equal(reviewDeadline([timer], 1000), 3612001);
+  assert.equal(reviewDeadline([activity, end, timer], 1000), 3612001);
+  for (const events of [
+    [activity, timer],
+    [timer, { workflowExecutionSignaledEventAttributes: {} }],
+    [],
+    [timer, { timerCanceledEventAttributes: { timerId: '1' } }],
+  ])
+    assert.equal(reviewDeadline(events, 1000), 31000);
+  const run = { execution: {}, type: { name: 'publishingWorkflow' } };
+  const check = (executions, partial = false) =>
+    nextCheck(
+      {
+        withDeadline: (_, fn) => fn(),
+        workflowService: {
+          listWorkflowExecutions: () => ({ executions }),
+          getWorkflowExecutionHistory: () => ({ history: { events: [timer] }, nextPageToken: partial ? [1] : [] }),
+        },
+      },
+      1000
+    );
+  assert.equal(await check([]), undefined);
+  assert.equal(await check([run]), 3612001);
+  assert.equal(await check([run], true), 31000);
+  assert.equal(await check([run, { type: { name: 'SearchDocument' } }]), 31000);
+});

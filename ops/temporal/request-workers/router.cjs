@@ -77,7 +77,10 @@ async function handle(h, targets) {
   for (const doc of [job, outbox]) assert(doc.projectId.stringValue === project && doc.jobId.stringValue === id);
   const queue = outbox.dispatch.mapValue.fields.taskQueue.stringValue;
   const work = roles(job.kind.stringValue, queue);
-  await wake(work, targets, needsObservation(job.kind.stringValue, queue) ? id : undefined);
+  await Promise.all([
+    wake(work, targets, needsObservation(job.kind.stringValue, queue) ? id : undefined),
+    ...(!production && work.length ? [scheduleCheck(targets, Date.now() + 20000)] : []),
+  ]);
 }
 // One named request per role per five-second burst. The task only wakes
 // a poller. No provider operation or workflow input is carried in the task.
@@ -320,6 +323,98 @@ async function connect() {
   });
   return connection;
 }
+// One check per time bucket, shared across uploads. A task never starts a
+// workflow. Only the authoritative versioned backlog can wake a worker here.
+function checkTask(targets, buildId, account, due) {
+  assert(!production && Number.isSafeInteger(due) && due > 0);
+  const request = followTask('reconcile', targets, buildId, account);
+  const seconds = Math.ceil(due / 10000) * 10;
+  request.task.name = request.parent + '/backlog-' + seconds;
+  request.task.scheduleTime = new Date(seconds * 1000).toISOString();
+  request.task.httpRequest.url = request.task.httpRequest.oidcToken.audience + '/reconcile';
+  delete request.task.httpRequest.headers;
+  return request;
+}
+async function scheduleCheck(targets, due) {
+  const [token, account] = await Promise.all([metadata('token'), metadata('email')]);
+  const { parent, task } = checkTask(targets, process.env.REQUEST_BUILD, account.trim(), due);
+  const r = await fetch('https://cloudtasks.googleapis.com/v2/' + parent, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + JSON.parse(token).access_token, 'Content-Type': 'application/json' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(6000),
+    body: JSON.stringify({ task }),
+  });
+  await r.body?.cancel();
+  assert(r.ok || r.status === 409);
+  console.log(JSON.stringify({ stage: 'recovery-check', due: task.scheduleTime, status: r.status }));
+}
+// A review may sleep for hours. Only defer if its whole history proves
+// a single timer is the sole outstanding work. Signals and new outbox
+// documents can still request an immediate wake independently.
+function reviewDeadline(events, now) {
+  const timers = new Map(),
+    activities = new Set();
+  for (const e of events) {
+    const t = e.timerStartedEventAttributes;
+    if (t)
+      timers.set(
+        t.timerId,
+        (Number(e.eventTime?.seconds) + Number(t.startToFireTimeout?.seconds)) * 1000 +
+          Math.ceil((Number(e.eventTime?.nanos ?? 0) + Number(t.startToFireTimeout?.nanos ?? 0)) / 1e6)
+      );
+    const done = e.timerCanceledEventAttributes ?? e.timerFiredEventAttributes;
+    if (done) timers.delete(done.timerId);
+    if (e.activityTaskScheduledEventAttributes) activities.add(String(e.eventId));
+    const end =
+      e.activityTaskCompletedEventAttributes ??
+      e.activityTaskTimedOutEventAttributes ??
+      e.activityTaskFailedEventAttributes ??
+      e.activityTaskCanceledEventAttributes;
+    if (end) activities.delete(String(end.scheduledEventId));
+  }
+  const next = [...timers.values()][0];
+  if (
+    !events.at(-1)?.timerStartedEventAttributes ||
+    timers.size !== 1 ||
+    activities.size ||
+    !Number.isSafeInteger(next) ||
+    next <= now + 30000
+  )
+    return now + 30000;
+  return Math.min(next + 2000, now + 86400000);
+}
+async function nextCheck(connection, now) {
+  const namespace = project + '.qwejt';
+  const rpc = (fn) => connection.withDeadline(Date.now() + 6000, () => fn(connection.workflowService));
+  const page = await rpc((s) =>
+    s.listWorkflowExecutions({ namespace, query: "ExecutionStatus = 'Running'", pageSize: 16 })
+  );
+  const runs = page.executions ?? [];
+  if (page.nextPageToken?.length || runs.some((w) => w.type?.name !== 'publishingWorkflow')) return now + 30000;
+  if (!runs.length) return;
+  const times = await Promise.all(
+    runs.map(async (w) => {
+      // Cap the read per tick. Never interpret a partial history as idle.
+      const result = await rpc((s) =>
+        s.getWorkflowExecutionHistory({ namespace, execution: w.execution, maximumPageSize: 256 })
+      );
+      if (result.nextPageToken?.length) return now + 30000;
+      return reviewDeadline(result.history?.events ?? [], now);
+    })
+  );
+  return Math.min(...times);
+}
+async function continueChecks(targets, hasBacklog) {
+  if (hasBacklog) return scheduleCheck(targets, Date.now() + 30000);
+  const connection = await connect();
+  try {
+    const due = await nextCheck(connection, Date.now());
+    if (due) await scheduleCheck(targets, due);
+  } finally {
+    await connection.close();
+  }
+}
 async function reconcile(targets, buildId) {
   const namespace = project + '.qwejt';
   const connection = await connect();
@@ -368,6 +463,7 @@ async function reconcile(targets, buildId) {
   console.log(JSON.stringify({ stage: 'backlog', work, failed }));
   await wake(work, targets, undefined, buildId);
   assert(!failed);
+  return work.length;
 }
 if (require.main === module || !require.main) {
   const targets = JSON.parse(process.env.REQUEST_TARGETS);
@@ -395,6 +491,11 @@ if (require.main === module || !require.main) {
           }
           const results = await Promise.allSettled([...builds].map((id) => reconcile(targets, id)));
           assert(results.every((r) => r.status === 'fulfilled'));
+          if (!production)
+            await continueChecks(
+              targets,
+              results.some((r) => r.value > 0)
+            );
           return res.writeHead(204).end();
         } catch {
           console.error(JSON.stringify({ stage: 'reconcile-failed' }));
@@ -414,6 +515,9 @@ if (require.main === module || !require.main) {
     .listen(Number(process.env.PORT || 8080));
 }
 module.exports = {
+  checkTask,
+  reviewDeadline,
+  nextCheck,
   routedWakeTask,
   needsObservation,
   pendingRoles,
