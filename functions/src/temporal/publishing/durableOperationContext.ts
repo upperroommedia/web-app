@@ -255,20 +255,24 @@ export async function markPublishingCritical(
         .update(JSON.stringify(ordered(descriptor)))
         .digest('hex'),
       target = admin.firestore().collection(PUBLISHING_EFFECT_PLANS).doc(scope.jobId).collection('operations').doc(id);
-    await runDurableTransaction(admin.firestore(), async (tx) => {
-      const existing = await tx.get(target);
-      const source = existing.exists
-        ? existing.data()!
-        : { schemaVersion: 1, ...descriptor, plannedAtMillis: Date.now() };
-      const append = await prepareCriticalRepairCatalogSourceAppend(
-        tx,
-        admin.firestore(),
-        { projectId, jobId: scope.jobId },
-        { sourcePath: target.path, source }
-      );
-      if (!existing.exists) tx.create(target, source);
-      append.commit();
-    });
+    await runDurableTransaction(
+      admin.firestore(),
+      async (tx) => {
+        const existing = await tx.get(target);
+        const source = existing.exists
+          ? existing.data()!
+          : { schemaVersion: 1, ...descriptor, plannedAtMillis: Date.now() };
+        const append = await prepareCriticalRepairCatalogSourceAppend(
+          tx,
+          admin.firestore(),
+          { projectId, jobId: scope.jobId },
+          { sourcePath: target.path, source }
+        );
+        if (!existing.exists) tx.create(target, source);
+        append.commit();
+      },
+      'critical'
+    );
   }
   await scope.markCritical(reasonCode, prepare);
 }
@@ -277,15 +281,70 @@ export const isDurablePublishingOperation = (): boolean => context.getStore() !=
 /** Read-only server context identity; never derived from a callable payload. */
 export const getDurablePublishingJobId = (): string | undefined => context.getStore()?.jobId;
 
-/** Domain transactions share the job generation read and canonical writes atomically. */
-export async function runDurableTransaction<T>(db: Firestore, mutate: (tx: Transaction) => Promise<T>): Promise<T> {
+// Fixed phase names only. Never log document paths, provider bodies or error text.
+export async function timePublishing<T>(
+  phase: string,
+  run: () => Promise<T>,
+  jobId = getDurablePublishingJobId(),
+  attempts?: () => number
+): Promise<T> {
+  if (!jobId) return run();
+  const start = performance.now();
+  let ok = false;
+  try {
+    const value = await run();
+    ok = true;
+    return value;
+  } finally {
+    recordPublishingTime(phase, start, ok, jobId, attempts);
+  }
+}
+
+export function recordPublishingTime(
+  phase: string,
+  start: number,
+  ok: boolean,
+  jobId: string,
+  attempts?: () => number
+) {
+  try {
+    console.info(
+      JSON.stringify({
+        stage: 'publishing-phase',
+        jobId,
+        phase,
+        ok,
+        attempts: attempts?.(),
+        durationMs: Math.round(performance.now() - start),
+      })
+    );
+  } catch {
+    // Diagnostics must not change transaction outcomes.
+  }
+}
+
+/** Measure through commit, including Firestore retries and generation checks. */
+export async function runDurableTransaction<T>(
+  db: Firestore,
+  mutate: (tx: Transaction) => Promise<T>,
+  phase = 'domain'
+): Promise<T> {
   const commit = context.getStore()?.commitCurrent;
   if (!commit) return db.runTransaction(mutate);
-  let result!: T;
-  await commit(async (tx) => {
-    result = await mutate(tx);
-  });
-  return result;
+  let attempts = 0;
+  return timePublishing(
+    'tx.' + phase,
+    async () => {
+      let result!: T;
+      await commit(async (tx) => {
+        attempts++;
+        result = await mutate(tx);
+      });
+      return result;
+    },
+    undefined,
+    () => attempts
+  );
 }
 
 export async function commitDurableProjection(
@@ -319,9 +378,13 @@ export function createDurableWriteBatch(db: Firestore): ReturnType<Firestore['ba
           if (!commit) return native.commit();
           if (committed) throw new Error('A write batch may only be committed once.');
           committed = true;
-          await commit(async (tx) => {
-            for (const write of writes) Reflect.apply(tx[write.method], tx, write.args);
-          });
+          await runDurableTransaction(
+            db,
+            async (tx) => {
+              for (const write of writes) Reflect.apply(tx[write.method], tx, write.args);
+            },
+            'writeBatch'
+          );
           // Transaction commits do not expose individual write times; callers consume completion.
           return [];
         };
@@ -389,43 +452,65 @@ export async function reserveDurableProviderBindings(
   const projectId = admin.app().options.projectId;
   if (!projectId) throw new Error('PROVIDER_BINDING_PROJECT_MISSING');
   const db = admin.firestore();
-  for (const resource of resources) {
-    if (!resource.remoteId || resource.remoteId.length > 256 || /[\s/?#]/.test(resource.remoteId))
-      throw new Error('PROVIDER_BINDING_RESOURCE_INVALID');
-    const id = bindingKey(bindingId, resource),
-      ref = db.collection(PUBLISHING_PROVIDER_BINDINGS).doc(scope.jobId).collection('bindings').doc(id);
-    await runDurableTransaction(db, async (tx) => {
-      const existing = await tx.get(ref);
-      if (existing.exists) {
-        if (
-          existing.get('projectId') !== projectId ||
-          existing.get('jobId') !== scope.jobId ||
-          existing.get('remoteId') !== resource.remoteId ||
-          existing.get('targetReceiptId') !== options.targetReceiptId ||
-          !sameBindingTarget(existing.get('target'), options.target)
-        )
-          throw new Error('PROVIDER_BINDING_CONTEXT_MISMATCH');
-        if (existing.get('state') !== 'released') return;
-      }
-      const commit = await prepareProviderBinding(tx, db, {
-        resource: { ...resource, projectId },
-        jobId: scope.jobId,
-        bindingId: id,
-      });
-      commit();
-      const record = {
-        ...resource,
-        projectId,
-        jobId: scope.jobId,
-        bindingId: id,
-        state: 'reserved',
-        ...(options.targetReceiptId ? { targetReceiptId: options.targetReceiptId } : {}),
-        ...(options.target ? { target: options.target } : {}),
-        createdAtMillis: Date.now(),
-      };
-      if (existing.exists) tx.set(ref, record);
-      else tx.create(ref, record);
-    });
+  // Deduplicate the exact binding identity. Prepare every usage edge before
+  // writing any of them, including on transaction retries.
+  const entries = [
+    ...new Map(
+      resources.map((resource) => {
+        if (!resource.remoteId || resource.remoteId.length > 256 || /[\s/?#]/.test(resource.remoteId))
+          throw new Error('PROVIDER_BINDING_RESOURCE_INVALID');
+        const id = bindingKey(bindingId, resource);
+        const ref = db.collection(PUBLISHING_PROVIDER_BINDINGS).doc(scope.jobId).collection('bindings').doc(id);
+        return [id, { id, ref, resource }] as const;
+      })
+    ).values(),
+  ];
+  for (let offset = 0; offset < entries.length; offset += 8) {
+    const group = entries.slice(offset, offset + 8);
+    await runDurableTransaction(
+      db,
+      async (tx) => {
+        const records = await tx.getAll(...group.map((entry) => entry.ref));
+        const apply = await Promise.all(
+          group.map(async ({ resource, id, ref }, index) => {
+            const existing = records[index];
+            if (existing.exists) {
+              if (
+                existing.get('projectId') !== projectId ||
+                existing.get('jobId') !== scope.jobId ||
+                existing.get('remoteId') !== resource.remoteId ||
+                existing.get('targetReceiptId') !== options.targetReceiptId ||
+                !sameBindingTarget(existing.get('target'), options.target)
+              )
+                throw new Error('PROVIDER_BINDING_CONTEXT_MISMATCH');
+              if (existing.get('state') !== 'released') return undefined;
+            }
+            const commit = await prepareProviderBinding(tx, db, {
+              resource: { ...resource, projectId },
+              jobId: scope.jobId,
+              bindingId: id,
+            });
+            return () => {
+              commit();
+              const record = {
+                ...resource,
+                projectId,
+                jobId: scope.jobId,
+                bindingId: id,
+                state: 'reserved',
+                ...(options.targetReceiptId ? { targetReceiptId: options.targetReceiptId } : {}),
+                ...(options.target ? { target: options.target } : {}),
+                createdAtMillis: Date.now(),
+              };
+              if (existing.exists) tx.set(ref, record);
+              else tx.create(ref, record);
+            };
+          })
+        );
+        for (const write of apply) write?.();
+      },
+      'reserveBindings'
+    );
   }
 }
 /** Caller must prove this exact association absent or protected by an identical canonical resource edge. */
@@ -444,42 +529,46 @@ export async function releaseDurableProviderBindings(
   for (const resource of resources) {
     const id = bindingKey(bindingId, resource),
       ref = db.collection(PUBLISHING_PROVIDER_BINDINGS).doc(scope.jobId).collection('bindings').doc(id);
-    await runDurableTransaction(db, async (tx) => {
-      const existing = await tx.get(ref);
-      if (!existing.exists || existing.get('state') === 'released') return;
-      if (
-        existing.get('projectId') !== projectId ||
-        existing.get('jobId') !== scope.jobId ||
-        existing.get('remoteId') !== resource.remoteId
-      )
-        throw new Error('PROVIDER_BINDING_CONTEXT_MISMATCH');
-      if (options.canonicalPaths) {
-        if (!options.canonicalPaths.length || options.canonicalPaths.length > 200)
-          throw new Error('PROVIDER_BINDING_CANONICAL_PROOF_INVALID');
-        let matched = false;
-        for (const path of options.canonicalPaths) {
-          const canonical = await tx.get(db.doc(path));
-          if (
-            canonical.exists &&
-            extractProviderResources(projectId, path, canonical.data()).some(
-              (candidate) =>
-                candidate.provider === resource.provider &&
-                candidate.account === resource.account &&
-                candidate.remoteId === resource.remoteId
+    await runDurableTransaction(
+      db,
+      async (tx) => {
+        const existing = await tx.get(ref);
+        if (!existing.exists || existing.get('state') === 'released') return;
+        if (
+          existing.get('projectId') !== projectId ||
+          existing.get('jobId') !== scope.jobId ||
+          existing.get('remoteId') !== resource.remoteId
+        )
+          throw new Error('PROVIDER_BINDING_CONTEXT_MISMATCH');
+        if (options.canonicalPaths) {
+          if (!options.canonicalPaths.length || options.canonicalPaths.length > 200)
+            throw new Error('PROVIDER_BINDING_CANONICAL_PROOF_INVALID');
+          let matched = false;
+          for (const path of options.canonicalPaths) {
+            const canonical = await tx.get(db.doc(path));
+            if (
+              canonical.exists &&
+              extractProviderResources(projectId, path, canonical.data()).some(
+                (candidate) =>
+                  candidate.provider === resource.provider &&
+                  candidate.account === resource.account &&
+                  candidate.remoteId === resource.remoteId
+              )
             )
-          )
-            matched = true;
+              matched = true;
+          }
+          if (!matched) throw new Error('PROVIDER_BINDING_CANONICAL_PROOF_MISSING');
         }
-        if (!matched) throw new Error('PROVIDER_BINDING_CANONICAL_PROOF_MISSING');
-      }
-      const commit = await prepareProviderBindingRelease(tx, db, {
-        resource: { ...resource, projectId },
-        jobId: scope.jobId,
-        bindingId: id,
-      });
-      commit();
-      tx.update(ref, { state: 'released', releasedAtMillis: Date.now() });
-    });
+        const commit = await prepareProviderBindingRelease(tx, db, {
+          resource: { ...resource, projectId },
+          jobId: scope.jobId,
+          bindingId: id,
+        });
+        commit();
+        tx.update(ref, { state: 'released', releasedAtMillis: Date.now() });
+      },
+      'releaseBinding'
+    );
   }
 }
 
@@ -547,52 +636,56 @@ export async function releaseCanonicalProviderBindingsForCurrentJob(): Promise<v
       const chunk = candidates.slice(i, i + 4);
       if (chunk.some((item) => item.paths.length > 1)) chunk.splice(1);
       i += chunk.length;
-      await runDurableTransaction(db, async (tx) => {
-        const snapshots = await tx.getAll(
-          ...chunk.flatMap(({ doc, paths }) => [doc.ref, ...paths.map((path) => db.doc(path))])
-        );
-        let cursor = 0;
-        const writes: Array<() => void> = [];
-        for (const { doc, resource, paths } of chunk) {
-          const current = snapshots[cursor++];
-          const proofs = snapshots.slice(cursor, cursor + paths.length);
-          cursor += paths.length;
-          if (current.get('state') !== 'reserved') continue;
-          if (
-            current.get('jobId') !== scope.jobId ||
-            current.get('projectId') !== projectId ||
-            current.get('remoteId') !== resource.remoteId ||
-            current.get('account') !== resource.account ||
-            current.get('provider') !== resource.provider
-          )
-            throw new Error('PROVIDER_BINDING_CONTEXT_MISMATCH');
-          let protectedByCanonical = false;
-          for (const canonical of proofs) {
-            const path = canonical.ref.path;
+      await runDurableTransaction(
+        db,
+        async (tx) => {
+          const snapshots = await tx.getAll(
+            ...chunk.flatMap(({ doc, paths }) => [doc.ref, ...paths.map((path) => db.doc(path))])
+          );
+          let cursor = 0;
+          const writes: Array<() => void> = [];
+          for (const { doc, resource, paths } of chunk) {
+            const current = snapshots[cursor++];
+            const proofs = snapshots.slice(cursor, cursor + paths.length);
+            cursor += paths.length;
+            if (current.get('state') !== 'reserved') continue;
             if (
-              canonical.exists &&
-              extractProviderResources(projectId, path, canonical.data()).some(
-                (candidate) =>
-                  candidate.provider === resource.provider &&
-                  candidate.account === resource.account &&
-                  candidate.remoteId === resource.remoteId
-              )
+              current.get('jobId') !== scope.jobId ||
+              current.get('projectId') !== projectId ||
+              current.get('remoteId') !== resource.remoteId ||
+              current.get('account') !== resource.account ||
+              current.get('provider') !== resource.provider
             )
-              protectedByCanonical = true;
+              throw new Error('PROVIDER_BINDING_CONTEXT_MISMATCH');
+            let protectedByCanonical = false;
+            for (const canonical of proofs) {
+              const path = canonical.ref.path;
+              if (
+                canonical.exists &&
+                extractProviderResources(projectId, path, canonical.data()).some(
+                  (candidate) =>
+                    candidate.provider === resource.provider &&
+                    candidate.account === resource.account &&
+                    candidate.remoteId === resource.remoteId
+                )
+              )
+                protectedByCanonical = true;
+            }
+            if (!protectedByCanonical) continue;
+            const commit = await prepareProviderBindingRelease(tx, db, {
+              resource,
+              jobId: scope.jobId,
+              bindingId: doc.id,
+            });
+            writes.push(() => {
+              commit();
+              tx.update(doc.ref, { state: 'released', releasedAtMillis: Date.now(), proof: 'canonical_resource' });
+            });
           }
-          if (!protectedByCanonical) continue;
-          const commit = await prepareProviderBindingRelease(tx, db, {
-            resource,
-            jobId: scope.jobId,
-            bindingId: doc.id,
-          });
-          writes.push(() => {
-            commit();
-            tx.update(doc.ref, { state: 'released', releasedAtMillis: Date.now(), proof: 'canonical_resource' });
-          });
-        }
-        for (const write of writes) write();
-      });
+          for (const write of writes) write();
+        },
+        'releaseBindings'
+      );
     }
     if (page.size < 400) return;
     cursor = page.docs[page.docs.length - 1];

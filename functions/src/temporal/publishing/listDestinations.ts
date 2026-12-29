@@ -4,11 +4,13 @@ import { preparePublishingContinuation } from '../../helpers/publishContinuation
 import { uploadStatus } from '@upperroom/shared/types/SermonTypes';
 import type { SubsplashMediaItem } from '@upperroom/contracts/types/Subsplash';
 import { getFullListRows, runWithPublishingListDestinationProjection } from '../../helpers/addToListHelpers';
-import { addPublishingListDestination } from '../../addToList';
+import { addPublishingListDestination, assertSubsplashMediaItemExists } from '../../addToList';
 import { withSubsplashLocks } from '../../locks/withSubsplashLocks';
 import { SUBSPLASH_LOCK_BUSY_CODE } from '../../locks/lockTypes';
 import { authenticateSubsplash } from '../../subsplashUtils';
 import {
+  timePublishing,
+  recordPublishingTime,
   abortProviderMutationPlan,
   beginProviderMutationPlan,
   prepareProviderMutationPlanCommit,
@@ -233,23 +235,33 @@ export async function publishListDestinations({
             }
             const rebuild = () =>
               buildPublishingListDestinationPlan({ db, ref, intent, listId, rootId, remoteId, mediaId, operation });
-            const plan = await rebuild().catch((error: unknown) => {
+            // The read is independent of every list. Resolve it once under the
+            // media lease before claiming any list. Do not carry it over a handoff.
+            const checkedMedia = (mediaCheck ??= timePublishing('list.mediaCheck', () =>
+              assertSubsplashMediaItemExists(mediaItem, token)
+            ));
+            const [plan] = await Promise.all([rebuild(), checkedMedia]).catch((error: unknown) => {
               if (error instanceof Error && error.message === 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT')
                 return changedBeforeSend();
               throw error;
             });
             if (!plan.resources.some((r) => r.resourceId === remoteId)) return changedBeforeSend();
             let acquired = false;
+            const lockStart = performance.now();
+            let enteredAt: number | undefined;
+            let completed = false;
             try {
               await withSubsplashLocks(
                 plan.resources.map((r) => `list:${r.resourceId}`),
                 () =>
                   runPublishingListDestination(operation, async () => {
-                    await authorize();
-                    await beginProviderMutationPlan(plan);
+                    enteredAt = performance.now();
+                    recordPublishingTime('list.acquireLease', lockStart, true, ref.jobId);
+                    await timePublishing('list.authorize', authorize);
+                    await timePublishing('tx.openList', () => beginProviderMutationPlan(plan));
                     acquired = true;
                     try {
-                      await assertMutationResourcePlanCurrent(plan, rebuild);
+                      await timePublishing('list.revalidate', () => assertMutationResourcePlanCurrent(plan, rebuild));
                     } catch {
                       await abortProviderMutationPlan({ operation });
                       acquired = false;
@@ -269,44 +281,60 @@ export async function publishListDestinations({
                           mediaItem,
                           token,
                           `${prefix}:list-add:${destinationKey}`,
-                          (check) => (mediaCheck ??= check())
+                          () => checkedMedia
                         )
                     );
                     const listItemId = result.listItemId ?? result.actualPlacement?.listItemId;
                     if (!listItemId) throw failure('PUBLISHING_LIST_PARTIAL');
-                    await commitCurrent(async (tx) => {
-                      const settlement = await prepareProviderMutationPlanCommit(tx, { operation });
-                      if (settlement.alreadyCommitted) throw failure('PROVIDER_MUTATION_UNRESOLVED', session.id);
-                      const currentList = (await tx.get(listRef)).data();
-                      if (
-                        !currentList ||
-                        (currentList.rootListId || listId) !== rootId ||
-                        currentList.subsplashId !== remoteId
-                      )
-                        throw failure('PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED', session.id);
-                      tx.set(
-                        db.collection('sermons').doc(intent.sermonId).collection('sermonLists').doc(listId),
-                        {
-                          ...currentList,
-                          id: listId,
-                          _durableMembershipJobId: ref.jobId,
-                          uploadStatus: { status: uploadStatus.UPLOADED, listItemId },
-                        },
-                        { merge: true }
-                      );
-                      settlement.commit();
-                      tx.update(session, { publishedDestinationId: listId, publishedMediaId: mediaId });
-                    });
+                    let attempts = 0;
+                    await timePublishing(
+                      'tx.settleList',
+                      () =>
+                        commitCurrent(async (tx) => {
+                          attempts++;
+                          const [settlement, current] = await Promise.all([
+                            prepareProviderMutationPlanCommit(tx, { operation }),
+                            tx.get(listRef),
+                          ]);
+                          if (settlement.alreadyCommitted) throw failure('PROVIDER_MUTATION_UNRESOLVED', session.id);
+                          const currentList = current.data();
+                          if (
+                            !currentList ||
+                            (currentList.rootListId || listId) !== rootId ||
+                            currentList.subsplashId !== remoteId
+                          )
+                            throw failure('PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED', session.id);
+                          tx.set(
+                            db.collection('sermons').doc(intent.sermonId).collection('sermonLists').doc(listId),
+                            {
+                              ...currentList,
+                              id: listId,
+                              _durableMembershipJobId: ref.jobId,
+                              uploadStatus: { status: uploadStatus.UPLOADED, listItemId },
+                            },
+                            { merge: true }
+                          );
+                          settlement.commit();
+                          tx.update(session, { publishedDestinationId: listId, publishedMediaId: mediaId });
+                        }),
+                      ref.jobId,
+                      () => attempts
+                    );
                   }),
                 { waitTimeoutMs: 0, operationKey: operation }
               );
+              completed = true;
             } catch (error) {
+              if (enteredAt === undefined) recordPublishingTime('list.acquireLease', lockStart, false, ref.jobId);
               if (acquired) throw new RetainedDestinationError(error);
               if (error instanceof ForeignProviderMutationLockError)
                 throw failure('PUBLISHING_LIST_RESOURCE_BUSY', error.mutationSessionId);
               if ((error as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)
                 throw busy(error);
               throw error;
+            } finally {
+              if (enteredAt !== undefined)
+                recordPublishingTime('list.leaseThroughRelease', enteredAt, completed, ref.jobId);
             }
           },
           priorityRoots
@@ -322,7 +350,9 @@ export async function publishListDestinations({
         const { observeBusyList } = await import('../../locks/subsplashLockStore');
         // One shared timeout window. Waking on the first release alone
         // can strand the remaining siblings until another workflow retry.
-        await Promise.all([...busyKeys].slice(0, 10).map((key) => observeBusyList(key)));
+        await timePublishing('list.waitForOwners', () =>
+          Promise.all([...busyKeys].slice(0, 10).map((key) => observeBusyList(key)))
+        );
       } catch {
         throw error;
       }

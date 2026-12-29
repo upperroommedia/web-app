@@ -108,6 +108,7 @@ jest.mock('./providerMutationGuard', () => ({
   listProviderMutationSessionsForJob: jest.fn(),
 }));
 jest.mock('./durableOperationContext', () => ({
+  timePublishing: <T>(_phase: string, run: () => Promise<T>) => run(),
   isDurablePublishingOperation: () => true,
   getDurablePublishingJobId: () => 'list-job',
   runDurableTransaction: jest.fn(),

@@ -245,10 +245,10 @@ const commitBatchWriteOperations = async (operations: BatchWriteOperation[]): Pr
   for (const operationChunk of chunkValues(operations, 400)) {
     await runDurableTransaction(firestore, async batch => {
       const generations = new Map<string, number>();
-      for (const operation of operationChunk) {
-        if (operation.type === 'update' && operation.incrementPublishGeneration) {
-          const current = await batch.get(operation.ref);
-          generations.set(operation.ref.path, (Number(current.get('publishGeneration')) || 0) + 1);
+      const refs = operationChunk.filter(op => op.type === 'update' && op.incrementPublishGeneration).map(op => op.ref);
+      if (refs.length) {
+        for (const current of await batch.getAll(...refs)) {
+          generations.set(current.ref.path, (Number(current.get('publishGeneration')) || 0) + 1);
         }
       }
       for (const operation of operationChunk) {
@@ -257,7 +257,7 @@ const commitBatchWriteOperations = async (operations: BatchWriteOperation[]): Pr
           else batch.set(operation.ref, operation.data);
         } else batch.update(operation.ref, {...operation.data,...(operation.incrementPublishGeneration ? {publishGeneration:generations.get(operation.ref.path)} : {})});
       }
-    });
+    }, 'membership');
   }
 };
 

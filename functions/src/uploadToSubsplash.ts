@@ -149,13 +149,17 @@ export const uploadToSubsplashDomain = async (
     const media = await withSubsplashLocks(
       [`media-item:${lockKey}`],
       async () => {
-        const existingMediaId = await options?.readExistingMedia();
+        // Both reads are inside the same sermon lease. Legacy checkpoint
+        // recovery keeps its original read order.
+        const [existingMediaId, markerSnapshot] = options?.atomicUploadTagCheckpoint
+          ? await Promise.all([options.readExistingMedia(), marker.get()])
+          : [await options?.readExistingMedia(), undefined];
         if (existingMediaId) {
           if (typeof existingMediaId !== 'string' || !existingMediaId.trim())
             throw new HttpsError('failed-precondition', 'The canonical provider identity is invalid.');
           return { id: existingMediaId };
         }
-        const checkpoint = (await marker.get()).data();
+        const checkpoint = (markerSnapshot ?? (await marker.get())).data();
         const saved = checkpoint?.state === 'retired' ? undefined : checkpoint;
         const sourceHash = createHash('sha256').update(data.audioUrl).digest('hex');
         let pinnedLegacy: Awaited<ReturnType<typeof pinnedLegacyUploadAudio>>;

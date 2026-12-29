@@ -1,5 +1,5 @@
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
-import { addPublishingListDestination } from '../../addToList';
+import { addPublishingListDestination, assertSubsplashMediaItemExists } from '../../addToList';
 import { observeBusyList } from '../../locks/subsplashLockStore';
 import { withSubsplashLocks } from '../../locks/withSubsplashLocks';
 import {
@@ -16,7 +16,10 @@ import {
 } from './providerMutationGuard';
 import type { PrivatePublishingIntent } from './types';
 
-jest.mock('../../addToList', () => ({ addPublishingListDestination: jest.fn() }));
+jest.mock('../../addToList', () => ({
+  addPublishingListDestination: jest.fn(),
+  assertSubsplashMediaItemExists: jest.fn(async () => undefined),
+}));
 jest.mock('../../createNewSubsplashList', () => ({ createNewSubsplashList: jest.fn() }));
 jest.mock('../../locks/subsplashLockStore', () => ({ observeBusyList: jest.fn() }));
 jest.mock('../../locks/withSubsplashLocks', () => ({ withSubsplashLocks: jest.fn() }));
@@ -229,6 +232,7 @@ test('sibling ownership, committed projections and original unknown requests sur
   claims.delete(sessionPath(operationFor('d')));
   records.delete(sessionPath(operationFor('c')));
   claims.delete(sessionPath(operationFor('c')));
+  jest.mocked(assertSubsplashMediaItemExists).mockClear();
   let held = false,
     busy = true;
   jest.mocked(withSubsplashLocks).mockImplementation(async (keys, run) => {
@@ -240,6 +244,7 @@ test('sibling ownership, committed projections and original unknown requests sur
         held = false;
       }
     }
+    expect(assertSubsplashMediaItemExists).toHaveBeenCalledTimes(busy ? 1 : 2);
     if (['list:remote-c', 'list:remote-d'].includes(keys[0]) && busy)
       throw { details: { code: 'SUBSPLASH_LOCK_BUSY', locked_keys: keys } };
     return run();
@@ -271,13 +276,11 @@ test('discovery hints are single use, scoped, bounded and never bypass a possibl
   const db = {
     collection: () => ({ doc: (id: string) => id }),
     getAll: jest.fn(async (...args: unknown[]) =>
-      args
-        .slice(0, -1)
-        .map((id) => ({
-          id,
-          get: (key: string) =>
-            key === 'overflowBehavior' ? OverflowBehavior.CREATENEWLIST : key === 'subsplashId' ? id : undefined,
-        }))
+      args.slice(0, -1).map((id) => ({
+        id,
+        get: (key: string) =>
+          key === 'overflowBehavior' ? OverflowBehavior.CREATENEWLIST : key === 'subsplashId' ? id : undefined,
+      }))
     ),
   } as unknown as Firestore;
   const intent = { action: 'publish', destinations: { listIds: ['a', 'b', 'c', 'd'] } } as PrivatePublishingIntent;
