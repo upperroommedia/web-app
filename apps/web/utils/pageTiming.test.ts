@@ -1,5 +1,7 @@
 import { beginVisit, catalogSource, milestone, phase } from './pageTiming';
 
+const mockToken = jest.fn();
+jest.mock('firebase/installations', () => ({ getInstallations: () => ({}), getToken: () => mockToken() }));
 const mockRecord = jest.fn();
 const mockMonitor = { dataCollectionEnabled: false };
 const mockInitialize = jest.fn(() => mockMonitor);
@@ -58,7 +60,8 @@ test('one bounded sample per milestone includes phase offsets, outcome and sourc
         category_source: 2,
         destination_source: 1,
       }),
-    })
+    }),
+    expect.any(Function)
   );
   expect(JSON.stringify(mockReport.mock.calls)).not.toMatch(/private|secret|upperroommedia/);
 });
@@ -77,14 +80,27 @@ test('drops abandoned imports, detail pages, hidden tabs and production uploads'
   await new Promise((r) => setImmediate(r));
   expect(mockReport).not.toHaveBeenCalled();
 });
-test('native logging is disabled again even if recording fails', () => {
+test('cancelled installation registration and abandoned visits never start performance monitoring', async () => {
+  const { reportPageTiming } = jest.requireActual('./reportPageTiming');
+  const sample = { name: 'urm_login_ready', start: 100, duration: 5, metrics: {}, attributes: {} };
+  mockToken.mockRejectedValueOnce(new TypeError('Load failed'));
+  await reportPageTiming(sample, () => true);
+  let active = true;
+  const pending = reportPageTiming(sample, () => active);
+  active = false;
+  await pending;
+  expect(mockToken).toHaveBeenCalledTimes(2);
+  expect(mockInitialize).not.toHaveBeenCalled();
+  expect(mockRecord).not.toHaveBeenCalled();
+});
+test('native logging is disabled again even if recording fails', async () => {
   const { reportPageTiming } = jest.requireActual('./reportPageTiming');
   mockRecord.mockImplementationOnce(() => {
     expect(mockMonitor.dataCollectionEnabled).toBe(true);
     throw new Error('disabled');
   });
-  expect(() =>
-    reportPageTiming({ name: 'urm_login_ready', start: 100, duration: 5, metrics: {}, attributes: {} })
-  ).toThrow('disabled');
+  await expect(
+    reportPageTiming({ name: 'urm_login_ready', start: 100, duration: 5, metrics: {}, attributes: {} }, () => true)
+  ).rejects.toThrow('disabled');
   expect(mockMonitor.dataCollectionEnabled).toBe(false);
 });

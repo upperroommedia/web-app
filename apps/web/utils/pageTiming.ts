@@ -114,7 +114,8 @@ export function milestone(page: Page, point: Milestone, outcome: PageSample['att
     );
     void import('./reportPageTiming')
       .then(({ reportPageTiming }) => {
-        if (visit === current && pageFor(location.pathname) === page && !location.hash) reportPageTiming(sample);
+        const isCurrent = () => visit === current && pageFor(location.pathname) === page && !location.hash;
+        if (isCurrent() && !document.hidden) return reportPageTiming(sample, isCurrent);
       })
       .catch(() => undefined);
   } catch {
