@@ -61,15 +61,22 @@ export interface SandboxResource {
   createdAtMillis: number;
   updatedAtMillis: number;
 }
+type SandboxErrorBody = { error: string } | { errors: { code: string; detail: string }[] };
+
 export class SandboxHttpError extends Error {
   readonly isAxiosError = true;
-  readonly response?: { status: number; data: { error: string }; headers: Record<string, string> };
+  readonly response?: { status: number; data: SandboxErrorBody; headers: Record<string, string> };
   readonly code: string;
-  constructor(status: number | undefined, message: string, code = 'PROVIDER_SANDBOX_ERROR') {
+  constructor(
+    status: number | undefined,
+    message: string,
+    code = 'PROVIDER_SANDBOX_ERROR',
+    data: SandboxErrorBody = { error: message }
+  ) {
     super(message);
     this.name = 'SandboxHttpError';
     this.code = code;
-    if (status !== undefined) this.response = { status, data: { error: message }, headers: {} };
+    if (status !== undefined) this.response = { status, data, headers: {} };
   }
 }
 

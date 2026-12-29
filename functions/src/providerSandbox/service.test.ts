@@ -16,7 +16,11 @@ jest.mock('./profile', () => ({
 }));
 jest.mock('./store', () => ({
   assertSandboxAssetPreparation: jest.fn(async () => undefined),
-  runSandboxOperation: async (_profile: unknown, _operation: unknown, work: Function) => {
+  runSandboxOperation: async (
+    _profile: unknown,
+    _operation: unknown,
+    work: (store: object, fault: undefined) => Promise<unknown>
+  ) => {
     const staged = new Map(resources);
     const store = {
       now: clock,
@@ -111,7 +115,9 @@ it('preserves ordered memberships and truthfully tombstones deleted rows', async
   seed('media-items', 'media', {});
   const result = await request('/builder/v1/lists/list', 'PATCH', {
     _embedded: {
-      'list-rows': [{ position: 1, type: 'media-item', method: 'static', _embedded: { 'media-item': { id: 'media' } } }],
+      'list-rows': [
+        { position: 1, type: 'media-item', method: 'static', _embedded: { 'media-item': { id: 'media' } } },
+      ],
     },
   });
   expect(result.data.list_rows_count).toBe(1);
@@ -119,6 +125,25 @@ it('preserves ordered memberships and truthfully tombstones deleted rows', async
   await request('/builder/v1/lists/list', 'PATCH', { _embedded: { 'list-rows': [] } });
   expect(resources.get(key('subsplash', 'list-rows', rowId))?.deleted).toBe(true);
   expect((await request('/builder/v1/list-rows?filter[source_list]=list')).data.total).toBe(0);
+});
+it('accepts 200 list rows and preserves them on a Subsplash capacity rejection', async () => {
+  seed('lists', 'list', { title: 'Original' });
+  const rows = Array.from({ length: 201 }, (_, index) => {
+    const id = 'media-' + index;
+    seed('media-items', id, {});
+    return { position: index + 1, type: 'media-item', method: 'static', _embedded: { 'media-item': { id } } };
+  });
+  const path = '/builder/v1/lists/list';
+  const full = await request(path, 'PATCH', { _embedded: { 'list-rows': rows.slice(0, 200) } });
+  expect(full.data.list_rows_count).toBe(200);
+  const before = await request(path);
+  await expect(request(path, 'PATCH', { title: 'Rejected', _embedded: { 'list-rows': rows } })).rejects.toMatchObject({
+    response: {
+      status: 400,
+      data: { errors: [{ code: 'bad_request', detail: 'max number of list rows exceeded: 200' }] },
+    },
+  });
+  expect((await request(path)).data).toEqual(before.data);
 });
 it('returns legacy static methods on list reads and retained-row PATCH acknowledgements', async () => {
   seed('lists', 'list', {});
