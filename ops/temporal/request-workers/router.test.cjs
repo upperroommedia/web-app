@@ -354,3 +354,25 @@ test('dispatch recovery follows the live lease or retry, not a stale written eve
   }
   for (const q of queries.slice(4)) assert.equal(dispatchDeadline(q.from[0].collectionId, pending, 1000), 6000);
 });
+
+test('search saturation cannot consume another role’s wake queue or change an authenticated target', () => {
+  const { routedWakeTask } = require('./router.cjs');
+  const { stagingWakeQueues } = require('./resources.cjs');
+  const build = '1'.repeat(40),
+    account = 'td-r-' + 'a'.repeat(20) + '@urm-app-staging.iam.gserviceaccount.com';
+  const queues = stagingWakeQueues(build);
+  const parents = new Set();
+  for (const role of ['orchestration', 'controls', 'media', 'images', 'email', 'search', 'moses']) {
+    const uri =
+      role === 'moses'
+        ? 'https://yt-moses-staging.upperroommedia.org/internal/staging-youtube'
+        : 'https://urm-http-' + role + '-111111111111-abc-uc.a.run.app';
+    const { parent, task } = routedWakeTask(role, uri, build, account, 12000, build);
+    const queue = queues.find((q) => q.name + '/tasks' === parent);
+    assert.ok(queue && queue.rateLimits.maxConcurrentDispatches < 16);
+    assert.ok(task.name.startsWith(parent + '/' + role + '-'));
+    assert.equal(task.httpRequest.oidcToken.audience, uri);
+    parents.add(parent);
+  }
+  assert.equal(parents.size, 7);
+});
