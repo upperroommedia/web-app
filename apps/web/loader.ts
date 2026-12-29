@@ -21,6 +21,12 @@ function normalizeFirebaseStorageUrl(src: string) {
   }
 }
 
+// Google sign-in already supplies a profile thumbnail. Avoid a cold resize
+// request and keep the original URL intact, including its size parameters.
+export function isGoogleProfileImage(src: string) {
+  return /^https:\/\/lh[1-6]\.googleusercontent\.com\/(?:a|a-|photo|avatar)\//i.test(src);
+}
+
 export default function resizeImage({ src, width, quality }: { src: string; width: number; quality?: number }) {
   if (process.env.NODE_ENV === "development") {
     return src;

@@ -1,6 +1,7 @@
 import Typography from '@mui/material/Typography';
 import Avatar, { AvatarProps } from '@mui/material/Avatar';
 import Image from './Image';
+import { isGoogleProfileImage } from '../loader';
 import { DirectoryUser, User } from '../types/User';
 import Skeleton from '@mui/material/Skeleton';
 import { useTheme } from '@mui/material/styles';
@@ -100,7 +101,14 @@ export default function UserAvatar({ user, children, sx, loading, fallbackLabel,
     return (
       <Avatar sx={{ ...sx, bgcolor: stringToColor(displayName), fontSize }} {...props}>
         {user?.photoURL ? (
-          <Image src={user.photoURL} alt={`Image for ${displayName}`} fill sizes="40px"></Image>
+          <Image
+            src={user.photoURL}
+            alt={`Image for ${displayName}`}
+            unoptimized={isGoogleProfileImage(user.photoURL)}
+            referrerPolicy="no-referrer"
+            fill
+            sizes="40px"
+          />
         ) : (
           <Typography
             sx={{
