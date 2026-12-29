@@ -62,7 +62,7 @@ test('independent Scheduler wake uses OIDC to the observed service origin and pr
   const n = dispatchResourceNames(c.buildId);
   const r = renderServerlessDispatchWakeups(c, observed());
   assert.equal(r.scheduler.name, n.reconcileJob);
-  assert.equal(r.scheduler.schedule, '* * * * *');
+  assert.equal(r.scheduler.schedule, '15,45 * * * *');
   assert.equal(r.scheduler.httpTarget.uri, `${observed().uri}/reconcile`);
   assert.deepEqual(r.scheduler.httpTarget.oidcToken, {
     serviceAccountEmail: n.schedulerServiceAccount,

@@ -139,6 +139,22 @@ function router(plans, dispatch, targets) {
       serviceAccount: dispatch.eventServiceAccount,
       destination: { cloudRun: { service: id, region, path: '/created' } },
     },
+    get dispatchTriggers() {
+      if (production) return [];
+      return Object.entries({
+        outbox: 'durableJobOutbox',
+        commands: 'durableJobCommands',
+        review: 'temporalSandboxListCommitReviewRequests',
+        settlement: 'temporalSandboxListPartialStopPending',
+      }).map(([key, collection]) => {
+        const watch = structuredClone(this.trigger);
+        watch.name = parent + '/triggers/urm-due-' + key + '-' + suffix;
+        watch.eventFilters.find((f) => f.attribute === 'document').value = collection + '/*';
+        watch.eventFilters.find((f) => f.attribute === 'type').value = 'google.cloud.firestore.document.v1.written';
+        watch.destination.cloudRun.path = '/dispatch-watch';
+        return watch;
+      });
+    },
     get uploadTrigger() {
       const upload = structuredClone(this.trigger);
       upload.name = parent + '/triggers/urm-http-source-' + suffix;

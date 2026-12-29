@@ -661,7 +661,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     expect(result[1].status).toBe('error');
     if (result[1].status === 'error') {
       expect(result[1].error).toBeDefined();
-      expect(result[1].error).toContain('Subsplash getListRows failed');
+      expect(result[1].error).toContain('Subsplash getListRowsWithTotal failed');
       expect(result[1].error).toContain('multi-list-test-2');
       // Error responses should not have listItemId
       expect('listItemId' in result[1]).toBe(false);
@@ -792,7 +792,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
       expect(typeof result[1].error).toBe('string');
       expect(result[1].error.length).toBeGreaterThan(0);
       // Error should contain information about the failure
-      expect(result[1].error).toMatch(/Subsplash getListRows failed|Failed to fetch list rows/i);
+      expect(result[1].error).toMatch(/Subsplash getListRowsWithTotal failed|Failed to fetch list rows/i);
     }
     
     // Verify patchList failure case

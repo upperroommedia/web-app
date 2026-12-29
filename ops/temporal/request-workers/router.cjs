@@ -42,8 +42,12 @@ async function metadata(path) {
   return result.text();
 }
 async function readDoc(collection, id, token) {
-  assert(['durableJobs', 'durableJobOutbox'].includes(collection));
-  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(id)) throw Error('Invalid document ID');
+  assert(
+    ['durableJobs', 'durableJobOutbox'].includes(collection) ||
+      (!production && Object.hasOwn(dispatchQueues, collection))
+  );
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_.:-]{1,256}$/.test(id) || id === '.' || id === '..')
+    throw Error('Invalid document ID');
   const r = await fetch(
     'https://firestore.googleapis.com/v1/projects/' +
       project +
@@ -335,9 +339,117 @@ function checkTask(targets, buildId, account, due) {
   delete request.task.httpRequest.headers;
   return request;
 }
-async function scheduleCheck(targets, due) {
+// Eventarc still delivers the primary dispatch. Re-read current state because
+// write events can arrive late or out of order. Only a deadline goes into Tasks.
+const dispatchQueues = {
+  durableJobOutbox: 'outbox',
+  durableJobCommands: 'commands',
+  temporalSandboxListCommitReviewRequests: 'review',
+  temporalSandboxListPartialStopPending: 'settlement',
+};
+function dispatchDeadline(collection, fields, now) {
+  assert(!production && Object.hasOwn(dispatchQueues, collection));
+  const state = fields?.state?.stringValue;
+  if (state !== 'pending' && state !== 'dispatching') return;
+  if (collection.startsWith('temporal')) return state === 'pending' ? now + 5000 : undefined;
+  const deadline = fields[state === 'pending' ? 'nextAttemptAt' : 'leaseExpiresAt'];
+  const due = Number(deadline?.integerValue ?? deadline?.doubleValue ?? 0);
+  assert(Number.isSafeInteger(due));
+  return Math.max(now + 10000, Math.min(now + 86400000, due + 1000));
+}
+async function watchDispatch(headers, targets) {
+  assert(
+    !production &&
+      headers['ce-source'] === source &&
+      headers['ce-type'] === 'google.cloud.firestore.document.v1.written'
+  );
+  const match = /^documents\/([A-Za-z]+)\/([A-Za-z0-9_.:-]{1,256})$/.exec(headers['ce-subject']);
+  assert(match && Object.hasOwn(dispatchQueues, match[1]));
+  const token = JSON.parse(await metadata('token')).access_token;
+  const fields = await readDoc(match[1], match[2], token);
+  const due = dispatchDeadline(match[1], fields, Date.now());
+  if (due) await scheduleCheck(targets, due, true);
+}
+function dueQueries(now) {
+  assert(!production);
+  return Object.keys(dispatchQueues).flatMap((collectionId) => {
+    const pending = { fieldFilter: { field: { fieldPath: 'state' }, op: 'EQUAL', value: { stringValue: 'pending' } } };
+    const base = { from: [{ collectionId }], select: { fields: [{ fieldPath: '__name__' }] }, limit: 1 };
+    if (collectionId.startsWith('temporal')) return [{ ...base, where: pending }];
+    return ['pending', 'dispatching'].map((state) => ({
+      ...base,
+      where: {
+        compositeFilter: {
+          op: 'AND',
+          filters: [
+            { fieldFilter: { field: { fieldPath: 'state' }, op: 'EQUAL', value: { stringValue: state } } },
+            {
+              fieldFilter: {
+                field: { fieldPath: state === 'pending' ? 'nextAttemptAt' : 'leaseExpiresAt' },
+                op: 'LESS_THAN_OR_EQUAL',
+                value: { integerValue: String(now) },
+              },
+            },
+          ],
+        },
+      },
+    }));
+  });
+}
+async function recoverDispatch(targets) {
+  assert(!production);
+  const token = JSON.parse(await metadata('token')).access_token;
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const checks = await Promise.all(
+    dueQueries(Date.now()).map(async (structuredQuery) => {
+      const response = await fetch(
+        'https://firestore.googleapis.com/v1/projects/' + project + '/databases/(default)/documents:runQuery',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ structuredQuery }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(7000),
+        }
+      );
+      assert(response.ok);
+      const rows = await response.json();
+      assert(Array.isArray(rows) && rows.length && rows.every((row) => !row.error && (row.readTime || row.document)));
+      return rows.some((row) => row.document);
+    })
+  );
+  console.log(JSON.stringify({ stage: 'dispatch-deadline', due: checks.some(Boolean) }));
+  if (!checks.some(Boolean)) return;
+  // Run the original authenticated job, retaining the dispatcher's caller
+  // validation, admission gates and lease ownership. No synthetic events.
+  const account = (await metadata('email')).trim();
+  const suffix = /^td-r-([a-f0-9]{20})@urm-app-staging[.]iam[.]gserviceaccount[.]com$/.exec(account)?.[1];
+  assert(suffix);
+  const response = await fetch(
+    'https://cloudscheduler.googleapis.com/v1/projects/urm-app-staging/locations/us-central1/jobs/urm-dispatch-reconcile-' +
+      suffix +
+      ':run',
+    {
+      method: 'POST',
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+    }
+  );
+  await response.body?.cancel();
+  assert(response.ok);
+  // A pass is bounded. Check again for overflow or an interrupted pass.
+  await scheduleCheck(targets, Date.now() + 60000, true);
+  await scheduleCheck(targets, Date.now() + 20000);
+}
+
+async function scheduleCheck(targets, due, dispatch = false) {
   const [token, account] = await Promise.all([metadata('token'), metadata('email')]);
   const { parent, task } = checkTask(targets, process.env.REQUEST_BUILD, account.trim(), due);
+  if (dispatch) {
+    task.name = task.name.replace('/backlog-', '/dispatch-');
+    task.httpRequest.url = task.httpRequest.oidcToken.audience + '/dispatch-due';
+  }
   const r = await fetch('https://cloudtasks.googleapis.com/v2/' + parent, {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + JSON.parse(token).access_token, 'Content-Type': 'application/json' },
@@ -347,7 +459,9 @@ async function scheduleCheck(targets, due) {
   });
   await r.body?.cancel();
   assert(r.ok || r.status === 409);
-  console.log(JSON.stringify({ stage: 'recovery-check', due: task.scheduleTime, status: r.status }));
+  console.log(
+    JSON.stringify({ stage: dispatch ? 'dispatch-check' : 'recovery-check', due: task.scheduleTime, status: r.status })
+  );
 }
 // A review may sleep for hours. Only defer if its whole history proves
 // a single timer is the sole outstanding work. Signals and new outbox
@@ -472,6 +586,22 @@ if (require.main === module || !require.main) {
       req.resume();
       if ((production || process.env.REQUEST_ENABLED !== undefined) && process.env.REQUEST_ENABLED !== 'true')
         return res.writeHead(503).end();
+      if (!production && req.method === 'POST' && ['/dispatch-watch', '/dispatch-due'].includes(req.url)) {
+        try {
+          if (req.url === '/dispatch-watch') await watchDispatch(req.headers, targets);
+          else await recoverDispatch(targets);
+          return res.writeHead(204).end();
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              stage: 'dispatch-recovery-failed',
+              path: req.url,
+              line: error.stack?.split('\n')[1]?.match(/:(\d+):\d+/)?.[1],
+            })
+          );
+          return res.writeHead(503).end();
+        }
+      }
       if (req.method === 'POST' && req.url === '/follow') {
         try {
           await follow(req.headers['x-job-id'], targets);
@@ -515,6 +645,8 @@ if (require.main === module || !require.main) {
     .listen(Number(process.env.PORT || 8080));
 }
 module.exports = {
+  dispatchDeadline,
+  dueQueries,
   checkTask,
   reviewDeadline,
   nextCheck,

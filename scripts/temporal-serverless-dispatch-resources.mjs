@@ -178,7 +178,7 @@ export function renderServerlessDispatchWakeups(config, observedService) {
     triggers,
     scheduler: {
       name: names.reconcileJob,
-      schedule: '* * * * *',
+      schedule: '15,45 * * * *',
       timeZone: 'Etc/UTC',
       attemptDeadline: '30s',
       retryConfig: {

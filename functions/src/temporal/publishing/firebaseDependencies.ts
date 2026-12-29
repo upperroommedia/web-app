@@ -532,8 +532,8 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
         )
           fail('PUBLISHING_PROVIDER_REPAIR_REQUIRED');
       };
-      await readyTags();
-      if (!(await isSubsplashMediaPlayable(sermon.subsplashId))) fail('PUBLISHING_AUDIO_PROCESSING');
+      const [, playable] = await Promise.all([readyTags(), isSubsplashMediaPlayable(sermon.subsplashId)]);
+      if (!playable) fail('PUBLISHING_AUDIO_PROCESSING');
       if (ref.projectId === 'urm-app')
         await withSubsplashLocks([`media-item:${sermon.subsplashId}`], async () => {
           await store.assertCurrent(ref, intent);

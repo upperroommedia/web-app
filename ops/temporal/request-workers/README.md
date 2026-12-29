@@ -101,3 +101,23 @@ active provider locks, outstanding work, both wake paths and dispatcher
 identity under the release operation lock. A committed session can leave
 reusable lock documents. An active session with missing or foreign locks
 requires investigation. Never recreate locks on top of another session.
+
+### Staging dispatcher deadlines
+
+Keep the two primary Firestore dispatch triggers. Install the four additional
+written-event triggers from `router(...).dispatchTriggers` on the private router.
+The router reads current documents, coalesces deadlines on the existing follow
+queue and queries only for due work at delivery. Acknowledged leases do not
+invoke the dispatcher. Late events cannot restore a superseded deadline.
+The dispatcher still owns every lease, authorization check and Temporal send.
+
+The staging router identity needs only `cloudscheduler.jobs.run` in addition to
+its existing grants for this recovery path. The project-level permission can
+run other staging schedules too. Use a single-permission custom role. The code
+derives the job ID from the bound dispatcher account. Never accept a job URL,
+principal or schedule from an event. Check the job URL, OIDC audience and
+service account before enabling. Confirm a real authenticated recovery and
+follow-up before moving the independent sweep to minutes 15 and 45. Restore
+the every-minute sweep before rolling back the router or its grants. Alert on
+`dispatch-recovery-failed` and repeated due checks with no progress. Staging
+settlement work also receives deadline checks until the queue has drained.

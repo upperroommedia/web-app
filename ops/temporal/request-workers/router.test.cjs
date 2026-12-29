@@ -331,3 +331,26 @@ test('committed timers defer checks only for quiet reviews with complete evidenc
   assert.equal(await check([run], true), 31000);
   assert.equal(await check([run, { type: { name: 'SearchDocument' } }]), 31000);
 });
+test('dispatch recovery follows the live lease or retry, not a stale written event', () => {
+  const { dispatchDeadline, dueQueries } = require('./router.cjs');
+  const pending = { state: { stringValue: 'pending' }, nextAttemptAt: { integerValue: '62000' } };
+  const claimed = { state: { stringValue: 'dispatching' }, leaseExpiresAt: { integerValue: '89000' } };
+  for (const queue of ['durableJobOutbox', 'durableJobCommands']) {
+    assert.equal(dispatchDeadline(queue, pending, 1000), 63000);
+    assert.equal(dispatchDeadline(queue, claimed, 1000), 90000);
+    assert.equal(dispatchDeadline(queue, claimed, 92000), 102000);
+    assert.equal(dispatchDeadline(queue, undefined, 1000), undefined);
+    assert.equal(dispatchDeadline(queue, { state: { stringValue: 'acknowledged' } }, 1000), undefined);
+  }
+  assert.throws(() => dispatchDeadline('other', pending, 1000));
+  const queries = dueQueries(56000);
+  assert.equal(queries.length, 6);
+  assert(queries.every((q) => q.limit === 1 && q.select.fields[0].fieldPath === '__name__'));
+  for (const q of queries.slice(0, 4)) {
+    const [state, deadline] = q.where.compositeFilter.filters.map((f) => f.fieldFilter);
+    assert.equal(deadline.field.fieldPath, state.value.stringValue === 'pending' ? 'nextAttemptAt' : 'leaseExpiresAt');
+    assert.equal(deadline.value.integerValue, '56000');
+    assert.equal(deadline.op, 'LESS_THAN_OR_EQUAL');
+  }
+  for (const q of queries.slice(4)) assert.equal(dispatchDeadline(q.from[0].collectionId, pending, 1000), 6000);
+});
