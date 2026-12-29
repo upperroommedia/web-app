@@ -55,6 +55,50 @@ test('canonical root and remote overflow mapping acquire both pages before mutat
     )
   ).resolves.toBeUndefined();
 });
+test('only a copied edit clock may change while a destination waits for its list lease', async () => {
+  const path = 'lists/root/listItems/other';
+  const item = {
+    subsplashId: 'other',
+    position: 1,
+    editedAtMillis: 10,
+    title: 'Original',
+    uploadStatus: { status: 'UPLOADED', listItemId: 'row' },
+  };
+  const { reader, records } = fixture({ ...base, [path]: item });
+  const rebuild = () =>
+    buildPublishingListDestinationPlan({
+      reader,
+      ref,
+      intent,
+      listId: 'root',
+      rootId: 'root',
+      mediaId: 'media-s',
+      remoteId: 'list-root',
+      operation: 'destination',
+    });
+  const whole = () => buildPublishingMutationResourcePlan({ reader, ref, intent, logicalStep: 'lists' });
+  const plan = await rebuild(),
+    previous = await whole();
+  const drift = 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT';
+  records.set(path, { ...item, editedAtMillis: 11 });
+  await expect(assertMutationResourcePlanCurrent(plan, rebuild)).resolves.toBeUndefined();
+  await expect(assertMutationResourcePlanCurrent(previous, whole)).rejects.toThrow(drift);
+  for (const patch of [
+    { position: 2 },
+    { title: 'Edited' },
+    { subsplashId: 'another' },
+    { uploadStatus: { status: 'UPLOADED', listItemId: 'changed' } },
+    { physicalPlacement: { firestoreListId: 'other-list' } },
+  ]) {
+    records.set(path, { ...item, editedAtMillis: 11, ...patch });
+    await expect(assertMutationResourcePlanCurrent(plan, rebuild)).rejects.toThrow(drift);
+  }
+  records.delete(path);
+  await expect(assertMutationResourcePlanCurrent(plan, rebuild)).rejects.toThrow(drift);
+  records.set(path, item);
+  records.set('lists/root', { ...base['lists/root'], editedAtMillis: 11 });
+  await expect(assertMutationResourcePlanCurrent(plan, rebuild)).rejects.toThrow(drift);
+});
 test('a destination owns every page and ignores sibling membership commits during revalidation', async () => {
   const { reader, records } = fixture(base);
   const options = {

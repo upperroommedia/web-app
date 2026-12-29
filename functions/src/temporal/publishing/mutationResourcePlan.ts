@@ -124,11 +124,18 @@ class Graph {
     // Other provider lanes update this sermon independently during the same workflow.
     this.evidence.set(path, { subsplashId: mediaId });
   }
-  async rows(path: string): Promise<MutationCanonicalDocument[]> {
+  async rows(path: string, destinationMirror = false): Promise<MutationCanonicalDocument[]> {
     const docs = (await this.reader.collection(path)).sort((a, b) => a.path.localeCompare(b.path));
     for (const doc of docs) {
       if (doc.path !== `${path}/${doc.id}` || !identifier(doc.id)) invalid('PROVIDER_MUTATION_CANONICAL_SCOPE_INVALID');
-      this.evidence.set(doc.path, doc.data);
+      // Sermon mirroring may refresh the copied edit clock after another
+      // publisher releases a list. A timestamp alone changes no list edge.
+      // Keep every other field, query membership and the full canonical list.
+      if (destinationMirror) {
+        const evidence = { ...doc.data };
+        delete evidence.editedAtMillis;
+        this.evidence.set(doc.path, evidence);
+      } else this.evidence.set(doc.path, doc.data);
     }
     // Membership evidence detects both deletion and insertion during post-acquisition revalidation.
     this.evidence.set(
@@ -171,7 +178,7 @@ class Graph {
     if (references) await this.assets(data);
     return data;
   }
-  async list(id: string): Promise<void> {
+  async list(id: string, destinationMirror = false): Promise<void> {
     const selected = await this.read(`lists/${id}`);
     const rootId = identifier(selected!.data.rootListId) ?? id;
     if (this.expanded.has(`list:${rootId}`)) {
@@ -190,7 +197,7 @@ class Graph {
       this.resource('list', doc.data.subsplashId);
       // List rows reference media, but their PATCH target is the physical parent list.
       // Seal membership/order without exclusively locking every referenced sermon.
-      await this.rows(`${doc.path}/listItems`);
+      await this.rows(`${doc.path}/listItems`, destinationMirror);
       const next = identifier(doc.data.moreSermonsRef);
       if (!next) break;
       const matches = await this.reader.find('lists', 'subsplashId', next);
@@ -307,7 +314,7 @@ export async function buildPublishingListDestinationPlan(
     return invalid('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
   // Each path is independent. finish() sorts the evidence before sealing.
   await Promise.all([
-    g.list(listId),
+    g.list(listId, true),
     g.read(`sermons/${intent.sermonId}/sermonLists/${listId}`, false),
     ...(rootId === listId ? [] : [g.read(`sermons/${intent.sermonId}/sermonLists/${rootId}`, false)]),
   ]);

@@ -53,12 +53,15 @@ jest.mock('../../helpers/seriesHelpers', () => ({ getSeriesItems: jest.fn() }));
 jest.mock('../../helpers/seriesRemoteState', () => ({ createSeriesMediaItemMembershipHash: jest.fn() }));
 jest.mock('../../helpers/publishedListDrift', () => ({ auditPublishedListDrift: jest.fn() }));
 jest.mock('../../locks/withSubsplashLocks', () => ({ withSubsplashLocks: jest.fn() }));
+jest.mock('./desiredDeletionCancellation', () => ({ abortCancelledDesiredProviderDeletions: jest.fn() }));
 jest.mock('./allocationBarrier', () => ({
+  settleCancelledPublishingAllocations: jest.fn(async () => mockEvents.push('allocations')),
   preparePublishingAllocationRetirement: jest.fn(async (_tx, _db, input) => () => {
     mockEvents.push(`retire-${input.provider}`);
   }),
 }));
 jest.mock('./providerDeletion', () => ({
+  reconcilePublishingDeletionCheckpoints: jest.fn(async () => ({ state: 'completed' })),
   deletePublishingSubsplashMedia: jest.fn(async () => {
     mockEvents.push('delete-media');
     return { provider: 'subsplash', remoteId: 'media', absenceConfirmed: true };
@@ -113,9 +116,12 @@ jest.mock('../../../../packages/orchestration/src/provider-usage', () => ({
   ),
 }));
 jest.mock('./providerReadiness', () => ({}));
-jest.mock('./cancellation', () => ({}));
+jest.mock('./cancellation', () => ({ cancelPublishingEffects: jest.fn(async () => ({ state: 'completed' })) }));
 jest.mock('./audioReplacement', () => ({}));
-jest.mock('./providerMutationGuard', () => ({ listProviderMutationSessionsForJob: jest.fn() }));
+jest.mock('./providerMutationGuard', () => ({
+  listProviderMutationSessionsForJob: jest.fn(),
+  abortProvablyUnsentProviderMutationSessionsForJob: jest.fn(async () => []),
+}));
 jest.mock('./durableOperationContext', () => ({
   beginProviderMutationPlan: jest.fn(async () => {
     mockEvents.push('acquire');
@@ -409,4 +415,22 @@ test('an uncertain first deletion prevents the second deletion and canonical own
   expect(deletePublishingSoundCloudTrack).not.toHaveBeenCalled();
   expect(f.tx.update).not.toHaveBeenCalled();
   expect(prepareProviderMutationPlanCommit).not.toHaveBeenCalled();
+});
+
+test('completed cancellation settles allocations before handing reserved list references to canonical protection', async () => {
+  await expect(dependencies().deps.cancelEffects(ref, intent())).resolves.toEqual({ state: 'completed' });
+  expect(mockEvents).toEqual(['allocations', 'release-bindings']);
+});
+
+test('blocked cancellation retains all provider reservations', async () => {
+  jest.requireMock('./cancellation').cancelPublishingEffects.mockResolvedValueOnce({ state: 'blocked' });
+  await expect(dependencies().deps.cancelEffects(ref, intent())).resolves.toEqual({ state: 'blocked' });
+  expect(mockEvents).toEqual([]);
+});
+
+test('a failed binding proof prevents successful cancellation', async () => {
+  jest
+    .requireMock('./durableOperationContext')
+    .releaseCanonicalProviderBindingsForCurrentJob.mockRejectedValueOnce(new Error('proof'));
+  await expect(dependencies().deps.cancelEffects(ref, intent())).rejects.toThrow('proof');
 });
