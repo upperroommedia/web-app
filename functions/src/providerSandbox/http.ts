@@ -57,7 +57,9 @@ function requestUrl(config: AxiosRequestConfig): URL {
 }
 // Restrict logs to fixed labels. Never log URLs, payloads, tokens or provider IDs.
 async function timedProviderCall<R>(config: AxiosRequestConfig, send: () => Promise<R>): Promise<R> {
-  const jobId = getDurablePublishingJobId();
+  // The worker supplies this scope for both sandbox and live activities.
+  // Legacy traffic must never consult the durable publishing context.
+  const jobId = context.getStore()?.jobId;
   if (!jobId) return send();
   const mode = getProviderExecutionProfile().mode;
   let route = 'other';
@@ -85,7 +87,7 @@ async function timedProviderCall<R>(config: AxiosRequestConfig, send: () => Prom
     status = Number((result as AxiosResponse)?.status) || 0;
     return result;
   } catch (error) {
-    if (rawAxios.isAxiosError(error)) status = error.response?.status ?? 0;
+    if (rawAxios.isAxiosError?.(error)) status = error.response?.status ?? 0;
     throw error;
   } finally {
     console.info(
