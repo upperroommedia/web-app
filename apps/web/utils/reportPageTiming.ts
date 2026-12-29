@@ -1,11 +1,22 @@
+import { getInstallations, getToken } from 'firebase/installations';
 import { initializePerformance, trace, type FirebasePerformance } from 'firebase/performance';
 import firebase, { isEmulatorMode } from '../firebase/firebase';
 import type { PageSample } from './pageTiming';
 
 let monitor: FirebasePerformance | undefined;
 
-export function reportPageTiming(sample: PageSample) {
+export async function reportPageTiming(sample: PageSample, isCurrent: () => boolean) {
   if (isEmulatorMode || firebase.options.projectId !== 'urm-app-staging') return;
+  // Performance starts its own token lookup with a detached promise. Finish
+  // registration first so a cancelled navigation rejects only our awaited call.
+  if (!monitor) {
+    try {
+      await getToken(getInstallations(firebase));
+    } catch {
+      return;
+    }
+  }
+  if (!isCurrent() || document.hidden) return;
   // Opt in to our bounded, aggregate timings only. Automatic resource logging
   // would also observe arbitrary image URLs and entity routes.
   monitor ??= initializePerformance(firebase, { instrumentationEnabled: false, dataCollectionEnabled: false });
