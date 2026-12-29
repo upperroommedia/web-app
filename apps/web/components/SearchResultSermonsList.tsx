@@ -1,4 +1,5 @@
 import Skeleton from '@mui/material/Skeleton';
+import { subscribeVisibleIds } from '../utils/subscribeVisibleIds';
 import { rememberPage, previewPage } from '../utils/browsePreview';
 import { phase, milestone } from '../utils/pageTiming';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -14,7 +15,17 @@ import Typography from '@mui/material/Typography';
 import SermonListCard from './SermonListCard';
 import RemainingTimeComponent from './RemainingTimeComponent';
 import TrackProgressComponent from './TrackProgressComponent';
-import firestore, { collection, documentId, limit, onSnapshot, orderBy, query, where } from '../firebase/firestore';
+import firestore, {
+  collection,
+  documentId,
+  startAt,
+  endAt,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  where,
+} from '../firebase/firestore';
 import { sermonConverter } from '../types/Sermon';
 import { Sermon } from '../types/SermonTypes';
 import { useCollection } from 'react-firebase-hooks/firestore';
@@ -104,8 +115,8 @@ const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAd
 
     const subscribedIds = sermonIdsKey.split('\u0000');
     let active = true;
-    const chunkSnapshots = new Map<number, { ids: string[]; records: Record<string, Sermon>; resolved: boolean }>();
-    const failedChunkIds = new Set<number>();
+    const chunkSnapshots = new Map<string, { ids: string[]; records: Record<string, Sermon>; resolved: boolean }>();
+    const failedChunkIds = new Set<string>();
     const updateState = () => {
       if (!active) return;
       const nextLiveSermonsById: Record<string, Sermon> = {};
@@ -126,33 +137,40 @@ const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAd
       });
     };
 
-    const unsubscribeCallbacks = chunkIds(subscribedIds, FIRESTORE_IN_QUERY_LIMIT).map((idChunk, chunkIndex) => {
-      const queryConstraints = [
-        where(documentId(), 'in', idChunk),
-        ...(viewer.isAdmin ? [] : [where('uploaderId', '==', viewer.uid ?? UNAUTHENTICATED_UPLOADER_SENTINEL)]),
-      ];
-      const sermonsQuery = query(collection(firestore, 'sermons').withConverter(sermonConverter), ...queryConstraints);
-
-      return onSnapshot(
-        sermonsQuery,
-        { includeMetadataChanges: true },
-        (snapshot) => {
-          const nextChunkRecords: Record<string, Sermon> = {};
-          snapshot.docs.forEach((docSnapshot) => {
-            nextChunkRecords[docSnapshot.id] = docSnapshot.data();
-          });
-          chunkSnapshots.set(chunkIndex, {
-            ids: idChunk,
-            records: nextChunkRecords,
-            resolved: !snapshot.metadata.fromCache,
-          });
-          updateState();
+    const unsubscribeCallbacks = chunkIds(subscribedIds, FIRESTORE_IN_QUERY_LIMIT).map((batch) => {
+      return subscribeVisibleIds(
+        batch,
+        !viewer.isAdmin,
+        (idChunk, useCursor, fail) => {
+          const key = idChunk[0];
+          const sermonsQuery = query(
+            collection(firestore, 'sermons').withConverter(sermonConverter),
+            ...(viewer.isAdmin ? [] : [where('uploaderId', '==', viewer.uid ?? UNAUTHENTICATED_UPLOADER_SENTINEL)]),
+            ...(useCursor
+              ? [orderBy(documentId()), startAt(idChunk[0]), endAt(idChunk[0])]
+              : [where(documentId(), 'in', idChunk)])
+          );
+          return onSnapshot(
+            sermonsQuery,
+            { includeMetadataChanges: true },
+            (snapshot) => {
+              const records: Record<string, Sermon> = {};
+              snapshot.docs.forEach((docSnapshot) => {
+                records[docSnapshot.id] = docSnapshot.data();
+              });
+              chunkSnapshots.set(key, { ids: idChunk, records, resolved: !snapshot.metadata.fromCache });
+              updateState();
+            },
+            (error) => {
+              chunkSnapshots.delete(key);
+              fail(error);
+              updateState();
+            }
+          );
         },
-        (error) => {
+        (ids, error) => {
           console.error('Failed to hydrate visible sermon hits from Firestore', error);
-          failedChunkIds.add(chunkIndex);
-          chunkSnapshots.delete(chunkIndex);
-          updateState();
+          failedChunkIds.add(ids[0]);
         }
       );
     });

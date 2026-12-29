@@ -195,3 +195,28 @@ Email authentication was verified in both projects without sending real messages
 The browser calls the staging image kit directly for responsive images. Verify the generated dimensions and content type after deployment.
 
 The CLI version, isolated kit lockfiles, deployment separation, and dedicated-emulator testing requirements are shared with production. Default `pnpm dev` excludes extensions/kits; use `pnpm dev:mail` only after building the email kit as described in the root README.
+
+### Private thumbnail smoke test
+
+The staging images worker reads the original from the images bucket. The
+Subsplash simulator also writes a private copy into the default bucket.
+On a worker identity change, verify the new images service account has
+`roles/storage.objectCreator` and `roles/storage.objectViewer` on the staging
+project with this IAM condition on both bindings.
+
+```
+resource.type == 'storage.googleapis.com/Object' &&
+resource.name.startsWith('projects/_/buckets/urm-app-staging.firebasestorage.app/objects/_providerSandbox/urm-app-staging-publishing-v1/allocations/')
+```
+
+Keep these bindings exclusive to the staging simulator. An allocation can
+succeed even when subsequent byte transfer fails with ImageProviderFailure.
+Check the pending activity before resubmitting an upload. An existing
+uploadImageBytes retry can reuse the same allocation after access propagates.
+
+Test a square image over 320 pixels. Check the canonical image has cardPreview
+and the authenticated previews/card document contains a bounded WebP and the
+source URL fingerprint. Anonymous requests must fail. Run image.delete through
+the normal review flow, verify the source and preview disappear, and record
+any intentionally retained simulator allocation. Never delete shared provider
+art to make a test pass.
