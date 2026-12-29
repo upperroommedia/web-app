@@ -502,7 +502,10 @@ test('signed image PUT disables redirects so a provider redirect cannot replay t
     .mocked(computeMetadataForImage)
     .mockResolvedValue({ width: 10, height: 10, averageColorHex: '#000000', vibrantColorHex: '#000000' });
   const download = jest.fn(async ({ destination }: { destination: string }) =>
-    writeFile(destination, Buffer.from('owned-source'))
+    writeFile(
+      destination,
+      await (await import('sharp')).default({ create: { width: 10, height: 10, channels: 3, background: 'green' } }).png().toBuffer()
+    )
   );
   const activities = createImageActivities({
     ...deps,

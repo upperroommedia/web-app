@@ -5,7 +5,6 @@ import { useAdminDebug } from '../../context/user/AdminDebugContext';
  * Page for uploaders to use to upload, trim, and add intro/outro to audio file
  */
 import { getSubsplashTagValidationError } from '@upperroom/shared/shared/subsplashTagValidation';
-import editSermon from '../../utils/editSermon';
 import { isSermonProcessingConflict } from '../../utils/sermonEditing';
 import { ChangeEvent, useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import TextField from '@mui/material/TextField';
@@ -171,6 +170,9 @@ const Uploader = (props: UploaderProps) => {
     setSermonListState(next);
   }, []);
   const [audioSource, setAudioSource, selectAudioFile] = useOwnedAudioSource();
+  useEffect(() => {
+    if (audioSource?.type === 'File') void import('../../firebase/storage').catch(() => undefined);
+  }, [audioSource?.type]);
   const [uploadProgress, setUploadProgress] = useState<AudioTransferProgress>({
     error: false,
     percent: 0,
@@ -960,7 +962,6 @@ const Uploader = (props: UploaderProps) => {
   }, [
     existingSermonHasSavedTrimSettings,
     isExistingYouTubeSermon,
-    props.existingList,
     props.existingSermon,
     props.existingSermonUrl?.status,
   ]);
@@ -1448,6 +1449,7 @@ const Uploader = (props: UploaderProps) => {
                               youtubeUrl: props.existingSermon.youtubeUrl,
                             }
                           : sermon;
+                      const { default: editSermon } = await import('../../utils/editSermon');
                       await editSermon(sermonToPersist, sermonList, {
                         originalSermon: props.existingSermon,
                         ...(audioSettingsChanged
