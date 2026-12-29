@@ -528,10 +528,14 @@ export async function releaseCanonicalProviderBindingsForCurrentJob(): Promise<v
                 ['speakers', 'tagId'],
                 ['speakers', 'subsplashId'],
               ];
-        for (const [collection, field] of fields) {
-          const match = await db.collection(collection).where(field, '==', resource.remoteId).limit(1).get();
-          if (!match.empty) paths.push(match.docs[0].ref.path);
-        }
+        // Bounded to six independent lookups. Keep release writes serial
+        // and re-read the canonical proofs in each fenced transaction.
+        const matches = await Promise.all(
+          fields.map(([collection, field]) =>
+            db.collection(collection).where(field, '==', resource.remoteId).limit(1).get()
+          )
+        );
+        for (const match of matches) if (!match.empty) paths.push(match.docs[0].ref.path);
         cache.set(cacheKey, paths);
       }
       if (!paths.length) continue;

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ApplicationFailure } from '@temporalio/common';
 import { Context, heartbeat } from '@temporalio/activity';
-import type { Firestore, Transaction } from 'firebase-admin/firestore';
+import { FieldValue, type Firestore, type Transaction } from 'firebase-admin/firestore';
 import type { Storage } from '@google-cloud/storage';
 import type {
   DurableJob,
@@ -48,7 +48,9 @@ export interface ImageDependencies {
 
 export function configuredImageProviderAccount(): ImageIntent['providerAccount'] {
   const profile = currentSandboxProfile();
-  const principal = profile ? `${profile.profileId}@provider-sandbox.invalid` : process.env.SUBSPLASH_EMAIL?.trim().toLowerCase();
+  const principal = profile
+    ? `${profile.profileId}@provider-sandbox.invalid`
+    : process.env.SUBSPLASH_EMAIL?.trim().toLowerCase();
   return principal
     ? { appKey: '9XTSHD', principalHash: createHash('sha256').update(`app:9XTSHD:${principal}`).digest('hex') }
     : undefined;
@@ -305,6 +307,11 @@ export function createImageActivities(deps: ImageDependencies): ImageActivities 
               throw ApplicationFailure.nonRetryable(error.message, 'ImageDimensionsInvalid');
             throw error;
           }
+          // Render before the provider write, so codec errors can never cause a
+          // retry of an already acknowledged upload.
+          const { cardPreview } = await import('./cardPreview');
+          const preview = await cardPreview(localPath, intent.type);
+          await deps.assertCurrent(ref);
           assertImageMutationTransportAllowed();
           const stream = createReadStream(localPath);
           try {
@@ -321,7 +328,7 @@ export function createImageActivities(deps: ImageDependencies): ImageActivities 
           } finally {
             stream.destroy();
           }
-          await receipt(ref).set({ state: 'uploaded', metadata, updatedAt: Date.now() }, { merge: true });
+          await receipt(ref).set({ state: 'uploaded', metadata, preview, updatedAt: Date.now() }, { merge: true });
         } finally {
           await rm(directory, { recursive: true, force: true });
         }
@@ -333,14 +340,20 @@ export function createImageActivities(deps: ImageDependencies): ImageActivities 
         const saved = (await receipt(ref).get()).data();
         if (!['uploaded', 'committed'].includes(saved?.state))
           throw ApplicationFailure.nonRetryable('Image bytes have not been confirmed', 'ImageNotUploaded');
+        if (saved?.state === 'committed') return;
         const downloadLink = await ensureFirebaseDownloadUrl(file);
+        const fingerprint = createHash('sha256').update(downloadLink).digest('hex');
         await deps.assertCurrent(ref);
         await deps.firestore.runTransaction(async (tx) => {
           await deps.assertCurrentInTransaction(tx, ref);
-          tx.set(deps.firestore.collection('images').doc(intent.imageId), {
+          const image = deps.firestore.collection('images').doc(intent.imageId);
+          if (saved?.preview instanceof Uint8Array)
+            tx.set(image.collection('previews').doc('card'), { fingerprint, webp: saved.preview });
+          tx.set(image, {
             id: intent.imageId,
             subsplashId: saved!.remoteId,
             ...saved!.metadata,
+            ...(saved?.preview instanceof Uint8Array ? { cardPreview: true } : {}),
             size: 'original',
             type: intent.type,
             downloadLink,
@@ -349,8 +362,8 @@ export function createImageActivities(deps: ImageDependencies): ImageActivities 
             source: intent.source,
             durableJobId: ref.jobId,
           });
+          tx.update(receipt(ref), { state: 'committed', preview: FieldValue.delete(), updatedAt: Date.now() });
         });
-        await receipt(ref).set({ state: 'committed', updatedAt: Date.now() }, { merge: true });
       });
     },
     async deleteImageProviders(ref) {
@@ -478,6 +491,7 @@ export function createImageActivities(deps: ImageDependencies): ImageActivities 
                 'Canonical image changed during cleanup',
                 'ImageDeletionCanonicalChanged'
               );
+            if (current.cardPreview === true) tx.delete(canonical.ref.collection('previews').doc('card'));
             tx.delete(canonical.ref);
           }
           tx.set(
@@ -675,7 +689,10 @@ export interface ImageAllocationReview {
 /** Read-only retention never claims matching metadata proves the original POST or source bytes.
  * A private audit retains unresolved-original risk; existing provider bytes are never overwritten. */
 export async function resolveImageAllocation(
-  deps: Pick<ImageDependencies, 'firestore' | 'loadIntent' | 'assertCurrent' | 'assertCurrentInTransaction' | 'imagesBucket'>,
+  deps: Pick<
+    ImageDependencies,
+    'firestore' | 'loadIntent' | 'assertCurrent' | 'assertCurrentInTransaction' | 'imagesBucket'
+  >,
   ref: DurableJobRef,
   remoteId: string,
   review: ImageAllocationReview
@@ -699,7 +716,10 @@ export interface ImageDeletionReview extends Omit<ImageAllocationReview, 'decisi
   decision: 'retain_existing_resource' | 'confirm_existing_resource_absent';
 }
 export async function resolveImageDeletionReview(
-  deps: Pick<ImageDependencies, 'firestore' | 'loadIntent' | 'assertCurrent' | 'assertCurrentInTransaction' | 'imagesBucket'>,
+  deps: Pick<
+    ImageDependencies,
+    'firestore' | 'loadIntent' | 'assertCurrent' | 'assertCurrentInTransaction' | 'imagesBucket'
+  >,
   ref: DurableJobRef,
   review: ImageDeletionReview
 ): Promise<void> {
@@ -980,9 +1000,12 @@ export function createImageControlActivities(
       // offering a retry that cannot be authorized for this saved bucket.
       if (payload?.source?.bucket !== deps.imagesBucket) {
         const message = 'This saved image needs administrator review before it can continue.';
-        await deps.project(ref, { state: 'needs_attention', actions: [],
+        await deps.project(ref, {
+          state: 'needs_attention',
+          actions: [],
           attention: { kind: 'source_unavailable', message },
-          error: { code: 'IMAGE_SOURCE_BUCKET_INVALID', message, retryable: false } });
+          error: { code: 'IMAGE_SOURCE_BUCKET_INVALID', message, retryable: false },
+        });
         return;
       }
       const saved = (await receipt(ref).get()).data();

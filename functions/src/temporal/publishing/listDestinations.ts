@@ -113,13 +113,22 @@ export async function publishListDestinations({
   commitCurrent,
 }: Options): Promise<void> {
   await authorize();
-  const token = await authenticateSubsplash();
-  const priorityRoots = await prioritizedDestinationRoots(db, ref, destinations);
+  const [token, priorityRoots] = await Promise.all([
+    authenticateSubsplash(),
+    prioritizedDestinationRoots(db, ref, destinations),
+  ]);
   const mediaItem = { id: mediaId, type: 'media-item' } as SubsplashMediaItem;
   const prefix = `durable:${ref.projectId}:${ref.jobId}:${intent.sermonId}`;
   // Other callers acquire lists before media. While holding media, try list
   // leases without waiting, so an opposing caller can always finish on release.
   let enteredMediaLock = false;
+  const busyKeys = new WeakMap<Error, string>();
+  function busy(error: unknown) {
+    const next = failure('PUBLISHING_LIST_RESOURCE_BUSY');
+    const key = (error as { details?: { locked_keys?: string[] } })?.details?.locked_keys?.[0];
+    if (typeof key === 'string') busyKeys.set(next, key);
+    return next;
+  }
   await withSubsplashLocks(
     [`media-item:${mediaId}`],
     () => {
@@ -167,7 +176,7 @@ export async function publishListDestinations({
               await preparePublishingContinuation(remoteId, rootId, token, authorize);
             } catch (error) {
               if ((error as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)
-                throw failure('PUBLISHING_LIST_RESOURCE_BUSY');
+                throw busy(error);
               throw error;
             }
           }
@@ -239,7 +248,7 @@ export async function publishListDestinations({
             if (error instanceof ForeignProviderMutationLockError)
               throw failure('PUBLISHING_LIST_RESOURCE_BUSY', error.mutationSessionId);
             if ((error as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)
-              throw failure('PUBLISHING_LIST_RESOURCE_BUSY');
+              throw busy(error);
             throw error;
           }
         },
@@ -247,7 +256,18 @@ export async function publishListDestinations({
       );
     },
     { operationKey: `${prefix}:list-add`, waitTimeoutMs: 0 }
-  ).catch((error: unknown) => {
+  ).catch(async (error: unknown) => {
+    // Observe only confirmed, unsent RTDB contention, after all sibling
+    // destinations finished and the outer media lease has been released.
+    const key = error instanceof Error ? busyKeys.get(error) : undefined;
+    if (key) {
+      try {
+        const { observeBusyList } = await import('../../locks/subsplashLockStore');
+        await observeBusyList(key);
+      } catch {
+        /* retain the original retryable error */
+      }
+    }
     // The media lease failed before any destination was touched. Never
     // reinterpret a provider error from inside the callback as a safe retry.
     if (!enteredMediaLock && (error as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)

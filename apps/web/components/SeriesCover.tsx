@@ -50,7 +50,7 @@ export default function SeriesCover({ series, sizes }: { series: Series; sizes: 
       series.images?.find((item) => item.type === type && item.downloadLink && !unavailable.includes(item.downloadLink))
     )
     .find(Boolean);
-  const cover = useCardCover(image?.downloadLink, image?.previewUrl);
+  const cover = useCardCover(image?.downloadLink, image?.cardPreview ? image.id : undefined);
   const [broken, setBroken] = useState<string>();
   return (
     <Box

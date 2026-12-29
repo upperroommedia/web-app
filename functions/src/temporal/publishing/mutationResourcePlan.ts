@@ -299,16 +299,18 @@ export async function buildPublishingListDestinationPlan(
   if (intent.action !== 'publish' || !intent.destinations.listIds.includes(listId))
     return invalid('PROVIDER_MUTATION_CANONICAL_SCOPE_INVALID');
   const g = graph(options);
-  await g.mediaIdentity(intent.sermonId, options.mediaId);
-  const list = await g.read(`lists/${listId}`);
+  const [, list] = await Promise.all([g.mediaIdentity(intent.sermonId, options.mediaId), g.read(`lists/${listId}`)]);
   if (
     (identifier(list!.data.rootListId) ?? listId) !== rootId ||
     identifier(list!.data.subsplashId) !== options.remoteId
   )
     return invalid('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
-  await g.list(listId);
-  await g.read(`sermons/${intent.sermonId}/sermonLists/${listId}`, false);
-  if (rootId !== listId) await g.read(`sermons/${intent.sermonId}/sermonLists/${rootId}`, false);
+  // Each path is independent. finish() sorts the evidence before sealing.
+  await Promise.all([
+    g.list(listId),
+    g.read(`sermons/${intent.sermonId}/sermonLists/${listId}`, false),
+    ...(rootId === listId ? [] : [g.read(`sermons/${intent.sermonId}/sermonLists/${rootId}`, false)]),
+  ]);
   return g.finish(operation, intent);
 }
 export async function buildEntityMutationResourcePlan(

@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import useAudioPlayer from '../context/audio/audioPlayerContext';
 import functions, { httpsCallable } from '../firebase/functions';
-import { getDownloadURL, getStorage, ref } from '../firebase/storage';
 import { AudioPlayer } from '@videojs/react/audio';
 import { PlaybackFeedbackProvider } from '../context/audio/audioPlayback';
 import deferred from './deferred';
@@ -10,7 +9,6 @@ import firestore, { doc, onSnapshot } from '../firebase/firestore';
 
 const DynamicBottomAudioBar = deferred(() => import('./BottomAudioBar'));
 
-const storage = getStorage();
 const getPinnedAudioPlayback = httpsCallable<{ sermonId: string; generation: string }, { url: string }>(
   functions,
   'getpinnedaudioplayback'
@@ -64,7 +62,9 @@ function MediaPlayerComponent({ children }: { children: React.ReactNode }) {
         const revision = ++requestRevision;
         const url =
           generation === undefined
-            ? getDownloadURL(ref(storage, selectedPath))
+            ? import('../firebase/storage').then(({ default: storage, getDownloadURL, ref }) =>
+                getDownloadURL(ref(storage, selectedPath))
+              )
             : getPinnedAudioPlayback({ sermonId, generation }).then(({ data }) => data.url);
         void url
           .then((url) => {

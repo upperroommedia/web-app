@@ -1,5 +1,4 @@
 import firestore, { doc, getDocFromServer } from '../firebase/firestore';
-import storage, { ref, uploadBytesResumable, getMetadata } from '../firebase/storage';
 import type { Dispatch, SetStateAction } from 'react';
 import type { DurableAdmissionReceipt, DurableJob } from '@upperroom/contracts/temporal';
 import type { UploadableFile } from '../components/DropZone';
@@ -89,6 +88,7 @@ export async function transferAudioSource(
   if (!session.expectedFile.fingerprint && file.lastModified !== session.expectedFile.lastModified) {
     throw new Error('Choose the original audio file. Its modification time does not match this upload request.');
   }
+  const { default: storage, ref, uploadBytesResumable, getMetadata } = await import('../firebase/storage');
   const object = ref(storage, session.storagePath);
   const validateSourceMetadata = (metadata: Awaited<ReturnType<typeof getMetadata>>) => {
     if (

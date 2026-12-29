@@ -150,6 +150,9 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    match /images/{document}/previews/card {
+      allow get: if isAuthorized() && get(/databases/$(database)/documents/images/$(document)).data.cardPreview == true;
+    }
     match /images/{document} {
       allow read: if isAuthorized();
       allow write: if releaseAllowsLegacy('images') && (canUpload());

@@ -26,7 +26,7 @@ function AvatarWithDefaultImage({
   ...props
 }: AvatarWithDefaultImageProps) {
   const { sx, ...rest } = props;
-  const cover = useCardCover(image?.downloadLink, image?.previewUrl);
+  const cover = useCardCover(image?.downloadLink, image?.cardPreview ? image.id : undefined);
   const [broken, setBroken] = useState<string>();
   return (
     <Box
