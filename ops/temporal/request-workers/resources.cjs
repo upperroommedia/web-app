@@ -149,7 +149,7 @@ function router(plans, dispatch, targets) {
       assert(new RegExp('^https://' + id + '-[a-z0-9-]+[.]a[.]run[.]app$').test(uri));
       return {
         name: parent + '/jobs/urm-request-recovery-' + suffix,
-        schedule: '* * * * *',
+        schedule: production ? '* * * * *' : '*/30 * * * *',
         timeZone: 'Etc/UTC',
         attemptDeadline: '180s',
         httpTarget: {

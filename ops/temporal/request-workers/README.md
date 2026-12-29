@@ -2,7 +2,7 @@
 
 The Firestore outbox and Temporal Cloud retain ownership of dispatch and workflow state. A separate Eventarc creation event asks the private router to wake the roles needed for the job. The router validates the event against the live job and outbox, then queues short, deduplicated Cloud Tasks requests. No user data is sent to Cloud Tasks. Search and its coordinator can start concurrently. The media queue hosts the audio coordinator, FFmpeg and its activities. Direct YouTube uploads use the separate desktop queue described below. The previous renderer remains available to workflows already started on the legacy queue.
 
-Every minute Cloud Scheduler asks the router to check the current build's workflow and activity backlogs in Temporal. This catches dropped events, due timers, signals and retries. An empty report creates no tasks and invokes no workers. Recovery has the cost of a scheduled job, a small request and six version queries and one desktop queue query per minute. No instance reservations or idle worker polls are needed.
+On staging, each validated outbox event schedules an authenticated, deduplicated backlog check 20–30 seconds later. While work is active, the router schedules another check after 30–40 seconds. A complete, quiet publishing history with a single outstanding timer schedules a check just after the timer. Empty namespaces stop the chain. A separate half-hourly scheduler reconciles lost events and failed task chains. Completely missed hints can therefore take up to 30 minutes to recover. Keep the one-minute scheduler until a real scheduled check has invoked the router successfully. Production retains its original schedule.
 
 ## Deployment
 
