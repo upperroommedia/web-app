@@ -356,15 +356,15 @@ export function createRuntimeActivities(
         await store.markCritical(ref, {
           reasonCode,
           prepare: async (tx) => {
-            const intent = await store.assertCurrentInTransaction(tx, ref);
-            await authorizeActor(intent, tx);
+            // The store now fences both sides of preparation in this transaction.
             const commit = prepare ? await prepare(tx) : () => {};
-            // Reservations and critical capabilities share this actual transaction;
-            // fresh authority must still hold after potentially slow preparation.
-            await authorizeActor(intent, tx);
             if (Context.current().cancellationSignal.aborted)
               throw safeCancellation(Context.current().cancellationSignal);
-            return commit;
+            return () => {
+              if (Context.current().cancellationSignal.aborted)
+                throw safeCancellation(Context.current().cancellationSignal);
+              commit();
+            };
           },
         });
       },

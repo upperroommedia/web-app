@@ -183,43 +183,23 @@ export function createProviderMutationRegistry(options: {
         });
       }
       const scope = { projectId: ref.projectId, jobId: ref.jobId, operation: plan.operation };
-      const id = providerMutationFingerprint(scope);
-      const committed = await options.firestore.runTransaction(async (tx) => {
-        await options.assertCurrentInTransaction(tx, ref);
-        const snapshot = await tx.get(options.firestore.collection(PROVIDER_MUTATION_SESSIONS).doc(id));
-        if (snapshot.get('state') !== 'committed') return undefined;
-        const resources = plan.resources.map((resource) => ({
-          ...resource,
-          key: providerMutationFingerprint([ref.projectId, resource.provider, resource.account, resource.resourceId]),
-        }));
-        const sorted = [...new Map(resources.map((resource) => [resource.key, resource])).values()]
-          .sort((a, b) => a.key.localeCompare(b.key))
-          .map(({ key, ...resource }) => resource);
-        if (
-          providerMutationFingerprint(snapshot.get('scope')) !== providerMutationFingerprint(scope) ||
-          providerMutationFingerprint(snapshot.get('resources')) !== providerMutationFingerprint(sorted)
-        )
-          fail();
-        return { db: options.firestore, id, scope, resources: sorted } satisfies ProviderMutationSession;
+      const session = await acquireProviderMutationSession({
+        recoverCommitted: true,
+        db: options.firestore,
+        scope,
+        resources: plan.resources,
+        ...(destination
+          ? {
+              prepareAdmission: (tx: Transaction, existing: boolean) =>
+                prepareListDestinationSlot(tx, options.firestore, ref, destination, existing),
+            }
+          : {}),
+        assertCurrentInTransaction: (tx) => options.assertCurrentInTransaction(tx, ref).then(() => {}),
       });
-      const session =
-        committed ??
-        (await acquireProviderMutationSession({
-          db: options.firestore,
-          scope,
-          resources: plan.resources,
-          ...(destination
-            ? {
-                prepareAdmission: (tx: Transaction, existing: boolean) =>
-                  prepareListDestinationSlot(tx, options.firestore, ref, destination, existing),
-              }
-            : {}),
-          assertCurrentInTransaction: (tx) => options.assertCurrentInTransaction(tx, ref).then(() => {}),
-        }));
       plans.set(plan.operation, {
         session,
         fingerprint,
-        committed: Boolean(committed),
+        committed: session.alreadyCommitted === true,
         listDestination: Boolean(destination),
       });
     },

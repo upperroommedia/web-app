@@ -157,8 +157,9 @@ const getStoredChainNodesFromRoot = async (
   return nodes;
 };
 
-const getContentRowCount = async (subsplashId: string, token: string): Promise<number> => {
-  const rows = await getFullListRows(subsplashId, token);
+type VerifiedPlacementRows = {listId:string;rows:Awaited<ReturnType<typeof getFullListRows>>};
+const getContentRowCount = async (subsplashId: string, token: string,verified?:VerifiedPlacementRows): Promise<number> => {
+  const rows = verified?.listId===subsplashId ? verified.rows : await getFullListRows(subsplashId, token);
   const currentRecord = await getStoredListRecordBySubsplashId(subsplashId);
   const expectedNextSubsplashListId = normalizeString(currentRecord?.data.moreSermonsRef);
   return countLogicalContentRows({ rows, expectedNextSubsplashListId });
@@ -262,7 +263,8 @@ const commitBatchWriteOperations = async (operations: BatchWriteOperation[]): Pr
 
 export const syncRootMembershipPlacements = async (
   startingSubsplashId: string,
-  token: string
+  token: string,
+  verified?: VerifiedPlacementRows
 ): Promise<void> => {
   listDebugLog('listOverflowChain.syncRootMembershipPlacements.start', {
     startingSubsplashId,
@@ -302,7 +304,7 @@ export const syncRootMembershipPlacements = async (
       return {
         node,
         subsplashListId,
-        rows: subsplashListId ? await getFullListRows(subsplashListId, token) : [],
+        rows: subsplashListId ? (verified?.listId === subsplashListId ? verified.rows : await getFullListRows(subsplashListId, token)) : [],
       };
     })
   );
@@ -964,7 +966,7 @@ export const buildOverflowChainRepairPlan = (
 export const syncOverflowChainMetadata = async (
   startingSubsplashId: string,
   token: string,
-  options: { preserveEmptyTail?: boolean } = {}
+  options: { preserveEmptyTail?: boolean; verified?: VerifiedPlacementRows } = {}
 ): Promise<void> => {
   listDebugLog('listOverflowChain.syncOverflowChainMetadata.start', {
     startingSubsplashId,
@@ -998,7 +1000,7 @@ export const syncOverflowChainMetadata = async (
   const counts = await Promise.all(
     chain.map(async (node) => {
       const subsplashId = normalizeString(node.record.data.subsplashId);
-      return subsplashId ? getContentRowCount(subsplashId, token) : 0;
+      return subsplashId ? getContentRowCount(subsplashId, token,options.verified) : 0;
     })
   );
   const logicalCount = counts.reduce((sum, count) => sum + count, 0);

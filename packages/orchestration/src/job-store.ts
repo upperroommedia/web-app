@@ -874,7 +874,7 @@ function guardStep(previous: DurableJobStep | undefined, next: DurableJobStep): 
 export function createDurableJobStore(options: {
   firestore: Firestore;
   projectId: string;
-  authorizeActor?: (intent: DurableJobIntent<unknown>) => Promise<void>;
+  authorizeActor?: (intent: DurableJobIntent<unknown>, transaction?: Transaction) => Promise<void>;
   now?: () => number;
   getExecution?: () => DurableActivityExecution | undefined;
   /** Read-only certificate planning; commit is called only after every projection read. */
@@ -1155,10 +1155,10 @@ export function createDurableJobStore(options: {
     if (!/^[A-Z][A-Z0-9_]{1,127}$/.test(input.reasonCode)) invalid('Invalid critical section reason');
     const intent = await assertCurrentInTransaction(tx, ref);
     const criticalRef = firestore.collection(DURABLE_COLLECTIONS.critical).doc(ref.jobId);
-    const [snapshot, cancellation, critical] = await Promise.all([
-      tx.get(jobDoc(ref)),
-      tx.get(firestore.collection('durableJobCancellationIntents').doc(ref.jobId)),
-      tx.get(criticalRef),
+    const [snapshot, cancellation, critical] = await readDocuments(tx, [
+      jobDoc(ref),
+      firestore.collection('durableJobCancellationIntents').doc(ref.jobId),
+      criticalRef,
     ]);
     if (!snapshot.exists) throw new DurableJobStoreError('NOT_FOUND', 'Job was not found');
     const job = snapshot.data() as DurableJob;
@@ -1168,7 +1168,7 @@ export function createDurableJobStore(options: {
       throw new DurableJobStoreError('TERMINAL_JOB', 'A completed job cannot enter a critical mutation');
     if (job.state === 'cancel_requested' || cancellation.exists || job.result?.resolutionPurpose === 'cleanup')
       throw new DurableJobStoreError('STALE_REVISION', 'Cancellation won before the irreversible mutation');
-    if (options.authorizeActor) await options.authorizeActor(intent);
+    if (options.authorizeActor) await options.authorizeActor(intent, tx);
     if (critical.exists) {
       const previous = critical.data();
       if (
@@ -1210,12 +1210,14 @@ export function createDurableJobStore(options: {
     ref: DurableJobRef,
     input: { reasonCode: string; prepare?: (tx: Transaction) => Promise<() => void> }
   ): Promise<DurableJob> {
-    await assertCurrent(ref);
+    // prepareCritical already verifies generation, execution and actor inside
+    // every attempt. Never share a permission result across preparations.
     return firestore.runTransaction(async (tx) => {
       const critical = await prepareCritical(tx, ref, input);
       const writePrepared = await input.prepare?.(tx);
       // Preparation can include slow authoritative reads. Recheck the actor before committing.
-      if (options.authorizeActor) await options.authorizeActor(await assertCurrentInTransaction(tx, ref));
+      if (options.authorizeActor && input.prepare)
+        await options.authorizeActor(await assertCurrentInTransaction(tx, ref), tx);
       writePrepared?.();
       critical.commit();
       return critical.job;

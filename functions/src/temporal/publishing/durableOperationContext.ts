@@ -498,6 +498,7 @@ export async function releaseCanonicalProviderBindingsForCurrentJob(): Promise<v
   for (;;) {
     const base = bindings.orderBy('__name__').limit(400),
       page = await (cursor ? base.startAfter(cursor) : base).get();
+    const candidates: Array<{ doc: QueryDocumentSnapshot; resource: ProviderResource; paths: string[] }> = [];
     for (const doc of page.docs) {
       if (doc.get('state') !== 'reserved') continue;
       const resource = {
@@ -538,28 +539,59 @@ export async function releaseCanonicalProviderBindingsForCurrentJob(): Promise<v
         for (const match of matches) if (!match.empty) paths.push(match.docs[0].ref.path);
         cache.set(cacheKey, paths);
       }
-      if (!paths.length) continue;
+      if (paths.length) candidates.push({ doc, resource, paths });
+    }
+    // Verify up to four bindings per attempt. Keep large or ambiguous
+    // canonical sets isolated and stage all writes after the last read.
+    for (let i = 0; i < candidates.length; ) {
+      const chunk = candidates.slice(i, i + 4);
+      if (chunk.some((item) => item.paths.length > 1)) chunk.splice(1);
+      i += chunk.length;
       await runDurableTransaction(db, async (tx) => {
-        const [current, ...proofs] = await tx.getAll(doc.ref, ...paths!.map((path) => db.doc(path)));
-        if (current.get('state') !== 'reserved') return;
-        let protectedByCanonical = false;
-        for (const canonical of proofs) {
-          const path = canonical.ref.path;
+        const snapshots = await tx.getAll(
+          ...chunk.flatMap(({ doc, paths }) => [doc.ref, ...paths.map((path) => db.doc(path))])
+        );
+        let cursor = 0;
+        const writes: Array<() => void> = [];
+        for (const { doc, resource, paths } of chunk) {
+          const current = snapshots[cursor++];
+          const proofs = snapshots.slice(cursor, cursor + paths.length);
+          cursor += paths.length;
+          if (current.get('state') !== 'reserved') continue;
           if (
-            canonical.exists &&
-            extractProviderResources(projectId, path, canonical.data()).some(
-              (candidate) =>
-                candidate.provider === resource.provider &&
-                candidate.account === resource.account &&
-                candidate.remoteId === resource.remoteId
-            )
+            current.get('jobId') !== scope.jobId ||
+            current.get('projectId') !== projectId ||
+            current.get('remoteId') !== resource.remoteId ||
+            current.get('account') !== resource.account ||
+            current.get('provider') !== resource.provider
           )
-            protectedByCanonical = true;
+            throw new Error('PROVIDER_BINDING_CONTEXT_MISMATCH');
+          let protectedByCanonical = false;
+          for (const canonical of proofs) {
+            const path = canonical.ref.path;
+            if (
+              canonical.exists &&
+              extractProviderResources(projectId, path, canonical.data()).some(
+                (candidate) =>
+                  candidate.provider === resource.provider &&
+                  candidate.account === resource.account &&
+                  candidate.remoteId === resource.remoteId
+              )
+            )
+              protectedByCanonical = true;
+          }
+          if (!protectedByCanonical) continue;
+          const commit = await prepareProviderBindingRelease(tx, db, {
+            resource,
+            jobId: scope.jobId,
+            bindingId: doc.id,
+          });
+          writes.push(() => {
+            commit();
+            tx.update(doc.ref, { state: 'released', releasedAtMillis: Date.now(), proof: 'canonical_resource' });
+          });
         }
-        if (!protectedByCanonical) return;
-        const commit = await prepareProviderBindingRelease(tx, db, { resource, jobId: scope.jobId, bindingId: doc.id });
-        commit();
-        tx.update(doc.ref, { state: 'released', releasedAtMillis: Date.now(), proof: 'canonical_resource' });
+        for (const write of writes) write();
       });
     }
     if (page.size < 400) return;

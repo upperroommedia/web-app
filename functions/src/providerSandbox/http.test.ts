@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+let mockJobId: string | undefined;
 let mockProject = 'urm-app-staging';
 let mockMarker: any;
 const mockWire = jest.fn(),
@@ -29,7 +30,7 @@ jest.mock('@upperroom/shared/firebase/firebaseAdmin', () => ({
   },
 }));
 jest.mock('../temporal/publishing/durableOperationContext', () => ({
-  getDurablePublishingJobId: () => undefined,
+  getDurablePublishingJobId: () => mockJobId,
   getPublishingSourceStepIds: () => [],
 }));
 jest.mock('./service', () => ({
@@ -232,4 +233,26 @@ test('only an exact staging Storage input may use ordinary HTTPS, without provid
   ])
     await expect(http.get(url)).rejects.toThrow();
   expect(mockWire).not.toHaveBeenCalled();
+});
+test('publishing request timing excludes headers, object IDs and query secrets on success and failure', async () => {
+  const log = jest.spyOn(console, 'info').mockImplementation(() => {});
+  mockJobId = 'sample-job';
+  try {
+    const url = 'https://core.subsplash.com/builder/v1/lists/private-id?key=private-key';
+    await http.get(url, { headers });
+    mockEngine.mockRejectedValueOnce(new Error('private-error'));
+    await expect(http.get(url, { headers })).rejects.toThrow('private-error');
+    const entries = log.mock.calls.map(([message]) => JSON.parse(message));
+    expect(entries.map((x) => x.status)).toEqual([200, 0]);
+    expect(entries[0]).toMatchObject({
+      jobId: 'sample-job',
+      route: 'builder/v1/lists',
+      method: 'GET',
+      durationMs: expect.any(Number),
+    });
+    expect(JSON.stringify(entries)).not.toMatch(/private-|Bearer/);
+  } finally {
+    mockJobId = undefined;
+    log.mockRestore();
+  }
 });

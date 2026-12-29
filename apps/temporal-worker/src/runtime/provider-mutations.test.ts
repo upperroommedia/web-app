@@ -228,7 +228,7 @@ test('each single-shot request and canonical prepare uses the actual current tra
   await f.registry.prepareProviderMutationPlanCommit(f.tx, f.ref, { operation: 'lists' });
   expect(f.fence).toHaveBeenCalledWith(f.tx, f.ref);
   // One preflight covers both replay and frozen-request validation. Claim and settlement still fence independently.
-  expect(f.fence).toHaveBeenCalledTimes(5);
+  expect(f.fence).toHaveBeenCalledTimes(4);
   expect(f.effectFence).toHaveBeenCalledWith(f.tx, f.ref);
   expect(send).toHaveBeenCalledTimes(1);
 });

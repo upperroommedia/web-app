@@ -3,7 +3,7 @@ import { OverflowBehavior } from '@upperroom/shared/types/List';
 import { preparePublishingContinuation } from '../../helpers/publishContinuation';
 import { uploadStatus } from '@upperroom/shared/types/SermonTypes';
 import type { SubsplashMediaItem } from '@upperroom/contracts/types/Subsplash';
-import { runWithPublishingListDestinationProjection } from '../../helpers/addToListHelpers';
+import { getFullListRows, runWithPublishingListDestinationProjection } from '../../helpers/addToListHelpers';
 import { addPublishingListDestination } from '../../addToList';
 import { withSubsplashLocks } from '../../locks/withSubsplashLocks';
 import { SUBSPLASH_LOCK_BUSY_CODE } from '../../locks/lockTypes';
@@ -93,6 +93,43 @@ export async function runListDestinationGroups<T extends Destination>(
   }
 }
 
+// An advisory negative result can skip the unlocked discovery GET only.
+// The strict under-lease audit still checks every row and rejects a new
+// continuation outside the sealed plan. Never cache rows or permissions.
+const discovery = new Map<string, number>();
+const discoveryKey = (ref: PublishingJobRef, listId: string, remoteId: string) =>
+  JSON.stringify([ref.projectId, ref.jobId, listId, remoteId]);
+export async function prefetchListDiscovery(db: Firestore, ref: PublishingJobRef, intent: PrivatePublishingIntent) {
+  if (intent.action !== 'publish' || intent.destinations.listIds.length < 2) return;
+  const ids = intent.destinations.listIds.slice(0, LIST_DESTINATION_LIMIT);
+  const docs = await db.getAll(...ids.map((id) => db.collection('lists').doc(id)), {
+    fieldMask: ['subsplashId', 'moreSermonsRef', 'overflowBehavior'],
+  });
+  const candidates = docs.filter(
+    (doc) =>
+      doc.get('overflowBehavior') === OverflowBehavior.CREATENEWLIST &&
+      !doc.get('moreSermonsRef') &&
+      /^[a-zA-Z0-9_-]{1,160}$/.test(doc.get('subsplashId') ?? '')
+  );
+  if (!candidates.length) return;
+  const token = await authenticateSubsplash();
+  await Promise.allSettled(
+    candidates.map(async (doc) => {
+      const remote = doc.get('subsplashId');
+      const rows = await getFullListRows(remote, token);
+      if (rows.at(-1)?.type === 'list') return;
+      if (discovery.size >= 96) discovery.delete(discovery.keys().next().value!);
+      discovery.set(discoveryKey(ref, doc.id, remote), Date.now() + 30_000);
+    })
+  );
+}
+export function consumeDiscovery(ref: PublishingJobRef, listId: string, remoteId: string) {
+  const key = discoveryKey(ref, listId, remoteId);
+  const until = discovery.get(key);
+  discovery.delete(key);
+  return until !== undefined && until > Date.now();
+}
+
 interface Options {
   db: Firestore;
   ref: PublishingJobRef;
@@ -138,6 +175,9 @@ export async function publishListDestinations({
       [`media-item:${mediaId}`],
       () => {
         enteredMediaLock = true;
+        // Only concurrent destinations inside this media lease may share the
+        // check. A retry or lease handoff always starts a new check.
+        let mediaCheck: Promise<void> | undefined;
         return runListDestinationGroups(
           destinations,
           async ({ listId, rootId, remoteId }) => {
@@ -177,7 +217,12 @@ export async function publishListDestinations({
             const list = listSnapshot.data();
             if (!list || (list.rootListId || listId) !== rootId || list.subsplashId !== remoteId)
               return changedBeforeSend();
-            if (!original.exists && !list.moreSermonsRef && list.overflowBehavior === OverflowBehavior.CREATENEWLIST) {
+            if (
+              !original.exists &&
+              !list.moreSermonsRef &&
+              list.overflowBehavior === OverflowBehavior.CREATENEWLIST &&
+              !consumeDiscovery(ref, listId, remoteId)
+            ) {
               try {
                 await preparePublishingContinuation(remoteId, rootId, token, authorize);
               } catch (error) {
@@ -219,7 +264,13 @@ export async function publishListDestinations({
                         destination: { listId, rootId, remoteId },
                       },
                       () =>
-                        addPublishingListDestination(remoteId, mediaItem, token, `${prefix}:list-add:${destinationKey}`)
+                        addPublishingListDestination(
+                          remoteId,
+                          mediaItem,
+                          token,
+                          `${prefix}:list-add:${destinationKey}`,
+                          (check) => (mediaCheck ??= check())
+                        )
                     );
                     const listItemId = result.listItemId ?? result.actualPlacement?.listItemId;
                     if (!listItemId) throw failure('PUBLISHING_LIST_PARTIAL');

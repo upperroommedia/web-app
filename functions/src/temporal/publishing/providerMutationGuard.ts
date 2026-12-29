@@ -234,7 +234,8 @@ export async function acquireProviderMutationSession(options: {
   assertCurrentInTransaction?: ProviderMutationFence;
   prepareAdmission?: (tx: Transaction, existing: boolean) => Promise<() => void>;
   transactionRunner?: ProviderMutationTransactionRunner;
-}): Promise<ProviderMutationSession> {
+  recoverCommitted?: boolean;
+}): Promise<ProviderMutationSession & { alreadyCommitted?: true }> {
   Object.values(options.scope).forEach(validate);
   if (!options.resources.length) throw new Error('PROVIDER_MUTATION_RESOURCE_SET_INVALID');
   options.resources.forEach((resource) => {
@@ -274,13 +275,25 @@ export async function acquireProviderMutationSession(options: {
       data: lockRecord,
     })),
   ]);
-  await runFenced(options.db, options, async (tx) => {
+  const committed = await runFenced(options.db, options, async (tx) => {
     const ref = options.db.collection(PROVIDER_MUTATION_SESSIONS).doc(id);
     const [existing, ...locks] = await readDocumentsInChunks(tx, [
       ref,
       ...keys.map((key) => options.db.collection(PROVIDER_MUTATION_LOCKS).doc(key)),
     ]);
     if (existing.exists) {
+      // A completed plan has already relinquished the locks. Recover only its
+      // exact immutable identity, never admit another effect or reserve a slot.
+      if (options.recoverCommitted && existing.get('state') === 'committed') {
+        if (
+          existing.get('schemaVersion') !== 1 ||
+          providerMutationFingerprint(existing.get('resources')) !== providerMutationFingerprint(resources) ||
+          providerMutationFingerprint(existing.get('scope')) !== providerMutationFingerprint(options.scope) ||
+          providerMutationFingerprint(existing.get('resourceKeys')) !== providerMutationFingerprint(keys)
+        )
+          throw blocked(id);
+        return true;
+      }
       if (
         existing.get('schemaVersion') !== 1 ||
         existing.get('state') !== 'active' ||
@@ -350,7 +363,7 @@ export async function acquireProviderMutationSession(options: {
     tx.create(ref, record);
     locks.forEach((lock) => tx.set(lock.ref, lockRecord));
   });
-  return session;
+  return committed ? { ...session, alreadyCommitted: true } : session;
 }
 /** Only normalized provider JSON is retained; Axios response/request objects contain credentials. */
 function boundedAcknowledgementResult(value: unknown): { valid: true; value: unknown } | { valid: false } {

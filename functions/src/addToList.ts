@@ -224,7 +224,7 @@ const findItemInOverflowChain = async (
   rootSubsplashListId: string,
   itemToAdd: SubsplashMediaItem,
   token: string
-): Promise<{ listId: string; listItemId: string; position: number } | null> => {
+): Promise<{ listId: string; listItemId: string; position: number; rows: SubsplashListRow[] } | null> => {
   const visitedListIds = new Set<string>();
   let currentListId: string | undefined = rootSubsplashListId;
 
@@ -238,6 +238,7 @@ const findItemInOverflowChain = async (
         listId: currentListId,
         listItemId: matchingRow.id,
         position: rows.indexOf(matchingRow) + 1,
+        rows,
       };
     }
 
@@ -257,7 +258,7 @@ const findItemInOverflowChainWithRetry = async (
   itemToAdd: SubsplashMediaItem,
   token: string,
   retryDelaysMs = [0, 50, 150, 300, 500]
-): Promise<{ listId: string; listItemId: string; position: number } | null> => {
+): Promise<{ listId: string; listItemId: string; position: number; rows: SubsplashListRow[] } | null> => {
   for (const delayMs of retryDelaysMs) {
     if (delayMs > 0) {
       await sleep(delayMs);
@@ -676,13 +677,19 @@ async function processListStepOnce(
     moreSermonsRef: listData.moreSermonsRef,
   });
 
+  let auditedRows: SubsplashListRow[] | undefined;
   if (shouldEnforceStrictPreflight) {
     listDebugLog('addToList.processListStep.strictPreflight.start', {
       listId,
       rootListId: explicitRootListId ?? listDoc.id,
       action: 'publish',
     });
-    await ensureCanPerformStrictPublishedMutation(explicitRootListId ?? listDoc.id, token, 'publish');
+    const audit = await ensureCanPerformStrictPublishedMutation(explicitRootListId ?? listDoc.id, token, 'publish');
+    if (getPublishingListDestination()) {
+      auditedRows = audit?.remoteNodes?.find(
+        (node) => node.firestoreListId === listDoc.id && node.subsplashListId === listId
+      )?.rows;
+    }
     listDebugLog('addToList.processListStep.strictPreflight.success', {
       listId,
       rootListId: explicitRootListId ?? listDoc.id,
@@ -695,7 +702,7 @@ async function processListStepOnce(
     enforcedRowCount,
     phantomRowCount,
     maxItemCount: physicalMaxRowCount,
-  } = await getReconciledListState(listId, token);
+  } = await getReconciledListState(listId, token, auditedRows);
   const matchesItem = (row: SubsplashListRow) =>
     row.type === itemToAdd.type && getRemoteRowResourceId(row) === itemToAdd.id;
   let exists = currentRows.some(matchesItem);
@@ -731,15 +738,18 @@ async function processListStepOnce(
         : currentRows.flatMap((row) => (matchesItem(row) && row.id ? [{ listId, listItemId: row.id }] : []));
   }
 
+  // Durable metadata sync already touches this document after verification.
+  // An extra write here would also enqueue a redundant search generation.
   const touchedAt = Timestamp.now().toMillis();
-  await commitDurableProjection(
-    async (tx) => {
-      tx.update(listDoc.ref, { updatedAtMillis: touchedAt });
-    },
-    async () => {
-      await listDoc.ref.update({ updatedAtMillis: touchedAt });
-    }
-  );
+  if (!shouldSyncChainMetadata || !getPublishingListDestination())
+    await commitDurableProjection(
+      async (tx) => {
+        tx.update(listDoc.ref, { updatedAtMillis: touchedAt });
+      },
+      async () => {
+        await listDoc.ref.update({ updatedAtMillis: touchedAt });
+      }
+    );
 
   if (existingPlacementsInChain.length > 0) {
     const currentPlacements = currentRows
@@ -1235,8 +1245,14 @@ async function processListStepOnce(
       listId,
       itemId: itemToAdd.id,
     });
-    await syncOverflowChainMetadata(listId, token, { preserveEmptyTail: true });
-    await syncRootMembershipPlacements(listId, token);
+    // Only use the fresh placement GET under this chain lease. PATCH
+    // acknowledgements and speculative reads cannot prove final membership.
+    const verified =
+      getPublishingListDestination() && resolvedPlacement
+        ? { listId: resolvedPlacement.listId, rows: resolvedPlacement.rows }
+        : undefined;
+    await syncOverflowChainMetadata(listId, token, { preserveEmptyTail: true, verified });
+    await syncRootMembershipPlacements(listId, token, verified);
     listDebugLog('addToList.processListStep.syncMetadata.complete', {
       listId,
       itemId: itemToAdd.id,
@@ -1368,11 +1384,12 @@ export async function addPublishingListDestination(
   listId: string,
   mediaItem: SubsplashMediaItem,
   token: string,
-  operationKey: string
+  operationKey: string,
+  underMediaLease: (check: () => Promise<void>) => Promise<void> = (check) => check()
 ) {
   if (!getPublishingListDestination() || getPublishingListDestination() !== getPublishingMutationOperation())
     throw new Error('PROVIDER_MUTATION_PLAN_CONTEXT_REQUIRED');
-  await assertSubsplashMediaItemExists(mediaItem, token);
+  await underMediaLease(() => assertSubsplashMediaItemExists(mediaItem, token));
   return processListStep(listId, mediaItem, token, getConfiguredMaxListSize(), true, true, true, operationKey);
 }
 

@@ -398,12 +398,12 @@ export const auditPublishedListDrift = async (
     rootListId,
   });
   const chainState = await getOverflowChainState(rootListId);
-  const canonicalMemberships = await loadCanonicalMemberships(chainState.rootListId);
-  const rootListItems = applyCanonicalMembershipsToRootProjectionItems({
-    items: await loadRootProjectionItems(chainState.rootListId),
-    canonicalMemberships,
-  });
-  const { remoteNodes } = await loadRemoteChainItems(chainState.rootListId, token, chainState);
+  const [canonicalMemberships, items, {remoteNodes}] = await Promise.all([
+    loadCanonicalMemberships(chainState.rootListId),
+    loadRootProjectionItems(chainState.rootListId),
+    loadRemoteChainItems(chainState.rootListId, token, chainState),
+  ]);
+  const rootListItems = applyCanonicalMembershipsToRootProjectionItems({items,canonicalMemberships});
   const issues: PublishedListDriftIssue[] = [];
 
   chainState.issues.forEach((issue) => {
