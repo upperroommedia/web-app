@@ -305,7 +305,7 @@ export async function acquireProviderMutationSession(options: {
         throw blocked(id);
       const restore = await options.prepareAdmission?.(tx, true);
       restore?.();
-      return;
+      return false;
     }
     const previousOwners = await readLockOwners(tx, options.db, locks);
     let foreignSessionId: string | undefined;
@@ -362,6 +362,7 @@ export async function acquireProviderMutationSession(options: {
     reserve?.();
     tx.create(ref, record);
     locks.forEach((lock) => tx.set(lock.ref, lockRecord));
+    return false;
   });
   return committed ? { ...session, alreadyCommitted: true } : session;
 }
