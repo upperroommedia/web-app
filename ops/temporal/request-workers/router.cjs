@@ -114,10 +114,16 @@ function wakeTask(role, uri, buildId, account, now) {
     },
   };
 }
-// Keep the existing private Eventarc, scheduler, follow and task identities.
-// Only substitute the build component on the same project's worker hostname.
+// Long-running HTTP wakes can fill every slot or trigger queue-wide backoff.
+// Isolate roles, but keep queue ownership on the router build across rollovers.
+// followTask uses wakeTask directly and keeps its independent observer queue.
 function routedWakeTask(role, uri, routerBuild, account, now, workerBuild) {
   const request = wakeTask(role, uri, routerBuild, account, now);
+  if (!production) {
+    const parent = request.parent.replace('/queues/urm-wake-', '/queues/urm-wake-' + role + '-');
+    request.task.name = request.task.name.replace(request.parent, parent);
+    request.parent = parent;
+  }
   if (!workerBuild || workerBuild === routerBuild || role === 'moses') return request;
   assert(!production && /^[a-f0-9]{40}$/.test(workerBuild));
   const routed = uri.replace('-' + routerBuild.slice(0, 12) + '-', '-' + workerBuild.slice(0, 12) + '-');

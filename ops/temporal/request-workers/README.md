@@ -121,3 +121,14 @@ follow-up before moving the independent sweep to minutes 15 and 45. Restore
 the every-minute sweep before rolling back the router or its grants. Alert on
 `dispatch-recovery-failed` and repeated due checks with no progress. Staging
 settlement work also receives deadline checks until the queue has drained.
+
+### Staging wake queue isolation
+
+Before activating the staging router, create the seven queues returned by
+`stagingWakeQueues(REQUEST_BUILD)` in us-central1. Grant the router identity
+`roles/cloudtasks.enqueuer` on each queue. Verify the queue settings and
+bindings before changing traffic. The router build owns these queues through
+worker rollovers. Search confirmations can hold requests for minutes, so
+search backoff must never delay media, publishing, or control work. Leave
+the shared queue available for in-flight tasks and rollback. The observer
+queue and production routes are unchanged.

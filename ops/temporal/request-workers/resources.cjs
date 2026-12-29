@@ -189,6 +189,17 @@ module.exports.wakeQueue = function wakeQueue(binding) {
   };
 };
 
+// Keep concurrent wake requests below the worker's 16 HTTP slots. The
+// worker polls Temporal for the full batch while the first request is open.
+module.exports.stagingWakeQueues = function stagingWakeQueues(buildId) {
+  assert(/^[a-f0-9]{40}$/.test(buildId));
+  return [...roles, 'moses'].map((role) => ({
+    name: location('urm-app-staging') + '/queues/urm-wake-' + role + '-' + buildId.slice(0, 12),
+    rateLimits: { maxDispatchesPerSecond: 4, maxConcurrentDispatches: 12 },
+    retryConfig: { maxAttempts: 4, minBackoff: '2s', maxBackoff: '20s', maxDoublings: 3 },
+  }));
+};
+
 // Observers can remain in flight during a long poll. Isolate their capacity
 // from role wake requests, which must never queue behind the observers.
 module.exports.followQueue = function followQueue(binding) {
