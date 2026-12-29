@@ -1,3 +1,4 @@
+import { readDocuments } from './read-documents';
 import { createHash } from 'node:crypto';
 import { FieldValue, type Firestore, type Transaction, type DocumentReference } from 'firebase-admin/firestore';
 
@@ -175,16 +176,25 @@ export async function prepareProviderUsageChanges(
     }
   }
   const writes: Array<() => void> = [];
-  for (const group of resources.values()) {
-    const ref = aggregateRef(db, group.resource, marker),
-      snapshot = await tx.get(ref);
+  const batches = Array.from(resources.values(), (group) => {
+    const ref = aggregateRef(db, group.resource, marker);
+    const edges = group.edges.map((change) => ref.collection('edges').doc(providerEdgeKey(change.path)));
+    return { group, ref, edges };
+  });
+  const documents = await readDocuments(
+    tx,
+    batches.flatMap(({ ref, edges }) => [ref, ...edges])
+  );
+  let cursor = 0;
+  for (const { group, ref, edges } of batches) {
+    const snapshot = documents[cursor++];
     const count = snapshot.get('referenceCount') ?? 0;
     if (!Number.isSafeInteger(count) || count < 0) throw new Error('PROVIDER_USAGE_INDEX_CORRUPT');
     let delta = 0;
     const edgeWrites: Array<() => void> = [];
-    for (const change of group.edges) {
-      const edge = ref.collection('edges').doc(providerEdgeKey(change.path)),
-        edgeSnapshot = await tx.get(edge);
+    for (const [index, change] of group.edges.entries()) {
+      const edge = edges[index],
+        edgeSnapshot = documents[cursor++];
       if (change.wasPresent !== edgeSnapshot.exists) throw new Error('PROVIDER_USAGE_CANONICAL_EDGE_MISMATCH');
       if (change.adding && ['reserved', 'deleted'].includes(snapshot.get('state'))) {
         const desiredProof = objectRecord(snapshot.get('desiredDeletionProof'));

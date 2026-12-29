@@ -18,14 +18,13 @@ import { assertLiveProviderMutationProject, isPrivateProviderMutationSimulation 
 import {
   assertAcknowledgedProjectionRequestPrepared,
   prepareAcknowledgedProjectionPlan,
-  prepareAcknowledgedProjectionSeal,
+  prepareSealedSessionCommit,
   prepareOriginalAcknowledgedProjectionReplay,
   validateOriginalAcknowledgedMutation,
 } from '../../../../functions/src/temporal/publishing/criticalAcknowledgedRepair';
 import {
   acquireProviderMutationSession,
   executeProviderMutationOnce,
-  prepareProviderMutationSessionCommit,
   prepareProviderMutationSessionCommitFromClosedEvidence,
   providerMutationFingerprint,
   PROVIDER_MUTATION_SESSIONS,
@@ -228,17 +227,14 @@ export function createProviderMutationRegistry(options: {
       const plan = get(ref, request.operation);
       const original = await options.firestore.runTransaction(async (tx) => {
         await options.assertCurrentInTransaction(tx, ref);
-        return validateOriginalAcknowledgedMutation(tx, plan.session, {
+        const original = await validateOriginalAcknowledgedMutation(tx, plan.session, {
           step: request.step,
           method: request.method,
           target: request.target,
           fingerprint: publishingMutationRequestFingerprint(request),
         });
-      });
-      if (original) return original.result as T;
-      if (plan.committed) fail();
-      await options.firestore.runTransaction(async (tx) => {
-        await options.assertCurrentInTransaction(tx, ref);
+        if (original) return original;
+        if (plan.committed) fail();
         await assertAcknowledgedProjectionRequestPrepared(tx, plan.session, {
           step: request.step,
           method: request.method,
@@ -246,6 +242,7 @@ export function createProviderMutationRegistry(options: {
           fingerprint: publishingMutationRequestFingerprint(request),
         });
       });
+      if (original) return original.result as T;
       const targetProof = await verifyPublishingMutationTarget({
         db: options.firestore,
         ref,
@@ -319,22 +316,7 @@ export function createProviderMutationRegistry(options: {
         await input.validateSourceCompletion(tx, plan.session);
         await options.assertCurrentInTransaction(tx, ref);
       }
-      const prepared = await prepareProviderMutationSessionCommit(tx, plan.session);
-      if (prepared.alreadyCommitted) return prepared;
-      const requests = await tx.get(
-        options.firestore.collection(PROVIDER_MUTATION_SESSIONS).doc(plan.session.id).collection('requests')
-      );
-      if (requests.empty) return prepared;
-      const seal = await prepareAcknowledgedProjectionSeal(tx, plan.session, {
-        completesActivity: !plan.listDestination,
-      });
-      return {
-        alreadyCommitted: false,
-        commit: () => {
-          seal.commit();
-          prepared.commit();
-        },
-      };
+      return prepareSealedSessionCommit(tx, plan.session, { completesActivity: !plan.listDestination });
     },
     async prepareAcknowledgedProjectionPlan(
       tx: Transaction,

@@ -679,7 +679,8 @@ export async function prepareZeroEffectsProviderMutationAbort(
 /** Read phase for an existing fenced canonical transaction. Invoke closure only after every canonical read. */
 export async function prepareProviderMutationSessionCommit(
   tx: Transaction,
-  session: ProviderMutationSession
+  session: ProviderMutationSession,
+  prepareSeal?: (requests: FirebaseFirestore.QuerySnapshot) => Promise<{ commit(): void }>
 ): Promise<{ alreadyCommitted: boolean; commit: () => void }> {
   const record = await assertSession(tx, session);
   if (record.state === 'committed') return { alreadyCommitted: true, commit: () => {} };
@@ -690,9 +691,11 @@ export async function prepareProviderMutationSessionCommit(
   if (requests.docs.some((doc) => !['acknowledged', 'rejected_no_effect'].includes(doc.get('state'))))
     throw blocked(session.id);
   await validateProviderMutationOriginalCompletion(tx, session, requests.docs);
+  const seal = requests.size ? await prepareSeal?.(requests) : undefined;
   return {
     alreadyCommitted: false,
     commit: () => {
+      seal?.commit();
       tx.update(session.db.collection(PROVIDER_MUTATION_SESSIONS).doc(session.id), {
         state: 'committed',
         committedAtMillis: Date.now(),

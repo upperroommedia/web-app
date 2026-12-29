@@ -1014,12 +1014,38 @@ export async function prepareAcknowledgedProjectionSeal(
   options: { completesActivity?: boolean } = {}
 ): Promise<{ commit: () => void }> {
   if (isCriticalPublishingRepair()) fail();
-  const target = session.db.doc(`${ACKNOWLEDGED_PROJECTION_PLANS}/${session.id}`),
-    snapshot = await tx.get(target),
-    stored = snapshot.data();
-  const intent = await tx.get(session.db.doc(`durableJobIntents/${session.scope.jobId}`));
-  if (!intent.exists) fail();
   const actual = await tx.get(session.db.doc(`${PROVIDER_MUTATION_SESSIONS}/${session.id}`).collection('requests'));
+  const seal = await prepareSealForRequests(tx, session, actual, options);
+  await prepareProviderMutationSessionCommit(tx, session);
+  return seal;
+}
+
+// The worker settles and seals against the same validated request snapshot.
+// Keep the snapshot-taking helper private so a caller cannot substitute evidence.
+export async function prepareSealedSessionCommit(
+  tx: Transaction,
+  session: ProviderMutationSession,
+  options: { completesActivity: boolean }
+) {
+  return prepareProviderMutationSessionCommit(tx, session, (actual) => {
+    if (isCriticalPublishingRepair()) fail();
+    return prepareSealForRequests(tx, session, actual, options);
+  });
+}
+
+async function prepareSealForRequests(
+  tx: Transaction,
+  session: ProviderMutationSession,
+  actual: QuerySnapshot,
+  options: { completesActivity?: boolean }
+) {
+  const target = session.db.doc(`${ACKNOWLEDGED_PROJECTION_PLANS}/${session.id}`);
+  const [snapshot, intent] = await Promise.all([
+    tx.get(target),
+    tx.get(session.db.doc(`durableJobIntents/${session.scope.jobId}`)),
+  ]);
+  const stored = snapshot.data();
+  if (!intent.exists) fail();
   let expected: Map<string, { method: string; fingerprint: string }>;
   let completesActivity: boolean | undefined;
   if (plain(stored) && stored.schemaVersion === 2) {
@@ -1070,7 +1096,6 @@ export async function prepareAcknowledgedProjectionSeal(
     })
   )
     fail();
-  await prepareProviderMutationSessionCommit(tx, session);
   return {
     commit: () => {
       if (options.completesActivity !== false && completesActivity === false)

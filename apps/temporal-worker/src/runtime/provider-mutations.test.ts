@@ -25,7 +25,7 @@ import {
 } from '../../../../functions/src/temporal/publishing/durableOperationContext';
 jest.mock('../../../../functions/src/temporal/publishing/criticalAcknowledgedRepair', () => ({
   ...jest.requireActual('../../../../functions/src/temporal/publishing/criticalAcknowledgedRepair'),
-  prepareAcknowledgedProjectionSeal: jest.fn(async () => ({ commit: jest.fn() })),
+  prepareSealedSessionCommit: jest.fn((tx, session) => prepareProviderMutationSessionCommit(tx, session)),
   assertAcknowledgedProjectionRequestPrepared: jest.fn(),
   prepareOriginalAcknowledgedProjectionReplay: jest.fn(async () => undefined),
   validateOriginalAcknowledgedMutation: jest.fn(async () => undefined),
@@ -227,7 +227,9 @@ test('each single-shot request and canonical prepare uses the actual current tra
   ).toEqual({ updated: true });
   await f.registry.prepareProviderMutationPlanCommit(f.tx, f.ref, { operation: 'lists' });
   expect(f.fence).toHaveBeenCalledWith(f.tx, f.ref);
-  expect(f.fence).toHaveBeenCalledTimes(6);
+  // One preflight covers both replay and frozen-request validation. Claim and settlement still fence independently.
+  expect(f.fence).toHaveBeenCalledTimes(5);
+  expect(f.effectFence).toHaveBeenCalledWith(f.tx, f.ref);
   expect(send).toHaveBeenCalledTimes(1);
 });
 test('an unfrozen or changed request never reaches the provider send callback', async () => {
