@@ -1545,7 +1545,12 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
         assertCurrent: (current) => store.assertCurrent(current, intent),
         commitCurrent: store.commitCurrent,
       });
-      if (result.state === 'completed') await settleCancelledPublishingAllocations(db(), store, ref);
+      if (result.state === 'completed') {
+        await settleCancelledPublishingAllocations(db(), store, ref);
+        // A partial publish can reserve other sermons' media through its list snapshots.
+        // Release only bindings whose canonical protection is proven in the fenced transaction.
+        await releaseCanonicalProviderBindingsForCurrentJob();
+      }
       return result;
     },
     async reconcile(_ref, intent) {
