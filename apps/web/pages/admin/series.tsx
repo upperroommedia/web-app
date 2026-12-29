@@ -1,3 +1,4 @@
+import { rememberPage, previewPage } from '../../utils/browsePreview';
 import { phase, milestone } from '../../utils/pageTiming';
 import deferred from '../../components/deferred';
 /**
@@ -159,6 +160,14 @@ const AdminSeriesPage = () => {
   );
 
   const uid = user?.uid;
+  const previews =
+    loading && !searchQuery && filter === 'all'
+      ? previewPage(
+          user,
+          'series',
+          deletions.map((d) => d.seriesId)
+        )
+      : [];
   const [cursor, setCursor] = useState<QueryDocumentSnapshot<Series>>();
   const [filterFailed, setFilterFailed] = useState(false);
   const filtering = Boolean(searchQuery) || filter !== 'all';
@@ -190,17 +199,24 @@ const AdminSeriesPage = () => {
       (snapshot) => {
         if (snapshot.metadata.fromCache) return;
         phase('list_query');
-        setSeriesList(snapshot.docs.map((item) => item.data()));
+        const rows = snapshot.docs.map((item) => item.data());
+        rememberPage(
+          user,
+          'series',
+          rows.map((series) => ({ id: series.id, label: series.name }))
+        );
+        setSeriesList(rows);
         setCursor(snapshot.docs.length === ITEMS_PER_PAGE ? snapshot.docs.at(-1) : undefined);
         setLoading(false);
         setError(null);
       },
       (err) => {
+        rememberPage(user, 'series', []);
         setError(getErrorMessage(err, 'Failed to fetch series'));
         setLoading(false);
       }
     );
-  }, [uid, seriesQuery]);
+  }, [uid, user, seriesQuery]);
 
   useEffect(() => {
     if (!loading)
@@ -473,11 +489,17 @@ const AdminSeriesPage = () => {
             ) : null}
             {loading ? (
               <Box sx={seriesGrid} role="status" aria-label="Loading series">
-                {Array.from({ length: 6 }, (_, index) => (
+                {Array.from({ length: previews.length || 6 }, (_, index) => (
                   <Card key={index} aria-hidden="true" sx={{ borderRadius: '14px' }}>
                     <Skeleton variant="rectangular" sx={{ aspectRatio: '16 / 9', height: 'auto' }} />
                     <Box sx={{ p: 2 }}>
-                      <Skeleton width="72%" />
+                      {previews[index] ? (
+                        <Typography noWrap fontWeight={600}>
+                          {previews[index].label}
+                        </Typography>
+                      ) : (
+                        <Skeleton width="72%" />
+                      )}
                       <Skeleton width="45%" />
                     </Box>
                   </Card>

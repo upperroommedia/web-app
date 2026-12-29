@@ -1,3 +1,4 @@
+import { useCardCover } from './SermonCover';
 import { useState } from 'react';
 import Box from '@mui/material/Box';
 import type { Series } from '../types/Series';
@@ -49,6 +50,8 @@ export default function SeriesCover({ series, sizes }: { series: Series; sizes: 
       series.images?.find((item) => item.type === type && item.downloadLink && !unavailable.includes(item.downloadLink))
     )
     .find(Boolean);
+  const cover = useCardCover(image?.downloadLink, image?.previewUrl);
+  const [broken, setBroken] = useState<string>();
   return (
     <Box
       aria-hidden="true"
@@ -60,15 +63,20 @@ export default function SeriesCover({ series, sizes }: { series: Series; sizes: 
         bgcolor: image?.averageColorHex || 'action.hover',
       }}
     >
-      {image ? (
+      {image && cover ? (
         <Image
           key={image.downloadLink}
-          src={image.downloadLink}
+          src={broken === cover ? image.downloadLink : cover}
+          unoptimized={cover !== image.downloadLink && broken !== cover}
           alt=""
           fill
           sizes={sizes}
           objectFit={image.type === 'wide' ? 'cover' : 'contain'}
-          onError={() => setUnavailable((previous) => [...previous, image.downloadLink])}
+          onError={() =>
+            cover !== image.downloadLink && broken !== cover
+              ? setBroken(cover)
+              : setUnavailable((previous) => [...previous, image.downloadLink])
+          }
         />
       ) : (
         <EmptyCover id={series.id} />

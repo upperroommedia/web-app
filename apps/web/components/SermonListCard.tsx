@@ -324,6 +324,9 @@ const SermonListCard: FunctionComponent<Props> = ({
       return;
     }
 
+    // Older rows may lack an embedded attribution. Resolve it on demand,
+    // without waking a directory service for every list visit.
+    if (!showUploaderTooltip) return;
     let cancelled = false;
     queueMicrotask(() => {
       setUploaderLoading(true);
@@ -344,7 +347,13 @@ const SermonListCard: FunctionComponent<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [currentSermon.uploaderDisplayName, currentSermon.uploaderEmail, currentSermon.uploaderId, user]);
+  }, [
+    currentSermon.uploaderDisplayName,
+    currentSermon.uploaderEmail,
+    currentSermon.uploaderId,
+    user,
+    showUploaderTooltip,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -854,7 +863,7 @@ const SermonListCard: FunctionComponent<Props> = ({
             bgcolor: sermonImage?.averageColorHex || 'action.hover',
           }}
         >
-          <SermonCover src={sermonImage?.downloadLink || '/URM_icon.png'} />
+          <SermonCover previewUrl={sermonImage?.previewUrl} src={sermonImage?.downloadLink || '/URM_icon.png'} />
         </Box>
 
         {/* Content Area */}

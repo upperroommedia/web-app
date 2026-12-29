@@ -1,3 +1,5 @@
+import Skeleton from '@mui/material/Skeleton';
+import { rememberPage, previewPage } from '../utils/browsePreview';
 import { phase, milestone } from '../utils/pageTiming';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useHits, useInstantSearch } from 'react-instantsearch';
@@ -49,13 +51,33 @@ export const sermonListSx = {
   py: { xs: 0.5, sm: 1 },
 };
 
-export const SermonRowsLoading = () => (
-  <Box component="li" aria-label="Loading sermons" sx={{ listStyle: 'none' }}>
-    {Array.from({ length: 8 }, (_, index) => (
-      <SermonListCardSkeloten key={index} />
-    ))}
-  </Box>
-);
+export const SermonRowsLoading = ({ hidden, browse = true }: { hidden?: string[]; browse?: boolean }) => {
+  const { user } = useAuth();
+  const labels = browse ? previewPage(user, 'sermons', hidden) : [];
+  if (labels.length)
+    return (
+      <Box component="li" aria-busy="true" sx={{ listStyle: 'none' }}>
+        <Typography variant="caption" color="text.secondary">
+          Refreshing sermons…
+        </Typography>
+        {labels.map(({ id, label }) => (
+          <Box key={id} sx={{ display: 'flex', alignItems: 'center', gap: 2, py: 1 }}>
+            <Skeleton variant="rounded" width={70} height={70} sx={{ flexShrink: 0 }} />
+            <Typography noWrap fontWeight={600}>
+              {label}
+            </Typography>
+          </Box>
+        ))}
+      </Box>
+    );
+  return (
+    <Box component="li" aria-label="Loading sermons" sx={{ listStyle: 'none' }}>
+      {Array.from({ length: 8 }, (_, index) => (
+        <SermonListCardSkeloten key={index} />
+      ))}
+    </Box>
+  );
+};
 
 const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAdmin: boolean }) => {
   const [state, setState] = useState<{
@@ -312,6 +334,17 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
     }
   }, [hasSettledResults, failed, ready, displayRows.length]);
 
+  const browse =
+    showPendingOverlay && !searchText && !Object.values(refinementList ?? {}).some((values) => values.length);
+  useEffect(() => {
+    if (failed) rememberPage(user, 'sermons', []);
+    else if (ready && browse && hasSettledResults)
+      rememberPage(
+        user,
+        'sermons',
+        displayRows.map(({ sermon }) => ({ id: sermon.id, label: sermon.title }))
+      );
+  }, [user, failed, ready, browse, hasSettledResults, displayRows]);
   const extraRows = visiblePendingSermons.filter(({ id }) => !visibleHitIds.includes(id)).length;
   return (
     <Box display="flex" flexDirection="column" justifyContent="start" flex={3} overflow="hidden" {...props}>
@@ -346,7 +379,7 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
         )}
         {jobsFailed && <Typography color="error.main">Recent activity could not be refreshed.</Typography>}
         {waiting ? (
-          <SermonRowsLoading />
+          <SermonRowsLoading hidden={hiddenSermonIds} browse={browse && !failed} />
         ) : (
           displayRows.map(({ sermon, enableProcessingProgress }) => (
             <SermonListCard

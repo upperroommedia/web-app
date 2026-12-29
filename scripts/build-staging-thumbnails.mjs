@@ -27,8 +27,32 @@ export const publicCover = (src) => {
   }
 };
 
-export async function thumbnail(src, get = fetch) {
-  if (!publicCover(src)) return;
+// Legacy speaker art can also have Firebase download URLs. Construct a
+// separate anonymous request. A token must never establish public access.
+export function anonymousCover(src) {
+  if (publicCover(src)) return src;
+  if (typeof src !== 'string' || src.length > 2048) return;
+  try {
+    const u = new URL(src);
+    if (u.origin !== 'https://firebasestorage.googleapis.com' || u.username || u.password || u.hash) return;
+    const match = /^\/v0\/b\/(urm-app(?:-staging)?-images)\/o\/([^/]+)$/.exec(u.pathname);
+    if (!match) return;
+    const path = decodeURIComponent(match[2]);
+    if (
+      !path.startsWith('speaker-images/') ||
+      path.includes('\\') ||
+      path.includes('%') ||
+      path.split('/').some((part) => !part || part === '.' || part === '..')
+    )
+      return;
+    return u.origin + '/v0/b/' + match[1] + '/o/' + encodeURIComponent(path) + '?alt=media';
+  } catch {
+    return;
+  }
+}
+export async function thumbnail(input, get = fetch, wide = false) {
+  const src = anonymousCover(input);
+  if (!src) return;
   const options = { redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(10000) };
   const head = await get(src, { ...options, method: 'HEAD' });
   const length = Number(head.headers.get('content-length'));
@@ -57,7 +81,7 @@ export async function thumbnail(src, get = fetch) {
   if (bytes.length !== length) return;
   return sharp(bytes, { limitInputPixels: 32_000_000, failOn: 'error' })
     .rotate()
-    .resize(320, 320, { fit: 'cover', withoutEnlargement: true })
+    .resize(wide ? 768 : 320, wide ? 768 : 320, { fit: 'inside', withoutEnlargement: true })
     .webp({ quality: 78 })
     .toBuffer();
 }
@@ -67,24 +91,28 @@ async function generate() {
   if (!shell.includes('</head>') || shell.includes('name="urm-covers"')) throw Error('Build a fresh shell first');
   const app = initializeApp({ projectId: 'urm-app-staging', credential: applicationDefault() });
   try {
-    const docs = await getFirestore(app)
-      .collection('sermons')
-      .orderBy('createdAtMillis', 'desc')
-      .limit(60)
-      .select('images')
-      .get();
-    const candidates = [
-      ...new Set(
-        docs.docs.map((d) => d.data().images?.find?.((x) => x?.type === 'square')?.downloadLink).filter(publicCover)
-      ),
-    ];
+    const db = getFirestore(app);
+    const [sermons, series, images] = await Promise.all([
+      db.collection('sermons').orderBy('createdAtMillis', 'desc').limit(100).select('images', 'seriesImage').get(),
+      db.collection('series').orderBy('updatedAt', 'desc').limit(100).select('images').get(),
+      db.collection('images').limit(200).select('downloadLink', 'type').get(),
+    ]);
+    const covers = new Map();
+    for (const doc of [...sermons.docs, ...series.docs, ...images.docs]) {
+      const data = doc.data();
+      for (const item of [data, data.seriesImage, ...(Array.isArray(data.images) ? data.images : [])]) {
+        const src = item?.downloadLink;
+        if (anonymousCover(src)) covers.set(src, item.type !== 'square');
+      }
+    }
+    const candidates = [...covers.keys()];
     const work = [...candidates],
       manifest = new Map();
     await Promise.all(
       Array.from({ length: 4 }, async () => {
         while (work.length) {
           const src = work.shift();
-          const cover = await thumbnail(src).catch(() => undefined);
+          const cover = await thumbnail(src, fetch, covers.get(src)).catch(() => undefined);
           if (!cover) continue;
           const name = digest(cover);
           await writeFile(resolve(root, 'assets', 'cover-' + name + '.webp'), cover);

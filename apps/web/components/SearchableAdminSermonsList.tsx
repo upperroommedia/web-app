@@ -137,7 +137,7 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
             Loading...
           </Typography>
           <List sx={sermonListSx}>
-            <SermonRowsLoading />
+            <SermonRowsLoading hidden={hiddenSermonIds} />
           </List>
         </Box>
       </Stack>

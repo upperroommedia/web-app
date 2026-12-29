@@ -5,6 +5,7 @@ import { createFunctionV2 } from '../../utils/createFunction';
 import { isProviderSandboxStatus } from '../../utils/providerSimulation';
 
 type State = { identity: string; status?: ProviderSandboxStatus; loading: boolean; error: boolean };
+const Demand = createContext<(() => () => void) | null>(null);
 const Context = createContext<{
   status?: ProviderSandboxStatus;
   loading: boolean;
@@ -17,13 +18,20 @@ const getStatus = () => createFunctionV2<Record<string, never>, ProviderSandboxS
 export function ProviderEnvironmentProvider({
   children,
   enabled = true,
+  defer = false,
 }: {
   children: React.ReactNode;
   enabled?: boolean;
+  defer?: boolean;
 }) {
   const { user } = useAuth();
   const identity = user ? `${user.uid}:${user.role ?? ''}` : '';
-  const allowed = enabled && Boolean(user?.canUpload());
+  const [consumers, setConsumers] = useState(0);
+  const subscribe = useCallback(() => {
+    setConsumers((value) => value + 1);
+    return () => setConsumers((value) => value - 1);
+  }, []);
+  const allowed = enabled && (!defer || consumers > 0) && Boolean(user?.canUpload());
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState<State>({ identity: '', loading: true, error: false });
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
@@ -50,16 +58,24 @@ export function ProviderEnvironmentProvider({
   // Never expose a previous user's authority while a new effect is waiting to run.
   const current = identity && allowed && state.identity === identity ? state : { loading: true, error: false };
   return (
-    <Context.Provider
-      value={{
-        status: 'status' in current ? current.status : undefined,
-        loading: current.loading,
-        error: current.error,
-        refresh,
-      }}
-    >
-      {children}
-    </Context.Provider>
+    <Demand.Provider value={subscribe}>
+      <Context.Provider
+        value={{
+          status: 'status' in current ? current.status : undefined,
+          loading: current.loading,
+          error: current.error,
+          refresh,
+        }}
+      >
+        {children}
+      </Context.Provider>
+    </Demand.Provider>
   );
 }
-export const useProviderEnvironment = () => useContext(Context);
+export function useProviderEnvironment(passive = false) {
+  const subscribe = useContext(Demand);
+  useEffect(() => {
+    if (!passive && subscribe) return subscribe();
+  }, [passive, subscribe]);
+  return useContext(Context);
+}

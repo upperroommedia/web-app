@@ -9,6 +9,7 @@ export type ImageType = {
   height: number;
   width: number;
   downloadLink: string;
+  previewUrl?: string;
   name: string;
   dateAddedMillis: number;
   subsplashId?: string;

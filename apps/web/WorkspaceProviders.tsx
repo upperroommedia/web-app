@@ -12,10 +12,11 @@ export default function WorkspaceProviders({ children }: { children: ReactNode }
   // Account management has no publishing controls. All other routes, including
   // newly added pages, must still verify their provider mode before publishing.
   const { pathname } = useLocation();
+  const browseOnly = /^\/admin\/(sermons|series)\/?$/.test(pathname);
   const accountOnly = /^\/(admin\/users|profile)\/?$/.test(pathname);
   return (
     <AdminDebugProvider>
-      <ProviderEnvironmentProvider enabled={!accountOnly}>
+      <ProviderEnvironmentProvider enabled={!accountOnly} defer={browseOnly}>
         <AlgoliaSearchProvider>
           <AudioPlayerProvider>
             <MediaPlayerComponent>{children}</MediaPlayerComponent>
