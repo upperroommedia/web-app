@@ -49,3 +49,23 @@ test('protected, redirected, oversized and changed originals are never copied', 
     undefined
   );
 });
+test('legacy Firebase covers are fetched anonymously and only within the public namespace', async () => {
+  const base = 'https://firebasestorage.googleapis.com/v0/b/urm-app-staging-images/o/';
+  const suffix = '?alt=media&token=secret';
+  for (const path of [
+    'durable-image-sources%2Fx',
+    'speaker-images%2F..%2Fx',
+    'speaker-images%2F%252F',
+    'speaker-request-images%2Fx',
+  ]) {
+    assert.equal(await thumbnail(base + path + suffix, () => assert.fail('private fetch')), undefined);
+  }
+  let calls = 0;
+  await thumbnail(base + 'speaker-images%2Ftest' + suffix, async (url, opts) => {
+    calls++;
+    assert.equal(url, base + 'speaker-images%2Ftest?alt=media');
+    assert.equal(opts.credentials, 'omit');
+    return new Response(null, { status: 403 });
+  });
+  assert.equal(calls, 1);
+});
