@@ -55,7 +55,60 @@ function requestUrl(config: AxiosRequestConfig): URL {
   if (url.username || url.password || url.hash || config.baseURL) return fail('Provider URL authority is invalid');
   return url;
 }
+// Restrict logs to fixed labels. Never log URLs, payloads, tokens or provider IDs.
+async function timedProviderCall<R>(config: AxiosRequestConfig, send: () => Promise<R>): Promise<R> {
+  const jobId = getDurablePublishingJobId();
+  if (!jobId) return send();
+  const mode = getProviderExecutionProfile().mode;
+  let route = 'other';
+  try {
+    const url = new URL(config.url ?? '');
+    const provider = providerFor(url);
+    route =
+      provider === 'subsplash'
+        ? [
+            'builder/v1/list-rows',
+            'builder/v1/lists',
+            'files/v1/audios',
+            'transcoder/v1/jobs',
+            'media/v1/media-items',
+          ].find((path) => url.pathname === '/' + path || url.pathname.startsWith('/' + path + '/')) ?? 'subsplash'
+        : provider ?? 'transfer';
+  } catch {
+    /* Invalid URLs are handled by the transport. */
+  }
+  const method = (config.method ?? 'GET').toUpperCase();
+  const start = performance.now();
+  let status = 0;
+  try {
+    const result = await send();
+    status = Number((result as AxiosResponse)?.status) || 0;
+    return result;
+  } catch (error) {
+    if (rawAxios.isAxiosError(error)) status = error.response?.status ?? 0;
+    throw error;
+  } finally {
+    console.info(
+      JSON.stringify({
+        stage: 'publishing-http',
+        jobId,
+        mode,
+        route,
+        method: /^(GET|PUT|DELETE|POST|PATCH|HEAD|OPTIONS)$/.test(method) ? method : 'other',
+        status,
+        durationMs: Math.round(performance.now() - start),
+      })
+    );
+  }
+}
 async function request<T = any, R = AxiosResponse<T>, D = any>(
+  input: AxiosRequestConfig<D> | string,
+  options?: AxiosRequestConfig<D>
+): Promise<R> {
+  const config = typeof input === 'string' ? { ...options, url: input } : input;
+  return timedProviderCall(config, () => transport<T, R, D>(input, options));
+}
+async function transport<T = any, R = AxiosResponse<T>, D = any>(
   input: AxiosRequestConfig<D> | string,
   options?: AxiosRequestConfig<D>
 ): Promise<R> {
@@ -181,43 +234,43 @@ const providerHttp = Object.assign(request, {
   request,
   get: async (url: string, config?: AxiosRequestConfig) =>
     getProviderExecutionProfile().mode === 'live'
-      ? rawAxios.get(url, config)
+      ? timedProviderCall({ url, method: 'GET' }, () => rawAxios.get(url, config))
       : request({ ...config, url, method: 'GET' }),
   delete: async (url: string, config?: AxiosRequestConfig) =>
     getProviderExecutionProfile().mode === 'live'
-      ? rawAxios.delete(url, config)
+      ? timedProviderCall({ url, method: 'DELETE' }, () => rawAxios.delete(url, config))
       : request({ ...config, url, method: 'DELETE' }),
   head: async (url: string, config?: AxiosRequestConfig) =>
     getProviderExecutionProfile().mode === 'live'
-      ? rawAxios.head(url, config)
+      ? timedProviderCall({ url, method: 'HEAD' }, () => rawAxios.head(url, config))
       : request({ ...config, url, method: 'HEAD' }),
   options: async (url: string, config?: AxiosRequestConfig) =>
     getProviderExecutionProfile().mode === 'live'
-      ? rawAxios.options(url, config)
+      ? timedProviderCall({ url, method: 'OPTIONS' }, () => rawAxios.options(url, config))
       : request({ ...config, url, method: 'OPTIONS' }),
   post: async (url: string, data?: unknown, config?: AxiosRequestConfig) =>
     getProviderExecutionProfile().mode === 'live'
-      ? rawAxios.post(url, data, config)
+      ? timedProviderCall({ url, method: 'POST' }, () => rawAxios.post(url, data, config))
       : request({ ...config, url, data, method: 'POST' }),
   put: async (url: string, data?: unknown, config?: AxiosRequestConfig) =>
     getProviderExecutionProfile().mode === 'live'
-      ? rawAxios.put(url, data, config)
+      ? timedProviderCall({ url, method: 'PUT' }, () => rawAxios.put(url, data, config))
       : request({ ...config, url, data, method: 'PUT' }),
   patch: async (url: string, data?: unknown, config?: AxiosRequestConfig) =>
     getProviderExecutionProfile().mode === 'live'
-      ? rawAxios.patch(url, data, config)
+      ? timedProviderCall({ url, method: 'PATCH' }, () => rawAxios.patch(url, data, config))
       : request({ ...config, url, data, method: 'PATCH' }),
   postForm: async (url: string, data?: unknown, config?: AxiosRequestConfig) =>
     getProviderExecutionProfile().mode === 'live'
-      ? rawAxios.postForm(url, data, config)
+      ? timedProviderCall({ url, method: 'POST' }, () => rawAxios.postForm(url, data, config))
       : request({ ...config, url, data, method: 'POST' }),
   putForm: async (url: string, data?: unknown, config?: AxiosRequestConfig) =>
     getProviderExecutionProfile().mode === 'live'
-      ? rawAxios.putForm(url, data, config)
+      ? timedProviderCall({ url, method: 'PUT' }, () => rawAxios.putForm(url, data, config))
       : request({ ...config, url, data, method: 'PUT' }),
   patchForm: async (url: string, data?: unknown, config?: AxiosRequestConfig) =>
     getProviderExecutionProfile().mode === 'live'
-      ? rawAxios.patchForm(url, data, config)
+      ? timedProviderCall({ url, method: 'PATCH' }, () => rawAxios.patchForm(url, data, config))
       : request({ ...config, url, data, method: 'PATCH' }),
   create: () => fail('Independent provider HTTP clients bypass the isolated transport'),
 }) as unknown as ProviderHttpClient;

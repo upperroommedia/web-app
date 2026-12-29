@@ -1,4 +1,4 @@
-import { publishListDestinations } from './listDestinations';
+import { prefetchListDiscovery, publishListDestinations } from './listDestinations';
 import { chooseListDestinationFormat } from './listDestinationAuthority';
 import { preparePublishingMetadataCheckpoint, assertPublishingMetadataCheckpoint } from './metadataCheckpoint';
 import {
@@ -392,62 +392,71 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
         ...(audioGeneration === undefined ? [] : [audioGeneration])
       );
       const bucket = firebaseAdmin.storage().bucket();
-      const audioUrl = await readPublishingAudioUrl(bucket.file(audioPath), audioGeneration);
-      const result = (await uploadToSubsplashDomain(
-        {
-          operationKey: key(ref, `${intent.sermonId}:subsplash-create`),
-          lockKey: intent.sermonId,
-          title: content(intent).title,
-          subtitle: content(intent).subtitle,
-          description: content(intent).description,
-          speakers: content(intent).speakers,
-          topics: content(intent).topics,
-          images: content(intent).images,
-          audioTitle: content(intent).title,
-          audioUrl,
-          date: new Date(content(intent).dateMillis),
-          autoPublish: false,
-        },
-        {
-          atomicUploadTagCheckpoint: true,
-          ...(audioGeneration === undefined ? {} : { pinnedAudio: { path: audioPath, generation: audioGeneration } }),
-          readExistingMedia: async () => {
-            await store.assertCurrent(ref, intent);
-            return (await canonical(intent)).subsplashId;
+      // Keep speculative reads inside the activity lifetime, even on upload failure.
+      const discovery =
+        intent.action === 'publish' && intent.destinations.listIds.length > 1
+          ? prefetchListDiscovery(db(), ref, intent).catch(() => undefined)
+          : undefined;
+      try {
+        const audioUrl = await readPublishingAudioUrl(bucket.file(audioPath), audioGeneration);
+        const result = (await uploadToSubsplashDomain(
+          {
+            operationKey: key(ref, `${intent.sermonId}:subsplash-create`),
+            lockKey: intent.sermonId,
+            title: content(intent).title,
+            subtitle: content(intent).subtitle,
+            description: content(intent).description,
+            speakers: content(intent).speakers,
+            topics: content(intent).topics,
+            images: content(intent).images,
+            audioTitle: content(intent).title,
+            audioUrl,
+            date: new Date(content(intent).dateMillis),
+            autoPublish: false,
           },
-          beforeCreateMedia: () =>
-            claimPublishingAllocation(db(), store, {
-              ref,
-              sermonId: intent.sermonId,
-              provider: 'subsplash',
-              operationKey: key(ref, `${intent.sermonId}:subsplash-create`),
-              source: allocationSource,
-            }),
-          commitCreatedMedia: async (created) => {
-            if (!created.id) fail('PROVIDER_CREATE_AMBIGUOUS');
-            await store.commitCurrent(ref, async (tx) => {
-              const settle = await preparePublishingAllocationCommit(
-                tx,
-                db(),
-                {
-                  ref,
-                  sermonId: intent.sermonId,
-                  provider: 'subsplash',
-                  operationKey: key(ref, `${intent.sermonId}:subsplash-create`),
-                  source: allocationSource,
-                },
-                created.id
-              );
-              const tagMarker = uploadTagCheckpoint(intent.sermonId);
-              if (desiredTags.length)
-                tx.set(tagMarker, { mediaItemId: created.id, desiredTags, state: 'pending', durable: true });
-              tx.update(sermonRef(intent), { subsplashId: created.id, approverId: intent.actorUid });
-              settle();
-            });
-          },
-        }
-      )) as { id?: string };
-      if (!result?.id) fail('PROVIDER_CREATE_AMBIGUOUS');
+          {
+            atomicUploadTagCheckpoint: true,
+            ...(audioGeneration === undefined ? {} : { pinnedAudio: { path: audioPath, generation: audioGeneration } }),
+            readExistingMedia: async () => {
+              await store.assertCurrent(ref, intent);
+              return (await canonical(intent)).subsplashId;
+            },
+            beforeCreateMedia: () =>
+              claimPublishingAllocation(db(), store, {
+                ref,
+                sermonId: intent.sermonId,
+                provider: 'subsplash',
+                operationKey: key(ref, `${intent.sermonId}:subsplash-create`),
+                source: allocationSource,
+              }),
+            commitCreatedMedia: async (created) => {
+              if (!created.id) fail('PROVIDER_CREATE_AMBIGUOUS');
+              await store.commitCurrent(ref, async (tx) => {
+                const settle = await preparePublishingAllocationCommit(
+                  tx,
+                  db(),
+                  {
+                    ref,
+                    sermonId: intent.sermonId,
+                    provider: 'subsplash',
+                    operationKey: key(ref, `${intent.sermonId}:subsplash-create`),
+                    source: allocationSource,
+                  },
+                  created.id
+                );
+                const tagMarker = uploadTagCheckpoint(intent.sermonId);
+                if (desiredTags.length)
+                  tx.set(tagMarker, { mediaItemId: created.id, desiredTags, state: 'pending', durable: true });
+                tx.update(sermonRef(intent), { subsplashId: created.id, approverId: intent.actorUid });
+                settle();
+              });
+            },
+          }
+        )) as { id?: string };
+        if (!result?.id) fail('PROVIDER_CREATE_AMBIGUOUS');
+      } finally {
+        await discovery;
+      }
     },
     async ensureSoundCloudTrack(ref, intent) {
       const removals = intent.payload.removals as PrivatePublishingIntent['destinations'] | undefined;
@@ -1504,7 +1513,10 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
       if (intent.action === 'unpublish' || intent.action === 'update')
         await settlePublishingDeletionReceipts(db(), ref, { commitCurrent: store.commitCurrent });
       await releaseCanonicalProviderBindingsForCurrentJob();
-      await store.releaseAudio(ref);
+      // Successful publications always run the durable, non-cancellable
+      // releasePublishingAudio activity next. Keep the lease until then,
+      // including if this worker dies between projection and cleanup.
+      if (intent.action !== 'publish') await store.releaseAudio(ref);
     },
     async cancelEffects(ref, intent) {
       const unresolved = (

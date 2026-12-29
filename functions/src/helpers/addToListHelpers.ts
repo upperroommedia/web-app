@@ -700,10 +700,14 @@ export type ReconciledSubsplashListState = {
   maxItemCount: number;
 };
 
-export async function getReconciledListState(listId: string, token: string): Promise<ReconciledSubsplashListState> {
+export async function getReconciledListState(
+  listId: string,
+  token: string,
+  auditedRows?: SubsplashListRow[]
+): Promise<ReconciledSubsplashListState> {
   const [listDetails, { rows }] = await Promise.all([
     getListDetails(listId, token),
-    getFullListRowsWithTotal(listId, token),
+    auditedRows ? { rows: auditedRows } : getFullListRowsWithTotal(listId, token),
   ]);
 
   const materializedRowCount = rows.length;

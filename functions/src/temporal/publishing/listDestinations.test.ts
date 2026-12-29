@@ -259,3 +259,38 @@ test('sibling ownership, committed projections and original unknown requests sur
   ).toEqual(['list:remote-c', 'list:remote-d']);
   expect(writes.slice(4).sort()).toEqual(['remote-c', 'remote-d']);
 });
+
+test('discovery hints are single use, scoped, bounded and never bypass a possible continuation', async () => {
+  const { consumeDiscovery, prefetchListDiscovery } = await import('./listDestinations');
+  const { OverflowBehavior } = await import('@upperroom/shared/types/List');
+  const helpers = await import('../../helpers/addToListHelpers');
+  const rows = jest
+    .spyOn(helpers, 'getFullListRows')
+    .mockResolvedValue([])
+    .mockResolvedValueOnce([{ type: 'list' } as never]);
+  const db = {
+    collection: () => ({ doc: (id: string) => id }),
+    getAll: jest.fn(async (...args: unknown[]) =>
+      args
+        .slice(0, -1)
+        .map((id) => ({
+          id,
+          get: (key: string) =>
+            key === 'overflowBehavior' ? OverflowBehavior.CREATENEWLIST : key === 'subsplashId' ? id : undefined,
+        }))
+    ),
+  } as unknown as Firestore;
+  const intent = { action: 'publish', destinations: { listIds: ['a', 'b', 'c', 'd'] } } as PrivatePublishingIntent;
+  try {
+    await prefetchListDiscovery(db, ref, intent);
+    expect(rows).toHaveBeenCalledTimes(3);
+    expect(consumeDiscovery(ref, 'a', 'a')).toBe(false);
+    expect(consumeDiscovery({ ...ref, jobId: 'other' }, 'b', 'b')).toBe(false);
+    expect(consumeDiscovery(ref, 'b', 'changed')).toBe(false);
+    expect(consumeDiscovery(ref, 'b', 'b')).toBe(true);
+    expect(consumeDiscovery(ref, 'b', 'b')).toBe(false);
+    expect(consumeDiscovery(ref, 'd', 'd')).toBe(false);
+  } finally {
+    rows.mockRestore();
+  }
+});

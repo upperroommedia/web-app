@@ -92,6 +92,21 @@ emulator('shared provider mutation durable serialization actual Firestore', () =
       },
     });
     const b = await session('ack', 'B');
+    const prepareAdmission = jest.fn(async () => () => {});
+    const recover = {
+      db,
+      scope: a.scope,
+      resources: a.resources,
+      assertCurrentInTransaction: fence,
+      recoverCommitted: true,
+      prepareAdmission,
+    };
+    await expect(acquire(recover)).resolves.toMatchObject({ alreadyCommitted: true, id: a.id });
+    await expect(acquire({ ...recover, resources: [{ ...a.resources[0], resourceId: 'different' }] })).rejects.toThrow(
+      'UNRESOLVED'
+    );
+    expect(prepareAdmission).not.toHaveBeenCalled();
+    await expect(session('ack', 'A')).rejects.toThrow('UNRESOLVED');
     await patch(b, async () => ({ completion: 'acknowledged', result: 'remote-B' }));
     await commit({
       session: b,
