@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isTerminalSandboxListPartialStop } from './retainedSandboxListTerminal';
+import type * as FirebaseFirestore from 'firebase-admin/firestore';
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
 
 /** Private, non-expiring: a provider RPC can outlive every local lease and worker. */
@@ -201,7 +202,13 @@ async function readLockOwners(
 }
 const assertSession = async (tx: Transaction, session: ProviderMutationSession): Promise<SessionRecord> => {
   const ref = session.db.collection(PROVIDER_MUTATION_SESSIONS).doc(session.id);
-  const snap = await tx.get(ref);
+  // Derive the lock set from the caller's sealed plan, never from an
+  // unverified session. Read both in the same transaction snapshot.
+  const keys = session.resources.map((r) => resourceKey(session.scope, r));
+  const [snap, ...locks] = await readDocumentsInChunks(tx, [
+    ref,
+    ...keys.map((key) => session.db.collection(PROVIDER_MUTATION_LOCKS).doc(key)),
+  ]);
   const record = snap.data() as SessionRecord | undefined;
   if (
     !record ||
@@ -212,10 +219,6 @@ const assertSession = async (tx: Transaction, session: ProviderMutationSession):
     providerMutationFingerprint(record.resources) !== providerMutationFingerprint(session.resources)
   )
     throw blocked(session.id);
-  const locks = await readDocumentsInChunks(
-    tx,
-    record.resourceKeys.map((key) => session.db.collection(PROVIDER_MUTATION_LOCKS).doc(key))
-  );
   if (
     record.state === 'active' &&
     locks.some((lock) => lock.get('sessionId') !== session.id || lock.get('state') !== 'held')
@@ -273,11 +276,10 @@ export async function acquireProviderMutationSession(options: {
   ]);
   await runFenced(options.db, options, async (tx) => {
     const ref = options.db.collection(PROVIDER_MUTATION_SESSIONS).doc(id);
-    const existing = await tx.get(ref);
-    const locks = await readDocumentsInChunks(
-      tx,
-      keys.map((key) => options.db.collection(PROVIDER_MUTATION_LOCKS).doc(key))
-    );
+    const [existing, ...locks] = await readDocumentsInChunks(tx, [
+      ref,
+      ...keys.map((key) => options.db.collection(PROVIDER_MUTATION_LOCKS).doc(key)),
+    ]);
     if (existing.exists) {
       if (
         existing.get('schemaVersion') !== 1 ||

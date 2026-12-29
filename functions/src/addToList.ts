@@ -224,7 +224,7 @@ const findItemInOverflowChain = async (
   rootSubsplashListId: string,
   itemToAdd: SubsplashMediaItem,
   token: string
-): Promise<{ listId: string; listItemId: string } | null> => {
+): Promise<{ listId: string; listItemId: string; position: number } | null> => {
   const visitedListIds = new Set<string>();
   let currentListId: string | undefined = rootSubsplashListId;
 
@@ -237,6 +237,7 @@ const findItemInOverflowChain = async (
       return {
         listId: currentListId,
         listItemId: matchingRow.id,
+        position: rows.indexOf(matchingRow) + 1,
       };
     }
 
@@ -256,7 +257,7 @@ const findItemInOverflowChainWithRetry = async (
   itemToAdd: SubsplashMediaItem,
   token: string,
   retryDelaysMs = [0, 50, 150, 300, 500]
-): Promise<{ listId: string; listItemId: string } | null> => {
+): Promise<{ listId: string; listItemId: string; position: number } | null> => {
   for (const delayMs of retryDelaysMs) {
     if (delayMs > 0) {
       await sleep(delayMs);
@@ -435,8 +436,10 @@ const isSubsplashMaxRowExceededError = (error: unknown): boolean => {
     };
   };
 
-  return getSubsplashUpstreamErrorDetails(error).some(detail => detail.includes('max number of list rows exceeded')) ||
-    typeof maybeError.message === 'string' && maybeError.message.includes('max number of list rows exceeded');
+  return (
+    getSubsplashUpstreamErrorDetails(error).some((detail) => detail.includes('max number of list rows exceeded')) ||
+    (typeof maybeError.message === 'string' && maybeError.message.includes('max number of list rows exceeded'))
+  );
 };
 
 const getSubsplashUpstreamErrorDetails = (error: unknown): string[] => {
@@ -456,9 +459,7 @@ const getSubsplashUpstreamErrorDetails = (error: unknown): string[] => {
   // The durable transport retains the original Axios error so its factual
   // completion evidence is not lost. Legacy preflight recovery must recognize
   // the original validation response as well as the normalized callable shape.
-  const original = isAxiosError(error) && error.response?.status === 400
-    ? error.response.data?.errors
-    : undefined;
+  const original = isAxiosError(error) && error.response?.status === 400 ? error.response.data?.errors : undefined;
   const details = Array.isArray(normalized) ? normalized : original;
 
   if (!Array.isArray(details)) {
@@ -689,10 +690,6 @@ async function processListStepOnce(
     });
   }
 
-  let existingPlacementsInChain = shouldSearchLogicalChain
-    ? await findAllItemPlacementsInOverflowChain(listId, itemToAdd, token)
-    : [];
-
   let {
     rows: currentRows,
     enforcedRowCount,
@@ -718,13 +715,20 @@ async function processListStepOnce(
   });
 
   // Validate before deleting duplicates, promoting a row, or deciding how many rows fit.
+  // Use the same authoritative row snapshot for duplicate detection and
+  // capacity. A continuation still requires a complete chain audit.
+  let existingPlacementsInChain: Array<{ listId: string; listItemId: string }> = [];
   let continuationId = await resolvePublishContinuation(listDoc, currentRows, token, maxListSize);
   if (continuationId && !normalizeString(listData.moreSermonsRef)) {
     // The repaired chain now includes another page. Audit it before any provider mutation.
     await ensureCanPerformStrictPublishedMutation(explicitRootListId ?? listDoc.id, token, 'publish');
-    if (shouldSearchLogicalChain) {
-      existingPlacementsInChain = await findAllItemPlacementsInOverflowChain(listId, itemToAdd, token);
-    }
+  }
+
+  if (shouldSearchLogicalChain) {
+    existingPlacementsInChain =
+      continuationId || normalizeString(listData.moreSermonsRef)
+        ? await findAllItemPlacementsInOverflowChain(listId, itemToAdd, token)
+        : currentRows.flatMap((row) => (matchesItem(row) && row.id ? [{ listId, listItemId: row.id }] : []));
   }
 
   const touchedAt = Timestamp.now().toMillis();
@@ -960,8 +964,7 @@ async function processListStepOnce(
                   })
                 : buildRootListMetadata({
                     rootListId: listDoc.id,
-                    logicalCount:
-                      typeof listData.logicalCount === 'number' ? listData.logicalCount : enforcedRowCount,
+                    logicalCount: typeof listData.logicalCount === 'number' ? listData.logicalCount : enforcedRowCount,
                     hasOverflowPages: true,
                   })),
             },
@@ -1195,7 +1198,10 @@ async function processListStepOnce(
   // A successful PATCH can be visible in its acknowledgement before list reads catch up.
   // Keep the one-second retry budget and verify placement before synchronizing counts.
   const resolvedPlacement = await findItemInOverflowChainWithRetry(
-    listId, itemToAdd, token, [0, 25, 50, 100, 150, 250, 425]
+    listId,
+    itemToAdd,
+    token,
+    [0, 25, 50, 100, 150, 250, 425]
   );
   if (resolvedPlacement) {
     const physicalListQuery = await firestoreDB
@@ -1204,9 +1210,8 @@ async function processListStepOnce(
       .limit(1)
       .get();
     const physicalListDoc = physicalListQuery.docs[0];
-    const physicalRows = await getFullListRows(resolvedPlacement.listId, token);
-    const position = physicalRows.findIndex((row) => row.id === resolvedPlacement.listItemId) + 1;
-
+    // Position and row identity must come from the same post-PATCH read.
+    const position = resolvedPlacement.position;
     if (physicalListDoc && position > 0) {
       const physicalListData = physicalListDoc.data() as Record<string, unknown>;
       actualPlacement = {

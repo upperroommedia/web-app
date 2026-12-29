@@ -1,5 +1,6 @@
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
 import { addPublishingListDestination } from '../../addToList';
+import { observeBusyList } from '../../locks/subsplashLockStore';
 import { withSubsplashLocks } from '../../locks/withSubsplashLocks';
 import {
   getPublishingListDestination,
@@ -17,6 +18,7 @@ import type { PrivatePublishingIntent } from './types';
 
 jest.mock('../../addToList', () => ({ addPublishingListDestination: jest.fn() }));
 jest.mock('../../createNewSubsplashList', () => ({ createNewSubsplashList: jest.fn() }));
+jest.mock('../../locks/subsplashLockStore', () => ({ observeBusyList: jest.fn() }));
 jest.mock('../../locks/withSubsplashLocks', () => ({ withSubsplashLocks: jest.fn() }));
 jest.mock('../../subsplashUtils', () => ({ authenticateSubsplash: async () => 'token' }));
 jest.mock('./mutationResourcePlan', () => ({
@@ -213,4 +215,38 @@ test('sibling ownership, committed projections and original unknown requests sur
     expect.any(Function),
     expect.objectContaining({ waitTimeoutMs: 0 })
   );
+
+  // A known unsent collision can hand off in this activity. Committed
+  // siblings must be recovered, even after a second pass over the list set.
+  const a = sessionPath(operationFor('a'));
+  records.set(a, {
+    scope: { ...ref, operation: operationFor('a') },
+    state: 'committed',
+    publishedMediaId: 'media',
+    publishedDestinationId: 'a',
+  });
+  records.delete(sessionPath(operationFor('d')));
+  claims.delete(sessionPath(operationFor('d')));
+  let held = false,
+    busy = true;
+  jest.mocked(withSubsplashLocks).mockImplementation(async (keys, run) => {
+    if (keys[0] === 'media-item:media') {
+      held = true;
+      try {
+        return await run();
+      } finally {
+        held = false;
+      }
+    }
+    if (keys[0] === 'list:remote-d' && busy) throw { details: { code: 'SUBSPLASH_LOCK_BUSY', locked_keys: keys } };
+    return run();
+  });
+  jest.mocked(observeBusyList).mockImplementation(async (key) => {
+    expect(held).toBe(false);
+    expect(key).toBe('list:remote-d');
+    busy = false;
+  });
+  await run();
+  expect(observeBusyList).toHaveBeenCalledTimes(1);
+  expect(writes.slice(4)).toEqual(['remote-d']);
 });

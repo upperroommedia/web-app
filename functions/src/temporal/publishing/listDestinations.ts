@@ -129,134 +129,137 @@ export async function publishListDestinations({
     if (typeof key === 'string') busyKeys.set(next, key);
     return next;
   }
-  await withSubsplashLocks(
-    [`media-item:${mediaId}`],
-    () => {
-      enteredMediaLock = true;
-      return runListDestinationGroups(
-        destinations,
-        async ({ listId, rootId, remoteId }) => {
-          const destinationKey = providerMutationFingerprint(listId);
-          const operation = listDestinationOperation(ref, listId);
-          const scope = { projectId: ref.projectId, jobId: ref.jobId, operation };
-          const session = db.collection(PROVIDER_MUTATION_SESSIONS).doc(providerMutationFingerprint(scope));
-          const original = await session.get();
-          if (original.exists) {
-            if (providerMutationFingerprint(original.get('scope')) !== providerMutationFingerprint(scope))
-              throw failure('PROVIDER_MUTATION_UNRESOLVED', session.id);
-            if (
-              original.get('state') === 'committed' &&
-              original.get('publishedDestinationId') === listId &&
-              original.get('publishedMediaId') === mediaId
-            )
-              return;
-            if (original.get('state') === 'aborted') throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');
-            if (original.get('state') !== 'active') throw failure('PROVIDER_MUTATION_UNRESOLVED', session.id);
-            const claims = await session.collection('requests').limit(1).get();
-            // A lost response or a crash before canonical settlement requires the
-            // original claim. Fresh provider state cannot authorize another request.
-            if (!claims.empty) throw new RetainedDestinationError(failure('PROVIDER_MUTATION_UNRESOLVED', session.id));
-          }
-          const changedBeforeSend = async (): Promise<never> => {
+  const attempt = () =>
+    withSubsplashLocks(
+      [`media-item:${mediaId}`],
+      () => {
+        enteredMediaLock = true;
+        return runListDestinationGroups(
+          destinations,
+          async ({ listId, rootId, remoteId }) => {
+            const destinationKey = providerMutationFingerprint(listId);
+            const operation = listDestinationOperation(ref, listId);
+            const scope = { projectId: ref.projectId, jobId: ref.jobId, operation };
+            const session = db.collection(PROVIDER_MUTATION_SESSIONS).doc(providerMutationFingerprint(scope));
+            const listRef = db.collection('lists').doc(listId);
+            const [original, listSnapshot] = await Promise.all([session.get(), listRef.get()]);
             if (original.exists) {
+              if (providerMutationFingerprint(original.get('scope')) !== providerMutationFingerprint(scope))
+                throw failure('PROVIDER_MUTATION_UNRESOLVED', session.id);
+              if (
+                original.get('state') === 'committed' &&
+                original.get('publishedDestinationId') === listId &&
+                original.get('publishedMediaId') === mediaId
+              )
+                return;
+              if (original.get('state') === 'aborted') throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');
+              if (original.get('state') !== 'active') throw failure('PROVIDER_MUTATION_UNRESOLVED', session.id);
+              const claims = await session.collection('requests').limit(1).get();
+              // A lost response or a crash before canonical settlement requires the
+              // original claim. Fresh provider state cannot authorize another request.
+              if (!claims.empty)
+                throw new RetainedDestinationError(failure('PROVIDER_MUTATION_UNRESOLVED', session.id));
+            }
+            const changedBeforeSend = async (): Promise<never> => {
+              if (original.exists) {
+                try {
+                  await runPublishingListDestination(operation, () => abortProviderMutationPlan({ operation }));
+                } catch (error) {
+                  throw new RetainedDestinationError(error);
+                }
+              }
+              throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');
+            };
+            const list = listSnapshot.data();
+            if (!list || (list.rootListId || listId) !== rootId || list.subsplashId !== remoteId)
+              return changedBeforeSend();
+            if (!original.exists && !list.moreSermonsRef && list.overflowBehavior === OverflowBehavior.CREATENEWLIST) {
               try {
-                await runPublishingListDestination(operation, () => abortProviderMutationPlan({ operation }));
+                await preparePublishingContinuation(remoteId, rootId, token, authorize);
               } catch (error) {
-                throw new RetainedDestinationError(error);
+                if ((error as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)
+                  throw busy(error);
+                throw error;
               }
             }
-            throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');
-          };
-          const listRef = db.collection('lists').doc(listId);
-          const list = (await listRef.get()).data();
-          if (!list || (list.rootListId || listId) !== rootId || list.subsplashId !== remoteId)
-            return changedBeforeSend();
-          if (!original.exists && !list.moreSermonsRef && list.overflowBehavior === OverflowBehavior.CREATENEWLIST) {
+            const rebuild = () =>
+              buildPublishingListDestinationPlan({ db, ref, intent, listId, rootId, remoteId, mediaId, operation });
+            const plan = await rebuild().catch((error: unknown) => {
+              if (error instanceof Error && error.message === 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT')
+                return changedBeforeSend();
+              throw error;
+            });
+            if (!plan.resources.some((r) => r.resourceId === remoteId)) return changedBeforeSend();
+            let acquired = false;
             try {
-              await preparePublishingContinuation(remoteId, rootId, token, authorize);
+              await withSubsplashLocks(
+                plan.resources.map((r) => `list:${r.resourceId}`),
+                () =>
+                  runPublishingListDestination(operation, async () => {
+                    await authorize();
+                    await beginProviderMutationPlan(plan);
+                    acquired = true;
+                    try {
+                      await assertMutationResourcePlanCurrent(plan, rebuild);
+                    } catch {
+                      await abortProviderMutationPlan({ operation });
+                      acquired = false;
+                      throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');
+                    }
+                    const result = await runWithPublishingListDestinationProjection(
+                      {
+                        jobId: ref.jobId,
+                        operation,
+                        sermonId: intent.sermonId,
+                        mediaId,
+                        destination: { listId, rootId, remoteId },
+                      },
+                      () =>
+                        addPublishingListDestination(remoteId, mediaItem, token, `${prefix}:list-add:${destinationKey}`)
+                    );
+                    const listItemId = result.listItemId ?? result.actualPlacement?.listItemId;
+                    if (!listItemId) throw failure('PUBLISHING_LIST_PARTIAL');
+                    await commitCurrent(async (tx) => {
+                      const settlement = await prepareProviderMutationPlanCommit(tx, { operation });
+                      if (settlement.alreadyCommitted) throw failure('PROVIDER_MUTATION_UNRESOLVED', session.id);
+                      const currentList = (await tx.get(listRef)).data();
+                      if (
+                        !currentList ||
+                        (currentList.rootListId || listId) !== rootId ||
+                        currentList.subsplashId !== remoteId
+                      )
+                        throw failure('PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED', session.id);
+                      tx.set(
+                        db.collection('sermons').doc(intent.sermonId).collection('sermonLists').doc(listId),
+                        {
+                          ...currentList,
+                          id: listId,
+                          _durableMembershipJobId: ref.jobId,
+                          uploadStatus: { status: uploadStatus.UPLOADED, listItemId },
+                        },
+                        { merge: true }
+                      );
+                      settlement.commit();
+                      tx.update(session, { publishedDestinationId: listId, publishedMediaId: mediaId });
+                    });
+                  }),
+                { waitTimeoutMs: 0, operationKey: operation }
+              );
             } catch (error) {
+              if (acquired) throw new RetainedDestinationError(error);
+              if (error instanceof ForeignProviderMutationLockError)
+                throw failure('PUBLISHING_LIST_RESOURCE_BUSY', error.mutationSessionId);
               if ((error as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)
                 throw busy(error);
               throw error;
             }
-          }
-          const rebuild = () =>
-            buildPublishingListDestinationPlan({ db, ref, intent, listId, rootId, remoteId, mediaId, operation });
-          const plan = await rebuild().catch((error: unknown) => {
-            if (error instanceof Error && error.message === 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT')
-              return changedBeforeSend();
-            throw error;
-          });
-          if (!plan.resources.some((r) => r.resourceId === remoteId)) return changedBeforeSend();
-          let acquired = false;
-          try {
-            await withSubsplashLocks(
-              plan.resources.map((r) => `list:${r.resourceId}`),
-              () =>
-                runPublishingListDestination(operation, async () => {
-                  await authorize();
-                  await beginProviderMutationPlan(plan);
-                  acquired = true;
-                  try {
-                    await assertMutationResourcePlanCurrent(plan, rebuild);
-                  } catch {
-                    await abortProviderMutationPlan({ operation });
-                    acquired = false;
-                    throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');
-                  }
-                  const result = await runWithPublishingListDestinationProjection(
-                    {
-                      jobId: ref.jobId,
-                      operation,
-                      sermonId: intent.sermonId,
-                      mediaId,
-                      destination: { listId, rootId, remoteId },
-                    },
-                    () =>
-                      addPublishingListDestination(remoteId, mediaItem, token, `${prefix}:list-add:${destinationKey}`)
-                  );
-                  const listItemId = result.listItemId ?? result.actualPlacement?.listItemId;
-                  if (!listItemId) throw failure('PUBLISHING_LIST_PARTIAL');
-                  await commitCurrent(async (tx) => {
-                    const settlement = await prepareProviderMutationPlanCommit(tx, { operation });
-                    if (settlement.alreadyCommitted) throw failure('PROVIDER_MUTATION_UNRESOLVED', session.id);
-                    const currentList = (await tx.get(listRef)).data();
-                    if (
-                      !currentList ||
-                      (currentList.rootListId || listId) !== rootId ||
-                      currentList.subsplashId !== remoteId
-                    )
-                      throw failure('PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED', session.id);
-                    tx.set(
-                      db.collection('sermons').doc(intent.sermonId).collection('sermonLists').doc(listId),
-                      {
-                        ...currentList,
-                        id: listId,
-                        _durableMembershipJobId: ref.jobId,
-                        uploadStatus: { status: uploadStatus.UPLOADED, listItemId },
-                      },
-                      { merge: true }
-                    );
-                    settlement.commit();
-                    tx.update(session, { publishedDestinationId: listId, publishedMediaId: mediaId });
-                  });
-                }),
-              { waitTimeoutMs: 0, operationKey: operation }
-            );
-          } catch (error) {
-            if (acquired) throw new RetainedDestinationError(error);
-            if (error instanceof ForeignProviderMutationLockError)
-              throw failure('PUBLISHING_LIST_RESOURCE_BUSY', error.mutationSessionId);
-            if ((error as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)
-              throw busy(error);
-            throw error;
-          }
-        },
-        priorityRoots
-      );
-    },
-    { operationKey: `${prefix}:list-add`, waitTimeoutMs: 0 }
-  ).catch(async (error: unknown) => {
+          },
+          priorityRoots
+        );
+      },
+      { operationKey: `${prefix}:list-add`, waitTimeoutMs: 0 }
+    );
+  await attempt().catch(async (error: unknown) => {
     // Observe only confirmed, unsent RTDB contention, after all sibling
     // destinations finished and the outer media lease has been released.
     const key = error instanceof Error ? busyKeys.get(error) : undefined;
@@ -265,7 +268,19 @@ export async function publishListDestinations({
         const { observeBusyList } = await import('../../locks/subsplashLockStore');
         await observeBusyList(key);
       } catch {
-        /* retain the original retryable error */
+        throw error;
+      }
+      // One bounded handoff. No lease is held while waiting. Re-enter all
+      // fences and recover committed siblings before considering another send.
+      await authorize();
+      enteredMediaLock = false;
+      try {
+        await attempt();
+        return;
+      } catch (retry) {
+        if (!enteredMediaLock && (retry as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)
+          throw failure('PUBLISHING_LIST_RESOURCE_BUSY');
+        throw retry;
       }
     }
     // The media lease failed before any destination was touched. Never

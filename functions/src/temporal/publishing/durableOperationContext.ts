@@ -540,11 +540,11 @@ export async function releaseCanonicalProviderBindingsForCurrentJob(): Promise<v
       }
       if (!paths.length) continue;
       await runDurableTransaction(db, async (tx) => {
-        const current = await tx.get(doc.ref);
+        const [current, ...proofs] = await tx.getAll(doc.ref, ...paths!.map((path) => db.doc(path)));
         if (current.get('state') !== 'reserved') return;
         let protectedByCanonical = false;
-        for (const path of paths!) {
-          const canonical = await tx.get(db.doc(path));
+        for (const canonical of proofs) {
+          const path = canonical.ref.path;
           if (
             canonical.exists &&
             extractProviderResources(projectId, path, canonical.data()).some(

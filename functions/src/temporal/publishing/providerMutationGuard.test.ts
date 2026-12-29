@@ -103,23 +103,27 @@ describe('provider mutation original completion batching', () => {
       collection: () => ({ doc: () => sessionRef }),
       runTransaction: async (mutate: (tx: Transaction) => Promise<unknown>) => mutate(tx),
     } as unknown as Firestore;
+    const get = jest.fn(async (ref: unknown) =>
+      ref === sessionRef
+        ? {
+            data: () => ({
+              schemaVersion: 1,
+              scope,
+              resourceKeys: [resourceKey],
+              resources: [resource],
+              state: 'active',
+            }),
+          }
+        : ref === query
+        ? { empty: false }
+        : { data: () => undefined }
+    );
     const tx = {
-      get: jest.fn(async (ref: unknown) =>
-        ref === sessionRef
-          ? {
-              data: () => ({
-                schemaVersion: 1,
-                scope,
-                resourceKeys: [resourceKey],
-                resources: [resource],
-                state: 'active',
-              }),
-            }
-          : ref === query
-          ? { empty: false }
-          : { data: () => undefined }
-      ),
-      getAll: jest.fn(async () => [{ get: (field: string) => (field === 'sessionId' ? id : 'held') }]),
+      get,
+      getAll: jest.fn(async () => [
+        await get(sessionRef),
+        { get: (field: string) => (field === 'sessionId' ? id : 'held') },
+      ]),
     } as unknown as Transaction;
     const session: ProviderMutationSession = { db, id, scope, resources: [resource] },
       send = jest.fn(async () => ({ completion: 'acknowledged' as const, result: 'remote' }));
@@ -295,15 +299,16 @@ describe('provider mutation original completion batching', () => {
       state: 'active',
     };
     const update = jest.fn();
+    const get = jest.fn(async (ref: unknown) =>
+      ref === target
+        ? { data: () => record, get: (key: string) => record[key] }
+        : ref === aggregation
+        ? { data: () => ({ count: 0 }) }
+        : { docs: [], size: 0, empty: true }
+    );
     const tx = {
-      get: jest.fn(async (ref: unknown) =>
-        ref === target
-          ? { data: () => record, get: (key: string) => record[key] }
-          : ref === aggregation
-          ? { data: () => ({ count: 0 }) }
-          : { docs: [], size: 0, empty: true }
-      ),
-      getAll: jest.fn(async () => [{ get: (key: string) => (key === 'sessionId' ? id : 'held') }]),
+      get,
+      getAll: jest.fn(async () => [await get(target), { get: (key: string) => (key === 'sessionId' ? id : 'held') }]),
       update,
     } as unknown as Transaction;
     const session: ProviderMutationSession = { db, id, scope, resources: [resource] };
