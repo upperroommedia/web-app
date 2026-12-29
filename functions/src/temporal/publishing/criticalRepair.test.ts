@@ -38,7 +38,10 @@ jest.mock('../../subsplashUtils', () => ({ authenticateSubsplash: jest.fn(), cre
 jest.mock('../../soundcloudSecrets', () => ({ runWithSoundCloudAccessToken: jest.fn() }));
 jest.mock('../../soundcloudClient', () => ({ deleteTrack: jest.fn(), normalizeSoundCloudAccountId: jest.fn() }));
 jest.mock('./providerDeletion', () => ({ PUBLISHING_DELETION_RECEIPTS: 'temporalPublishingDeletionReceipts' }));
-jest.mock('./durableOperationContext', () => ({ PUBLISHING_EFFECT_PLANS: 'temporalPublishingEffectPlans' }));
+jest.mock('./durableOperationContext', () => ({
+  getDurablePublishingJobId: () => undefined,
+  PUBLISHING_EFFECT_PLANS: 'temporalPublishingEffectPlans',
+}));
 jest.mock('./allocationBarrier', () => ({ preparePublishingAllocationRetirement: jest.fn() }));
 import {
   preparePublishingCriticalRepair,
