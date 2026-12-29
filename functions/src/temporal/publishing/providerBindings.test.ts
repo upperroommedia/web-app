@@ -29,6 +29,7 @@ describe('fenced provider association reservations', () => {
     collection: (name: string) => ({ doc: (id: string) => target(`${path}/${name}/${id}`) }),
   });
   const tx = {
+    getAll: async (...refs: { path: string }[]): Promise<unknown[]> => Promise.all(refs.map((ref) => tx.get(ref))),
     get: jest.fn(async (ref: { path: string }) => ({
       exists: records.has(ref.path),
       get: (key: string) => records.get(ref.path)?.[key],
@@ -63,7 +64,7 @@ describe('fenced provider association reservations', () => {
       () => reserveDurableProviderBindings(resources, 'attach', { targetReceiptId: 'a'.repeat(64) }),
       fence as never
     );
-    expect(fence).toHaveBeenCalledTimes(2);
+    expect(fence).toHaveBeenCalledTimes(1);
     expect(prepareProviderBinding).toHaveBeenCalledTimes(2);
     expect(records.size).toBe(2);
     for (const value of records.values())
@@ -79,6 +80,15 @@ describe('fenced provider association reservations', () => {
       fence as never
     );
     expect(prepareProviderBinding).toHaveBeenCalledTimes(2);
+  });
+  it('never stages a partial group when a later usage edge is blocked', async () => {
+    const write = jest.fn();
+    (prepareProviderBinding as jest.Mock).mockResolvedValueOnce(write).mockRejectedValueOnce(Error('reserved'));
+    await expect(
+      runDurablePublishingOperation('job', () => reserveDurableProviderBindings(resources, 'attach'), fence as never)
+    ).rejects.toThrow('reserved');
+    expect(write).not.toHaveBeenCalled();
+    expect(records.size).toBe(0);
   });
   it('rejects before reserving when a newer generation invalidates authority', async () => {
     await expect(

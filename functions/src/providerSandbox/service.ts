@@ -333,7 +333,12 @@ async function presented(
   return body;
 }
 async function patchRows(store: SandboxTransaction, list: SandboxResource, rows: unknown): Promise<void> {
-  if (!Array.isArray(rows) || rows.length > 200) throw new SandboxHttpError(422, 'List exceeds 200 rows');
+  if (!Array.isArray(rows)) throw new SandboxHttpError(422, 'Expected an array of list rows');
+  if (rows.length > 200) {
+    // Match the Builder API response before any list or row changes are staged.
+    const detail = 'max number of list rows exceeded: 200';
+    throw new SandboxHttpError(400, detail, 'bad_request', { errors: [{ code: 'bad_request', detail }] });
+  }
   const previous = (await store.list('subsplash', 'list-rows', { 'body._embedded.source-list.id': list.id })).filter(
     (row) => row.body._embedded?.['source-list']?.id === list.id
   );

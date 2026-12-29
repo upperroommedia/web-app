@@ -58,6 +58,25 @@ dedicated('actual create first-claim versus source catalog freeze', () => {
     };
     return { ref, seal, options };
   };
+  test('single-transaction audio claim respects a seal and replays only a confirmed matching receipt', async () => {
+    const f = await fixture();
+    const execute = jest.fn().mockResolvedValue('audio-1');
+    const create = (suffix = '', title = 'fixture') =>
+      runDurablePublishingOperation(f.ref.jobId, () =>
+        executeProviderCreate({
+          operationKey: f.options.operationKey + suffix,
+          step: 'subsplash-audio',
+          payload: { title },
+          execute,
+        })
+      );
+    await expect(create()).resolves.toBe('audio-1');
+    await f.seal();
+    await expect(create()).resolves.toBe('audio-1');
+    await expect(create('', 'changed')).rejects.toMatchObject({ details: { reason: 'PROVIDER_PAYLOAD_CHANGED' } });
+    await expect(create('-other')).rejects.toMatchObject({ details: { code: 'PUBLISHING_SOURCE_CLAIMS_FROZEN' } });
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
   test('a seal between preparation and first claim prevents POST and leaves the receipt prepared', async () => {
     const f = await fixture(),
       execute = jest.fn().mockResolvedValue({ id: 'track-test' });

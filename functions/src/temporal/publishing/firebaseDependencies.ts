@@ -54,6 +54,7 @@ import {
   prepareProviderMutationEffectsClosed,
   prepareAcknowledgedProjectionPlan,
   publishingMutationRequestFingerprint,
+  timePublishing,
   runDurableTransaction,
 } from './durableOperationContext';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
@@ -172,7 +173,12 @@ async function publishingAllocationInput(
     return current.finalGeneration;
   };
   if (!intent.payload.processAudio) return { source, audioPath, audioGeneration: audioGeneration() };
-  const dependency = await db().collection('temporalPublishingAudioDependencies').doc(ref.jobId).get();
+  const mediaDependency = db().collection('temporalPublishingAudioDependencies').doc(ref.jobId);
+  const recordedChild = sermon.audioArtifacts?.jobId;
+  const [dependency, child] =
+    recordedChild && /^[a-zA-Z0-9_-]{1,256}$/.test(recordedChild)
+      ? await db().getAll(mediaDependency, db().collection('durableJobs').doc(recordedChild))
+      : [await mediaDependency.get(), undefined];
   const media = dependency.get('mediaRef') as
     | { projectId?: string; jobId?: string; sermonId?: string; revision?: number; requestVersion?: string }
     | undefined;
@@ -193,8 +199,8 @@ async function publishingAllocationInput(
     !artifact.finalPath
   )
     fail('PUBLISHING_AUDIO_SUPERSEDED');
-  const child = await db().collection('durableJobs').doc(media.jobId).get();
-  if (child.get('projectId') !== ref.projectId || child.get('state') !== 'succeeded')
+  const checkedChild = child ?? (await db().collection('durableJobs').doc(media.jobId).get());
+  if (checkedChild.get('projectId') !== ref.projectId || checkedChild.get('state') !== 'succeeded')
     fail('PUBLISHING_AUDIO_SUPERSEDED');
   audioPath = artifact.finalPath;
   return {
@@ -385,11 +391,8 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
         audioPath,
         audioGeneration,
       } = await publishingAllocationInput(ref, intent, sermon);
-      await store.leaseAudio(
-        ref,
-        intent.sermonId,
-        audioPath,
-        ...(audioGeneration === undefined ? [] : [audioGeneration])
+      await timePublishing('tx.leaseAudio', () =>
+        store.leaseAudio(ref, intent.sermonId, audioPath, ...(audioGeneration === undefined ? [] : [audioGeneration]))
       );
       const bucket = firebaseAdmin.storage().bucket();
       // Keep speculative reads inside the activity lifetime, even on upload failure.
@@ -398,7 +401,9 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
           ? prefetchListDiscovery(db(), ref, intent).catch(() => undefined)
           : undefined;
       try {
-        const audioUrl = await readPublishingAudioUrl(bucket.file(audioPath), audioGeneration);
+        const audioUrl = await timePublishing('media.audioUrl', () =>
+          readPublishingAudioUrl(bucket.file(audioPath), audioGeneration)
+        );
         const result = (await uploadToSubsplashDomain(
           {
             operationKey: key(ref, `${intent.sermonId}:subsplash-create`),
@@ -418,8 +423,8 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
             atomicUploadTagCheckpoint: true,
             ...(audioGeneration === undefined ? {} : { pinnedAudio: { path: audioPath, generation: audioGeneration } }),
             readExistingMedia: async () => {
-              await store.assertCurrent(ref, intent);
-              return (await canonical(intent)).subsplashId;
+              const [, current] = await Promise.all([store.assertCurrent(ref, intent), canonical(intent)]);
+              return current.subsplashId;
             },
             beforeCreateMedia: () =>
               claimPublishingAllocation(db(), store, {

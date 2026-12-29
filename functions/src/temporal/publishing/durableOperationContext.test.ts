@@ -37,7 +37,7 @@ describe('durable publishing idempotency boundary', () => {
 });
 
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
-import { createDurableWriteBatch } from './durableOperationContext';
+import { createDurableWriteBatch, runDurableTransaction, timePublishing } from './durableOperationContext';
 
 describe('durable canonical batches', () => {
   const harness = () => {
@@ -152,4 +152,45 @@ describe('irreversible publishing phase', () => {
       runDurablePublishingOperation('job', () => markPublishingCritical('PUBLISHING_DELETE_MEDIA'))
     ).rejects.toThrow('PUBLISHING_CRITICAL_CONTEXT_REQUIRED');
   });
+});
+
+test('transaction telemetry counts retries without logging data or affecting success or failure', async () => {
+  const sink = jest.spyOn(console, 'info').mockImplementation(() => undefined);
+  try {
+    const tx = {} as Transaction;
+    const value = await runDurablePublishingOperation(
+      'job',
+      () => runDurableTransaction({} as Firestore, async () => 'private-value', 'test'),
+      async (run) => {
+        await run(tx);
+        await run(tx);
+      }
+    );
+    expect(value).toBe('private-value');
+    expect(sink).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(sink.mock.calls[0][0])).toEqual({
+      stage: 'publishing-phase',
+      phase: 'tx.test',
+      jobId: 'job',
+      attempts: 2,
+      ok: true,
+      durationMs: expect.any(Number),
+    });
+    sink.mockImplementation(() => {
+      throw Error('logger unavailable');
+    });
+    await expect(timePublishing('test', async () => 42, 'job')).resolves.toBe(42);
+    const original = Error('original');
+    await expect(
+      timePublishing(
+        'test',
+        async () => {
+          throw original;
+        },
+        'job'
+      )
+    ).rejects.toBe(original);
+  } finally {
+    sink.mockRestore();
+  }
 });

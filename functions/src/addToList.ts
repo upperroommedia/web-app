@@ -3,6 +3,7 @@ import {
   commitDurableProjection,
   isDurablePublishingOperation,
   getPublishingListDestination,
+  timePublishing,
   getPublishingMutationOperation,
 } from './temporal/publishing/durableOperationContext';
 import { CallableRequest, HttpsError, onCall } from 'firebase-functions/v2/https';
@@ -124,7 +125,7 @@ const normalizeString = (value: unknown): string | undefined => {
   return trimmed ? trimmed : undefined;
 };
 
-const assertSubsplashMediaItemExists = async (mediaItem: SubsplashMediaItem, token: string): Promise<void> => {
+export const assertSubsplashMediaItemExists = async (mediaItem: SubsplashMediaItem, token: string): Promise<void> => {
   try {
     await getSubsplashMediaItemDetails(mediaItem.id, token);
   } catch (error) {
@@ -1251,8 +1252,10 @@ async function processListStepOnce(
       getPublishingListDestination() && resolvedPlacement
         ? { listId: resolvedPlacement.listId, rows: resolvedPlacement.rows }
         : undefined;
-    await syncOverflowChainMetadata(listId, token, { preserveEmptyTail: true, verified });
-    await syncRootMembershipPlacements(listId, token, verified);
+    await timePublishing('list.metadata', () =>
+      syncOverflowChainMetadata(listId, token, { preserveEmptyTail: true, verified })
+    );
+    await timePublishing('list.membership', () => syncRootMembershipPlacements(listId, token, verified));
     listDebugLog('addToList.processListStep.syncMetadata.complete', {
       listId,
       itemId: itemToAdd.id,

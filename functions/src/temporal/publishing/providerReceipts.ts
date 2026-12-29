@@ -311,40 +311,46 @@ const firestoreStore: ProviderReceiptStore = {
   async update(id, fn) {
     const db = firebaseAdmin.firestore();
     const ref = db.collection(PROVIDER_RECEIPTS_COLLECTION).doc(id);
-    return runDurableTransaction(db, async (tx) => {
-      const snapshot = await tx.get(ref);
-      const next = await fn(snapshot.exists ? (snapshot.data() as ProviderReceipt) : undefined, tx);
-      if (
-        next.record?.state === 'executing' &&
-        snapshot.get('state') !== 'executing' &&
-        next.record.projectId &&
-        next.record.jobId
-      ) {
-        // This read conflicts atomically with the source seal. A cached positive
-        // receipt returned above remains factual replay and never claims a POST.
-        const catalog = await tx.get(db.collection(CRITICAL_REPAIR_SOURCE_CATALOGS).doc(next.record.jobId));
+    return runDurableTransaction(
+      db,
+      async (tx) => {
+        const snapshot = await tx.get(ref);
+        const next = await fn(snapshot.exists ? (snapshot.data() as ProviderReceipt) : undefined, tx);
         if (
-          catalog.exists &&
-          (catalog.get('projectId') !== next.record.projectId || catalog.get('jobId') !== next.record.jobId)
-        )
-          throw new HttpsError('failed-precondition', 'The publishing source catalog belongs to a different job.');
-        if (catalog.get('sealed') === true)
-          throw new HttpsError(
-            'failed-precondition',
-            'Original publishing requests are frozen for reviewed recovery.',
-            { code: 'PUBLISHING_SOURCE_CLAIMS_FROZEN' }
+          next.record?.state === 'executing' &&
+          snapshot.get('state') !== 'executing' &&
+          next.record.projectId &&
+          next.record.jobId
+        ) {
+          // This read conflicts atomically with the source seal. A cached positive
+          // receipt returned above remains factual replay and never claims a POST.
+          const [catalog, intent] = await tx.getAll(
+            db.collection(CRITICAL_REPAIR_SOURCE_CATALOGS).doc(next.record.jobId),
+            db.collection('durableJobIntents').doc(next.record.jobId)
           );
-        const intent = await tx.get(db.collection('durableJobIntents').doc(next.record.jobId));
-        const kind = intent.get('kind') as DurableJobKind;
-        if (typeof kind === 'string' && isPublishingSourceProtocolIntent(kind, intent.get('payload') ?? {}))
-          await assertCriticalRepairCatalogClaimAllowed(tx, db, {
-            projectId: next.record.projectId,
-            jobId: next.record.jobId,
-          });
-      }
-      if (next.record) tx.set(ref, next.record);
-      return next.value;
-    });
+          if (
+            catalog.exists &&
+            (catalog.get('projectId') !== next.record.projectId || catalog.get('jobId') !== next.record.jobId)
+          )
+            throw new HttpsError('failed-precondition', 'The publishing source catalog belongs to a different job.');
+          if (catalog.get('sealed') === true)
+            throw new HttpsError(
+              'failed-precondition',
+              'Original publishing requests are frozen for reviewed recovery.',
+              { code: 'PUBLISHING_SOURCE_CLAIMS_FROZEN' }
+            );
+          const kind = intent.get('kind') as DurableJobKind;
+          if (typeof kind === 'string' && isPublishingSourceProtocolIntent(kind, intent.get('payload') ?? {}))
+            await assertCriticalRepairCatalogClaimAllowed(tx, db, {
+              projectId: next.record.projectId,
+              jobId: next.record.jobId,
+            });
+        }
+        if (next.record) tx.set(ref, next.record);
+        return next.value;
+      },
+      'receipt'
+    );
   },
 };
 
@@ -509,7 +515,9 @@ export const executeProviderCreate = async <T>(options: {
       }
     );
   // Preparing is safe to replay. No remote side effect is permitted before executing is durable.
-  const initial = await store.update<{ replay: boolean; result?: T }>(id, (existing) => {
+  const prepareReceipt = (
+    existing?: ProviderReceipt
+  ): { record?: ProviderReceipt; value: { replay: boolean; result?: T } } => {
     if (existing) assertProviderReceiptExecutionProfile(providerExecutionProfile, existing.providerExecutionProfile);
     if (existing && existing.fingerprint !== fingerprint)
       throw new HttpsError('failed-precondition', 'An operation key cannot be reused with different content.', {
@@ -534,10 +542,17 @@ export const executeProviderCreate = async <T>(options: {
           },
       value: { replay: false },
     };
-  });
-  if (initial.replay) return initial.result as T;
-  // Preparation errors leave the receipt prepared: no remote POST has started, so retries remain safe.
-  await options.prepare?.();
+  };
+  // No independent preparation or dynamic account lookup for a durable audio
+  // create. The same transaction can check the catalog and install the
+  // executing claim. A confirmed replay still performs no external work.
+  const directAudio = scope && step === 'subsplash-audio' && !options.prepare && !options.getProviderAccount;
+  if (!directAudio) {
+    const initial = await store.update(id, prepareReceipt);
+    if (initial.replay) return initial.result as T;
+    // Preparation errors leave the receipt prepared: no remote POST has started, so retries remain safe.
+    await options.prepare?.();
+  }
   const providerAccount =
     options.getProviderAccount?.() ??
     ([
@@ -561,6 +576,11 @@ export const executeProviderCreate = async <T>(options: {
   )
     throw new HttpsError('failed-precondition', 'Provider account binding is invalid.');
   const claim = await store.update<{ replay: boolean; result: T | undefined; revision?: number }>(id, (existing) => {
+    if (directAudio) {
+      const initial = prepareReceipt(existing);
+      if (initial.value.replay) return { value: { replay: true, result: initial.value.result } };
+      existing ??= initial.record;
+    }
     if (existing) assertProviderReceiptExecutionProfile(providerExecutionProfile, existing.providerExecutionProfile);
     if (
       !existing ||

@@ -62,6 +62,7 @@ jest.mock('@upperroom/shared/firebase/firebaseAdmin', () => {
       const writes: Array<() => void> = [];
       const tx = {
         get: async (ref: { path: string }) => snapshot(ref.path),
+        getAll: async (...refs: { path: string }[]) => refs.map((ref) => snapshot(ref.path)),
         set: (ref: { path: string }, data: Record<string, unknown>) => writes.push(() => records.set(ref.path, data)),
         update: (ref: { path: string }, data: Record<string, unknown>) =>
           writes.push(() => {
