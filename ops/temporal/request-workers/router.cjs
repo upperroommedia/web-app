@@ -128,7 +128,7 @@ function routedWakeTask(role, uri, routerBuild, account, now, workerBuild) {
   request.task.name += '-' + workerBuild.slice(0, 12);
   return request;
 }
-async function wake(work, targets, followId, workerBuild = process.env.REQUEST_ACTIVE_BUILD) {
+async function wake(work, targets, followId, workerBuild = process.env.REQUEST_ACTIVE_BUILD, delivery) {
   if (!work.length) return;
   const [token, account] = await Promise.all([metadata('token'), metadata('email')]);
   const access = JSON.parse(token).access_token;
@@ -136,7 +136,7 @@ async function wake(work, targets, followId, workerBuild = process.env.REQUEST_A
     [...work, ...(followId ? ['follow'] : [])].map(async (role) => {
       const { parent, task } =
         role === 'follow'
-          ? followTask(followId, targets, process.env.REQUEST_BUILD, account.trim())
+          ? followTask(followId, targets, process.env.REQUEST_BUILD, account.trim(), delivery)
           : routedWakeTask(
               role,
               role === 'moses' ? moses : targets[role],
@@ -195,12 +195,15 @@ function pendingRoles(events) {
 function needsObservation(kind, queue) {
   return queue === 'urm-orchestration' && !kind.startsWith('search.') && roles(kind, queue).length > 1;
 }
-function followTask(id, targets, buildId, account) {
+function followTask(id, targets, buildId, account, delivery) {
   assert(typeof id === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(id));
   const { parent: wakeParent, task } = wakeTask('orchestration', targets.orchestration, buildId, account, 0);
   const parent = wakeParent.replace('/queues/urm-wake-', '/queues/urm-follow-');
   const uri = targets.orchestration.replace('https://urm-http-orchestration-', 'https://urm-http-router-');
-  const key = require('node:crypto').createHash('sha256').update(id).digest('hex');
+  const key = require('node:crypto')
+    .createHash('sha256')
+    .update(delivery ? JSON.stringify([id, delivery]) : id)
+    .digest('hex');
   task.name = parent + '/follow-' + key;
   task.dispatchDeadline = '240s';
   task.httpRequest = {
@@ -300,7 +303,7 @@ async function follow(id, targets) {
   else {
     const access = JSON.parse(await metadata('token')).access_token;
     const job = await readDoc('durableJobs', id, access);
-    if (!job || !['queued', 'running', 'retrying'].includes(job.state?.stringValue)) return;
+    if (!job || !observableStates.has(job.state?.stringValue)) return;
     assert(job.projectId.stringValue === project && job.jobId.stringValue === id);
     if (job.kind.stringValue.startsWith('search.')) return;
     workflowId = job.workflowId.stringValue;
@@ -359,12 +362,45 @@ function dispatchDeadline(collection, fields, now) {
   assert(Number.isSafeInteger(due));
   return Math.max(now + 10000, Math.min(now + 86400000, due + 1000));
 }
+const observableStates = new Set(['queued', 'running', 'retrying', 'cancel_requested', 'needs_attention']);
+// A signal resumes an existing execution. No new outbox document is
+// created, and the original observer task name may still be reserved.
+function commandWake(command, job, outbox, commandId) {
+  if (command?.state?.stringValue !== 'dispatched' || !observableStates.has(job?.state?.stringValue)) return;
+  const id = command.jobId?.stringValue;
+  if (!id || !job.workflowId?.stringValue || command.workflowId?.stringValue !== job.workflowId.stringValue) return;
+  if (![command, job, outbox].every((d) => d?.projectId?.stringValue === project && d.jobId?.stringValue === id))
+    return;
+  const queue = outbox.dispatch?.mapValue?.fields?.taskQueue?.stringValue;
+  const kind = job.kind?.stringValue;
+  if (!kind || !queue) return;
+  const work = roles(kind, queue);
+  if (!work.length) return;
+  return {
+    work,
+    followId: needsObservation(kind, queue) ? id : undefined,
+    delivery: commandId + ':' + (command.acknowledgedAt?.integerValue ?? command.acknowledgedAt?.doubleValue ?? ''),
+  };
+}
+
 async function watchDispatch(headers, targets) {
   assert(headers['ce-source'] === source && headers['ce-type'] === 'google.cloud.firestore.document.v1.written');
   const match = /^documents\/([A-Za-z]+)\/([A-Za-z0-9_.:-]{1,256})$/.exec(headers['ce-subject']);
   assert(match && Object.hasOwn(dispatchQueues, match[1]));
   const token = JSON.parse(await metadata('token')).access_token;
   const fields = await readDoc(match[1], match[2], token);
+  if (match[1] === 'durableJobCommands' && fields?.state?.stringValue === 'dispatched') {
+    const id = fields.jobId?.stringValue;
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(id)) return;
+    const [job, outbox] = await Promise.all(['durableJobs', 'durableJobOutbox'].map((c) => readDoc(c, id, token)));
+    const plan = commandWake(fields, job, outbox, match[2]);
+    if (plan)
+      await Promise.all([
+        wake(plan.work, targets, plan.followId, undefined, plan.delivery),
+        scheduleCheck(targets, Date.now() + 20000),
+      ]);
+    return;
+  }
   const due = dispatchDeadline(match[1], fields, Date.now());
   if (due) await scheduleCheck(targets, due, true);
 }
@@ -650,6 +686,7 @@ if (require.main === module || (!require.main && !module.parent)) {
     .listen(Number(process.env.PORT || 8080));
 }
 module.exports = {
+  commandWake,
   dispatchJob,
   dispatchDeadline,
   dueQueries,

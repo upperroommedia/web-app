@@ -376,3 +376,34 @@ test('search saturation cannot consume another role’s wake queue or change an 
   }
   assert.equal(parents.size, 7);
 });
+test('a dispatched resolution wakes a sleeping cancellation with a fresh, deduplicated observer', () => {
+  const { commandWake, followTask } = require('./router.cjs');
+  const str = (stringValue) => ({ stringValue });
+  const common = { projectId: str('urm-app-staging'), jobId: str('job-123'), workflowId: str('publish-1') };
+  const command = { ...common, state: str('dispatched'), acknowledgedAt: { integerValue: '123' } };
+  const job = { ...common, state: str('cancel_requested'), kind: str('sermon.publish') };
+  const outbox = { ...common, dispatch: { mapValue: { fields: { taskQueue: str('urm-orchestration') } } } };
+  const plan = commandWake(command, job, outbox, 'command1');
+  assert.deepEqual(plan.work, ['orchestration', 'controls']);
+  assert.equal(plan.followId, 'job-123');
+  const observe = (delivery) =>
+    followTask(
+      plan.followId,
+      { orchestration: 'https://urm-http-orchestration-aaaaaaaaaaaa-qa-uc.a.run.app' },
+      'a'.repeat(40),
+      'td-r-' + '1'.repeat(20) + '@urm-app-staging.iam.gserviceaccount.com',
+      delivery
+    ).task;
+  assert.notEqual(observe().name, observe(plan.delivery).name);
+  assert.deepEqual(observe(plan.delivery), observe(commandWake(command, job, outbox, 'command1').delivery));
+  assert.notEqual(observe(plan.delivery).name, observe(commandWake(command, job, outbox, 'command2').delivery).name);
+  assert.equal(commandWake({ ...command, state: str('pending') }, job, outbox, 'c'), undefined);
+  for (const patch of [
+    { state: str('cancelled') },
+    { projectId: str('urm-app') },
+    { workflowId: str('new') },
+    { jobId: str('different') },
+  ])
+    assert.equal(commandWake(command, { ...job, ...patch }, outbox, 'c'), undefined);
+  assert.equal(commandWake(command, job, undefined, 'c'), undefined);
+});
