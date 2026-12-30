@@ -55,9 +55,11 @@ test('canonical root and remote overflow mapping acquire both pages before mutat
     )
   ).resolves.toBeUndefined();
 });
-test('only a copied edit clock may change while a destination waits for its list lease', async () => {
+test('a copied sermon status or clock can settle without changing an acknowledged list row', async () => {
   const path = 'lists/root/listItems/other';
   const item = {
+    id: 'other',
+    status: { subsplash: 'NOT_UPLOADED', audioStatus: 'PROCESSED' },
     subsplashId: 'other',
     position: 1,
     editedAtMillis: 10,
@@ -83,7 +85,14 @@ test('only a copied edit clock may change while a destination waits for its list
   records.set(path, { ...item, editedAtMillis: 11 });
   await expect(assertMutationResourcePlanCurrent(plan, rebuild)).resolves.toBeUndefined();
   await expect(assertMutationResourcePlanCurrent(previous, whole)).rejects.toThrow(drift);
+  const mirrored = { ...item, status: { ...item.status, subsplash: 'UPLOADED' } };
+  records.set(path, mirrored);
+  await expect(assertMutationResourcePlanCurrent(plan, rebuild)).resolves.toBeUndefined();
+  await expect(assertMutationResourcePlanCurrent(previous, whole)).rejects.toThrow(drift);
   for (const patch of [
+    { status: { ...mirrored.status, audioStatus: 'ERROR' } },
+    { status: { ...mirrored.status, subsplash: 'ERROR' } },
+    { uploadStatus: { ...item.uploadStatus, status: 'NOT_UPLOADED' } },
     { position: 2 },
     { title: 'Edited' },
     { subsplashId: 'another' },
