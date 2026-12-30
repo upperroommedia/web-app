@@ -1558,7 +1558,14 @@ await runWithCleanup(
                 execFileSync(
                   process.execPath,
                   [
-                    releaseScript(binding, 'temporal-backfill-provider-usage.mjs'),
+                    // The initial production runtime predates batched indexing. Pin
+                    // its exact source and use the audited operator tool with the
+                    // original runtime's extraction code and Firebase dependencies.
+                    ...(requestHosting && config.projectId === 'urm-app' &&
+                      binding.runtimePins['scripts/temporal-backfill-provider-usage.mjs'] ===
+                        'b34103d5782cb492f1c1ae05d68832ee79a5265a481446b2d367ee7bcfe34d32'
+                      ? [resolve(binding.operatorRoot, 'scripts/temporal-backfill-provider-usage.mjs'), '--pinned-runtime']
+                      : [releaseScript(binding, 'temporal-backfill-provider-usage.mjs')]),
                     '--project',
                     config.projectId,
                     '--release',
