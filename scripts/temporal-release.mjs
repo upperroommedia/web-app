@@ -229,6 +229,9 @@ if (action === 'plan') {
 if (!args.includes('--apply'))
   throw new Error('Remote release operations require explicit --apply; use plan for offline review');
 const resourceBinding = loadReleaseResourceBinding(config);
+// Candidate resource validation cannot authorize mutation through the pool or Kubernetes path.
+if (resourceBinding.workerHosting === 'cloud-run-request-services')
+  throw new Error('REQUEST_SERVICE_CUTOVER_REQUIRES_VERIFIED_ACTIVATION');
 async function readBoundPlatform() {
   const bytes = await readFile(config.platformConfig);
   if (hash(bytes) !== resourceBinding.platformConfigSHA256)

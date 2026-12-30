@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { moveRequestWorkerRoutes } from './temporal-release-request-services.mjs';
+import { initializeRequestWorkerRoutes, moveRequestWorkerRoutes } from './temporal-release-request-services.mjs';
 const sdk = createRequire(new URL('../apps/temporal-worker/package.json', import.meta.url));
 const { TestWorkflowEnvironment } = sdk('@temporalio/testing');
 const { Worker, Runtime, DefaultLogger, bundleWorkflowCode } = sdk('@temporalio/worker');
@@ -33,9 +33,11 @@ try {
     logger: new DefaultLogger('ERROR'),
   });
   const roles = ['controls', 'email', 'images', 'search', 'media', 'orchestration'];
-  for (const buildId of [old, next])
+  const first = process.argv.includes('--first-production');
+  for (const buildId of first ? [next] : [old, next])
     for (const role of roles) {
-      const deploymentName = 'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + 'staging';
+      const deploymentName =
+        'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + (first ? 'production' : 'staging');
       const version = { buildId, deploymentName },
         workflow = ['media', 'orchestration'].includes(role);
       const w = await Worker.create({
@@ -89,6 +91,7 @@ try {
   };
   const pin = async (h, build) =>
     assert.equal((await h.describe()).raw.workflowExecutionInfo.versioningInfo.deploymentVersion.buildId, build);
+  const route = first ? initializeRequestWorkerRoutes : moveRequestWorkerRoutes;
   const move = async (from, to, inject) => {
     paused = true;
     const records = new Map(),
@@ -112,7 +115,7 @@ try {
     };
     if (inject) {
       await assert.rejects(
-        moveRequestWorkerRoutes({
+        route({
           ...args,
           service: new Proxy(service, {
             get(t, k) {
@@ -134,28 +137,37 @@ try {
       await assert.rejects(start());
       assert.equal(records.size, 3);
     }
-    const moved = await moveRequestWorkerRoutes(args);
+    const moved = await route(args);
     assert.equal(moved.length, 6);
     assert.equal(records.size, 6);
     paused = false;
     console.log('verified six routes', to.slice(0, 12), interrupted ? 'after lost reply' : '');
   };
-  const protectedRun = await start(true);
-  await move(old, next, true);
-  await pin(protectedRun, old);
-  const candidate = await start(true, 'images', 'media');
-  for (const role of roles) assert.equal(await (await start(false, role)).result(), next);
-  await move(next, old, false);
-  await pin(protectedRun, old);
-  await pin(candidate, next);
-  for (const h of [protectedRun, candidate]) {
-    await h.signal('releaseIndependentProbe');
-    assert.equal(await h.result(), old);
+  if (first) {
+    await move(null, next, true);
+    for (const role of roles) assert.equal(await (await start(false, role)).result(), next);
+    assert.equal(await (await start(false, 'media', 'media')).result(), next);
+    assert.equal(calls.length, 7);
+    assert.deepEqual(failures, []);
+    console.log('Initial registration recovered all six production-shaped routes and executed seven activities.');
+  } else {
+    const protectedRun = await start(true);
+    await move(old, next, true);
+    await pin(protectedRun, old);
+    const candidate = await start(true, 'images', 'media');
+    for (const role of roles) assert.equal(await (await start(false, role)).result(), next);
+    await move(next, old, false);
+    await pin(protectedRun, old);
+    await pin(candidate, next);
+    for (const h of [protectedRun, candidate]) {
+      await h.signal('releaseIndependentProbe');
+      assert.equal(await h.result(), old);
+    }
+    assert.equal(await (await start()).result(), old);
+    assert.equal(calls.length, 9);
+    assert.deepEqual(failures, []);
+    console.log('Rollback preserved both pinned runs and executed nine activities exactly once.');
   }
-  assert.equal(await (await start()).result(), old);
-  assert.equal(calls.length, 9);
-  assert.deepEqual(failures, []);
-  console.log('Rollback preserved both pinned runs and executed nine activities exactly once.');
 } finally {
   for (const { w } of workers) if (w.getStatus().runState === 'RUNNING') w.shutdown();
   await Promise.all(workers.map((x) => x.done));
