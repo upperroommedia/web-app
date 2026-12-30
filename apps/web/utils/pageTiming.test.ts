@@ -138,3 +138,16 @@ test('requires a matching production Firebase app and disables automatic resourc
     expect(mockMonitor.dataCollectionEnabled).toBe(false);
   });
 });
+
+// SDK upgrades must retain URL redaction even when a navigation races remote config.
+test('Firebase Performance emits only the origin in both browser SDK builds', () => {
+  const { createRequire } = jest.requireActual('node:module');
+  const { readFileSync } = jest.requireActual('node:fs');
+  const { dirname, join } = jest.requireActual('node:path');
+  const sdk = createRequire(require.resolve('firebase/performance'));
+  const root = dirname(sdk.resolve('@firebase/performance/package.json'));
+  for (const entry of ['dist/esm/index.esm.js', 'dist/index.cjs.js']) {
+    const source = readFileSync(join(root, entry), 'utf8');
+    expect(source.match(/page_url: .*/g)).toEqual(["page_url: window.location.origin + '/',"]);
+  }
+});
