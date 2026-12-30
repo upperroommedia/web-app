@@ -141,7 +141,9 @@ test('migrates a pending pinned search Activity in the original run; independent
         defaultVersioningBehavior: 'PINNED',
       },
       shutdownGraceTime: '2 seconds',
-      shutdownForceTime: '10 seconds',
+      // A cancelled ShutdownWorker RPC can leave a native long poll open for
+      // the SDK's 70-second deadline. Let it drain before finalizing the handle.
+      shutdownForceTime: '80 seconds',
     });
     const done = worker.run();
     // Attach immediately, but preserve and rethrow the actual failure in the main path/cleanup.
@@ -154,9 +156,13 @@ test('migrates a pending pinned search Activity in the original run; independent
   }
   async function stop(running: (typeof workers)[number]) {
     if (running.stopped) return;
-    running.worker.shutdown();
-    await running.done;
-    running.stopped = true;
+    if (running.worker.getState() === 'RUNNING') running.worker.shutdown();
+    try {
+      await running.done;
+    } finally {
+      // A rejected run is terminal too. Preserve it instead of shutting down twice.
+      running.stopped = true;
+    }
   }
   async function registered(buildId: string) {
     await until(`all search/control queue pollers registered on ${buildId}`, async () => {
