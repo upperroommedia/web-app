@@ -8,7 +8,7 @@ import { getApps, initializeApp } from 'firebase-admin/app';
 import { DocumentSnapshot, FieldPath, getFirestore } from 'firebase-admin/firestore';
 import { getFunctions } from 'firebase-admin/functions';
 import { requiresAPI, requiresRole, logger } from 'firebase-functions';
-import { afterFirstDeploy, afterRedeploy } from 'firebase-functions/lifecycle';
+import { afterFirstDeploy } from 'firebase-functions/lifecycle';
 import { defineSecret, defineString, expr } from 'firebase-functions/params';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { onTaskDispatched } from 'firebase-functions/v2/tasks';
@@ -300,4 +300,3 @@ export const executeFullIndexOperation = onTaskDispatched<FullIndexData>(
     })
 );
 afterFirstDeploy({ task: { function: 'executeFullIndexOperation', body: { data: {} } } });
-afterRedeploy({ task: { function: 'executeFullIndexOperation', body: { data: {} } } });

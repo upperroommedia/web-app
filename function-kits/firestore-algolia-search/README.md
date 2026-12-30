@@ -19,7 +19,7 @@ Export the existing instance using `firebase ext:export --mode functions --insta
 | `FIELDS` | Optional comma/space-separated field selection, including nested paths |
 | `ALT_OBJECT_ID` | Optional string field or `(path)`, otherwise document ID |
 | `TRANSFORM_FUNCTION` | Optional existing callable HTTP transformation function name |
-| `DO_FULL_INDEXING` | `true` enables backfill after first deploy and redeploy |
+| `DO_FULL_INDEXING` | `true` enables initial and explicitly requested backfills |
 | `FORCE_DATA_SYNC` | Accepted for export compatibility; all writes read current state |
 
 CLI-exported `EXT_MIGRATED_SYSTEM_*` settings are translated into both handlers: memory, minimum/maximum instances, timeout, VPC connector and egress, ingress, CPU, concurrency, JSON labels and runtime service account. `FUNCTION_DEFAULT_REGION` is supported as a shared default; the original `LOCATION` parameter explicitly places these two handlers. Exported settings take precedence over kit defaults of 512MiB/zero minimum instances, live-handler 180-second timeout/20 maximum instances, and backfill 540-second timeout/two maximum instances. Unspecified ingress/egress enum sentinels are omitted. This applies per-handler settings without overwriting the generated instance wrapper's global options.
@@ -30,7 +30,7 @@ Both handlers bind `ALGOLIA_API_KEY` explicitly. Transforms receive the same `{d
 
 The code declares `firestore.googleapis.com`, `cloudtasks.googleapis.com`, and roles `datastore.user`, `cloudtasks.enqueuer`, and `run.invoker`. Firebase grants them to the kit's managed service account. The CLI also provisions event delivery permissions. All functions within this instance share these permissions.
 
-`afterFirstDeploy` and `afterRedeploy` enqueue `executeFullIndexOperation`. To repeat a failed backfill: `firebase functions:lifecycle:run afterFirstDeploy <kit-id> --project <project>`. Pages contain 25 documents, process five documents concurrently, and advance only after every document succeeds. Document-ID cursors survive deletion of the previous page's final document.
+Only `afterFirstDeploy` enqueues `executeFullIndexOperation`. Routine redeploys keep the existing index and Firestore changes continue to sync. After a record schema change, a new target index, or an interrupted backfill, explicitly run `firebase functions:lifecycle:run afterFirstDeploy <kit-id> --project <project>`. Pages contain 25 documents, process five documents concurrently, and advance only after every document succeeds. Document-ID cursors survive deletion of the previous page's final document.
 
 Source reads and `_algoliaSyncLocks` metadata writes incur Firestore charges in addition to Cloud Functions, Cloud Tasks and Algolia costs. The private metadata collection stores one small record per indexed source document and kit instance, including its last Algolia ID and a lease. It must not be readable or writable by clients. Metadata is retained after source deletion to remove stale alternate IDs on later retries. A terminated worker's lease expires after ten minutes; queued retries then recover.
 

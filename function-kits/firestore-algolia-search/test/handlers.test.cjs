@@ -249,15 +249,16 @@ test('full indexing does not hide failed records or advance cursor on failure', 
   await assert.rejects(kit.executeFullIndexOperation.run({ data: {} }), /retry required/);
   assert.equal(enqueued.length, 0);
 });
-test('declared lifecycle task bodies satisfy the real HTTP task wrapper protocol', async () => {
+test('only the first deployment schedules a full index and its task satisfies the HTTP protocol', async () => {
   const { declaredLifecycleHooks } = require('firebase-functions/lifecycle');
   const previous = process.env.FUNCTIONS_EMULATOR;
   process.env.FUNCTIONS_EMULATOR = 'true'; // Bypass token validation only; exercise real body decoding.
   try {
-    for (const name of ['afterFirstDeploy', 'afterRedeploy']) {
+    assert.equal(declaredLifecycleHooks.afterRedeploy, undefined);
+    {
       reset();
       docs.set('sermons/a', { title: 'Lifecycle record' });
-      const task = declaredLifecycleHooks[name].task;
+      const task = declaredLifecycleHooks.afterFirstDeploy.task;
       assert.equal(task.function, 'executeFullIndexOperation');
       const headers = { 'content-type': 'application/json' };
       const request = {
