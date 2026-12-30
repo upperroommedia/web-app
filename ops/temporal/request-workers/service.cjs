@@ -166,7 +166,88 @@ async function checkCodec() {
     await fs.rm(dir, { recursive: true, force: true });
   }
 }
-async function serveBatch(checkOnly) {
+// Only a controller-held initial cutover can service the six deterministic cache
+// requests. Neither a normal wake nor an HTTP body can select a job or queue.
+function bootstrapTargets(releaseId) {
+  const hash = (value) => require('node:crypto').createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  return ['topics', 'subtitles', 'bible-chapters', 'sunday-homilies', 'holy-week', 'latest-list'].map((type) => {
+    const requestId = 'bundle-bootstrap-' + hash([releaseId, type]);
+    const jobId = 'job-' + hash([project, 'system:firebase-event', requestId]).slice(0, 48);
+    return { type, requestId, jobId, workflowId: 'bundle:' + project + ':' + type };
+  });
+}
+async function bootstrapWindow(tx, db, config, operationId, target) {
+  assert(production && ['orchestration', 'controls'].includes(role));
+  const [control, state, lock] = await tx.getAll(
+    ...['temporalRelease', 'temporalReleaseState', 'temporalReleaseOperation'].map((k) => db.doc('_control/' + k))
+  );
+  const c = control.data(),
+    s = state.data(),
+    op = lock.data();
+  assert(c.schemaVersion === 1 && c.admission === 'paused' && Number.isSafeInteger(c.revision) && c.revision > 0);
+  assert(c.releaseId === env.REQUEST_RELEASE_ID && s.releaseId === c.releaseId && op.releaseId === c.releaseId);
+  assert(
+    s.phase === 'backend-ready' &&
+      s.controlRevision === c.revision &&
+      s.workerBuildId === config.buildId &&
+      s.compatibilityCommit === config.buildId
+  );
+  assert(
+    Object.keys(c.domains).length === 7 &&
+      ['accounts', 'media', 'images', 'publishing', 'search', 'emails', 'bundles'].every(
+        (k) => c.domains[k]?.owner === 'temporal' && c.domains[k].admission === 'paused'
+      )
+  );
+  assert(op.action === 'bootstrap-bundles' && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(op.operationId));
+  assert(
+    op.operatorIdentity?.resourceBinding?.workerHosting === 'cloud-run-request-services' &&
+      op.operatorIdentity.runtimeCommit === config.buildId
+  );
+  assert(!operationId || operationId === op.operationId);
+  const age = Date.now() - lock.createTime.toMillis();
+  assert(age >= 0 && age < 900000);
+  if (!target) return op.operationId;
+  const job = (await tx.get(db.doc('durableJobs/' + target.jobId))).data();
+  assert(
+    job?.projectId === project &&
+      job.jobId === target.jobId &&
+      job.kind === 'bundle.regenerate' &&
+      job.entity?.type === 'bundle' &&
+      job.entity.id === target.type
+  );
+  assert(
+    job.requestId === target.requestId &&
+      job.requestedBy === 'system:firebase-event' &&
+      job.workflowId === target.workflowId
+  );
+  const ref = { jobId: target.jobId, projectId: project };
+  return {
+    ref,
+    workflowType: 'bundlesWorkflow',
+    workflowId: target.workflowId,
+    taskQueue: 'urm-orchestration',
+    signal: { name: 'requestBundleRegeneration', args: ref },
+  };
+}
+function bootstrapActivities(activities, targets, verify, workflowId) {
+  const names =
+    role === 'controls' ? ['resolveLatestBundleJob', 'beginDurableJob', 'finishDurableJob'] : ['regenerateBundle'];
+  return Object.fromEntries(
+    names.map((name) => {
+      assert.equal(typeof activities[name], 'function');
+      return [
+        name,
+        async (ref, ...rest) => {
+          const target = targets.find((t) => ref?.jobId === t.jobId);
+          assert(target && ref.projectId === project && workflowId() === target.workflowId);
+          await verify(target);
+          return activities[name](ref, ...rest);
+        },
+      ];
+    })
+  );
+}
+async function serveBatch(checkOnly, bootstrap = false) {
   const { loadRuntimeConfig, assertRuntimeNamespace } = runtime('config');
   const config = loadRuntimeConfig();
   const witness = await verifyService(config);
@@ -193,7 +274,10 @@ async function serveBatch(checkOnly) {
     const { db, queues } = runtime('activities').createRuntimeActivities(project, config.queues, client, witness);
     // A disabled candidate can verify its own runtime, codec and namespace.
     // No workflow or activity polling is started by the read-only check.
-    if (!checkOnly || env.REQUEST_ENABLED !== 'false') await gate(db, config, witness);
+    const checkWindow = (operationId, target) =>
+      db.runTransaction((tx) => bootstrapWindow(tx, db, config, operationId, target), { readOnly: true });
+    const operationId = bootstrap ? await checkWindow() : undefined;
+    if (!bootstrap && (!checkOnly || env.REQUEST_ENABLED !== 'false')) await gate(db, config, witness);
     await runtime('provider-sandbox-readiness').verifyProviderSandboxReadiness(db, project, config.queues, true);
     const bundle = runtime('queue-polling').queuePollsWorkflows(config.hosting, queue, project)
       ? await runtime('consumed-workflow-bundle').loadConsumedWorkflowBundle(config.workflowBundle, config.buildId)
@@ -204,7 +288,25 @@ async function serveBatch(checkOnly) {
       event('checked');
       return;
     }
-    await gate(db, config, witness);
+    const targets = bootstrap ? bootstrapTargets(env.REQUEST_RELEASE_ID) : [];
+    if (bootstrap) {
+      await checkWindow(operationId);
+      if (role === 'orchestration') {
+        const { OutboxDispatcher } = runtime('dispatcher');
+        for (const target of targets) {
+          const dispatcher = new OutboxDispatcher({
+            db,
+            client,
+            projectId: project,
+            bundleBootstrap: {
+              jobId: target.jobId,
+              verify: (tx) => bootstrapWindow(tx, db, config, operationId, target),
+            },
+          });
+          await dispatcher.dispatchBootstrap();
+        }
+      }
+    } else await gate(db, config, witness);
     if (stopping) return;
     const worker = await Worker.create({
       connection: native,
@@ -212,23 +314,30 @@ async function serveBatch(checkOnly) {
       taskQueue: queue,
       identity,
       workflowBundle: bundle ? { code: bundle.code } : undefined,
-      activities: {
-        ...queues[queue],
-        ...runtime('worker-wake').createWorkerWakeActivities({
-          projectId: project,
-          buildId: config.buildId,
-          queue,
-          identity,
-        }),
-        ...runtime('readiness-probe').createWorkerReadinessActivities({
-          firestore: db,
-          projectId: project,
-          buildId: config.buildId,
-          queue,
-          witness,
-          workflowBundle: bundle?.evidence,
-        }),
-      },
+      activities: bootstrap
+        ? bootstrapActivities(
+            queues[queue],
+            targets,
+            (t) => checkWindow(operationId, t),
+            () => sdk('@temporalio/activity').Context.current().info.workflowExecution.workflowId
+          )
+        : {
+            ...queues[queue],
+            ...runtime('worker-wake').createWorkerWakeActivities({
+              projectId: project,
+              buildId: config.buildId,
+              queue,
+              identity,
+            }),
+            ...runtime('readiness-probe').createWorkerReadinessActivities({
+              firestore: db,
+              projectId: project,
+              buildId: config.buildId,
+              queue,
+              witness,
+              workflowBundle: bundle?.evidence,
+            }),
+          },
       workerDeploymentOptions: {
         useWorkerVersioning: true,
         defaultVersioningBehavior: VersioningBehavior.PINNED,
@@ -246,15 +355,20 @@ async function serveBatch(checkOnly) {
       failure = e;
     });
     const start = Date.now();
-    let last = start;
+    let last = start,
+      nextCheck = start;
     stop = () => {
       if (worker.getState() === 'RUNNING') worker.shutdown();
     };
     try {
       while (!failure && !stopping && Date.now() - start < 3420000) {
+        if (bootstrap && Date.now() >= nextCheck) {
+          await checkWindow(operationId);
+          nextCheck = Date.now() + 5000;
+        }
         const s = worker.getStatus();
         if (s.numInFlightActivities || s.numInFlightWorkflowActivations) last = Date.now();
-        if (Date.now() - Math.max(last, lastRequest) > 12000) break;
+        if (Date.now() - Math.max(last, lastRequest) > (bootstrap ? 40000 : 12000)) break;
         await delay(300);
       }
     } finally {
@@ -275,16 +389,28 @@ let stopping = false,
   lastRequest = 0;
 const server = createServer(async (req, res) => {
   req.resume();
-  if (req.method !== 'POST' || !['/wake', '/check'].includes(req.url)) return res.writeHead(404).end();
+  const bootstrap = req.url === '/bootstrap';
+  if (
+    req.method !== 'POST' ||
+    (!['/wake', '/check'].includes(req.url) &&
+      !(production && bootstrap && ['orchestration', 'controls'].includes(role)))
+  )
+    return res.writeHead(404).end();
   const check = req.url === '/check';
-  if (stopping || draining || (!check && env.REQUEST_ENABLED !== 'true') || (batch && batch.check !== check))
+  if (
+    stopping ||
+    draining ||
+    (!check && env.REQUEST_ENABLED !== 'true') ||
+    (batch && (batch.check !== check || batch.bootstrap !== bootstrap))
+  )
     return res.writeHead(503).end();
   lastRequest = Date.now();
   if (!batch) {
     event('start', { check });
     batch = {
       check,
-      promise: serveBatch(check)
+      bootstrap,
+      promise: serveBatch(check, bootstrap)
         .catch((e) => {
           event('failed', {
             name: e.name,

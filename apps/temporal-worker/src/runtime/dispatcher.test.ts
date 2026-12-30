@@ -561,3 +561,48 @@ test('a confirmed response after lease expiry cannot settle the lease or acknowl
   expect(row.acknowledgedAt).toBeUndefined();
   expect(dispatcher.healthy).toBe(false);
 });
+
+test('paused bootstrap dispatches just the verified bundle, even after a lost reply', async () => {
+  const jobId = 'job-' + '1'.repeat(48);
+  const path = 'durableJobOutbox/' + jobId;
+  const bundleRef = { projectId: ref.projectId, jobId };
+  const expected = {
+    ref: bundleRef,
+    workflowType: 'bundlesWorkflow',
+    workflowId: 'bundle:test-project:topics',
+    taskQueue: 'urm-orchestration',
+    signal: { name: 'requestBundleRegeneration', args: bundleRef },
+  };
+  const data: any = {
+    [path]: pending({ projectId: ref.projectId, jobId, dispatch: expected }),
+    'durableJobOutbox/other': pending(),
+  };
+  const { db, workflow, workflowService } = harness(data);
+  let time = 1000;
+  const verify = jest.fn().mockResolvedValue(structuredClone(expected));
+  const dispatcher = new OutboxDispatcher({
+    db,
+    projectId: ref.projectId,
+    client: { workflow, workflowService } as any,
+    now: () => time,
+    bundleBootstrap: { jobId, verify },
+  });
+  await expect(dispatcher.tick()).rejects.toThrow('BOOTSTRAP_SCAN_FORBIDDEN');
+  workflowService.signalWithStartWorkflowExecution.mockRejectedValueOnce(Error('lost reply'));
+  await expect(dispatcher.dispatchBootstrap()).rejects.toThrow('lost reply');
+  time += 10000;
+  await dispatcher.dispatchBootstrap();
+  await dispatcher.dispatchBootstrap();
+  expect(workflowService.signalWithStartWorkflowExecution).toHaveBeenCalledTimes(2);
+  const calls = workflowService.signalWithStartWorkflowExecution.mock.calls;
+  expect(calls[0][0].requestId).toBe(calls[1][0].requestId);
+  expect(data[path].state).toBe('dispatched');
+  expect(data['durableJobOutbox/other'].state).toBe('pending');
+  data[path].state = 'pending';
+  verify.mockResolvedValueOnce(structuredClone(expected)).mockRejectedValueOnce(Error('lock lost'));
+  await expect(dispatcher.dispatchBootstrap()).rejects.toThrow('lock lost');
+  time += 10000;
+  data[path].dispatch = { ...expected, startArgs: { unexpected: true } };
+  await expect(dispatcher.dispatchBootstrap()).rejects.toThrow('BOOTSTRAP_OUTBOX_CHANGED');
+  expect(workflowService.signalWithStartWorkflowExecution).toHaveBeenCalledTimes(2);
+});

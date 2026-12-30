@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
@@ -80,6 +81,47 @@ export function validateBundleProof(proof, projectId, bundleType) {
   return true;
 }
 /** Dependencies make all race/timeout checks testable without Firebase or provider writes. */
+// Invoked only after all six deterministic submissions. Wait for both services
+// to drain before confirming the immutable pointers or releasing the lock.
+export async function pulseRequestBootstrap(platform, options, ids, token, post = fetch) {
+  if (
+    platform.firebaseProjectId !== 'urm-app' ||
+    options.projectId !== 'urm-app' ||
+    platform.workerHosting !== 'cloud-run-request-services' ||
+    platform.releaseId !== options.releaseId ||
+    !/^[a-f0-9]{40}$/.test(platform.workerBuildId)
+  )
+    throw fail('BOOTSTRAP_PLATFORM_MISMATCH');
+  const expected = BUNDLE_TYPES.map(
+    (type) =>
+      'job-' +
+      hash(JSON.stringify(['urm-app', 'system:firebase-event', bootstrapRequestId(options.releaseId, type)])).slice(
+        0,
+        48
+      )
+  );
+  if (JSON.stringify(ids) !== JSON.stringify(expected)) throw fail('BOOTSTRAP_JOB_ID_MISMATCH');
+  const urls = ['controls', 'orchestration'].map((role) => {
+    const uri = 'https://urm-http-' + role + '-' + platform.workerBuildId.slice(0, 12) + '-yshbijirxq-uc.a.run.app';
+    const pins = platform.workers.filter((w) => w.role === role);
+    if (pins.length !== 1 || pins[0].uri !== uri) throw fail('BOOTSTRAP_URI_MISMATCH');
+    return uri + '/bootstrap';
+  });
+  const bearer = await token();
+  const result = await Promise.allSettled(
+    urls.map(async (url) => {
+      const response = await post(url, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + bearer },
+        redirect: 'error',
+        signal: AbortSignal.timeout(480000),
+      });
+      if (response.status !== 204) throw fail('BOOTSTRAP_WAKE_FAILED');
+    })
+  );
+  if (result.some((r) => r.status === 'rejected')) throw fail('BOOTSTRAP_WAKE_FAILED');
+}
+
 export async function runBundleBootstrap(options, deps) {
   validateBootstrapOptions(options);
   const now = deps.now ?? Date.now,
@@ -108,6 +150,10 @@ export async function runBundleBootstrap(options, deps) {
       throw fail('BOOTSTRAP_RECEIPT_INVALID');
     bootstrapJobIds.push(receipt.jobId);
     bootstrapGenerations.push(receipt.generation);
+  }
+  if (deps.pulse) {
+    assertBootstrapControl(await deps.readControl(), options);
+    await deps.pulse(bootstrapJobIds);
   }
   while (now() < deadline) {
     assertBootstrapControl(await deps.readControl(), options);
@@ -288,6 +334,25 @@ export async function firebaseDependencies(options) {
       },
       artifactProofs: () => BUNDLE_TYPES.map((type) => artifacts.get(type)),
       readControl: async () => (await controlRef.get()).data(),
+      ...(resourceBinding.workerHosting === 'cloud-run-request-services'
+        ? {
+            async pulse(ids) {
+              const bytes = readFileSync(config.platformConfig);
+              if (hash(bytes) !== resourceBinding.platformConfigSHA256 || !options.operatorBindingDigest)
+                throw fail('BOOTSTRAP_PLATFORM_MISMATCH');
+              const lock = (await db.doc('_control/temporalReleaseOperation').get()).data();
+              if (
+                lock?.action !== 'bootstrap-bundles' ||
+                lock.releaseId !== options.releaseId ||
+                lock.bindingDigest !== options.operatorBindingDigest
+              )
+                throw fail('BOOTSTRAP_OPERATION_CHANGED');
+              await pulseRequestBootstrap(JSON.parse(bytes), options, ids, () =>
+                execFileSync('gcloud', ['auth', 'print-identity-token'], { encoding: 'utf8', timeout: 30000 }).trim()
+              );
+            },
+          }
+        : {}),
       submit: submitServerDurableJob,
       readProofs,
       async readArtifact(path) {
