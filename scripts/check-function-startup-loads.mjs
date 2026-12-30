@@ -18,7 +18,10 @@ const targets = [
   })),
   {
     name: 'core',
-    requiredExports: identityTargets,
+    requiredExports: [
+      ...identityTargets, 'getlistoverflowchain', 'getlistpublisheddrift', 'backfillsermonsubsplashstatus',
+      'createholyweekbundle', 'holyweeklistonwrite', 'marklistoverflowlink', 'reorderlistitems', 'resolvelistpublisheddrift',
+    ],
     entry: 'functions-core/lib/functions-core/src/index.js',
     disallow: [
       'firebase',

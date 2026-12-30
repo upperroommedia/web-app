@@ -4,7 +4,9 @@ import path from 'path';
 describe('functions-core index exports', () => {
   it('includes list overflow admin callables in the core codebase entrypoint', () => {
     const entrypointPath = path.resolve(__dirname, '../../../../functions-core/src/index.ts');
-    const entrypointSource = fs.readFileSync(entrypointPath, 'utf8');
+    const router = fs.readFileSync(entrypointPath, 'utf8');
+    expect(router).toContain("module.exports = load('./handlers')");
+    const entrypointSource = fs.readFileSync(path.join(path.dirname(entrypointPath), 'handlers.ts'), 'utf8');
 
     expect(entrypointSource).toContain(
       "import getlistoverflowchain from '../../functions/src/getListOverflowChain';"
