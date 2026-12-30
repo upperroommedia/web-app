@@ -22,6 +22,15 @@ const getRequestUrl = (event: Event): string => {
   return typeof url === 'string' ? url : '';
 };
 
+const isFirebaseApi = (value: string): boolean => {
+  try {
+    const url = new URL(value);
+    return url.origin === 'https://firebase.googleapis.com' && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+};
+
 const getRequestApiTarget = (event: Event): string => {
   const url = getRequestUrl(event);
   const exceptionValue = getExceptionValue(event);
@@ -88,11 +97,7 @@ export const shouldDropClientSentryEvent = (event: Event): boolean => {
     return true;
   }
 
-  if (
-    exceptionType === 'TypeError' &&
-    exceptionValue === 'Load failed' &&
-    apiTarget.includes('firebase.googleapis.com')
-  ) {
+  if (exceptionType === 'TypeError' && exceptionValue === 'Load failed' && isFirebaseApi(requestUrl)) {
     return true;
   }
 
