@@ -9,11 +9,22 @@ export interface DispatchAuthorization {
 }
 interface Binding { projectId: string; buildId: string; audience: string; eventSubject: string; schedulerSubject: string }
 const fail = (): never => { throw new Error('DISPATCH_CALLER_UNCONFIRMED'); };
+// Production callers survive revisions. Bind both the verified Google subject and
+// the account email. A re-created or staging account must never inherit access.
+const productionCallers = {
+  event: { subject: '112107151319619844897', email: 'td-e-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com' },
+  scheduler: { subject: '107148443351625188909', email: 'td-s-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com' },
+} as const;
 function validate(binding: Binding): void {
   let url: URL;
   try { url = new URL(binding.audience); } catch { return fail(); }
   const service = `urm-dispatch-${binding.buildId.slice(0, 20)}`;
-  if (binding.projectId !== 'urm-app-staging' || !/^[a-f0-9]{40}$/.test(binding.buildId) ||
+  if (binding.projectId === 'urm-app') {
+    if (binding.eventSubject !== productionCallers.event.subject ||
+        binding.schedulerSubject !== productionCallers.scheduler.subject ||
+        ![`https://${service}-747878690617.us-central1.run.app`, `https://${service}-yshbijirxq-uc.a.run.app`].includes(binding.audience)) fail();
+  } else if (binding.projectId !== 'urm-app-staging') fail();
+  if (!/^[a-f0-9]{40}$/.test(binding.buildId) ||
     url.origin !== binding.audience || url.protocol !== 'https:' || url.port ||
     !url.hostname.startsWith(`${service}-`) || !/^[a-z0-9-]+\.(?:[a-z0-9-]+\.)?run\.app$/.test(url.hostname) ||
     !/^[0-9]{10,30}$/.test(binding.eventSubject) || !/^[0-9]{10,30}$/.test(binding.schedulerSubject) ||
@@ -55,7 +66,7 @@ export function observeDispatchCallerAuthorization(binding: Binding,
         const payload = await Promise.race([work, aborted]);
         const now = Date.now(), seconds = Math.floor(now / 1000);
         const subject = route === 'event' ? binding.eventSubject : binding.schedulerSubject;
-        const email = `td-${route === 'event' ? 'e' : 's'}-${binding.buildId.slice(0, 20)}@${binding.projectId}.iam.gserviceaccount.com`;
+        const email = binding.projectId === 'urm-app' ? productionCallers[route].email : `td-${route === 'event' ? 'e' : 's'}-${binding.buildId.slice(0, 20)}@${binding.projectId}.iam.gserviceaccount.com`;
         if (stopped || signal.aborted || owned.signal.aborted || now - started >= timeoutMs || !payload ||
           payload.aud !== audience || !['accounts.google.com', 'https://accounts.google.com'].includes(payload.iss) ||
           payload.sub !== subject || payload.email !== email || payload.email_verified !== true ||

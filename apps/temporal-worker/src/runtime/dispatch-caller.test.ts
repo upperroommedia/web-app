@@ -88,3 +88,36 @@ test('synchronous clock advance and caller cancellation after verification canno
  await expect(auth.verify(header,'event',controller.signal)).rejects.toThrow(/^DISPATCH_CALLER_UNCONFIRMED$/);await auth.drain();
 });
 
+
+describe('production dispatchers use the stable project identities', () => {
+  const accounts = JSON.parse(require('node:fs').readFileSync(
+    require('node:path').resolve(__dirname, '../../../../ops/temporal/request-workers/production-identities.json'), 'utf8'
+  ));
+  const prod = {
+    projectId: 'urm-app', buildId,
+    audience: `https://urm-dispatch-${buildId.slice(0,20)}-yshbijirxq-uc.a.run.app`,
+    eventSubject: accounts.event.uniqueId, schedulerSubject: accounts.scheduler.uniqueId
+  };
+  for (const route of ['event', 'scheduler'] as const) {
+    test(`accepts only the pinned ${route} caller on its route`, async () => {
+      const claims = { ...payload(), aud: prod.audience + (route === 'event' ? '/dispatch' : ''),
+        sub: accounts[route].uniqueId, email: accounts[route].email };
+      const verify = jest.fn().mockResolvedValueOnce(claims);
+      const auth = observeDispatchCallerAuthorization(prod, verify);
+      await expect(auth.verify(header, route, signal())).resolves.toEqual({ kind: route, subject: claims.sub });
+      for (const replacement of [{ sub: binding.eventSubject }, { email: payload().email },
+        { email: accounts[route === 'event' ? 'scheduler' : 'event'].email }, {aud: binding.audience},
+        {email_verified:false}]) {
+        verify.mockResolvedValueOnce({...claims,...replacement});
+        await expect(auth.verify(header, route, signal())).rejects.toThrow('DISPATCH_CALLER_UNCONFIRMED');
+      }
+      await auth.drain();
+    });
+  }
+  test('rejects unknown projects, identities and audiences before checking tokens', () => {
+    for (const invalid of [{projectId:'other'}, {audience:binding.audience}, {eventSubject:binding.eventSubject},
+      {schedulerSubject:binding.schedulerSubject}, {buildId:'f'.repeat(40)}]) {
+      expect(()=>observeDispatchCallerAuthorization({...prod,...invalid},jest.fn())).toThrow('DISPATCH_CALLER_UNCONFIRMED');
+    }
+  });
+});
