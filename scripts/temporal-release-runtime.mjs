@@ -213,6 +213,10 @@ export function pinReleaseCheckouts(
     runtimePins,
   };
 }
+// Production already includes the search kit in firebaseEnvironmentSources.
+export function includeReviewedStagingSearch(config, control) {
+  return config.projectId === 'urm-app-staging' && config.domains.includes('search') && control?.releaseId === config.releaseId;
+}
 export async function assertReleaseRuntimeSource(binding, config, control) {
   const { assertCheckoutSource } = await import(
     pathToFileURL(resolve(binding.runtimeRoot, 'scripts/temporal-deploy-source.mjs')).href
@@ -220,7 +224,7 @@ export async function assertReleaseRuntimeSource(binding, config, control) {
   assertCheckoutSource(binding.runtimeRoot, binding.runtimeCommit, {
     project: config.projectId,
     control,
-    includeStagingSearch: config.domains.includes('search') && control?.releaseId === config.releaseId,
+    includeStagingSearch: includeReviewedStagingSearch(config, control),
     release: config,
   });
 }
