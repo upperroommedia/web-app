@@ -6,7 +6,13 @@ import type { PageSample } from './pageTiming';
 let monitor: FirebasePerformance | undefined;
 
 export async function reportPageTiming(sample: PageSample, isCurrent: () => boolean) {
-  if (isEmulatorMode || firebase.options.projectId !== 'urm-app-staging') return;
+  const project = firebase.options.projectId;
+  if (
+    isEmulatorMode ||
+    (project !== 'urm-app-staging' && project !== 'urm-app') ||
+    project !== process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID
+  )
+    return;
   // Performance starts its own token lookup with a detached promise. Finish
   // registration first so a cancelled navigation rejects only our awaited call.
   if (!monitor) {

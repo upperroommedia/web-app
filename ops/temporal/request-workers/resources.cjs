@@ -140,12 +140,12 @@ function router(plans, dispatch, targets) {
       destination: { cloudRun: { service: id, region, path: '/created' } },
     },
     get dispatchTriggers() {
-      if (production) return [];
       return Object.entries({
         outbox: 'durableJobOutbox',
         commands: 'durableJobCommands',
-        review: 'temporalSandboxListCommitReviewRequests',
-        settlement: 'temporalSandboxListPartialStopPending',
+        ...(production
+          ? {}
+          : { review: 'temporalSandboxListCommitReviewRequests', settlement: 'temporalSandboxListPartialStopPending' }),
       }).map(([key, collection]) => {
         const watch = structuredClone(this.trigger);
         watch.name = parent + '/triggers/urm-due-' + key + '-' + suffix;
@@ -165,7 +165,7 @@ function router(plans, dispatch, targets) {
       assert(new RegExp('^https://' + id + '-[a-z0-9-]+[.]a[.]run[.]app$').test(uri));
       return {
         name: parent + '/jobs/urm-request-recovery-' + suffix,
-        schedule: production ? '* * * * *' : '*/30 * * * *',
+        schedule: '*/30 * * * *',
         timeZone: 'Etc/UTC',
         attemptDeadline: '180s',
         httpTarget: {
@@ -191,14 +191,16 @@ module.exports.wakeQueue = function wakeQueue(binding) {
 
 // Keep concurrent wake requests below the worker's 16 HTTP slots. The
 // worker polls Temporal for the full batch while the first request is open.
-module.exports.stagingWakeQueues = function stagingWakeQueues(buildId) {
+module.exports.stagingWakeQueues = (buildId) => roleWakeQueues('urm-app-staging', buildId);
+module.exports.roleWakeQueues = roleWakeQueues;
+function roleWakeQueues(project, buildId) {
   assert(/^[a-f0-9]{40}$/.test(buildId));
   return [...roles, 'moses'].map((role) => ({
-    name: location('urm-app-staging') + '/queues/urm-wake-' + role + '-' + buildId.slice(0, 12),
+    name: location(project) + '/queues/urm-wake-' + role + '-' + buildId.slice(0, 12),
     rateLimits: { maxDispatchesPerSecond: 4, maxConcurrentDispatches: 12 },
     retryConfig: { maxAttempts: 4, minBackoff: '2s', maxBackoff: '20s', maxDoublings: 3 },
   }));
-};
+}
 
 // Observers can remain in flight during a long poll. Isolate their capacity
 // from role wake requests, which must never queue behind the observers.

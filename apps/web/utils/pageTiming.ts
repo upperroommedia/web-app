@@ -105,13 +105,16 @@ export function milestone(page: Page, point: Milestone, outcome: PageSample['att
     performance.mark?.(sample.name, {
       detail: { duration_ms: Math.round(sample.duration), ...sample.attributes, ...metrics },
     });
-    if (process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID !== 'urm-app-staging' || document.hidden || location.hash) return;
-    // A single, bounded diagnostic line also works when monitoring is blocked.
-    // eslint-disable-next-line no-console -- local aggregate diagnostics on staging only.
-    console.debug(
-      '[urm-perf]',
-      JSON.stringify({ name: sample.name, ms: Math.round(sample.duration), ...sample.attributes, ...metrics })
-    );
+    const project = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID;
+    if ((project !== 'urm-app-staging' && project !== 'urm-app') || document.hidden || location.hash) return;
+    if (project === 'urm-app-staging') {
+      // A single, bounded diagnostic line also works when monitoring is blocked.
+      // eslint-disable-next-line no-console -- local aggregate diagnostics on staging only.
+      console.debug(
+        '[urm-perf]',
+        JSON.stringify({ name: sample.name, ms: Math.round(sample.duration), ...sample.attributes, ...metrics })
+      );
+    }
     void import('./reportPageTiming')
       .then(({ reportPageTiming }) => {
         const isCurrent = () => visit === current && pageFor(location.pathname) === page && !location.hash;

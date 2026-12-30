@@ -4,10 +4,10 @@ const mockToken = jest.fn();
 jest.mock('firebase/installations', () => ({ getInstallations: () => ({}), getToken: () => mockToken() }));
 const mockRecord = jest.fn();
 const mockMonitor = { dataCollectionEnabled: false };
-const mockInitialize = jest.fn(() => mockMonitor);
+const mockInitialize = jest.fn((..._args: unknown[]) => mockMonitor);
 const mockReport = jest.fn();
 jest.mock('firebase/performance', () => ({
-  initializePerformance: () => mockInitialize(),
+  initializePerformance: (...args: unknown[]) => mockInitialize(...args),
   trace: () => ({ record: mockRecord }),
 }));
 jest.mock('../firebase/firebase', () => ({
@@ -65,7 +65,7 @@ test('one bounded sample per milestone includes phase offsets, outcome and sourc
   );
   expect(JSON.stringify(mockReport.mock.calls)).not.toMatch(/private|secret|upperroommedia/);
 });
-test('drops abandoned imports, detail pages, hidden tabs and production uploads', async () => {
+test('drops abandoned imports, detail pages, hidden tabs and unknown projects', async () => {
   beginVisit('/');
   milestone('upload', 'form');
   beginVisit('/admin/sermons/private');
@@ -75,7 +75,7 @@ test('drops abandoned imports, detail pages, hidden tabs and production uploads'
   Object.defineProperty(document, 'hidden', { value: true, configurable: true });
   milestone('upload', 'catalog');
   Object.defineProperty(document, 'hidden', { value: false });
-  process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID = 'urm-app';
+  process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID = 'unknown';
   milestone('upload', 'publishing');
   await new Promise((r) => setImmediate(r));
   expect(mockReport).not.toHaveBeenCalled();
@@ -103,4 +103,38 @@ test('native logging is disabled again even if recording fails', async () => {
     reportPageTiming({ name: 'urm_login_ready', start: 100, duration: 5, metrics: {}, attributes: {} }, () => true)
   ).rejects.toThrow('disabled');
   expect(mockMonitor.dataCollectionEnabled).toBe(false);
+});
+
+test('production submits bounded traces without staging console diagnostics', async () => {
+  process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID = 'urm-app';
+  beginVisit('/');
+  milestone('upload', 'form');
+  await new Promise((r) => setImmediate(r));
+  expect(mockReport).toHaveBeenCalledTimes(1);
+  expect(mockReport.mock.calls[0][0].name).toBe('urm_upload_form');
+  expect(JSON.stringify(mockReport.mock.calls)).not.toMatch(/secret|private|upperroommedia/);
+  expect(console.debug).not.toHaveBeenCalled();
+});
+
+test('requires a matching production Firebase app and disables automatic resource tracing', async () => {
+  const sample = { name: 'urm_login_ready', start: 100, duration: 5, metrics: {}, attributes: {} };
+  process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID = 'urm-app';
+  await jest.isolateModulesAsync(async () => {
+    const { reportPageTiming } = jest.requireActual('./reportPageTiming');
+    const firebase = jest.requireMock('../firebase/firebase');
+    await reportPageTiming(sample, () => true);
+    expect(mockToken).not.toHaveBeenCalled();
+    firebase.default.options.projectId = 'urm-app';
+    firebase.isEmulatorMode = true;
+    await reportPageTiming(sample, () => true);
+    expect(mockToken).not.toHaveBeenCalled();
+    firebase.isEmulatorMode = false;
+    await reportPageTiming(sample, () => true);
+    expect(mockInitialize).toHaveBeenCalledWith(expect.anything(), {
+      instrumentationEnabled: false,
+      dataCollectionEnabled: false,
+    });
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockMonitor.dataCollectionEnabled).toBe(false);
+  });
 });

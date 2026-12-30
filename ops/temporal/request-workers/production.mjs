@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { firebaseResourceEnvironment } from '../../../scripts/temporal-platform.mjs';
 const require = createRequire(import.meta.url);
-const { worker, router, wakeQueue, followQueue } = require('./resources.cjs');
+const { worker, router, wakeQueue, roleWakeQueues, followQueue } = require('./resources.cjs');
 const identities = require('./production-identities.json');
 const projectId = 'urm-app';
 const region = 'us-central1';
@@ -120,6 +120,7 @@ export function prepare({ image, buildId, releaseId, versions, accounts }) {
     dispatcher: disabledDispatcher(plans.find((p) => p.binding.role === 'orchestration')),
     workers: plans.map((p) => worker(p, releaseId)),
     queue: wakeQueue(plans[0].binding),
+    roleQueues: roleWakeQueues(projectId, buildId),
     followQueue: followQueue(plans[0].binding),
     router(targets) {
       return router(
