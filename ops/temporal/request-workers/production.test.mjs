@@ -75,3 +75,65 @@ test('only provider roles mount pinned production credentials', () => {
   for (const name of [...shared, ...sound])
     assert.throws(() => prepare({ ...input, versions: { ...input.versions, [name]: undefined } }));
 });
+
+test('production deadlines use the bound dispatcher, only live collections and isolated queues', () => {
+  const req = createRequire(import.meta.url);
+  const old = process.env.REQUEST_PROJECT;
+  process.env.REQUEST_PROJECT = 'urm-app';
+  const path = req.resolve('./router.cjs');
+  const cached = req.cache[path];
+  delete req.cache[path];
+  try {
+    const { dispatchJob, dueQueries, dispatchDeadline, routedWakeTask, checkTask } = req(path);
+    const { workers, router, roleQueues, dispatcher } = prepare(input);
+    const urls = Object.fromEntries(
+      workers.map((x) => [x.body.labels['urm-role'], 'https://' + x.id + '-example-uc.a.run.app'])
+    );
+    const routes = router(urls);
+    const job = dispatcher.body.template.containers[0].env.find(
+      (x) => x.name === 'TEMPORAL_DISPATCH_RECONCILE_JOB'
+    ).value;
+    assert.equal(dispatchJob(accounts.router.email, input.buildId), job);
+    assert.throws(() => dispatchJob(accounts.scheduler.email, input.buildId));
+    assert.throws(() => dispatchJob(accounts.router.email, '../bad'));
+    assert.equal(routes.recovery('https://' + routes.id + '-example-uc.a.run.app').schedule, '*/30 * * * *');
+    assert.deepEqual(
+      routes.dispatchTriggers.map((t) => t.eventFilters[0].value),
+      ['durableJobOutbox/*', 'durableJobCommands/*']
+    );
+    assert.deepEqual(
+      dueQueries(1000).map((q) => q.from[0].collectionId),
+      ['durableJobOutbox', 'durableJobOutbox', 'durableJobCommands', 'durableJobCommands']
+    );
+    assert.throws(() => dispatchDeadline('temporalSandboxListCommitReviewRequests', {}, 1000));
+    assert.equal(
+      dispatchDeadline(
+        'durableJobCommands',
+        { state: { stringValue: 'dispatching' }, leaseExpiresAt: { integerValue: '70000' } },
+        1000
+      ),
+      71000
+    );
+    assert.equal(roleQueues.length, 7);
+    const parents = new Set();
+    for (const [role, url] of Object.entries({
+      ...urls,
+      moses: 'https://moses-guest.upperroommedia.org/internal/production-youtube',
+    })) {
+      const { parent, task } = routedWakeTask(role, url, input.buildId, accounts.router.email, 1000);
+      assert(roleQueues.some((q) => q.name + '/tasks' === parent && q.rateLimits.maxConcurrentDispatches < 16));
+      assert.equal(task.httpRequest.oidcToken.audience, url);
+      assert.match(parent, /^projects\/urm-app\//);
+      parents.add(parent);
+    }
+    assert.equal(parents.size, 7);
+    const check = checkTask(urls, input.buildId, accounts.router.email, 11000);
+    assert.match(check.parent, /^projects\/urm-app\/locations\/us-central1\/queues\/urm-follow-/);
+    assert.match(check.task.httpRequest.url, /\/reconcile$/);
+  } finally {
+    delete req.cache[path];
+    if (cached) req.cache[path] = cached;
+    if (old === undefined) delete process.env.REQUEST_PROJECT;
+    else process.env.REQUEST_PROJECT = old;
+  }
+});

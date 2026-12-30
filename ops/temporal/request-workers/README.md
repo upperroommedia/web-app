@@ -2,7 +2,7 @@
 
 The Firestore outbox and Temporal Cloud retain ownership of dispatch and workflow state. A separate Eventarc creation event asks the private router to wake the roles needed for the job. The router validates the event against the live job and outbox, then queues short, deduplicated Cloud Tasks requests. No user data is sent to Cloud Tasks. Search and its coordinator can start concurrently. The media queue hosts the audio coordinator, FFmpeg and its activities. Direct YouTube uploads use the separate desktop queue described below. The previous renderer remains available to workflows already started on the legacy queue.
 
-On staging, each validated outbox event schedules an authenticated, deduplicated backlog check 20–30 seconds later. While work is active, the router schedules another check after 30–40 seconds. A complete, quiet publishing history with a single outstanding timer schedules a check just after the timer. Empty namespaces stop the chain. A separate half-hourly scheduler reconciles lost events and failed task chains. Completely missed hints can therefore take up to 30 minutes to recover. Keep the one-minute scheduler until a real scheduled check has invoked the router successfully. Production retains its original schedule.
+Each validated outbox event schedules an authenticated, deduplicated backlog check 20–30 seconds later. While work is active, the router schedules another check after 30–40 seconds. A complete, quiet publishing history with a single outstanding timer schedules a check just after the timer. Empty namespaces stop the chain. A separate half-hourly scheduler reconciles lost events and failed task chains. Completely missed hints can therefore take up to 30 minutes to recover. Keep the one-minute scheduler until a real scheduled check has invoked the router successfully. For a first release keep admission closed until both the authenticated backlog check and dispatcher recovery pass.
 
 ## Deployment
 
@@ -102,19 +102,19 @@ identity under the release operation lock. A committed session can leave
 reusable lock documents. An active session with missing or foreign locks
 requires investigation. Never recreate locks on top of another session.
 
-### Staging dispatcher deadlines
+### Dispatcher deadlines
 
-Keep the two primary Firestore dispatch triggers. Install the four additional
+Keep the two primary Firestore dispatch triggers. Install the two production or four staging
 written-event triggers from `router(...).dispatchTriggers` on the private router.
 The router reads current documents, coalesces deadlines on the existing follow
 queue and queries only for due work at delivery. Acknowledged leases do not
 invoke the dispatcher. Late events cannot restore a superseded deadline.
 The dispatcher still owns every lease, authorization check and Temporal send.
 
-The staging router identity needs only `cloudscheduler.jobs.run` in addition to
+The router identity needs only `cloudscheduler.jobs.run` in addition to
 its existing grants for this recovery path. The project-level permission can
-run other staging schedules too. Use a single-permission custom role. The code
-derives the job ID from the bound dispatcher account. Never accept a job URL,
+run other schedules too. Use a single-permission custom role. The code
+derives the job ID from the pinned build in production and the bound dispatcher account in staging. Never accept a job URL,
 principal or schedule from an event. Check the job URL, OIDC audience and
 service account before enabling. Confirm a real authenticated recovery and
 follow-up before moving the independent sweep to minutes 15 and 45. Restore
@@ -122,13 +122,12 @@ the every-minute sweep before rolling back the router or its grants. Alert on
 `dispatch-recovery-failed` and repeated due checks with no progress. Staging
 settlement work also receives deadline checks until the queue has drained.
 
-### Staging wake queue isolation
+### Wake queue isolation
 
-Before activating the staging router, create the seven queues returned by
-`stagingWakeQueues(REQUEST_BUILD)` in us-central1. Grant the router identity
+Before activating the router, create the seven queues returned by
+`roleWakeQueues(REQUEST_PROJECT, REQUEST_BUILD)` in us-central1. Grant the router identity
 `roles/cloudtasks.enqueuer` on each queue. Verify the queue settings and
 bindings before changing traffic. The router build owns these queues through
 worker rollovers. Search confirmations can hold requests for minutes, so
 search backoff must never delay media, publishing, or control work. Leave
-the shared queue available for in-flight tasks and rollback. The observer
-queue and production routes are unchanged.
+the shared queue available for in-flight tasks and rollback. Keep the observer queue separate. Production preparation leaves all queues paused and empty. Verify private OIDC invocation, deadline delivery and scheduler authentication before opening admission. Never install simulator review or settlement triggers in production.

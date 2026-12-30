@@ -42,10 +42,7 @@ async function metadata(path) {
   return result.text();
 }
 async function readDoc(collection, id, token) {
-  assert(
-    ['durableJobs', 'durableJobOutbox'].includes(collection) ||
-      (!production && Object.hasOwn(dispatchQueues, collection))
-  );
+  assert(['durableJobs', 'durableJobOutbox'].includes(collection) || Object.hasOwn(dispatchQueues, collection));
   if (typeof id !== 'string' || !/^[A-Za-z0-9_.:-]{1,256}$/.test(id) || id === '.' || id === '..')
     throw Error('Invalid document ID');
   const r = await fetch(
@@ -83,7 +80,7 @@ async function handle(h, targets) {
   const work = roles(job.kind.stringValue, queue);
   await Promise.all([
     wake(work, targets, needsObservation(job.kind.stringValue, queue) ? id : undefined),
-    ...(!production && work.length ? [scheduleCheck(targets, Date.now() + 20000)] : []),
+    ...(work.length ? [scheduleCheck(targets, Date.now() + 20000)] : []),
   ]);
 }
 // One named request per role per five-second burst. The task only wakes
@@ -119,11 +116,9 @@ function wakeTask(role, uri, buildId, account, now) {
 // followTask uses wakeTask directly and keeps its independent observer queue.
 function routedWakeTask(role, uri, routerBuild, account, now, workerBuild) {
   const request = wakeTask(role, uri, routerBuild, account, now);
-  if (!production) {
-    const parent = request.parent.replace('/queues/urm-wake-', '/queues/urm-wake-' + role + '-');
-    request.task.name = request.task.name.replace(request.parent, parent);
-    request.parent = parent;
-  }
+  const parent = request.parent.replace('/queues/urm-wake-', '/queues/urm-wake-' + role + '-');
+  request.task.name = request.task.name.replace(request.parent, parent);
+  request.parent = parent;
   if (!workerBuild || workerBuild === routerBuild || role === 'moses') return request;
   assert(!production && /^[a-f0-9]{40}$/.test(workerBuild));
   const routed = uri.replace('-' + routerBuild.slice(0, 12) + '-', '-' + workerBuild.slice(0, 12) + '-');
@@ -336,7 +331,7 @@ async function connect() {
 // One check per time bucket, shared across uploads. A task never starts a
 // workflow. Only the authoritative versioned backlog can wake a worker here.
 function checkTask(targets, buildId, account, due) {
-  assert(!production && Number.isSafeInteger(due) && due > 0);
+  assert(Number.isSafeInteger(due) && due > 0);
   const request = followTask('reconcile', targets, buildId, account);
   const seconds = Math.ceil(due / 10000) * 10;
   request.task.name = request.parent + '/backlog-' + seconds;
@@ -350,11 +345,12 @@ function checkTask(targets, buildId, account, due) {
 const dispatchQueues = {
   durableJobOutbox: 'outbox',
   durableJobCommands: 'commands',
-  temporalSandboxListCommitReviewRequests: 'review',
-  temporalSandboxListPartialStopPending: 'settlement',
+  ...(production
+    ? {}
+    : { temporalSandboxListCommitReviewRequests: 'review', temporalSandboxListPartialStopPending: 'settlement' }),
 };
 function dispatchDeadline(collection, fields, now) {
-  assert(!production && Object.hasOwn(dispatchQueues, collection));
+  assert(Object.hasOwn(dispatchQueues, collection));
   const state = fields?.state?.stringValue;
   if (state !== 'pending' && state !== 'dispatching') return;
   if (collection.startsWith('temporal')) return state === 'pending' ? now + 5000 : undefined;
@@ -364,11 +360,7 @@ function dispatchDeadline(collection, fields, now) {
   return Math.max(now + 10000, Math.min(now + 86400000, due + 1000));
 }
 async function watchDispatch(headers, targets) {
-  assert(
-    !production &&
-      headers['ce-source'] === source &&
-      headers['ce-type'] === 'google.cloud.firestore.document.v1.written'
-  );
+  assert(headers['ce-source'] === source && headers['ce-type'] === 'google.cloud.firestore.document.v1.written');
   const match = /^documents\/([A-Za-z]+)\/([A-Za-z0-9_.:-]{1,256})$/.exec(headers['ce-subject']);
   assert(match && Object.hasOwn(dispatchQueues, match[1]));
   const token = JSON.parse(await metadata('token')).access_token;
@@ -377,7 +369,6 @@ async function watchDispatch(headers, targets) {
   if (due) await scheduleCheck(targets, due, true);
 }
 function dueQueries(now) {
-  assert(!production);
   return Object.keys(dispatchQueues).flatMap((collectionId) => {
     const pending = { fieldFilter: { field: { fieldPath: 'state' }, op: 'EQUAL', value: { stringValue: 'pending' } } };
     const base = { from: [{ collectionId }], select: { fields: [{ fieldPath: '__name__' }] }, limit: 1 };
@@ -402,8 +393,21 @@ function dueQueries(now) {
     }));
   });
 }
+// The production dispatcher is named for the immutable release build. Its
+// service account is stable across releases. Never accept a target from an event.
+function dispatchJob(account, buildId) {
+  let suffix;
+  if (production) {
+    assert.equal(account, 'td-r-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com');
+    assert(/^[a-f0-9]{40}$/.test(buildId));
+    suffix = buildId.slice(0, 20);
+  } else {
+    suffix = /^td-r-([a-f0-9]{20})@urm-app-staging[.]iam[.]gserviceaccount[.]com$/.exec(account)?.[1];
+    assert(suffix);
+  }
+  return 'projects/' + project + '/locations/us-central1/jobs/urm-dispatch-reconcile-' + suffix;
+}
 async function recoverDispatch(targets) {
-  assert(!production);
   const token = JSON.parse(await metadata('token')).access_token;
   const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
   const checks = await Promise.all(
@@ -429,12 +433,8 @@ async function recoverDispatch(targets) {
   // Run the original authenticated job, retaining the dispatcher's caller
   // validation, admission gates and lease ownership. No synthetic events.
   const account = (await metadata('email')).trim();
-  const suffix = /^td-r-([a-f0-9]{20})@urm-app-staging[.]iam[.]gserviceaccount[.]com$/.exec(account)?.[1];
-  assert(suffix);
   const response = await fetch(
-    'https://cloudscheduler.googleapis.com/v1/projects/urm-app-staging/locations/us-central1/jobs/urm-dispatch-reconcile-' +
-      suffix +
-      ':run',
+    'https://cloudscheduler.googleapis.com/v1/' + dispatchJob(account, process.env.REQUEST_BUILD) + ':run',
     {
       method: 'POST',
       headers,
@@ -585,14 +585,14 @@ async function reconcile(targets, buildId) {
   assert(!failed);
   return work.length;
 }
-if (require.main === module || !require.main) {
+if (require.main === module || (!require.main && !module.parent)) {
   const targets = JSON.parse(process.env.REQUEST_TARGETS);
   require('node:http')
     .createServer(async (req, res) => {
       req.resume();
       if ((production || process.env.REQUEST_ENABLED !== undefined) && process.env.REQUEST_ENABLED !== 'true')
         return res.writeHead(503).end();
-      if (!production && req.method === 'POST' && ['/dispatch-watch', '/dispatch-due'].includes(req.url)) {
+      if (req.method === 'POST' && ['/dispatch-watch', '/dispatch-due'].includes(req.url)) {
         try {
           if (req.url === '/dispatch-watch') await watchDispatch(req.headers, targets);
           else await recoverDispatch(targets);
@@ -627,11 +627,10 @@ if (require.main === module || !require.main) {
           }
           const results = await Promise.allSettled([...builds].map((id) => reconcile(targets, id)));
           assert(results.every((r) => r.status === 'fulfilled'));
-          if (!production)
-            await continueChecks(
-              targets,
-              results.some((r) => r.value > 0)
-            );
+          await continueChecks(
+            targets,
+            results.some((r) => r.value > 0)
+          );
           return res.writeHead(204).end();
         } catch {
           console.error(JSON.stringify({ stage: 'reconcile-failed' }));
@@ -651,6 +650,7 @@ if (require.main === module || !require.main) {
     .listen(Number(process.env.PORT || 8080));
 }
 module.exports = {
+  dispatchJob,
   dispatchDeadline,
   dueQueries,
   checkTask,
