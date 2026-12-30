@@ -145,6 +145,19 @@ test('only the two pinned services receive bounded pulses for six deterministic 
   const run = (values) => pulseRequestBootstrap(platform, { projectId, releaseId }, values, () => 'local', send);
   await run(ids);
   assert.equal(sent.length, 2);
+  const attempts = { controls: 0, orchestration: 0 };
+  await pulseRequestBootstrap(platform, { projectId, releaseId }, ids, () => 'local', async url => {
+    const role = url.includes('controls') ? 'controls' : 'orchestration';
+    attempts[role]++;
+    return { status: role === 'orchestration' && attempts[role] === 1 ? 503 : 204 };
+  });
+  assert.deepEqual(attempts, { controls: 1, orchestration: 2 });
+  let forbidden = 0;
+  await assert.rejects(pulseRequestBootstrap(platform, { projectId, releaseId }, ids, () => 'local', async () => {
+    forbidden++;
+    return { status: 403 };
+  }), /WAKE_FAILED/);
+  assert.equal(forbidden, 2);
   await assert.rejects(run(ids.slice(1)), /JOB_ID/);
   platform.workers[0].uri = 'https://example.invalid';
   await assert.rejects(run(ids), /URI/);
