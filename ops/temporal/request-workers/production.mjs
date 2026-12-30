@@ -1,4 +1,5 @@
 // Production preparation only. No triggers, polling, admission changes or provider writes.
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { firebaseResourceEnvironment } from '../../../scripts/temporal-platform.mjs';
@@ -180,4 +181,50 @@ function disabledDispatcher(plan) {
       },
     },
   };
+}
+
+// Build separate revision templates. The operator must verify the disabled
+// generation live, retain its etags and re-read each activated revision. This
+// function never creates triggers, enables queue dispatch or changes admission.
+export function planServingRevisions(input, candidate, registration) {
+  const { workers, router, dispatcher } = prepare(input);
+  assert.equal(candidate.phase, 'disabled-verified');
+  assert.equal(candidate.projectId, projectId);
+  assert.equal(candidate.releaseId, input.releaseId);
+  assert.equal(candidate.image, input.image);
+  assert.equal(candidate.buildId, input.buildId);
+  assert.equal(registration.phase, 'registered-unrouted');
+  assert.equal(registration.buildId, input.buildId);
+  const roles = workers.map((w) => w.body.labels['urm-role']).sort();
+  assert.deepEqual(candidate.workers.map((w) => w.role).sort(), roles);
+  assert.deepEqual(
+    [...registration.queues].sort(),
+    roles.map((role) => 'urm-' + role)
+  );
+  const targets = {};
+  for (const w of workers) {
+    const role = w.body.labels['urm-role'];
+    const pin = candidate.workers.find((p) => p.role === role);
+    assert.equal(pin.name, 'projects/urm-app/locations/us-central1/services/' + w.id);
+    assert.equal(pin.uri, 'https://' + w.id + '-yshbijirxq-uc.a.run.app');
+    assert.equal(pin.planDigest, createHash('sha256').update(JSON.stringify(w.body)).digest('hex'));
+    targets[role] = pin.uri;
+  }
+  const routing = router(targets);
+  for (const { body } of [...workers, routing]) {
+    const flags = body.template.containers[0].env.filter((e) => e.name === 'REQUEST_ENABLED');
+    assert.equal(flags.length, 1);
+    assert.equal(flags[0].value, 'false');
+    flags[0].value = 'true';
+  }
+  const env = dispatcher.body.template.containers[0].env;
+  const flag = env.find((e) => e.name === 'TEMPORAL_DISPATCH_ADMISSION');
+  assert.equal(flag.value, 'disabled');
+  flag.value = 'enabled';
+  env.push(
+    { name: 'TEMPORAL_DISPATCH_AUDIENCE', value: 'https://' + dispatcher.id + '-yshbijirxq-uc.a.run.app' },
+    { name: 'TEMPORAL_DISPATCH_EVENT_SUBJECT', value: identities.event.uniqueId },
+    { name: 'TEMPORAL_DISPATCH_SCHEDULER_SUBJECT', value: identities.scheduler.uniqueId }
+  );
+  return [...workers, routing, dispatcher].map(({ id, body }) => ({ id, template: body.template }));
 }

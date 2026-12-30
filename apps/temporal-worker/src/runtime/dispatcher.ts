@@ -1,6 +1,7 @@
+import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import { TEMPORAL_RELEASE_CONTROL_PATH } from '@upperroom/orchestration/release-admission';
-import type { Firestore, DocumentReference } from 'firebase-admin/firestore';
+import type { Firestore, DocumentReference, Transaction } from 'firebase-admin/firestore';
 import {
   encodeWorkflowIdConflictPolicy,
   encodeWorkflowIdReusePolicy,
@@ -48,6 +49,8 @@ export interface DispatcherOptions {
   batchSize?: number;
   /** Independent HTTP dispatch must obtain each lease under open release admission. */
   requireOpenAdmission?: boolean;
+  /** One job per lease. This mode never scans the general outbox or commands. */
+  bundleBootstrap?: { jobId: string; verify(tx: Transaction): Promise<DurableWorkflowDispatch> };
 }
 // Global admission controls the independent producer. Per-domain ownership remains
 // enforced by native workflows/Activities; already-claimed work still needs release drain.
@@ -105,6 +108,7 @@ export class OutboxDispatcher {
         ? openAuthority((await tx.get(this.options.db.doc(TEMPORAL_RELEASE_CONTROL_PATH))).data())
         : undefined;
       if (this.options.requireOpenAdmission && !authority) return null;
+      const expected = await this.options.bundleBootstrap?.verify(tx);
       const snapshot = await tx.get(ref);
       const value = snapshot.data() as OutboxRecord | undefined;
       const now = this.now();
@@ -117,6 +121,15 @@ export class OutboxDispatcher {
         (value.leaseExpiresAt ?? 0) > now
       )
         return undefined;
+      if (expected) {
+        if (
+          value.jobId !== this.options.bundleBootstrap?.jobId ||
+          value.projectId !== this.options.projectId ||
+          !value.dispatch ||
+          !isDeepStrictEqual(value.dispatch, expected)
+        )
+          throw new Error('BOOTSTRAP_OUTBOX_CHANGED');
+      }
       const project = value.dispatch?.ref.projectId ?? value.ref?.projectId ?? value.projectId;
       if (project !== this.options.projectId) throw new Error('OUTBOX_PROJECT_MISMATCH');
       const token = randomUUID();
@@ -145,6 +158,14 @@ export class OutboxDispatcher {
       async (tx) => {
         const current = (await tx.get(lease.ref)).data() as OutboxRecord | undefined;
         if (!this.ownsLease(lease, current)) throw new Error('OUTBOX_LEASE_EXPIRED');
+        if (this.options.bundleBootstrap) {
+          const expected = await this.options.bundleBootstrap.verify(tx);
+          if (
+            !isDeepStrictEqual(expected, current?.dispatch) ||
+            !isDeepStrictEqual(current?.dispatch, lease.value.dispatch)
+          )
+            throw new Error('BOOTSTRAP_OUTBOX_CHANGED');
+        }
         if (lease.authority) {
           const authority = openAuthority((await tx.get(this.options.db.doc(TEMPORAL_RELEASE_CONTROL_PATH))).data());
           if (authority?.releaseId !== lease.authority.releaseId || authority.revision !== lease.authority.revision)
@@ -327,7 +348,22 @@ export class OutboxDispatcher {
     else if (value.action === 'cancel') await handle.cancel();
     else throw new Error('COMMAND_SIGNAL_REQUIRED');
   }
+  async dispatchBootstrap(): Promise<void> {
+    const bootstrap = this.options.bundleBootstrap;
+    if (!bootstrap || this.options.requireOpenAdmission || !/^job-[0-9a-f]{48}$/.test(bootstrap.jobId))
+      throw new Error('INVALID_BOOTSTRAP_MODE');
+    const lease = await this.claim(this.options.db.collection('durableJobOutbox').doc(bootstrap.jobId));
+    if (!lease) return;
+    try {
+      await this.send(lease);
+      if (!(await this.settle(lease, 'acknowledged'))) throw new Error('BOOTSTRAP_LEASE_CHANGED');
+    } catch (error) {
+      await this.settle(lease, 'retry');
+      throw error;
+    }
+  }
   async tick(signal?: AbortSignal): Promise<void> {
+    if (this.options.bundleBootstrap) throw new Error('BOOTSTRAP_SCAN_FORBIDDEN');
     this.healthy = false;
     if (
       this.options.requireOpenAdmission &&

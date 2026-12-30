@@ -1,8 +1,5 @@
-import { logger } from 'firebase-functions/v2';
-import {
-  beforeUserCreated,
-  beforeUserSignedIn,
-} from "firebase-functions/v2/identity";
+import * as logger from 'firebase-functions/logger';
+import { beforeUserCreated, beforeUserSignedIn } from 'firebase-functions/v2/identity';
 
 const ADMIN_ROLE = 'admin';
 const DEFAULT_ROLE = 'user';
@@ -36,42 +33,65 @@ const isAllowlistedStagingEmail = (email: string | null | undefined): boolean =>
 const resolveRoleForUser = (email: string | null | undefined, emailVerified: boolean | undefined): string =>
   emailVerified === true && isAllowlistedStagingEmail(email) ? ADMIN_ROLE : DEFAULT_ROLE;
 
-const setUserRoleOnCreate = beforeUserCreated((event) => {
-  const email = event.data?.email;
-  const role = resolveRoleForUser(email, event.data?.emailVerified);
-  logger.info('Setting user role on create', {
-    email,
-    role,
-    projectId: getProjectId(),
-  });
-  // Return the custom claims to be set on the user
-  // This will be merged with the user's existing data
-  return {
-    customClaims: {
-      role,
-    }
-  };
-});
-
-const setUserRoleOnSignIn = beforeUserSignedIn((event) => {
-  const email = event.data?.email;
-  if (!isAllowlistedStagingEmail(email)) {
-    return;
+// Only an unexpected error needs the shared reporting SDK on this path.
+async function reportIdentityError(error: unknown): Promise<never> {
+  try {
+    const { captureFunctionsExceptionAndFlush } = await import('./sentry');
+    await captureFunctionsExceptionAndFlush(error);
+  } catch {
+    logger.error('Identity error reporting failed');
   }
+  throw error;
+}
 
-  const role = resolveRoleForUser(email, event.data?.emailVerified);
-  logger.info('Ensuring verified staging role on sign-in', {
-    email,
-    role,
-    projectId: getProjectId(),
-  });
+function withIdentityReporting<T>(apply: () => T): T | Promise<never> {
+  try {
+    return apply();
+  } catch (error) {
+    return reportIdentityError(error);
+  }
+}
 
-  return {
-    customClaims: {
+const setUserRoleOnCreate = beforeUserCreated((event) =>
+  withIdentityReporting(() => {
+    const email = event.data?.email;
+    const role = resolveRoleForUser(email, event.data?.emailVerified);
+    logger.info('Setting user role on create', {
+      email,
       role,
-    },
-  };
-});
+      projectId: getProjectId(),
+    });
+    // Return the custom claims to be set on the user
+    // This will be merged with the user's existing data
+    return {
+      customClaims: {
+        role,
+      },
+    };
+  })
+);
+
+const setUserRoleOnSignIn = beforeUserSignedIn((event) =>
+  withIdentityReporting(() => {
+    const email = event.data?.email;
+    if (!isAllowlistedStagingEmail(email)) {
+      return;
+    }
+
+    const role = resolveRoleForUser(email, event.data?.emailVerified);
+    logger.info('Ensuring verified staging role on sign-in', {
+      email,
+      role,
+      projectId: getProjectId(),
+    });
+
+    return {
+      customClaims: {
+        role,
+      },
+    };
+  })
+);
 
 export default setUserRoleOnCreate;
 export { setUserRoleOnSignIn };

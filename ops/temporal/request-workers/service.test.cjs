@@ -88,3 +88,93 @@ test('staging worker authority is scoped to one live revision and application ch
   }
   await assert.rejects(setup('urm-app').check());
 });
+
+test('a bootstrap wake cannot grant normal polling, other jobs, or an unbounded maintenance window', async () => {
+  const project = 'urm-app',
+    releaseId = '12345678-1234-4123-8123-123456789abc',
+    buildId = 'a'.repeat(40);
+  const { bootstrapTargets, bootstrapWindow, bootstrapActivities } = runInNewContext(
+    source.slice(0, source.indexOf('const server = createServer')) +
+      '\n({bootstrapTargets,bootstrapWindow,bootstrapActivities})',
+    {
+      require,
+      process: {
+        env: { FIREBASE_PROJECT_ID: project, REQUEST_RELEASE_ID: releaseId, TEMPORAL_TASK_QUEUES: 'urm-orchestration' },
+      },
+    }
+  );
+  const control = {
+    schemaVersion: 1,
+    revision: 2,
+    admission: 'paused',
+    releaseId,
+    domains: Object.fromEntries(
+      ['accounts', 'media', 'images', 'publishing', 'search', 'emails', 'bundles'].map((k) => [
+        k,
+        { owner: 'temporal', admission: 'paused' },
+      ])
+    ),
+  };
+  const state = {
+    releaseId,
+    phase: 'backend-ready',
+    controlRevision: 2,
+    compatibilityCommit: buildId,
+    workerBuildId: buildId,
+  };
+  const op = {
+    operationId: releaseId,
+    releaseId,
+    action: 'bootstrap-bundles',
+    operatorIdentity: { runtimeCommit: buildId, resourceBinding: { workerHosting: 'cloud-run-request-services' } },
+  };
+  const targets = bootstrapTargets(releaseId),
+    t = targets[0];
+  const { BUNDLE_TYPES, bootstrapRequestId } = await import('../../../scripts/temporal-bootstrap-bundles.mjs');
+  assert.deepEqual(
+    Array.from(targets, (t) => t.requestId),
+    BUNDLE_TYPES.map((type) => bootstrapRequestId(releaseId, type))
+  );
+  const job = {
+    projectId: project,
+    kind: 'bundle.regenerate',
+    requestedBy: 'system:firebase-event',
+    entity: { type: 'bundle', id: t.type },
+    ...t,
+  };
+  let created = Date.now() - 1000;
+  const tx = {
+    getAll: async () => [control, state, op].map((v) => ({ data: () => v, createTime: { toMillis: () => created } })),
+    get: async () => ({ data: () => job }),
+  };
+  const verify = () => bootstrapWindow(tx, { doc: (k) => k }, { buildId }, releaseId, t);
+  const dispatch = await verify();
+  assert.equal(dispatch.workflowId, t.workflowId);
+  for (const [obj, key, change] of [
+    [control, 'admission', 'open'],
+    [state, 'phase', 'complete'],
+    [op, 'action', 'open'],
+    [state, 'workerBuildId', 'stale'],
+    [job, 'requestId', 'forged'],
+    [job, 'kind', 'sermon.publish'],
+    [control.domains.media, 'owner', 'legacy'],
+  ]) {
+    const prev = obj[key];
+    obj[key] = change;
+    await assert.rejects(verify());
+    obj[key] = prev;
+  }
+  let count = 0;
+  const allowed = bootstrapActivities(
+    { regenerateBundle: () => count++, publish: () => assert.fail() },
+    targets,
+    verify,
+    () => t.workflowId
+  );
+  assert.deepEqual(Object.keys(allowed), ['regenerateBundle']);
+  await allowed.regenerateBundle(dispatch.ref);
+  await assert.rejects(allowed.regenerateBundle({ ...dispatch.ref, jobId: targets[1].jobId }));
+  created -= 900000;
+  await assert.rejects(allowed.regenerateBundle(dispatch.ref));
+  assert.equal(count, 1);
+});

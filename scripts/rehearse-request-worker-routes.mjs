@@ -1,4 +1,5 @@
 // No remote address, credentials, provider code or Firebase state.
+import { registerEmptyQueues } from './temporal-request-registration.mjs';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
@@ -34,50 +35,52 @@ try {
   });
   const roles = ['controls', 'email', 'images', 'search', 'media', 'orchestration'];
   const first = process.argv.includes('--first-production');
-  for (const buildId of first ? [next] : [old, next])
-    for (const role of roles) {
-      const deploymentName =
-        'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + (first ? 'production' : 'staging');
-      const version = { buildId, deploymentName },
-        workflow = ['media', 'orchestration'].includes(role);
-      const w = await Worker.create({
-        connection: env.nativeConnection,
-        namespace,
-        taskQueue: 'urm-' + role,
-        ...(workflow ? { workflowBundle: { code: bundle.code } } : {}),
-        activities: {
-          independentActivityMarker: async () => {
-            calls.push([buildId, role]);
-            return buildId;
-          },
-        },
-        workerDeploymentOptions: { version, useWorkerVersioning: true, defaultVersioningBehavior: 'PINNED' },
-        shutdownGraceTime: '2 seconds',
-        shutdownForceTime: '6 seconds',
-      });
-      workers.push({ w, done: w.run().catch((e) => failures.push(e)) });
-      for (let i = 0; ; ++i) {
-        try {
-          const r = await service.describeWorkerDeploymentVersion({ namespace, deploymentVersion: version });
-          if (r.workerDeploymentVersionInfo?.taskQueueInfos?.length === (workflow ? 2 : 1)) break;
-        } catch (e) {
-          if (e.code !== 5) throw e;
-        }
-        if (i === 200) throw new Error('Registration timeout ' + role);
-        await sleep(100);
-      }
-      if (buildId === old) {
-        const { conflictToken } = await service.describeWorkerDeployment({ namespace, deploymentName });
-        await service.setWorkerDeploymentCurrentVersion({
+  async function startWorkers() {
+    for (const buildId of first ? [next] : [old, next])
+      for (const role of roles) {
+        const deploymentName =
+          'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + (first ? 'production' : 'staging');
+        const version = { buildId, deploymentName },
+          workflow = ['media', 'orchestration'].includes(role);
+        const w = await Worker.create({
+          connection: env.nativeConnection,
           namespace,
-          deploymentName,
-          buildId,
-          identity: 'rehearsal',
-          conflictToken,
+          taskQueue: 'urm-' + role,
+          ...(workflow ? { workflowBundle: { code: bundle.code } } : {}),
+          activities: {
+            independentActivityMarker: async () => {
+              calls.push([buildId, role]);
+              return buildId;
+            },
+          },
+          workerDeploymentOptions: { version, useWorkerVersioning: true, defaultVersioningBehavior: 'PINNED' },
+          shutdownGraceTime: '2 seconds',
+          shutdownForceTime: '80 seconds',
         });
+        workers.push({ w, done: w.run().catch((e) => failures.push(e)) });
+        for (let i = 0; ; ++i) {
+          try {
+            const r = await service.describeWorkerDeploymentVersion({ namespace, deploymentVersion: version });
+            if (r.workerDeploymentVersionInfo?.taskQueueInfos?.length === (workflow ? 2 : 1)) break;
+          } catch (e) {
+            if (e.code !== 5) throw e;
+          }
+          if (i === 200) throw new Error('Registration timeout ' + role);
+          await sleep(100);
+        }
+        if (buildId === old) {
+          const { conflictToken } = await service.describeWorkerDeployment({ namespace, deploymentName });
+          await service.setWorkerDeploymentCurrentVersion({
+            namespace,
+            deploymentName,
+            buildId,
+            identity: 'rehearsal',
+            conflictToken,
+          });
+        }
       }
-    }
-  let paused = false;
+  }
+  let paused = first;
   const start = async (wait = false, role = 'controls', queue = 'orchestration') => {
     assert(!paused);
     const h = await env.client.workflow.start('independentActivityProbe', {
@@ -144,13 +147,27 @@ try {
     console.log('verified six routes', to.slice(0, 12), interrupted ? 'after lost reply' : '');
   };
   if (first) {
+    const receipt = await registerEmptyQueues({
+      connection: conn,
+      namespace,
+      buildId: next,
+      operationId: randomUUID(),
+      checkWindow: async () => {
+        assert(paused);
+        assert.equal(workers.length, 0);
+      },
+    });
+    assert.equal(receipt.phase, 'registered-unrouted');
     await move(null, next, true);
+    assert.equal(calls.length, 0);
+    await startWorkers();
     for (const role of roles) assert.equal(await (await start(false, role)).result(), next);
     assert.equal(await (await start(false, 'media', 'media')).result(), next);
     assert.equal(calls.length, 7);
     assert.deepEqual(failures, []);
     console.log('Initial registration recovered all six production-shaped routes and executed seven activities.');
   } else {
+    await startWorkers();
     const protectedRun = await start(true);
     await move(old, next, true);
     await pin(protectedRun, old);

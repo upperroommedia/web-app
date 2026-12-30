@@ -229,9 +229,20 @@ if (action === 'plan') {
 if (!args.includes('--apply'))
   throw new Error('Remote release operations require explicit --apply; use plan for offline review');
 const resourceBinding = loadReleaseResourceBinding(config);
-// Candidate resource validation cannot authorize mutation through the pool or Kubernetes path.
-if (resourceBinding.workerHosting === 'cloud-run-request-services')
-  throw new Error('REQUEST_SERVICE_CUTOVER_REQUIRES_VERIFIED_ACTIVATION');
+const requestHosting = resourceBinding.workerHosting === 'cloud-run-request-services';
+const requestController = requestHosting ? await import('./temporal-request-activation.mjs') : undefined;
+let requestSetup;
+if (requestHosting) {
+  // Never fall through to App Hosting, pool setup, or Kubernetes worker commands.
+  if (!['freeze-ui','compatibility-ready','drain','provider-usage-ready','workers-ready','take-ownership',
+    'backend-ready','bootstrap-bundles','rollout-ui','open','pause','resume','rollback-ui','restore-reviewed-ui'].includes(action))
+    throw new Error('REQUEST_SERVICE_CUTOVER_REQUIRES_VERIFIED_ACTIVATION');
+  const review = JSON.parse(await readFile(config.promotionApprovalEvidence,'utf8'));
+  if(action==='freeze-ui') validatePromotionApproval(config,review);
+  const peer = await readFile(config.platformPeerConfig);
+  if(hash(peer)!==resourceBinding.peerConfigSHA256)throw new Error('RELEASE_PEER_CHANGED');
+  requestSetup=requestController.requestInputs(config,await readBoundPlatform(),JSON.parse(peer),review);
+}
 async function readBoundPlatform() {
   const bytes = await readFile(config.platformConfig);
   if (hash(bytes) !== resourceBinding.platformConfigSHA256)
@@ -586,6 +597,38 @@ await runWithCleanup(
           if (hash(platformBytes) !== resourceBinding.platformConfigSHA256)
             throw new Error('WORKER_READINESS_PLATFORM_CHANGED');
           const configuredPlatform = JSON.parse(platformBytes.toString('utf8'));
+          if (requestHosting) {
+            validateWorkerCoverage(config, configuredPlatform);
+            const check = async (tx) => {
+              const [c,s,l]=await tx.getAll(controlRef,stateRef,lockRef);
+              assertNativeSnapshot(expectedAuthority.control,c);
+              assertNativeSnapshot(expectedAuthority.state,s);
+              assertNativeSnapshot(ownedOperation,l);
+              if(l.get('operationId')!==operationId || l.get('bindingDigest')!==bindingDigest)
+                throw new Error('REQUEST_OPERATION_CHANGED');
+              const control=validateControl(c.data());
+              if(control.admission!=='paused'||RELEASE_DOMAINS.some(k=>control.domains[k].admission!=='paused'))
+                throw new Error('REQUEST_ADMISSION_CHANGED');
+              return {control,state:s.data(),operation:l.data()};
+            };
+            const path = key => firestore.doc('_control/temporalRequestActivation-'+config.releaseId+'-'+key);
+            if(action==='workers-ready'&&state.phase==='provider-usage-ready') cloudWorkerProbePending=true;
+            return requestController.ensureRequestWorkers({
+              inputs:requestSetup,action,operationId,state,api,
+              guard:()=>firestore.runTransaction(check,{readOnly:true}),
+              read:async key=>{
+                const row=await path(key).get();
+                if(!row.exists)return;
+                if(!row.createTime.isEqual(row.updateTime))throw new Error('REQUEST_ACTIVATION_JOURNAL_CHANGED');
+                return row.data();
+              },
+              save:(key,value)=>firestore.runTransaction(async tx=>{
+                if(action!=='workers-ready'||state.phase!=='provider-usage-ready')throw new Error('REQUEST_ACTIVATION_NOT_OWNED');
+                await check(tx);
+                tx.create(path(key),value);
+              },{maxAttempts:1}),
+            });
+          }
           if (configuredPlatform.workerHosting === 'cloud-run') {
             validateWorkerCoverage(config, configuredPlatform);
             if (!workerReadiness) throw new Error('CLOUD_RUN_WAKE_READINESS_INPUT_REQUIRED');
@@ -834,7 +877,34 @@ await runWithCleanup(
           }
           return platform;
         }
+        async function publishRequestUi(from,to) {
+          const journal=firestore.doc('_control/temporalHostingAttempt-'+operationId);
+          const check=async tx=>{
+            const [c,s,l]=await tx.getAll(controlRef,stateRef,lockRef);
+            assertNativeSnapshot(expectedAuthority.control,c);
+            assertNativeSnapshot(expectedAuthority.state,s);
+            assertNativeSnapshot(ownedOperation,l);
+            requirePaused(validateControl(c.data()));
+          };
+          cloudIdentityPending=true;
+          const result=await requestController.publishClassic({
+            from,to,config,operationId,api,
+            guard:()=>firestore.runTransaction(check,{readOnly:true}),
+            save:value=>firestore.runTransaction(async tx=>{await check(tx);tx.create(journal,value)},{maxAttempts:1}),
+            read:async()=>{const row=await journal.get();if(!row.exists)return;
+              if(!row.createTime.isEqual(row.updateTime))throw new Error('REQUEST_HOSTING_JOURNAL_CHANGED');
+              return row.data();}
+          });
+          return result;
+        }
         async function verifyUiCommit(checkpoint, { requireFrozen = false } = {}) {
+          if(requestHosting){
+            const live=await requestController.verifyClassicHosting({api,config,receipt:requestSetup.classic,requireDomain:requireFrozen});
+            const traffic=await appApi(parent+'/traffic');
+            if(live.uiBuild!==checkpoint.uiBuild||live.uiRollout!==checkpoint.uiRollout||traffic.rolloutPolicy?.disabled!==true||
+              proofDigest(traffic.current)!==proofDigest(checkpoint.savedUiTraffic)) throw new Error('REQUEST_HOSTING_DRIFT');
+            return;
+          }
           const expectedBuild = checkpoint.uiBuild;
           const readServingTraffic = async () => {
             const traffic = await appApi(`${parent}/traffic`);
@@ -873,6 +943,7 @@ await runWithCleanup(
             throw new Error('This release does not own the control/checkpoint document');
           const checkpoint = state.data();
           if (
+            (requestHosting && checkpoint.requestSnapshotSHA256!==config.requestSnapshotSHA256) ||
             checkpoint.mode !== config.mode ||
             checkpoint.compatibilityCommit !== config.compatibilityCommit ||
             checkpoint.mosesActivationPolicySHA256 !== (config.mosesActivation ? proofDigest(config.mosesActivation) : undefined) ||
@@ -1077,6 +1148,14 @@ await runWithCleanup(
               if (currentState.data().phase !== 'backend-ready' || !update.bundleBootstrapProof)
                 throw new Error('Bundle checkpoint requires current backend-ready and complete artifact proof');
               await confirmBundleProofInTransaction(tx, firestore, update.bundleBootstrapProof, config.projectId);
+            }
+            if(phase==='complete' && requestHosting){
+              const direct=firestore.doc('_control/directMoses');
+              const route=await tx.get(direct);
+              if(route.exists) {
+                if(!currentState.get('completedAt')||route.get('releaseId')!==config.releaseId||route.get('buildId')!==config.compatibilityCommit)
+                  throw new Error('REQUEST_MOSES_ROUTE_ALREADY_EXISTS');
+              } else tx.create(direct,{releaseId:config.releaseId,buildId:config.compatibilityCommit,operationId});
             }
             workerFence?.assertFresh();
             transitionPending = true;
@@ -1290,6 +1369,10 @@ await runWithCleanup(
         if (action === 'freeze-ui') {
           if (config.environment === 'production')
             validatePromotionApproval(config, JSON.parse(await readFile(config.promotionApprovalEvidence, 'utf8')));
+          if(requestHosting){
+            const {checkProductionSnapshot}=await import('./temporal-production-preflight.mjs');
+            await checkProductionSnapshot(requestSetup.snapshot,api,config.compatibilityCommit);
+          }
           const traffic = await appApi(`${parent}/traffic`);
           if (!traffic.rolloutPolicy || traffic.reconciling || !traffic.etag)
             throw new Error('A stable automatic rollout policy and etag are required');
@@ -1376,6 +1459,7 @@ await runWithCleanup(
                 mode: config.mode,
                 domains: config.domains,
                 phase: 'freezing-ui',
+                ...(requestHosting?{requestSnapshotSHA256:config.requestSnapshotSHA256}:{}),
                 savedRolloutPolicy: traffic.rolloutPolicy,
                 savedUiTraffic: traffic.current,
                 appHostingFreezeRequestId: requestId,
@@ -2369,8 +2453,10 @@ await runWithCleanup(
             await transition(control.revision, 'workers-ready', {
               workerBuildId: platform.workerBuildId,
               ...(platform.workerWakeReceiptsSHA256 ? { workerWakeReceiptsSHA256: platform.workerWakeReceiptsSHA256 } : {}),
+              ...(requestHosting?{requestActivation:platform.requestActivation}:{}),
               workersVerifiedAt: Date.now(),
             });
+            if(requestHosting)cloudWorkerProbePending=false;
           } else if (action === 'take-ownership') {
             requirePhase(state, ['workers-ready']);
             await queuesEmpty();
@@ -2663,6 +2749,12 @@ await runWithCleanup(
           } else if (action === 'rollout-ui') {
             requirePhase(state, [requiredPreUiPhase(config), 'ui-rollout-started']);
             await verifyYouTubeActivation(control, state);
+            if(requestHosting){
+              const classic=await publishRequestUi(requestSetup.classic.previousVersion,requestSetup.classic);
+              await transition(control.revision,'ui-ready',{...classic,uiVerifiedAt:Date.now()});
+              cloudIdentityPending=false;
+              return;
+            }
             if (state.phase === 'ui-rollout-started' && !state.uiRolloutIdentity)
               throw new Error(
                 'Old rollout checkpoint lacks immutable identity; read-only reconciliation required before adopting it'
@@ -2722,6 +2814,19 @@ await runWithCleanup(
               throw new Error('Pre-open smoke evidence changed while verifying the release');
             // verifyReleaseWorkers checks the media workflow and activity registrations
             // and the consumed bundle on this exact staging deployment before opening.
+            if(requestHosting){
+              const readiness=await evidence(config.smokeEvidence,control.revision,{
+                requestSnapshotSHA256:config.requestSnapshotSHA256,
+                dispatchTriggersVerified:true,deadlineRecoveryVerified:true,mosesWakeVerified:true,
+                offlineRecoveryVerified:true,searchVerified:true,rollbackVerified:true,zeroMinimumVerified:true
+              });
+              if(proofDigest(validatePreopenSmoke(readiness))!==preopenSmokeSHA256)
+                throw new Error('REQUEST_SMOKE_DRIFT');
+              await requestController.verifyWakeQueues(api,platform,requestSetup);
+              await transition(control.revision,'complete',{openedAt:Date.now(),completedAt:Date.now(),preopenSmokeSHA256},
+                {admission:'open',domains,mediaWorkflowReleaseId:config.releaseId});
+              return;
+            }
             const mediaWorkflow = config.projectId === 'urm-app-staging' && platform.workerHosting === 'cloud-run'
               ? { mediaWorkflowReleaseId: config.releaseId } : {};
             await transition(control.revision, 'open', { openedAt: Date.now(), preopenSmokeSHA256 },
@@ -2806,6 +2911,13 @@ await runWithCleanup(
             await transition(control.revision, phase, { resumedAt: Date.now() });
           } else if (action === 'restore-reviewed-ui') {
             requirePhase(state, ['paused-for-recovery']);
+            if(requestHosting){
+              if(state.rollbackUiBuild!==requestSetup.classic.maintenance.version)throw new Error('REQUEST_ROLLBACK_REQUIRED');
+              const live=await publishRequestUi(state.rollbackUiBuild,requestSetup.classic);
+              await transition(control.revision,'ui-ready',{...live,reviewedUiRestoredAt:Date.now(),rollbackUiBuild:null});
+              cloudIdentityPending=false;
+              return;
+            }
             await restoreReviewedUiRecovery({
               parent,
               uiCommit: config.uiCommit,
@@ -2817,6 +2929,14 @@ await runWithCleanup(
             });
             await transition(control.revision, 'ui-ready', { reviewedUiRestoredAt: Date.now() });
           } else if (action === 'rollback-ui') {
+            if(requestHosting){
+              requirePhase(state,['paused-for-recovery']);
+              if(state.uiBuild!==requestSetup.classic.version)throw new Error('REQUEST_REVIEWED_UI_REQUIRED');
+              const restored=await publishRequestUi(state.uiBuild,requestSetup.classic.maintenance);
+              await transition(control.revision,'paused-for-recovery',{rollbackUiBuild:restored.uiBuild});
+              cloudIdentityPending=false;
+              return;
+            }
             // Keep Temporal ownership and pinned workers. Old UI stays read-only until an explicit compatible recovery release.
             const previous = state.savedUiTraffic?.splits?.find((split) => split.percent === 100)?.build;
             if (!previous) throw new Error('No saved known-good UI build is available');

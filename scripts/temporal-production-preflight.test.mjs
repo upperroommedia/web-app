@@ -15,9 +15,10 @@ test('only a human same-repository staging merge of the approved tree starts pre
     base,
     tree,
     sourceTree: tree,
+    parents: [base, tree],
     event: { repository: repo, forced: false, after: head, before: base, ref: 'refs/heads/main', sender: { id: 8 } },
     pr: {
-      head: { ref: 'staging', repo },
+      head: { ref: 'staging', sha: tree, repo },
       base: { ref: 'main', repo },
       merged: true,
       merge_commit_sha: head,
@@ -32,6 +33,9 @@ test('only a human same-repository staging merge of the approved tree starts pre
     (x) => (x.event.forced = true),
     (x) => (x.event.before = head),
     (x) => (x.sourceTree = base),
+    (x) => (x.parents = [base]),
+    (x) => (x.parents = [tree, base]),
+    (x) => (x.pr.head.sha = head),
     (x) => (x.actor = 7),
     (x) => (x.pr.merged_by.type = 'Bot'),
   ]) {
@@ -165,6 +169,17 @@ function fixture() {
   };
   return { input, api };
 }
+test('the merge check rejects stale service snapshots before contacting Google', async () => {
+  const { input, api } = fixture();
+  const unexpected = () => assert.fail('unexpected remote read');
+  await assert.rejects(checkProductionSnapshot(input, unexpected, ''), /match/);
+  await assert.rejects(checkProductionSnapshot(input, unexpected, base), /Stale production/);
+  await assert.rejects(checkProductionSnapshot(input, unexpected, head), /Stale staging/);
+  input.staging.workerBuildId = head;
+  for (const row of Object.values(input.staging.workers))
+    row.revision = row.revision.replace(base.slice(0, 12), head.slice(0, 12));
+  assert.equal((await checkProductionSnapshot(input, api, head)).build, head);
+});
 test('preflight checks all eight private services, nine queues and both ends of the freeze', async () => {
   const { input, api } = fixture();
   assert.equal((await checkProductionSnapshot(input, api)).services, 8);

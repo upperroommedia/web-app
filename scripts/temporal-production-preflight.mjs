@@ -11,7 +11,7 @@ const hosting =
 const cloud = 'https://run.googleapis.com/v2/';
 const tasks = 'https://cloudtasks.googleapis.com/v2/' + area + '/queues/';
 
-export function verifyMerge({ pr, event, head, base, tree, sourceTree, actor }) {
+export function verifyMerge({ pr, event, head, base, parents, tree, sourceTree, actor }) {
   assert.match(head, /^[0-9a-f]{40}$/);
   assert.match(base, /^[0-9a-f]{40}$/);
   assert.equal(event.repository.id, 457572675);
@@ -19,6 +19,8 @@ export function verifyMerge({ pr, event, head, base, tree, sourceTree, actor }) 
   assert.equal(event.forced, false);
   assert.equal(event.before, base);
   assert.equal(event.after, head);
+  assert.match(pr.head.sha, /^[0-9a-f]{40}$/);
+  assert.deepEqual(parents, [base, pr.head.sha]);
   assert.equal(pr.merged, true);
   assert.equal(pr.merge_commit_sha, head);
   assert.equal(pr.base.repo.id, 457572675);
@@ -32,7 +34,12 @@ export function verifyMerge({ pr, event, head, base, tree, sourceTree, actor }) 
   assert.equal(tree, sourceTree);
 }
 
-export async function checkProductionSnapshot(input, api) {
+export async function checkProductionSnapshot(input, api, expectedSource) {
+  if (expectedSource !== undefined) {
+    assert.match(expectedSource, /^[0-9a-f]{40}$/);
+    assert.equal(input.production.workerBuildId, expectedSource, 'Stale production worker snapshot');
+    assert.equal(input.staging.workerBuildId, expectedSource, 'Stale staging worker snapshot');
+  }
   const { production, staging, previousBuild, router, dispatcher } = input;
   validateRequestPlatforms(production, staging);
   const build = production.workerBuildId,
@@ -111,5 +118,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const input = JSON.parse(readFileSync(process.argv[2], 'utf8'));
   const token = execFileSync('gcloud', ['auth', 'print-access-token'], { encoding: 'utf8' }).trim();
   const api = createReleaseApi({ getAccessToken: () => token });
-  console.log(await checkProductionSnapshot(input, api));
+  const expectedSource = process.env.GITHUB_ACTIONS === 'true' ? process.env.VERIFIED_STAGING_SHA ?? '' : undefined;
+  console.log(await checkProductionSnapshot(input, api, expectedSource));
 }

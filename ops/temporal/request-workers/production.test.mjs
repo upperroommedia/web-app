@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { prepare } from './production.mjs';
+import { prepare, planServingRevisions } from './production.mjs';
 const accounts = createRequire(import.meta.url)('./production-identities.json');
 const input = {
   accounts,
@@ -136,4 +137,42 @@ test('production deadlines use the bound dispatcher, only live collections and i
     if (old === undefined) delete process.env.REQUEST_PROJECT;
     else process.env.REQUEST_PROJECT = old;
   }
+});
+
+test('serving revisions require a matching plan and registration and retain zero minimums', () => {
+  const { workers } = prepare(input);
+  const candidate = {
+    ...input,
+    projectId: 'urm-app',
+    phase: 'disabled-verified',
+    workers: workers.map((w) => ({
+      name: 'projects/urm-app/locations/us-central1/services/' + w.id,
+      uri: 'https://' + w.id + '-yshbijirxq-uc.a.run.app',
+      planDigest: createHash('sha256').update(JSON.stringify(w.body)).digest('hex'),
+      role: w.body.labels['urm-role'],
+    })),
+  };
+  const registration = {
+    phase: 'registered-unrouted',
+    buildId: input.buildId,
+    queues: candidate.workers.map((p) => 'urm-' + p.role),
+  };
+  const revisions = planServingRevisions(input, candidate, registration);
+  assert.equal(revisions.length, 8);
+  for (const { id, template } of revisions) {
+    assert.equal(template.scaling.minInstanceCount, 0);
+    assert(template.containers[0].resources.cpuIdle);
+    const env = Object.fromEntries(template.containers[0].env.map((e) => [e.name, e.value]));
+    if (id.startsWith('urm-dispatch-')) {
+      assert.equal(env.TEMPORAL_DISPATCH_EVENT_SUBJECT, accounts.event.uniqueId);
+      assert.equal(env.TEMPORAL_DISPATCH_SCHEDULER_SUBJECT, accounts.scheduler.uniqueId);
+      assert.equal(env.TEMPORAL_DISPATCH_ADMISSION, 'enabled');
+      assert.equal(env.TEMPORAL_DISPATCH_AUDIENCE, 'https://' + id + '-yshbijirxq-uc.a.run.app');
+      assert.equal(env.TEMPORAL_DISPATCHER_ENABLED, 'false');
+    } else assert.equal(env.REQUEST_ENABLED, 'true');
+  }
+  assert.throws(() => planServingRevisions(input, candidate, { ...registration, queues: [] }));
+  assert.throws(() => planServingRevisions(input, candidate, { ...registration, buildId: 'b'.repeat(40) }));
+  candidate.workers[0].planDigest = '0'.repeat(64);
+  assert.throws(() => planServingRevisions(input, candidate, registration));
 });
