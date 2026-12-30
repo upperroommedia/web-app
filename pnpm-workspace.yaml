@@ -102,6 +102,7 @@ minimumReleaseAgeExclude:
   - '@videojs/store@10.1.0'
   - '@videojs/utils@10.1.0'
 patchedDependencies:
+  '@firebase/performance@0.7.15': patches/firebase-performance@0.7.15.patch
   firebase-functions-test@3.5.0: patches/firebase-functions-test@3.5.0.patch
 
 # This checked-in patch migrates the test harness to modular Admin 14.

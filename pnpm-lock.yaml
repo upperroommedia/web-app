@@ -259,6 +259,7 @@ overrides:
   undici: 6.29.0
 
 patchedDependencies:
+  '@firebase/performance@0.7.15': ce384f3e4f6e04098303263e7343731d9ab9cd78809d5414053b951b0ed269bd
   firebase-functions-test@3.5.0: 32f7eb3b815a87a54a1b05dec57338e19ddaf6198f3f21ccebb23f6ed58a062b
 
 importers:
@@ -10383,14 +10384,14 @@ snapshots:
       '@firebase/app-compat': 0.5.24
       '@firebase/component': 0.7.6
       '@firebase/logger': 0.5.2
-      '@firebase/performance': 0.7.15(@firebase/app@0.16.8)
+      '@firebase/performance': 0.7.15(patch_hash=ce384f3e4f6e04098303263e7343731d9ab9cd78809d5414053b951b0ed269bd)(@firebase/app@0.16.8)
       '@firebase/performance-types': 0.2.5
       '@firebase/util': 1.15.4
       tslib: 2.8.1
 
   '@firebase/performance-types@0.2.5': {}
 
-  '@firebase/performance@0.7.15(@firebase/app@0.16.8)':
+  '@firebase/performance@0.7.15(patch_hash=ce384f3e4f6e04098303263e7343731d9ab9cd78809d5414053b951b0ed269bd)(@firebase/app@0.16.8)':
     dependencies:
       '@firebase/app': 0.16.8
       '@firebase/component': 0.7.6
@@ -14962,7 +14963,7 @@ snapshots:
       '@firebase/installations-compat': 0.2.25(@firebase/app-compat@0.5.24)(@firebase/app-types@0.9.6)(@firebase/app@0.16.8)
       '@firebase/messaging': 0.13.4(@firebase/app@0.16.8)
       '@firebase/messaging-compat': 0.2.31(@firebase/app-compat@0.5.24)(@firebase/app@0.16.8)
-      '@firebase/performance': 0.7.15(@firebase/app@0.16.8)
+      '@firebase/performance': 0.7.15(patch_hash=ce384f3e4f6e04098303263e7343731d9ab9cd78809d5414053b951b0ed269bd)(@firebase/app@0.16.8)
       '@firebase/performance-compat': 0.2.28(@firebase/app-compat@0.5.24)(@firebase/app@0.16.8)
       '@firebase/remote-config': 0.10.1(@firebase/app@0.16.8)
       '@firebase/remote-config-compat': 0.2.32(@firebase/app-compat@0.5.24)(@firebase/app@0.16.8)
@@ -15003,7 +15004,7 @@ snapshots:
       '@firebase/installations-compat': 0.2.25(@firebase/app-compat@0.5.24)(@firebase/app-types@0.9.6)(@firebase/app@0.16.8)
       '@firebase/messaging': 0.13.4(@firebase/app@0.16.8)
       '@firebase/messaging-compat': 0.2.31(@firebase/app-compat@0.5.24)(@firebase/app@0.16.8)
-      '@firebase/performance': 0.7.15(@firebase/app@0.16.8)
+      '@firebase/performance': 0.7.15(patch_hash=ce384f3e4f6e04098303263e7343731d9ab9cd78809d5414053b951b0ed269bd)(@firebase/app@0.16.8)
       '@firebase/performance-compat': 0.2.28(@firebase/app-compat@0.5.24)(@firebase/app@0.16.8)
       '@firebase/remote-config': 0.10.1(@firebase/app@0.16.8)
       '@firebase/remote-config-compat': 0.2.32(@firebase/app-compat@0.5.24)(@firebase/app@0.16.8)

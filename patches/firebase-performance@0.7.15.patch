@@ -1,0 +1,24 @@
+diff --git a/dist/esm/index.esm.js b/dist/esm/index.esm.js
+--- a/dist/esm/index.esm.js
++++ b/dist/esm/index.esm.js
+@@ -977,7 +977,7 @@
+         app_instance_id: getIid(),
+         web_app_info: {
+             sdk_version: SDK_VERSION,
+-            page_url: Api.getInstance().getUrl(),
++            page_url: window.location.origin + '/',
+             service_worker_status: getServiceWorkerStatus(),
+             visibility_state: getVisibilityState(),
+             effective_connection_type: getEffectiveConnectionType()
+diff --git a/dist/index.cjs.js b/dist/index.cjs.js
+--- a/dist/index.cjs.js
++++ b/dist/index.cjs.js
+@@ -981,7 +981,7 @@
+         app_instance_id: getIid(),
+         web_app_info: {
+             sdk_version: SDK_VERSION,
+-            page_url: Api.getInstance().getUrl(),
++            page_url: window.location.origin + '/',
+             service_worker_status: getServiceWorkerStatus(),
+             visibility_state: getVisibilityState(),
+             effective_connection_type: getEffectiveConnectionType()
