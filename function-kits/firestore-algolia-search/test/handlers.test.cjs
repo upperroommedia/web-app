@@ -181,7 +181,14 @@ test('write-ahead identity removes an orphan after provider save succeeds but me
     assert.equal([...locks.values()][0].pendingObjectId, null);
   }
 });
-test('overlapping execution is rejected until the current Algolia task finishes', async () => {
+test('overlapping deliveries share a confirmed version only after the provider finishes', async (t) => {
+  const original = process.env.K_REVISION;
+  process.env.K_REVISION = 'kit-rev';
+  t.after(() => {
+    if (original === undefined) delete process.env.K_REVISION;
+    else process.env.K_REVISION = original;
+  });
+  let saves = 0;
   reset();
   docs.set('sermons/a', { title: 'Title' });
   let start;
@@ -193,14 +200,34 @@ test('overlapping execution is rejected until the current Algolia task finishes'
     finish = resolve;
   });
   whileSaving = async () => {
+    saves++;
     start();
     await done;
   };
   const first = event(snap('sermons/a', undefined), snap('sermons/a'));
   await started;
-  await assert.rejects(event(snap('sermons/a', undefined), snap('sermons/a')), /retry required/);
+  const second = event(snap('sermons/a', undefined), snap('sermons/a'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(saves, 1);
   finish();
-  await first;
+  await Promise.all([first, second]);
+  assert.equal(saves, 1);
+  assert.equal(records.get('a').title, 'Title');
+});
+test('contended lease still retries if the owner never releases', async (t) => {
+  reset();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const id = require('node:crypto').createHash('sha256').update('sermons-index:sermons/a').digest('hex');
+  const lease = { owner: 'other', leaseUntil: Date.now() + 600000 };
+  locks.set(id, lease);
+  const failure = assert.rejects(event(snap('sermons/a'), snap('sermons/a')), /retry required/);
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(5000);
+  }
+  await failure;
+  assert.deepEqual(locks.get(id), lease);
+  assert.equal(records.size, 0);
 });
 test('full indexing paginates by ID even when the cursor document has been deleted', async () => {
   reset();
@@ -336,4 +363,27 @@ test('legacy continuation cannot write over an unresolved Temporal task receipt'
   locks.set(lockId, { ...retained, pendingAlgoliaTask: null });
   await event(snap('sermons/a', { title: 'Previous' }), snap('sermons/a'));
   assert.equal(records.get('a').title, 'New canonical title');
+});
+test('a completed older version never acknowledges a newer contending update', async (t) => {
+  reset();
+  const original = process.env.K_REVISION;
+  process.env.K_REVISION = 'revision';
+  t.after(() => {
+    if (original === undefined) delete process.env.K_REVISION;
+    else process.env.K_REVISION = original;
+  });
+  docs.set('sermons/a', { title: 'Updated' });
+  const id = require('node:crypto').createHash('sha256').update('sermons-index:sermons/a').digest('hex');
+  locks.set(id, { owner: 'older', leaseUntil: Date.now() + 600000 });
+  const next = event(snap('sermons/a', { title: 'Older' }), snap('sermons/a'));
+  await new Promise((resolve) => setImmediate(resolve));
+  locks.set(id, {
+    owner: null,
+    leaseUntil: 0,
+    confirmedVersion: firestore.Timestamp.fromMillis(0),
+    confirmedRevision: 'revision',
+    lastObjectId: 'a',
+  });
+  await next;
+  assert.equal(records.get('a').title, 'Updated');
 });

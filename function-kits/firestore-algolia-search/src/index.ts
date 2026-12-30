@@ -1,6 +1,7 @@
 /* Copyright 2021 Algolia. Adapted from firestore-algolia-search 1.3.0.
  * Licensed under the Apache License, Version 2.0; see ../LICENSE.
  */
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { algoliasearch } from 'algoliasearch';
 import { getApps, initializeApp } from 'firebase-admin/app';
@@ -98,18 +99,53 @@ async function syncDocument(path: string, previous?: DocumentSnapshot): Promise<
   const deadline = Date.now() + 150_000;
   let lastObjectId: string | undefined;
   let pendingObjectId: string | undefined;
-  await db.runTransaction(async (transaction) => {
-    await assertLegacySearchOwnership(db, transaction, true);
-    const state = (await transaction.get(lock)).data();
-    // A Temporal write may already be applied while its task is still being confirmed.
-    // Legacy continuations must never overwrite that durable, unresolved provider fact.
-    if (state?.pendingAlgoliaTask !== undefined && state?.pendingAlgoliaTask !== null)
-      throw new Error('Pending Temporal search task requires confirmation; retry required');
-    if (state?.leaseUntil > Date.now()) throw new Error(`Algolia sync already running for ${path}; retry required`);
-    lastObjectId = state?.lastObjectId;
-    pendingObjectId = state?.pendingObjectId;
-    transaction.set(lock, { owner, leaseUntil: Date.now() + 600_000 }, { merge: true });
-  });
+  // Wait outside Firestore transactions. A busy lease alone never acknowledges an event.
+  const backoff = [400, 1000, 2000, 4000];
+  for (let attempt = 0; ; attempt++) {
+    const result = await db.runTransaction(async (transaction) => {
+      await assertLegacySearchOwnership(db, transaction, true);
+      const state = (await transaction.get(lock)).data();
+      // A Temporal write may already be applied while its task is still being confirmed.
+      // Legacy continuations must never overwrite that durable, unresolved provider fact.
+      if (state?.pendingAlgoliaTask !== undefined && state?.pendingAlgoliaTask !== null)
+        throw new Error('Pending Temporal search task requires confirmation; retry required');
+      if (state?.leaseUntil > Date.now()) return 'busy';
+      // Only coalesce a confirmed save from this revision during contention. Deletions,
+      // alternate IDs, and unresolved provider effects require their own reconciliation.
+      if (
+        attempt &&
+        process.env.K_REVISION &&
+        state?.confirmedRevision === process.env.K_REVISION &&
+        state.confirmedVersion &&
+        !state.pendingObjectId &&
+        !alternateId.value() &&
+        !transformFunction.value()
+      ) {
+        const current = await transaction.get(db.doc(path));
+        if (current.exists && current.updateTime?.isEqual(state.confirmedVersion)) return 'confirmed';
+      }
+      lastObjectId = state?.lastObjectId;
+      pendingObjectId = state?.pendingObjectId;
+      transaction.set(
+        lock,
+        { owner, leaseUntil: Date.now() + 600_000, confirmedVersion: null, confirmedRevision: null },
+        { merge: true }
+      );
+      return 'acquired';
+    });
+    if (result === 'confirmed') {
+      logger.info('Algolia concurrent update already confirmed', { instanceId, attempt });
+      return;
+    }
+    if (result === 'acquired') break;
+    if (attempt >= backoff.length || Date.now() >= deadline) {
+      logger.warn('Algolia lease contention exhausted', { instanceId, attempt });
+      throw new Error('Algolia lease busy');
+    }
+    await delay(backoff[attempt] + Math.floor(200 * Math.random()));
+  }
+  let confirmedVersion: DocumentSnapshot['updateTime'];
+  let converged = false;
   try {
     await converge(
       () => db.doc(path).get(),
@@ -154,13 +190,25 @@ async function syncDocument(path: string, previous?: DocumentSnapshot): Promise<
         // Persist before releasing: retries can remove an alternate ID even after the source is deleted.
         await lock.set({ lastObjectId: currentId ?? null, pendingObjectId: null }, { merge: true });
         pendingObjectId = undefined;
+        confirmedVersion = snapshot.updateTime;
       }
     );
+    converged = true;
     logger.info('Algolia document synchronized', { path, indexName: indexName.value(), instanceId });
   } finally {
     await db.runTransaction(async (transaction) => {
       const state = (await transaction.get(lock)).data();
-      if (state?.owner === owner) transaction.set(lock, { owner: null, leaseUntil: 0 }, { merge: true });
+      if (state?.owner === owner)
+        transaction.set(
+          lock,
+          {
+            owner: null,
+            leaseUntil: 0,
+            confirmedVersion: converged ? confirmedVersion ?? null : null,
+            confirmedRevision: converged ? process.env.K_REVISION ?? null : null,
+          },
+          { merge: true }
+        );
     });
   }
 }
