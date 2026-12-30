@@ -138,37 +138,53 @@ export async function verifyRequestWorkers({ projectId, buildId, image, releaseI
 // operation lock and both wake paths. Each direction uses a fresh operation.
 // A failed or ambiguous write stops the handoff. Resume observes native state
 // against its saved attempt before sending any further compare-and-set.
-export async function moveRequestWorkerRoutes({
-  namespace,
-  from,
-  to,
-  operationId,
-  service,
-  guard,
-  journal,
-  readAttempt,
-}) {
-  assert(['urm-app-staging.qwejt', 'default'].includes(namespace));
+export async function moveRequestWorkerRoutes(input) {
+  assert(['urm-app-staging.qwejt', 'default'].includes(input.namespace));
+  return moveRoutes(input, false);
+}
+
+// Initial production has no old Temporal version. Never treat an unknown
+// deployment, a missing registration, or a missing version as unversioned.
+export async function initializeRequestWorkerRoutes(input) {
+  assert(['urm-app.qwejt', 'default'].includes(input.namespace));
+  assert.equal(input.from, null);
+  return moveRoutes(input, true);
+}
+async function moveRoutes({ namespace, from, to, operationId, service, guard, journal, readAttempt }, initialCutover) {
   assert.match(operationId, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
-  for (const id of [from, to]) assert.match(id, /^[0-9a-f]{40}$/);
+  const builds = initialCutover ? [to] : [from, to];
+  for (const id of builds) assert.match(id, /^[0-9a-f]{40}$/);
   assert.notEqual(from, to);
   const order = ['controls', 'email', 'images', 'search', 'media', 'orchestration'];
   const identity = 'request-handoff-' + operationId;
   const inspect = async (role) => {
-    const deploymentName = 'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + 'staging';
+    const deploymentName =
+      'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + (initialCutover ? 'production' : 'staging');
     const { workerDeploymentInfo: info, conflictToken } = await service.describeWorkerDeployment({
       namespace,
       deploymentName,
     });
     const route = info.routingConfig;
+    const unversioned = initialCutover && route.currentVersion === '__unversioned__' && !route.currentDeploymentVersion;
+    if (initialCutover) {
+      const versions = info.versionSummaries;
+      ensure(
+        info.name === deploymentName &&
+          versions?.length === 1 &&
+          versions[0].deploymentVersion?.deploymentName === deploymentName &&
+          versions[0].deploymentVersion.buildId === to,
+        'FIRST_DEPLOYMENT'
+      );
+      ensure(!unversioned || !info.lastModifierIdentity, 'PRIOR_ROUTE');
+    }
     ensure(
       conflictToken?.length &&
         !route.rampingVersion &&
         !route.rampingDeploymentVersion &&
-        route.currentDeploymentVersion?.deploymentName === deploymentName,
+        (unversioned || route.currentDeploymentVersion?.deploymentName === deploymentName),
       'ROUTING'
     );
-    const current = route.currentDeploymentVersion.buildId;
+    const current = unversioned ? null : route.currentDeploymentVersion.buildId;
     const saved = await readAttempt(role);
     if (saved)
       ensure(
@@ -181,7 +197,7 @@ export async function moveRequestWorkerRoutes({
     if (current === to) {
       ensure(saved && info.lastModifierIdentity === identity, 'FOREIGN_CHANGE');
     } else ensure(current === from && !saved, 'AMBIGUOUS_WRITE');
-    for (const buildId of [from, to]) {
+    for (const buildId of builds) {
       const { workerDeploymentVersionInfo: v } = await service.describeWorkerDeploymentVersion({
         namespace,
         deploymentVersion: { deploymentName, buildId },

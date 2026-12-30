@@ -1,3 +1,4 @@
+import { productionFederation } from './temporal-request-production.mjs';
 import { validateReleasePlatformConfig } from './temporal-release-cloud-run.mjs';
 /** Operator policy is committed independently of the application being released. */
 import { readFileSync, lstatSync, realpathSync } from 'node:fs';
@@ -58,7 +59,7 @@ export class BoundedReleaseHttpsAgent extends HttpsAgent {
     }
   }
 }
-/** No Compute/external-account fallback: the official SDK consumes this exact local ADC file. */
+/** No ambient fallback. CI can use only the pinned production federation document. */
 export function prepareLocalReleaseADC(
   sdkRoot,
   projectId,
@@ -83,7 +84,9 @@ export function prepareLocalReleaseADC(
     if (!file) throw fail('RELEASE_LOCAL_ADC_REQUIRED');
     const path = realpath(file),
       json = JSON.parse(read(path));
-    if (!['authorized_user', 'service_account'].includes(json.type)) throw fail('RELEASE_LOCAL_ADC_TYPE_UNSUPPORTED');
+    if (env.GITHUB_ACTIONS === 'true' && projectId === 'urm-app') {
+      if (!productionFederation(projectId, json, env)) throw fail('RELEASE_LOCAL_ADC_TYPE_UNSUPPORTED');
+    } else if (!['authorized_user', 'service_account'].includes(json.type)) throw fail('RELEASE_LOCAL_ADC_TYPE_UNSUPPORTED');
     // Use the documented SDK file selector so missing files cannot fall back to Compute metadata.
     env.GOOGLE_APPLICATION_CREDENTIALS = path;
     env.GOOGLE_CLOUD_PROJECT = projectId;
@@ -241,6 +244,7 @@ export function loadReleaseResourceBinding(config, { read = readFileSync, valida
     throw fail('RELEASE_RESOURCE_PROJECT_CHANGED');
   return {
     resources: platform.firebaseResources,
+    ...(platform.workerHosting === 'cloud-run-request-services' ? { workerHosting: platform.workerHosting } : {}),
     platformConfigSHA256: hash(platformBytes),
     peerConfigSHA256: hash(peerBytes),
     projectId: config.projectId,

@@ -1,3 +1,4 @@
+import { hosting as requestHosting, validateRequestPlatforms } from './temporal-request-production.mjs';
 import { usesStagingDispatch, usesStagingRolePair, verifyPinnedPrincipal } from './temporal-staging-identities.mjs';
 import {
   mediaRecoveryAttestationCommitIsTimely,
@@ -102,6 +103,7 @@ export function validateCloudRunReleasePlatform(platform, peer) {
   return platform;
 }
 export function validateReleasePlatformConfig(platform, peer) {
+  if (platform.workerHosting === requestHosting) return validateRequestPlatforms(platform, peer);
   return platform.workerHosting === 'cloud-run'
     ? validateCloudRunReleasePlatform(platform, peer)
     : validateConfig(platform, peer);

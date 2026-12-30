@@ -19,6 +19,7 @@ on:
       - 'firebase.web.json'
       - 'scripts/build-staging-thumbnails.mjs'
       - 'scripts/deploy-static-web.sh'
+      - 'scripts/temporal-production-preflight.mjs'
       - 'scripts/retain-hosting-assets.mjs'
       - 'scripts/tests/retain-hosting-assets.test.mjs'
       - 'scripts/tests/static-web-smoke.mjs'
