@@ -14,12 +14,12 @@ import { ImageSizeType, ImageType, isImageType } from '../types/Image';
 import ImageViewer from './ImageViewer';
 import PopUp from './PopUp';
 import useAuth from '../context/user/UserContext';
-import { createFunctionV2 } from '../utils/createFunction';
-import { CreateSeriesInputType, CreateSeriesOutputType } from '@upperroom/contracts/createSeries';
-import { Series, emptySeries } from '../types/Series';
+import { submitDurableIntent, getPendingCreationId, forgetPendingCreationId } from '../utils/durableJobs';
+import { useDraftSave } from '../hooks/useDraftSave';
+import EntityJobHistory from './jobs/EntityJobHistory';
+import { Series, seriesConverter } from '../types/Series';
 import { useTheme } from '@mui/material/styles';
 import useMediaQuery from '@mui/material/useMediaQuery';
-import { saveSeriesMetadata } from '../utils/saveSeriesMetadata';
 
 interface NewSeriesPopupProps {
   open: boolean;
@@ -28,10 +28,9 @@ interface NewSeriesPopupProps {
   existingSeries?: Series; // For editing existing series
 }
 
-const createSeriesFunction = createFunctionV2<CreateSeriesInputType, CreateSeriesOutputType>('createseries');
-
 const NewSeriesPopup = (props: NewSeriesPopupProps) => {
   const { user } = useAuth();
+  const { onSeriesCreated } = props;
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down('sm'));
   const nameInputRef = useRef<HTMLInputElement | null>(null);
@@ -46,6 +45,11 @@ const NewSeriesPopup = (props: NewSeriesPopupProps) => {
   });
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const save = useDraftSave('series', seriesConverter, (confirmed) => {
+    onSeriesCreated?.(confirmed);
+    props.setOpen(false);
+  });
 
   // Reset form when existing series changes
   useEffect(() => {
@@ -103,54 +107,24 @@ const NewSeriesPopup = (props: NewSeriesPopupProps) => {
     setError(null);
 
     try {
-      // Published series sync to Subsplash immediately; drafts stay local-only.
-      if (props.existingSeries) {
-        const updatedSeries = await saveSeriesMetadata({
-          series: props.existingSeries,
-          name: formData.name,
-          summary: formData.summary,
-          images: formData.images,
-        });
-
-        props.onSeriesCreated?.(updatedSeries);
-        props.setOpen(false);
-      } else {
-        // Creating new series
-        const result = await createSeriesFunction({
+      const kind = props.existingSeries ? 'series.update' : 'series.create';
+      const payload = {
+        input: {
           title: formData.name.trim(),
-          summary: formData.summary.trim() || undefined,
-          ownerId: user.uid,
-          skipSubsplash: true, // Only create in Firestore at upload time
+          summary: formData.summary.trim() || null,
           images: formData.images,
-        });
+          ...(!props.existingSeries ? { skipSubsplash: true } : {}),
+        },
+      };
+      const entityId = props.existingSeries?.id || (await getPendingCreationId(kind, payload));
 
-        if (result.status === 'success' && result.firestoreId) {
-          // Create a Series object to pass back
-          const newSeries: Series = {
-            ...emptySeries,
-            id: result.firestoreId,
-            name: formData.name.trim(),
-            subtitle: '0 part series',
-            summary: formData.summary.trim() || undefined,
-            images: formData.images,
-            ownerId: user.uid,
-            subsplashId: '', // Not yet published
-            status: 'draft',
-          };
-
-          props.onSeriesCreated?.(newSeries);
-          props.setOpen(false);
-
-          // Reset form
-          setFormData({
-            name: '',
-            summary: '',
-            images: [],
-          });
-        } else {
-          setError(result.error || 'Failed to create series');
-        }
-      }
+      const receipt = await submitDurableIntent({
+        kind,
+        entity: { type: 'series', id: entityId },
+        payload,
+      });
+      if (!props.existingSeries) await forgetPendingCreationId(kind, payload);
+      save.record(entityId, receipt);
     } catch (err: unknown) {
       console.error('Error saving series:', err);
       const message = err instanceof Error ? err.message : 'An unexpected error occurred';
@@ -161,6 +135,7 @@ const NewSeriesPopup = (props: NewSeriesPopupProps) => {
   };
 
   const handleClose = () => {
+    save.reset();
     // Reset to existing series data if editing, otherwise clear form
     if (props.existingSeries) {
       setFormData({
@@ -181,36 +156,66 @@ const NewSeriesPopup = (props: NewSeriesPopupProps) => {
   const nameError = formData.name.trim() ? null : 'Name is required';
   const hasWideImage = formData.images.some((image) => image.type === 'wide');
   const hasBannerImage = formData.images.some((image) => image.type === 'banner');
-  const missingRequiredImages = [
-    !hasWideImage ? 'wide' : null,
-    !hasBannerImage ? 'banner' : null,
-  ].filter((value): value is 'wide' | 'banner' => value !== null);
+  const missingRequiredImages = [!hasWideImage ? 'wide' : null, !hasBannerImage ? 'banner' : null].filter(
+    (value): value is 'wide' | 'banner' => value !== null
+  );
   const isValid = formData.name.trim() !== '' && missingRequiredImages.length === 0;
 
   return (
     <PopUp
       title={props.existingSeries ? `Edit ${props.existingSeries.name}` : 'Create New Series'}
       open={props.open}
-      setOpen={props.setOpen}
-      onClose={handleClose}
+      setOpen={(open) => {
+        if (!submitting) props.setOpen(open);
+      }}
+      onClose={() => {
+        if (!submitting) handleClose();
+      }}
       dialogProps={{ fullWidth: true, maxWidth: 'lg', fullScreen: isMobile }}
+      disabled={submitting}
       button={
-        <Button
-          variant="contained"
-          disabled={!isValid || submitting}
-          onClick={handleSubmit}
-        >
-          {submitting ? <CircularProgress size={24} /> : props.existingSeries ? 'Save Changes' : 'Create Series'}
-        </Button>
+        save.refreshFailed ? (
+          <Button variant="contained" onClick={save.retryRead}>
+            Retry refresh
+          </Button>
+        ) : (
+          <Button variant="contained" disabled={!isValid || submitting || save.busy} onClick={handleSubmit}>
+            {submitting ? (
+              <>
+                <CircularProgress size={16} sx={{ mr: 1 }} />
+                Saving series…
+              </>
+            ) : save.busy ? (
+              save.label
+            ) : props.existingSeries ? (
+              'Save Changes'
+            ) : (
+              'Create Series'
+            )}
+          </Button>
+        )
       }
     >
-      <Box display="flex" padding={{ xs: '4px', sm: '12px', md: '16px' }} justifyContent="center" flexDirection="column" gap={2.5}>
+      <Box
+        display="flex"
+        padding={{ xs: '4px', sm: '12px', md: '16px' }}
+        justifyContent="center"
+        flexDirection="column"
+        gap={2.5}
+      >
+        {save.busy && (
+          <Alert severity={save.warning ? 'warning' : 'info'} role="status">
+            {save.message}
+          </Alert>
+        )}
+        {save.queuedId && <EntityJobHistory entity={{ type: 'series', id: save.queuedId }} />}
         {error && (
           <Alert severity="error" onClose={() => setError(null)}>
             {error}
           </Alert>
         )}
         <TextField
+          disabled={submitting || save.busy}
           autoFocus
           inputRef={nameInputRef}
           value={formData.name}
@@ -224,13 +229,14 @@ const NewSeriesPopup = (props: NewSeriesPopupProps) => {
         <TextField
           value={formData.summary}
           onChange={(e) => setFormData((prev) => ({ ...prev, summary: e.target.value }))}
+          disabled={submitting || save.busy}
           label="Summary"
           multiline
           rows={3}
           helperText="Optional description of the series"
         />
 
-        <Box>
+        <Box inert={submitting || save.busy}>
           <ImageViewer
             images={formData.images}
             newImageCallback={handleImageChange}

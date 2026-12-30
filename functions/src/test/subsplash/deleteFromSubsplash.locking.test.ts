@@ -1,8 +1,12 @@
+import type { AuthData } from '../helpers/callableAuth';
+import { testCallableAuth } from '../helpers/callableAuth';
 import axios, { AxiosError } from 'axios';
 import { HttpsError } from 'firebase-functions/v2/https';
 import { buildSubsplashLockBusyError } from '../../locks/contentionError';
 import { withIdempotency } from '../../locks/withIdempotency';
 import { withSubsplashLocks } from '../../locks/withSubsplashLocks';
+import * as providerHttp from '../../providerSandbox/http';
+import { STAGING_SANDBOX_PROFILE } from '../../providerSandbox/profile';
 import deleteFromSubsplash from '../../deleteFromSubsplash';
 import { authenticateSubsplash } from '../../subsplashUtils';
 
@@ -44,7 +48,7 @@ jest.mock('firebase-functions/v2/https', () => {
 });
 
 type DeleteHandler = (request: {
-  auth?: { token?: { role?: string } };
+  auth?: AuthData;
   data: Record<string, unknown>;
 }) => Promise<unknown>;
 
@@ -70,6 +74,34 @@ describe('deleteFromSubsplash lock contract', () => {
     mockWithSubsplashLocks.mockImplementation(async (_lockKeys, run) => run());
   });
 
+  it('deletes simulated media without requiring production credentials', async () => {
+    delete process.env.SUBSPLASH_EMAIL;
+    delete process.env.SUBSPLASH_PASSWORD;
+    const profile = jest.spyOn(providerHttp, 'currentSandboxProfile').mockReturnValue(STAGING_SANDBOX_PROFILE);
+    const transport = jest.spyOn(providerHttp, 'default').mockResolvedValue({ status: 204, data: null });
+    try {
+      await deleteHandler({ auth: testCallableAuth('publisher'), data: buildValidPayload() });
+      expect(transport).toHaveBeenCalledWith(expect.objectContaining({ method: 'DELETE' }));
+    } finally {
+      transport.mockRestore();
+      profile.mockRestore();
+    }
+  });
+
+  it('rejects missing live credentials before locking or sending a delete', async () => {
+    delete process.env.SUBSPLASH_PASSWORD;
+    const profile = jest.spyOn(providerHttp, 'currentSandboxProfile').mockReturnValue(undefined);
+    try {
+      await expect(deleteHandler({ auth: testCallableAuth('admin'), data: buildValidPayload() })).rejects.toMatchObject({
+        code: 'failed-precondition',
+      });
+      expect(mockWithIdempotency).not.toHaveBeenCalled();
+      expect(mockAxios).not.toHaveBeenCalled();
+    } finally {
+      profile.mockRestore();
+    }
+  });
+
   it('throws HttpsError for unauthorized callers', async () => {
     await expect(deleteHandler({ data: buildValidPayload() })).rejects.toBeInstanceOf(HttpsError);
   });
@@ -77,7 +109,7 @@ describe('deleteFromSubsplash lock contract', () => {
   it('requires a non-empty operation key', async () => {
     await expect(
       deleteHandler({
-        auth: { token: { role: 'admin' } },
+        auth: testCallableAuth('admin'),
         data: { ...buildValidPayload(), operationKey: '' },
       })
     ).rejects.toBeInstanceOf(HttpsError);
@@ -85,7 +117,7 @@ describe('deleteFromSubsplash lock contract', () => {
 
   it('wraps delete mutations with idempotency and media-item lock scope', async () => {
     await deleteHandler({
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: buildValidPayload(),
     });
 
@@ -108,7 +140,7 @@ describe('deleteFromSubsplash lock contract', () => {
     });
 
     const request = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: buildValidPayload(),
     };
     await deleteHandler(request);
@@ -127,7 +159,7 @@ describe('deleteFromSubsplash lock contract', () => {
 
     await expect(
       deleteHandler({
-        auth: { token: { role: 'admin' } },
+        auth: testCallableAuth('admin'),
         data: buildValidPayload(),
       })
     ).rejects.toMatchObject({
@@ -167,7 +199,7 @@ describe('deleteFromSubsplash lock contract', () => {
 
     await expect(
       deleteHandler({
-        auth: { token: { role: 'admin' } },
+        auth: testCallableAuth('admin'),
         data: buildValidPayload(),
       })
     ).resolves.toBeUndefined();

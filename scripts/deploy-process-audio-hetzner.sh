@@ -65,6 +65,17 @@ case "$TARGET_ENV" in
     ;;
 esac
 
+TEMPORAL_HETZNER_DEPLOY_OPERATION_ID="${TEMPORAL_HETZNER_DEPLOY_OPERATION_ID:-}"
+TEMPORAL_HETZNER_DEPLOY_RELEASE_ID="${TEMPORAL_HETZNER_DEPLOY_RELEASE_ID:-}"
+if [[ -n "$TEMPORAL_HETZNER_DEPLOY_OPERATION_ID" || -n "$TEMPORAL_HETZNER_DEPLOY_RELEASE_ID" ]]; then
+  uuid='^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
+  [[ "$TARGET_ENV" == staging && "$SMOKE_PROFILE" == youtube &&
+    "$TEMPORAL_HETZNER_DEPLOY_OPERATION_ID" =~ $uuid && "$TEMPORAL_HETZNER_DEPLOY_RELEASE_ID" =~ $uuid ]] || {
+    echo "Temporal YouTube activation requires the staging release guard and YouTube smoke" >&2
+    exit 64
+  }
+fi
+
 require_command() {
   if ! command -v "$1" >/dev/null 2>&1; then
     echo "Missing required command: $1" >&2
@@ -84,10 +95,12 @@ if [[ -z "$SSH_TARGET" ]]; then
 fi
 
 ensure_browser_auth_stack() {
-  ssh "$SSH_TARGET" "bash -s -- '${REMOTE_DIR}'" <<'EOF'
+  ssh "$SSH_TARGET" "bash -s -- '${REMOTE_DIR}' '${TARGET_ENV}' '${1:-check}'" <<'EOF'
 set -euo pipefail
 
 remote_dir="$1"
+target_env="$2"
+startup_mode="$3"
 profile_dir="${remote_dir}/state/shared-browser-profile/.config/google-chrome"
 required_units=(
   process-audio-browser-xvfb.service
@@ -97,13 +110,22 @@ required_units=(
   process-audio-browser-chrome.service
   process-audio-browser-refresh.service
   process-audio-browser-pot.service
+  process-audio-browser-desktop-bridge.service
 )
 
-systemctl start process-audio-browser-auth.target
-systemctl is-active --quiet process-audio-browser-auth.target
+if [[ "$target_env" == all && "$startup_mode" == start ]]; then
+  systemctl start process-audio-browser-auth.target
+fi
+systemctl is-active --quiet process-audio-browser-auth.target || {
+  echo "Shared browser auth target is inactive; repair it explicitly with the host/browser setup scripts before an isolated deploy" >&2
+  exit 1
+}
 
 for unit in "${required_units[@]}"; do
-  systemctl is-active --quiet "$unit"
+  systemctl is-active --quiet "$unit" || {
+    echo "Shared browser infrastructure is unavailable; repair it explicitly with the host/browser setup scripts before an isolated deploy" >&2
+    exit 1
+  }
 done
 
 if [[ ! -f "${profile_dir}/Default/Cookies" ]]; then
@@ -150,7 +172,7 @@ cp "$ROOT_DIR/ops/process-audio-hetzner/Caddyfile" "$WORK_DIR/Caddyfile"
 cp "$ROOT_DIR/ops/process-audio-hetzner/README.md" "$WORK_DIR/README.md"
 cp "$MEDIA_RUNTIME_VERSION_FILE" "$WORK_DIR/media-runtime-versions.env"
 
-"$ROOT_DIR/scripts/prepare-process-audio-hetzner-context.sh" "$WORK_DIR/context"
+"$ROOT_DIR/scripts/prepare-process-audio-hetzner-context.sh" "$WORK_DIR/context" "$RELEASE_SHA"
 
 CANDIDATE_CONTEXT_SHA="$(python3 - "$WORK_DIR/context" "$MEDIA_RUNTIME_VERSION_FILE" <<'PY'
 import hashlib
@@ -205,185 +227,6 @@ PY
 CANDIDATE_ID="$CANDIDATE_CONTEXT_SHA"
 DEPLOYMENT_ID="${RELEASE_SHA:0:12}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
-append_moses_guest_pilot_env() {
-  local env_name="$1" env_file="$2"
-  [[ "$env_name" == production ]] || return 0
-  case "${MOSES_GUEST_AUDIO_ENABLED-false}" in
-    false)
-      if [[ "${PROCESS_AUDIO_MOSES_RECOVERY_ENABLED-false}" != false ]]; then
-        echo "Moses recovery requires the production guest transport" >&2
-        return 1
-      fi
-      return 0
-      ;;
-    true) ;;
-    *) echo "MOSES_GUEST_AUDIO_ENABLED must be true or false" >&2; return 1 ;;
-  esac
-  if [[ "$TARGET_ENV" != production || "$SMOKE_PROFILE" != youtube || "$production_hostname" != yt-worker.upperroommedia.org ]]; then
-    echo "The Moses pilot requires a production-only YouTube deployment to the production Hetzner worker" >&2
-    return 1
-  fi
-
-  python3 -I - "$env_file" "$RELEASE_SHA" <<'MOSES_GUEST_ENV_PY'
-import base64
-import datetime
-import json
-import os
-import re
-import stat
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
-
-env_file = Path(sys.argv[1])
-origin = 'https://moses-guest.upperroommedia.org'
-audience = 'https://yt-worker.upperroommedia.org/process-audio'
-account = 'moses-guest-task-invoker@urm-app.iam.gserviceaccount.com'
-if os.environ.get('MOSES_GUEST_AUDIO_ORIGIN') != origin:
-    sys.exit('Invalid production Moses pilot setting MOSES_GUEST_AUDIO_ORIGIN')
-for key, expected in (
-    ('PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_AUDIENCE', audience),
-    ('PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_SERVICE_ACCOUNT', account),
-):
-    if os.environ.get(key, expected) != expected:
-        sys.exit(f'Invalid production Moses pilot setting {key}')
-if 'MOSES_GUEST_AUDIO_TOKEN' in os.environ:
-    sys.exit('Use a numbered Secret Manager version for the production Moses token')
-
-def setting(key, pattern):
-    value = os.environ.get(key, '')
-    if not re.fullmatch(pattern, value, re.ASCII):
-        sys.exit(f'Invalid production Moses pilot setting {key}')
-    return value
-
-recovery_enabled = setting('PROCESS_AUDIO_MOSES_RECOVERY_ENABLED', r'true|false') if 'PROCESS_AUDIO_MOSES_RECOVERY_ENABLED' in os.environ else 'false'
-section_enabled = setting('MOSES_GUEST_AUDIO_SECTION_ENABLED', r'true|false') if 'MOSES_GUEST_AUDIO_SECTION_ENABLED' in os.environ else 'false'
-if section_enabled == 'true' and (recovery_enabled != 'true' or 'PROCESS_AUDIO_MOSES_RECOVERY_COHORT_B64URL' not in os.environ):
-    sys.exit('Moses section acquisition requires an explicit production recovery cohort')
-primary = setting('MOSES_GUEST_AUDIO_PRIMARY', r'true|false') == 'true' if 'MOSES_GUEST_AUDIO_PRIMARY' in os.environ else False
-if primary:
-    if recovery_enabled == 'true' or 'MOSES_GUEST_AUDIO_VIDEO_IDS' in os.environ or 'PROCESS_AUDIO_MOSES_RECOVERY_COHORT_B64URL' in os.environ:
-        sys.exit('Primary Moses routing cannot be mixed with a pilot or recovery cohort')
-    selection = {'MOSES_GUEST_AUDIO_PRIMARY': 'true', 'PROCESS_AUDIO_YTDLP_DOWNLOAD_CONCURRENCY': '1'}
-elif 'PROCESS_AUDIO_MOSES_RECOVERY_COHORT_B64URL' in os.environ:
-    if recovery_enabled != 'true':
-        sys.exit('Moses recovery cohort requires explicit production recovery activation')
-    cohort = setting('PROCESS_AUDIO_MOSES_RECOVERY_COHORT_B64URL', r'[A-Za-z0-9_-]{2,12000}')
-    try:
-        decoded = base64.urlsafe_b64decode(cohort + '=' * (-len(cohort) % 4))
-        if base64.urlsafe_b64encode(decoded).rstrip(b'=').decode('ascii') != cohort:
-            raise ValueError()
-        manifest = json.loads(decoded)
-        if json.dumps(manifest, ensure_ascii=False, separators=(',', ':')).encode('utf-8') != decoded:
-            raise ValueError()
-    except (ValueError, UnicodeError):
-        sys.exit('Invalid production Moses recovery cohort encoding')
-    if not isinstance(manifest, dict) or set(manifest) != {'schema', 'rows'} or type(manifest['schema']) is not int or manifest['schema'] != 1:
-        sys.exit('Invalid production Moses recovery cohort')
-    rows = manifest['rows']
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 14:
-        sys.exit('Production Moses recovery cohort must contain 1–14 approved rows')
-    refs, sermons, videos = set(), set(), set()
-    for row in rows:
-        if not isinstance(row, dict) or set(row) - {'ref', 'kind', 'sermonId', 'videoId', 'requestVersion'}:
-            sys.exit('Invalid production Moses recovery cohort row')
-        if not all(isinstance(row.get(k), str) and re.fullmatch(pattern, row[k], re.ASCII) for k, pattern in (
-            ('ref', r'[A-Za-z0-9_-]{1,48}'), ('sermonId', r'[A-Za-z0-9_-]{1,128}'), ('videoId', r'[A-Za-z0-9_-]{11}'),
-        )):
-            sys.exit('Invalid production Moses recovery cohort row identity')
-        kind = row.get('kind')
-        version = row.get('requestVersion')
-        if kind not in ('failed_request', 'missing_admission') or (
-            (kind != 'missing_admission' or 'requestVersion' in row) and
-            (not isinstance(version, str) or not re.fullmatch(r'[a-f0-9]{16}', version))
-        ):
-            sys.exit('Invalid production Moses recovery cohort request identity')
-        if row['ref'] in refs or row['sermonId'] in sermons or row['sermonId'] == '__youtube_auth_recovery__':
-            sys.exit('Duplicate production Moses recovery cohort identity')
-        refs.add(row['ref'])
-        sermons.add(row['sermonId'])
-        videos.add(row['videoId'])
-    release = setting('PROCESS_AUDIO_MOSES_BACKLOG_RELEASE_SHA', r'[a-f0-9]{40}')
-    if release != sys.argv[2]:
-        sys.exit('Moses backlog worker must match the active deployment release')
-    video = ','.join(sorted(videos))
-    if os.environ.get('MOSES_GUEST_AUDIO_VIDEO_IDS', video) != video:
-        sys.exit('Moses transport allowlist must match the approved cohort videos')
-    selection = {
-        'PROCESS_AUDIO_MOSES_RECOVERY_ENABLED': 'true',
-        'PROCESS_AUDIO_MOSES_RECOVERY_COHORT_B64URL': cohort,
-        'PROCESS_AUDIO_MOSES_BACKLOG_RELEASE_SHA': release,
-    }
-    if section_enabled == 'true':
-        selection['MOSES_GUEST_AUDIO_SECTION_ENABLED'] = 'true'
-elif recovery_enabled == 'true':
-    video = setting('MOSES_GUEST_AUDIO_VIDEO_IDS', r'[A-Za-z0-9_-]{11}')
-    if setting('PROCESS_AUDIO_MOSES_RECOVERY_VIDEO_ID', r'[A-Za-z0-9_-]{11}') != video:
-        sys.exit('Moses recovery video must match the transport allowlist')
-    selection = {
-        'PROCESS_AUDIO_MOSES_RECOVERY_ENABLED': 'true',
-        'PROCESS_AUDIO_MOSES_RECOVERY_VIDEO_ID': video,
-        'PROCESS_AUDIO_MOSES_RECOVERY_SERMON_ID': setting('PROCESS_AUDIO_MOSES_RECOVERY_SERMON_ID', r'[A-Za-z0-9_-]{1,128}'),
-        'PROCESS_AUDIO_MOSES_RECOVERY_REQUEST_VERSION': setting('PROCESS_AUDIO_MOSES_RECOVERY_REQUEST_VERSION', r'[a-f0-9]{16}'),
-        'PROCESS_AUDIO_MOSES_RECOVERY_CUSTODY_SHA256': setting('PROCESS_AUDIO_MOSES_RECOVERY_CUSTODY_SHA256', r'[a-f0-9]{64}'),
-    }
-    if 'PROCESS_AUDIO_MOSES_RECOVERY_KIND' in os.environ:
-        kind = setting('PROCESS_AUDIO_MOSES_RECOVERY_KIND', r'deferred_cookie|failed_request|missing_admission')
-        selection['PROCESS_AUDIO_MOSES_RECOVERY_KIND'] = kind
-        if kind != 'deferred_cookie':
-            release = setting('PROCESS_AUDIO_MOSES_BACKLOG_RELEASE_SHA', r'[a-f0-9]{40}')
-            if release != sys.argv[2]:
-                sys.exit('Moses backlog worker must match the active deployment release')
-            selection['PROCESS_AUDIO_MOSES_BACKLOG_RELEASE_SHA'] = release
-else:
-    video = setting('MOSES_GUEST_AUDIO_VIDEO_IDS', r'[A-Za-z0-9_-]{11}')
-    sermon = setting('PROCESS_AUDIO_MOSES_GUEST_PILOT_SERMON_ID', r'[A-Za-z0-9_-]{1,128}')
-    start = setting('PROCESS_AUDIO_MOSES_GUEST_PILOT_NOT_BEFORE', r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z')
-    try:
-        datetime.datetime.strptime(start, '%Y-%m-%dT%H:%M:%S.%fZ')
-    except ValueError:
-        sys.exit('Invalid UTC date for PROCESS_AUDIO_MOSES_GUEST_PILOT_NOT_BEFORE')
-    selection = {
-        'PROCESS_AUDIO_MOSES_GUEST_PILOT_SERMON_ID': sermon,
-        'PROCESS_AUDIO_MOSES_GUEST_PILOT_NOT_BEFORE': start,
-    }
-if not primary:
-    subject = setting('PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_SUBJECT', r'[1-9][0-9]{20}')
-    selection.update(MOSES_GUEST_AUDIO_VIDEO_IDS=video, PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_SUBJECT=subject)
-version = setting('MOSES_GUEST_AUDIO_TOKEN_VERSION', r'[1-9][0-9]{0,18}')
-
-metadata = env_file.lstat()
-if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_uid != os.geteuid():
-    sys.exit('Production worker environment must be a private file owned by the deployment account')
-
-# Read the exact bytes. CLI text formatting and shell substitution can strip invalid trailing bytes.
-with tempfile.TemporaryDirectory(dir=env_file.parent.parent) as private_dir:
-    secret_path = Path(private_dir) / 'token'
-    secret_path.touch(mode=0o600)
-    result = subprocess.run([
-        'gcloud', 'secrets', 'versions', 'access', version, '--secret=MOSES_GUEST_AUDIO_TOKEN',
-        '--project=urm-app', f'--out-file={secret_path}',
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if result.returncode or not secret_path.is_file():
-        sys.exit('Could not read the numbered production Moses token version')
-    token = secret_path.read_bytes()
-if not re.fullmatch(rb'[A-Za-z0-9_-]{43}', token):
-    sys.exit('Production Moses token must be 43 unpadded base64url characters')
-if base64.urlsafe_b64encode(base64.urlsafe_b64decode(token + b'='))[:-1] != token:
-    sys.exit('Production Moses token must contain exactly 32 bytes in canonical unpadded base64url')
-with env_file.open('a', encoding='ascii') as output:
-    output.write(
-        f'MOSES_GUEST_AUDIO_ENABLED=true\nMOSES_GUEST_AUDIO_ORIGIN={origin}\n'
-        f'MOSES_GUEST_AUDIO_TOKEN={token.decode("ascii")}\n'
-        f'PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_AUDIENCE={audience}\n'
-        f'PROCESS_AUDIO_MOSES_GUEST_TASK_OIDC_SERVICE_ACCOUNT={account}\n'
-    )
-    for key, value in selection.items():
-        output.write(f'{key}={value}\n')
-MOSES_GUEST_ENV_PY
-}
-
 write_env_file() {
   local env_name="$1"
   local project_id firebase_project_id bucket database_url env_file_name runtime_alert_recipients service_account_json_b64 sentry_dsn admin_base_url public_origin provider_relay_token
@@ -413,6 +256,18 @@ write_env_file() {
     | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())'
   )"
 
+  : "${PROCESS_AUDIO_ALLOWED_CALLER_EMAILS:?Set the exact verified queue service-account email JSON allowlist}"
+  local native_task_service_account
+  native_task_service_account="$(printf '%s' "$service_account_json_b64" | python3 -c 'import base64,json,sys; print(json.loads(base64.b64decode(sys.stdin.buffer.read()))["client_email"])')"
+  PROCESS_AUDIO_ALLOWED_CALLER_EMAILS="$PROCESS_AUDIO_ALLOWED_CALLER_EMAILS" PROCESS_AUDIO_TASK_SERVICE_ACCOUNT_EMAIL="$native_task_service_account" python3 - <<'CHECK_NATIVE_CALLERS'
+import json, os, re
+value=json.loads(os.environ['PROCESS_AUDIO_ALLOWED_CALLER_EMAILS'])
+if not isinstance(value,list) or not value or any(not isinstance(v,str) or not re.fullmatch(r'[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+\.gserviceaccount\.com',v) for v in value):
+    raise SystemExit('Expected an explicit nonempty service-account email allowlist')
+if os.environ['PROCESS_AUDIO_TASK_SERVICE_ACCOUNT_EMAIL'] not in value:
+    raise SystemExit('The native runtime task identity must appear explicitly in its caller allowlist')
+CHECK_NATIVE_CALLERS
+
   cat > "$WORK_DIR/env/$env_file_name" <<EOF
 NODE_ENV=production
 PORT=8080
@@ -426,6 +281,9 @@ FIREBASE_SERVICE_ACCOUNT_JSON=${service_account_json_b64}
 RUNTIME_ALERT_RECIPIENTS=${runtime_alert_recipients}
 ADMIN_BASE_URL=${admin_base_url}
 PROCESS_AUDIO_PUBLIC_ORIGIN=${public_origin}
+PROCESS_AUDIO_OIDC_AUDIENCES=["${public_origin}","${public_origin}/process-audio"]
+PROCESS_AUDIO_ALLOWED_CALLER_EMAILS=${PROCESS_AUDIO_ALLOWED_CALLER_EMAILS}
+PROCESS_AUDIO_TASK_SERVICE_ACCOUNT_EMAIL=${native_task_service_account}
 PROCESS_AUDIO_NOVNC_SOCKET=/workspace/browser-desktop/novnc.sock
 SENTRY_DSN=${sentry_dsn}
 SENTRY_ENVIRONMENT=${env_name}
@@ -473,13 +331,11 @@ PROCESS_AUDIO_YOUTUBE_AUTH_CANARY_URL=${auth_canary_url}
 PROCESS_AUDIO_YOUTUBE_AUTH_CANARY_INTERVAL_MS=600000
 PROCESS_AUDIO_YOUTUBE_MEDIA_CANARY_MAX_AGE_MS=900000
 EOF
-  chmod 600 "$WORK_DIR/env/$env_file_name"
-  if [[ "$env_name" == production ]]; then
-    # Production Hetzner shares RTDB with independent media workers.
-    # A container start is not evidence that their existing claims are orphaned.
-    printf '%s\n' 'PROCESS_AUDIO_RECOVER_ORPHANED_STATE_ON_STARTUP=false' >> "$WORK_DIR/env/$env_file_name"
+  if [[ "$env_name" == staging && -n "$TEMPORAL_HETZNER_DEPLOY_OPERATION_ID" ]]; then
+    printf '%s\n' 'PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER=verify' \
+      'PROCESS_AUDIO_RENDER_BROWSER_POT_CONTROL_DIR=/tmp/temporal-youtube-po' >>"$WORK_DIR/env/$env_file_name"
   fi
-  append_moses_guest_pilot_env "$env_name" "$WORK_DIR/env/$env_file_name"
+  chmod 600 "$WORK_DIR/env/$env_file_name"
 }
 
 case "$TARGET_ENV" in
@@ -494,35 +350,6 @@ case "$TARGET_ENV" in
     write_env_file production
     ;;
 esac
-
-if [[ "$TARGET_ENV" == production ]]; then
-  # Check before changing the shared desktop bridge, provider, or deployment configuration.
-  # The locked promotion checks the same candidate again before starting the worker.
-  ssh "$SSH_TARGET" "bash -s -- '${REMOTE_DIR}' '${CANDIDATE_ID}' '${SMOKE_PROFILE}'" <<'REMOTE_PRODUCTION_PREFLIGHT'
-set -euo pipefail
-remote_dir="$1"
-candidate_id="$2"
-smoke_profile="$3"
-candidate_dir="${remote_dir}/state/deploy-candidates/${candidate_id}"
-candidate_tag="upperroom/process-audio-candidate:${candidate_id}"
-
-if [[ ! -f "${candidate_dir}/validated" || ! -f "${candidate_dir}/validated-smoke-profile" ||
-      ! -f "${candidate_dir}/context-sha256" || ! -f "${candidate_dir}/image-id" ]] ||
-   [[ "$(cat "${candidate_dir}/validated-smoke-profile")" != "$smoke_profile" ||
-      "$(cat "${candidate_dir}/context-sha256")" != "$candidate_id" ]]; then
-  echo "Production promotion refused: exact candidate has no matching staging validation" >&2
-  exit 1
-fi
-expected_image="$(cat "${candidate_dir}/image-id")"
-if ! [[ "$expected_image" =~ ^sha256:[a-f0-9]{64}$ ]] ||
-   [[ "$(docker image inspect --format '{{.Id}}' "$candidate_tag" 2>/dev/null)" != "$expected_image" ]]; then
-  echo "Production promotion refused: validated image does not match the candidate tag" >&2
-  exit 1
-fi
-REMOTE_PRODUCTION_PREFLIGHT
-fi
-
-"$ROOT_DIR/scripts/setup-process-audio-hetzner-desktop-bridge.sh"
 
 cat > "$WORK_DIR/.env" <<EOF
 PROCESS_AUDIO_STAGING_HOSTNAME=${staging_hostname}
@@ -549,6 +376,12 @@ lock_dir="${remote_dir}/.deploy-lock"
 lock_owner_file="${lock_dir}/deployment-id"
 now_epoch="$(date +%s)"
 lease_seconds=3600
+
+if [[ "$target_env" != production && -f "${remote_dir}/env/process-audio-staging.env" ]] &&
+  grep -Fxq 'PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER=enabled' "${remote_dir}/env/process-audio-staging.env"; then
+  echo "Existing Temporal YouTube activation requires its native drain and release handoff" >&2
+  exit 1
+fi
 
 if ! mkdir "$lock_dir" 2>/dev/null; then
   existing_owner="$(cat "$lock_owner_file" 2>/dev/null || true)"
@@ -584,20 +417,19 @@ snapshot_entry() {
     mkdir -p "${snapshot_tree}/$(dirname "$relative_path")"
     cp -a "${remote_dir}/${relative_path}" "${snapshot_tree}/${relative_path}"
     if [[ "$relative_path" == env/*.env ]]; then
-      chmod 600 "${remote_dir}/${relative_path}" "${snapshot_tree}/${relative_path}"
-      chown "$(id -u):$(id -g)" "${remote_dir}/${relative_path}" "${snapshot_tree}/${relative_path}"
+      chmod 600 "${snapshot_tree}/${relative_path}"
+      chown "$(id -u):$(id -g)" "${snapshot_tree}/${relative_path}"
     fi
   fi
 }
 
-for relative_path in \
-  compose.yaml \
-  .env \
-  Caddyfile \
-  README.md \
-  media-runtime-versions.env \
-  env/process-audio-staging.env \
-  env/process-audio-production.env; do
+# Only snapshot files this transaction is authorized to replace. Reading a
+# production env must never chmod/chown it during an isolated staging rollout.
+snapshot_paths=(README.md "env/process-audio-${target_env}.env")
+if [[ "$target_env" == all ]]; then
+  snapshot_paths=(compose.yaml .env Caddyfile README.md media-runtime-versions.env env/process-audio-staging.env env/process-audio-production.env)
+fi
+for relative_path in "${snapshot_paths[@]}"; do
   snapshot_entry "$relative_path"
 done
 
@@ -657,7 +489,7 @@ snapshot_runtime_service() {
 for env_name in "${snapshot_envs[@]}"; do
   snapshot_runtime_service "ytdlp-pot-provider-${env_name}"
 done
-snapshot_runtime_service caddy
+if [[ "$target_env" == all ]]; then snapshot_runtime_service caddy; fi
 : >"${rollback_root}/config-snapshot-complete"
 echo "Rollout transaction ${deployment_id} acquired lock and preserved previous config/images"
 REMOTE_BEGIN_EOF
@@ -726,43 +558,135 @@ atomic_install_file() {
   mv -f "$temporary_path" "$destination_path"
 }
 
-[[ -f "${rollback_root}/runtime-services/caddy/was-present" ]] || {
-  echo "Cannot activate release without Caddy rollback metadata" >&2
-  exit 1
-}
-: >"${rollback_root}/runtime-services/caddy/mutation-attempted"
+target_env="$(cat "${rollback_root}/target-env")"
+case "$target_env" in staging|production|all) ;; *) echo "Invalid deployment target" >&2; exit 1 ;; esac
+activation_paths=(README.md "env/process-audio-${target_env}.env")
+active_envs=("$target_env")
+if [[ "$target_env" == all ]]; then
+  [[ -f "${rollback_root}/runtime-services/caddy/was-present" ]] || { echo "Missing Caddy rollback metadata" >&2; exit 1; }
+  activation_paths=(compose.yaml .env Caddyfile README.md media-runtime-versions.env env/process-audio-staging.env env/process-audio-production.env)
+  active_envs=(staging production)
+else
+  for shared_path in compose.yaml .env Caddyfile media-runtime-versions.env; do
+    cmp -s "${incoming_dir}/${shared_path}" "${remote_dir}/${shared_path}" || {
+      echo "Shared configuration differs: ${shared_path}; isolated ${target_env} deployment refused. Review and deploy all environments together with the 'all' target for shared infrastructure changes." >&2
+      exit 1
+    }
+  done
+fi
+for env_file in "${incoming_dir}"/env/*.env; do
+  [[ -e "$env_file" ]] || continue
+  if [[ "$target_env" != all && "$(basename "$env_file")" != "process-audio-${target_env}.env" ]]; then
+    echo "Incoming environment file exceeds deployment scope" >&2; exit 1
+  fi
+done
+for relative_path in "${activation_paths[@]}"; do
+  [[ -f "${incoming_dir}/${relative_path}" ]] || { echo "Missing scoped incoming configuration: ${relative_path}" >&2; exit 1; }
+done
+# Record rollback authority before the first mutation, including a partially
+# completed activation. Shared paths never appear in an isolated transaction.
+printf '%s\n' "${activation_paths[@]}" >"${rollback_root}/config-mutation-paths"
 : >"${rollback_root}/config-activation-started"
 if [[ -e "${remote_dir}/context" ]]; then
   mv "${remote_dir}/context" "${rollback_root}/config-before/context"
 fi
 mv "${incoming_dir}/context" "${remote_dir}/context"
-for relative_path in compose.yaml .env Caddyfile README.md media-runtime-versions.env; do
+for relative_path in "${activation_paths[@]}"; do
   atomic_install_file "${incoming_dir}/${relative_path}" "${remote_dir}/${relative_path}"
+  if [[ "$relative_path" == env/*.env ]]; then
+    chmod 600 "${remote_dir}/${relative_path}"
+    chown "$(id -u):$(id -g)" "${remote_dir}/${relative_path}"
+  fi
 done
-for env_file in "${incoming_dir}"/env/*.env; do
-  [[ -e "$env_file" ]] || continue
-  atomic_install_file "$env_file" "${remote_dir}/env/$(basename "$env_file")"
-  chmod 600 "${remote_dir}/env/$(basename "$env_file")"
-  chown "$(id -u):$(id -g)" "${remote_dir}/env/$(basename "$env_file")"
+for env_name in "${active_envs[@]}"; do
+  mkdir -p "${remote_dir}/state/${env_name}/tmp" "${remote_dir}/state/${env_name}/logs"
+  chown -R 1000:1000 "${remote_dir}/state/${env_name}"
 done
-
-mkdir -p \
-  "${remote_dir}/state/staging/tmp" \
-  "${remote_dir}/state/staging/logs" \
-  "${remote_dir}/state/production/tmp" \
-  "${remote_dir}/state/production/logs" \
-  "${remote_dir}/state/shared-browser-profile" \
-  "${remote_dir}/state/browser-refresh-control"
-chmod 755 "$remote_dir" "${remote_dir}/state"
-chown -R 1000:1000 \
-  "${remote_dir}/state/staging" \
-  "${remote_dir}/state/production" \
-  "${remote_dir}/state/shared-browser-profile" \
-  "${remote_dir}/state/browser-refresh-control"
+if [[ "$target_env" == all ]]; then
+  chmod 755 "$remote_dir" "${remote_dir}/state"
+  mkdir -p "${remote_dir}/state/shared-browser-profile" "${remote_dir}/state/browser-refresh-control"
+  chown -R 1000:1000 "${remote_dir}/state/shared-browser-profile" "${remote_dir}/state/browser-refresh-control"
+fi
 printf '%s\n' "$(( $(date +%s) + 3600 ))" >"${lock_dir}/lease-expires-at"
 : >"${rollback_root}/config-activated"
 echo "Atomically activated staged release configuration for ${deployment_id}"
 REMOTE_ACTIVATE_EOF
+}
+
+prepare_staging_render_broker() {
+  ssh "$SSH_TARGET" "bash -s -- '${REMOTE_DIR}' '${DEPLOYMENT_ID}'" <<'REMOTE_RENDER_BROKER_EOF'
+set -euo pipefail
+
+remote_dir="$1"
+deployment_id="$2"
+lock_dir="$remote_dir/.deploy-lock"
+[[ "$(cat "$lock_dir/deployment-id")" == "$deployment_id" && "$(cat "$lock_dir/target-env")" == staging ]]
+grep -Fxq 'PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER=verify' "$remote_dir/env/process-audio-staging.env"
+grep -Fxq 'PROCESS_AUDIO_RENDER_BROWSER_POT_CONTROL_DIR=/tmp/temporal-youtube-po' "$remote_dir/env/process-audio-staging.env"
+[[ "$(id -u ytauth):$(id -g ytauth)" == 1000:1000 ]]
+
+mailbox="$remote_dir/state/staging/tmp/temporal-youtube-po"
+[[ "$(realpath -e "$(dirname "$mailbox")")" == "$(dirname "$mailbox")" ]]
+if [[ ! -e "$mailbox" && ! -L "$mailbox" ]]; then
+  install -d -m 0700 -o ytauth -g ytauth "$mailbox"
+fi
+[[ -d "$mailbox" && ! -L "$mailbox" && "$(stat -c '%u:%g:%a' "$mailbox")" == 1000:1000:700 ]]
+
+unit=process-audio-staging-render-po.service
+worker=/usr/local/libexec/process-audio-staging-render-po
+unit_file="/etc/systemd/system/$unit"
+incoming="$remote_dir/state/deploy-incoming/$deployment_id/staging-browser-po-broker.py"
+[[ -f "$incoming" && ! -L "$incoming" ]]
+expected_digest="$(sha256sum "$incoming" | cut -d' ' -f1)"
+new_unit="$(mktemp)"
+trap 'rm -f "$new_unit"' EXIT
+cat >"$new_unit" <<UNIT
+[Unit]
+Description=Staging Temporal YouTube render browser broker
+After=network-online.target
+
+[Service]
+Type=notify
+TimeoutStartSec=20
+ExecStart=/usr/bin/python3 $worker --source-digest=$expected_digest
+User=ytauth
+Group=ytauth
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=$mailbox
+InaccessiblePaths=$remote_dir/state/browser-refresh-control
+KillMode=control-group
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+if ! cmp -s "$incoming" "$worker" || ! cmp -s "$new_unit" "$unit_file"; then
+  install -d -m 0755 "$(dirname "$worker")"
+  install -m 0755 "$incoming" "$worker.new"
+  install -m 0644 "$new_unit" "$unit_file.new"
+  mv -T "$worker.new" "$worker"
+  mv -T "$unit_file.new" "$unit_file"
+fi
+current_broker() {
+  local pid
+  systemctl is-active --quiet "$unit" || return 1
+  pid="$(systemctl show "$unit" --property=MainPID --value)" || return 1
+  [[ "$pid" -gt 1 ]] || return 1
+  tr '\0' '\n' <"/proc/$pid/cmdline" | grep -Fxq "$worker" || return 1
+  tr '\0' '\n' <"/proc/$pid/cmdline" | grep -Fxq -- "--source-digest=$expected_digest"
+}
+if ! current_broker; then
+  systemctl daemon-reload
+  systemctl restart "$unit"
+fi
+systemctl enable "$unit"
+current_broker
+[[ "$(stat -c '%u:%g:%a' "$worker")" == 0:0:755 ]]
+cmp -s "$incoming" "$worker"
+echo "Dedicated staging YouTube browser broker installed and active"
+REMOTE_RENDER_BROKER_EOF
 }
 
 deploy_remote_worker() {
@@ -862,7 +786,7 @@ provider_service="ytdlp-pot-provider-${deploy_env}"
 worker_service="process-audio-${deploy_env}"
 worker_image_ref="upperroom/process-audio-${deploy_env}:current"
 mark_runtime_mutation_attempted "$provider_service"
-docker compose up -d "$provider_service"
+docker compose up -d --no-deps "$provider_service"
 wait_for_provider_health "$provider_service"
 [[ -f "${rollback_root}/${deploy_env}/previous-image-id" ]] || {
   echo "Missing pre-activation rollback image metadata for ${worker_service}" >&2
@@ -911,9 +835,213 @@ if [[ "$deployed_image_id" != "$candidate_image_id" ]]; then
   exit 1
 fi
 wait_for_worker_health "$worker_service"
-mark_runtime_mutation_attempted caddy
-docker compose up -d --no-deps caddy
+if [[ "$deploy_env" == staging ]] && grep -Fxq 'PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER=verify' env/process-audio-staging.env; then
+  docker exec "$deployed_container_id" curl -fsS --max-time 10 http://127.0.0.1:8080/healthz |
+    python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("temporalYouTubeRenderMode") != "verify")'
+fi
+if [[ "$(cat "${rollback_root}/target-env")" == all ]]; then
+  mark_runtime_mutation_attempted caddy
+  docker compose up -d --no-deps caddy
+fi
 REMOTE_DEPLOY_EOF
+}
+
+activate_staging_temporal_youtube() {
+  # A child may claim work after activation. Unknown acknowledgement keeps the
+  # original container and both release locks available for reconciliation.
+  local mode="${1:-activate}" broker_digest
+  broker_digest="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$WORK_DIR/staging-browser-po-broker.py")" || return
+  [[ "$broker_digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  if [[ "$mode" == activate ]]; then
+    : >"$WORK_DIR/temporal-youtube-activation-attempted" || return
+  fi
+  ssh "$SSH_TARGET" "bash -s -- '${REMOTE_DIR}' '${DEPLOYMENT_ID}' '${CANDIDATE_ID}' '${RELEASE_SHA}' '${TEMPORAL_HETZNER_DEPLOY_OPERATION_ID}' '${TEMPORAL_HETZNER_DEPLOY_RELEASE_ID}' '${mode}' '${broker_digest}'" <<'REMOTE_TEMPORAL_YOUTUBE_EOF'
+set -euo pipefail
+cd "$1"
+deployment_id="$2"
+candidate_id="$3"
+candidate_dir="state/deploy-candidates/$candidate_id"
+release_sha="$4"
+guard_operation="$5"
+release_id="$6"
+mode="${7:-activate}"
+broker_digest="$8"
+[[ "$mode" == activate || "$mode" == reconcile ]]
+[[ "$broker_digest" =~ ^[a-f0-9]{64}$ ]]
+service=process-audio-staging
+env_file=env/process-audio-staging.env
+[[ "$(cat .deploy-lock/deployment-id)" == "$deployment_id" && "$(cat .deploy-lock/target-env)" == staging ]]
+[[ "$(cat "${candidate_dir}/source-release-sha")" == "$release_sha" ]]
+expected_image="$(cat "${candidate_dir}/image-id")"
+container="$(docker compose ps -q "$service")"
+container="$(docker inspect --format '{{.Id}}' "$container")"
+[[ -n "$container" && "$(docker inspect --format '{{.Image}}' "$container")" == "$expected_image" ]]
+[[ "$(grep -c '^PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER=' "$env_file")" == 1 ]]
+[[ "$(grep -c '^PROCESS_AUDIO_RENDER_BROWSER_POT_CONTROL_DIR=' "$env_file")" == 1 ]]
+grep -Fxq 'PROCESS_AUDIO_RENDER_BROWSER_POT_CONTROL_DIR=/tmp/temporal-youtube-po' "$env_file"
+
+read_broker_invocation() {
+  local unit=process-audio-staging-render-po.service worker=/usr/local/libexec/process-audio-staging-render-po
+  local mailbox="$PWD/state/staging/tmp/temporal-youtube-po"
+  local invocation pid host_mount container_mount
+  systemctl is-active --quiet "$unit" || return 1
+  invocation="$(systemctl show "$unit" --property=InvocationID --value)" || return 1
+  [[ "$invocation" =~ ^[a-f0-9]{32}$ && "$invocation" != 00000000000000000000000000000000 ]] || return 1
+  pid="$(systemctl show "$unit" --property=MainPID --value)" || return 1
+  [[ "$pid" =~ ^[1-9][0-9]+$ ]] || return 1
+  [[ "$(ps -p "$pid" -o args=)" == "/usr/bin/python3 $worker --source-digest=$broker_digest" ]] || return 1
+  [[ "$(sha256sum "$worker" | cut -d' ' -f1)" == "$broker_digest" ]] || return 1
+  [[ -d "$mailbox" && ! -L "$mailbox" && "$(stat -c '%u:%g:%a' "$mailbox")" == 1000:1000:700 ]] || return 1
+  host_mount="$(stat -c '%d:%i' "$mailbox")" || return 1
+  container_mount="$(docker exec "$container" sh -ec '
+    test "$PROCESS_AUDIO_RENDER_BROWSER_POT_CONTROL_DIR" = /tmp/temporal-youtube-po
+    test -d /tmp/temporal-youtube-po && test ! -L /tmp/temporal-youtube-po
+    stat -c "%d:%i" /tmp/temporal-youtube-po
+  ')" || return 1
+  [[ "$host_mount" == "$container_mount" && "$host_mount" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  systemctl is-active --quiet "$unit" || return 1
+  [[ "$(systemctl show "$unit" --property=InvocationID --value)" == "$invocation" ]] || return 1
+  printf '%s\n' "$invocation"
+}
+broker_invocation="$(read_broker_invocation)"
+confirm_deploy_authority() {
+docker exec -i -w /workspace/apps/process-audio "$container" node - "$guard_operation" "$release_id" "$release_sha" "$deployment_id" "$candidate_id" "$expected_image" "$container" "$broker_digest" "$broker_invocation" "${1:-}" "${2:-activate}" <<'NODE_EOF'
+const { isDeepStrictEqual } = require('node:util');
+const { initializeApp, applicationDefault } = require('firebase-admin/app');
+const { getFirestore } = require('firebase-admin/firestore');
+const [operationId, releaseId, commit, deploymentId, candidateId, imageId, containerId, brokerDigest, brokerInvocation, runtimeId, mode = 'activate'] =
+  process.argv.slice(2);
+if (!['activate', 'reconcile'].includes(mode) || (mode === 'reconcile' && !runtimeId))
+  throw new Error('Exact staging activation action required');
+if (!/^[a-f0-9]{64}$/.test(brokerDigest) || !/^[a-f0-9]{32}$/.test(brokerInvocation) || /^0+$/.test(brokerInvocation))
+  throw new Error('Exact staging browser broker required');
+if (runtimeId && !(
+  /^[0-9a-f-]{36}$/.test(runtimeId) && /^[a-f0-9]{64}$/.test(candidateId) &&
+  /^sha256:[a-f0-9]{64}$/.test(imageId) && /^[a-f0-9]{64}$/.test(containerId)
+)) throw new Error('Exact staging activation identity required');
+if (process.env.FIREBASE_PROJECT_ID !== 'urm-app-staging' || process.env.FIRESTORE_EMULATOR_HOST)
+  throw new Error('Staging default Firestore is required');
+process.env.GOOGLE_APPLICATION_CREDENTIALS = '/workspace/logs/firebase-service-account.json';
+const db = getFirestore(initializeApp({ credential: applicationDefault(), projectId: 'urm-app-staging' }));
+const receipt = db.doc(`_control/temporalHetznerYouTubeActivation-${releaseId}`);
+const paths = [
+  '_control/temporalReleaseOperation',
+  '_control/temporalReleaseState',
+  '_control/temporalRelease',
+  'temporalYouTubeRenderHosts/staging',
+];
+async function readAuthority(tx) {
+  const [lock, state, control, slot, previous] = await tx.getAll(...paths.map((path) => db.doc(path)), receipt);
+  if (
+    lock.get('operationId') !== operationId || lock.get('releaseId') !== releaseId ||
+    lock.get('commit') !== commit || lock.get('action') !== 'controlled-backend-deploy' ||
+    lock.get('hetznerYoutubeRender') !== true || state.get('releaseId') !== releaseId ||
+    state.get('phase') !== 'ownership-changed' || state.get('compatibilityCommit') !== commit ||
+    state.get('controlRevision') !== control.get('revision') || control.get('releaseId') !== releaseId ||
+    control.get('admission') !== 'paused' || control.get('domains.media.owner') !== 'temporal' ||
+    control.get('domains.media.admission') !== 'paused' || slot.exists
+  ) throw new Error('Staging media deployment authority or empty host slot could not be confirmed');
+  return { previous, controlRevision: control.get('revision') };
+}
+function expectedReceipt(controlRevision) {
+  return {
+    schemaVersion: 2, releaseId, commit, operationId, deploymentId, candidateId, imageId, containerId, runtimeId,
+    brokerDigest, brokerInvocation, controlRevision, mode: 'enabled',
+  };
+}
+async function confirmReceipt(proposed) {
+  await db.runTransaction(async (tx) => {
+    const { previous, controlRevision } = await readAuthority(tx);
+    if (
+      !previous.exists ||
+      !previous.createTime?.isEqual(previous.updateTime) ||
+      !isDeepStrictEqual(previous.data(), proposed ?? expectedReceipt(controlRevision)) ||
+      (proposed && controlRevision !== proposed.controlRevision)
+    ) throw new Error('Original staging media activation receipt is unconfirmed');
+  }, { readOnly: true });
+}
+async function confirm() {
+  if (mode === 'reconcile') return confirmReceipt();
+  let proposed;
+  try {
+    await db.runTransaction(async (tx) => {
+      const { previous, controlRevision } = await readAuthority(tx);
+      if (previous.exists) throw new Error('Staging media activation already has a receipt');
+      if (!runtimeId) return;
+      proposed = expectedReceipt(controlRevision);
+      tx.create(receipt, proposed);
+    }, runtimeId ? { maxAttempts: 1 } : { readOnly: true });
+  } catch (error) {
+    // A lost commit response can only reconcile this invocation's one create.
+    if (!proposed || ![2, 4, 13, 14].includes(error?.code)) throw error;
+  }
+  if (proposed) await confirmReceipt(proposed);
+}
+confirm().catch(() => {
+  console.error('Staging media deployment authority or activation receipt could not be confirmed');
+  process.exitCode = 1;
+});
+NODE_EOF
+}
+read_enabled_runtime() {
+  docker exec "$container" curl -fsS --max-time 10 http://127.0.0.1:8080/healthz 2>/dev/null |
+    python3 -c 'import json,re,sys; body=json.load(sys.stdin); runtime=body.get("temporalYouTubeRuntimeId", ""); assert body.get("ok") is True and body.get("temporalYouTubeRenderMode") == "enabled" and body.get("sentryEnabled") is True and body.get("sentryEnvironment") == "staging" and body.get("sentryRelease") == "process-audio-hetzner@staging-" + sys.argv[1] and re.fullmatch("[0-9a-f-]{36}", runtime); print(runtime)' "$release_sha" 2>/dev/null
+}
+assert_activation_container() {
+  [[ "$(cat .deploy-lock/deployment-id)" == "$deployment_id" && "$(cat .deploy-lock/target-env)" == staging ]]
+  [[ "$(docker inspect --format '{{.Id}}' "$(docker compose ps -q "$service")")" == "$container" ]]
+  [[ "$(docker inspect --format '{{.Image}}' "$container")" == "$expected_image" ]]
+}
+confirm_original_enabled_runtime() {
+  local original_runtime_id="$1"
+  assert_activation_container
+  [[ "$(read_enabled_runtime)" == "$original_runtime_id" ]]
+  [[ "$(read_broker_invocation)" == "$broker_invocation" ]]
+  assert_activation_container
+}
+if [[ "$mode" == reconcile ]]; then
+  [[ -f "state/deploy-rollback/${deployment_id}/temporal-youtube-activation-attempted" ]]
+  grep -Fxq 'PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER=enabled' "$env_file"
+  runtime_id="$(read_enabled_runtime)"
+  confirm_deploy_authority "$runtime_id" reconcile
+  confirm_original_enabled_runtime "$runtime_id"
+  echo "Original staging activation receipt and enabled runtime verified after SSH disconnect"
+  exit 0
+fi
+grep -Fxq 'PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER=verify' "$env_file"
+docker exec "$container" curl -fsS --max-time 10 http://127.0.0.1:8080/healthz |
+  python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("temporalYouTubeRenderMode") != "verify")'
+replacement="$(mktemp "${env_file}.XXXXXX")"
+trap 'rm -f "$replacement"' EXIT
+sed 's/^PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER=verify$/PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER=enabled/' "$env_file" >"$replacement"
+chmod 600 "$replacement"
+confirm_deploy_authority
+assert_activation_container
+[[ "$(read_broker_invocation)" == "$broker_invocation" ]]
+grep -Fxq 'PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER=verify' "$env_file"
+: >"state/deploy-rollback/${deployment_id}/temporal-youtube-activation-attempted"
+mv "$replacement" "$env_file"
+docker compose up -d --no-deps --no-build --force-recreate "$service"
+container="$(docker compose ps -q "$service")"
+container="$(docker inspect --format '{{.Id}}' "$container")"
+[[ -n "$container" && "$(docker inspect --format '{{.Image}}' "$container")" == "$expected_image" ]]
+deadline=$((SECONDS + 120))
+while (( SECONDS < deadline )); do
+  if runtime_id="$(read_enabled_runtime)"; then
+    status="$(docker exec "$container" curl --max-time 10 -sS -o /dev/null -w '%{http_code}' \
+      http://127.0.0.1:8080/internal/temporal/youtube/acquisitions/invalid/render/invalid)"
+    [[ "$status" == 400 ]]
+    [[ "$(read_broker_invocation)" == "$broker_invocation" ]]
+    confirm_deploy_authority "$runtime_id"
+    confirm_original_enabled_runtime "$runtime_id"
+    echo "Exact staging image is serving the Temporal YouTube route; native workflow smoke remains required"
+    exit 0
+  fi
+  sleep 2
+done
+echo "Temporal YouTube activation health could not be confirmed" >&2
+exit 1
+REMOTE_TEMPORAL_YOUTUBE_EOF
 }
 
 mark_staging_candidate_validated() {
@@ -1019,6 +1147,11 @@ else
   exit 1
 fi
 
+if [[ -f "${rollback_root}/temporal-youtube-activation-attempted" ]]; then
+  echo "Automatic rollback refused: Temporal YouTube activation may have live work" >&2
+  exit 1
+fi
+
 if [[ "$target_env" == auto ]]; then
   target_env="$(cat "${rollback_root}/target-env" 2>/dev/null || true)"
   [[ "$target_env" == staging || "$target_env" == production || "$target_env" == all ]] || {
@@ -1030,15 +1163,31 @@ fi
 restore_config_snapshot() {
   local snapshot_tree="${rollback_root}/config-before"
   local relative_path source_path destination_path temporary_path
+  if [[ ! -f "${rollback_root}/config-activation-started" ]]; then
+    echo "Configuration activation never started; active config remains unchanged" >&2
+    return 0
+  fi
   [[ -f "${rollback_root}/config-snapshot-complete" ]] || {
-    if [[ ! -f "${rollback_root}/config-activation-started" ]]; then
-      echo "Configuration activation never started; active config remains unchanged" >&2
-      return 0
-    fi
     echo "Cannot restore activated configuration: snapshot is incomplete" >&2
     return 1
   }
 
+
+  restore_paths=(compose.yaml .env Caddyfile README.md media-runtime-versions.env env/process-audio-staging.env env/process-audio-production.env)
+  if [[ -f "${rollback_root}/config-mutation-paths" ]]; then
+    restore_paths=()
+    while IFS= read -r relative_path; do
+      case "$relative_path" in
+        README.md|env/process-audio-staging.env|env/process-audio-production.env) ;;
+        compose.yaml|.env|Caddyfile|media-runtime-versions.env) [[ "$target_env" == all ]] || { echo "Rollback ledger exceeds isolated deployment scope" >&2; return 1; } ;;
+        *) echo "Invalid rollback mutation path" >&2; return 1 ;;
+      esac
+      if [[ "$target_env" != all && "$relative_path" == env/*.env && "$relative_path" != "env/process-audio-${target_env}.env" ]]; then
+        echo "Rollback ledger exceeds environment scope" >&2; return 1
+      fi
+      restore_paths+=("$relative_path")
+    done <"${rollback_root}/config-mutation-paths"
+  fi
   if [[ -f "${rollback_root}/config-activation-started" && ! -f "${rollback_root}/config-restored" ]]; then
     if [[ -e "${remote_dir}/context" ]]; then
       mv "${remote_dir}/context" "${rollback_root}/failed-context-$(date +%s)"
@@ -1048,14 +1197,7 @@ restore_config_snapshot() {
     fi
   fi
 
-  for relative_path in \
-    compose.yaml \
-    .env \
-    Caddyfile \
-    README.md \
-    media-runtime-versions.env \
-    env/process-audio-staging.env \
-    env/process-audio-production.env; do
+  for relative_path in "${restore_paths[@]}"; do
     source_path="${snapshot_tree}/${relative_path}"
     destination_path="${remote_dir}/${relative_path}"
     if [[ -e "$source_path" ]]; then
@@ -1248,7 +1390,11 @@ for env_name in "${rollback_envs[@]}"; do
   echo "Rollback restored healthy ${service_name} on image ${previous_image_id}" >&2
 done
 
-if ! restore_runtime_service caddy false; then
+if [[ "$target_env" == all || ! -f "${rollback_root}/config-mutation-paths" ]]; then
+  # Older transactions did replace shared configuration even for staging.
+  if ! restore_runtime_service caddy false; then rollback_failed=true; fi
+elif [[ -f "${rollback_root}/runtime-services/caddy/mutation-attempted" ]]; then
+  echo "Rollback refuses unexpected shared Caddy mutation in an isolated transaction; inspect deployment metadata" >&2
   rollback_failed=true
 fi
 
@@ -1325,14 +1471,34 @@ set +e
 (
   set -e
   begin_remote_transaction
+  if [[ "$TARGET_ENV" == all ]]; then
+    "$ROOT_DIR/scripts/setup-process-audio-hetzner-desktop-bridge.sh"
+    ensure_browser_auth_stack start
+  else
+    ensure_browser_auth_stack
+  fi
+  if [[ -n "$TEMPORAL_HETZNER_DEPLOY_OPERATION_ID" ]]; then
+    "$ROOT_DIR/scripts/setup-process-audio-hetzner-host-browser-auth.sh" --render-staging-broker >"$WORK_DIR/staging-browser-po-broker.py"
+  fi
   upload_remote_release
   activate_remote_release
+  if [[ -n "$TEMPORAL_HETZNER_DEPLOY_OPERATION_ID" ]]; then
+    prepare_staging_render_broker
+  fi
   case "$TARGET_ENV" in
     staging)
       deploy_remote_worker staging
       ensure_browser_auth_stack
       verify_deployment_smoke staging
-      mark_staging_candidate_validated
+      if [[ -n "$TEMPORAL_HETZNER_DEPLOY_OPERATION_ID" ]]; then
+        activate_staging_temporal_youtube || {
+          activation_status=$?
+          [[ "$activation_status" == 255 ]] || exit "$activation_status"
+          activate_staging_temporal_youtube reconcile
+        }
+      else
+        mark_staging_candidate_validated
+      fi
       ;;
     production)
       deploy_remote_worker production
@@ -1354,6 +1520,10 @@ deployment_status=$?
 set -e
 
 if (( deployment_status != 0 )); then
+  if [[ -f "$WORK_DIR/temporal-youtube-activation-attempted" ]]; then
+    echo "Temporal YouTube activation is unresolved; deployment guards retained for original host and claim inspection" >&2
+    exit "$deployment_status"
+  fi
   echo "Post-replacement deployment verification failed with status ${deployment_status}; starting automatic rollback" >&2
   set +e
   rollback_remote_workers

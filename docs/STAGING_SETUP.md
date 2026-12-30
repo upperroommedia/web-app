@@ -1,60 +1,56 @@
 # Staging Infrastructure Setup
 
-This repository is now configured for staging-first promotions and selective Firebase backend deploys. App Hosting remains connected to GitHub through the Firebase console. Complete these one-time external setup steps before the first staging deployment.
+This repository is now configured for staging-first promotions and selective Firebase backend deploys. The staging domain uses classic Firebase Hosting. See [Web builds and Hosting](WEB_HOSTING.md). Complete these one-time external setup steps before the first staging deployment.
 
-## 1. Upgrade staging project billing (required)
+## Publishing simulation
 
-App Hosting requires Blaze:
+For isolated Subsplash and SoundCloud testing, follow [Staging provider sandbox](STAGING_PROVIDER_SANDBOX.md) and the [simulation UI guide](STAGING_PROVIDER_SIMULATION_UI.md). The sandbox keeps real Firebase and Temporal processing while storing simulated destination changes privately in staging. Email delivery is captured privately too. Deployment configuration and a reviewed catalog import are required before these flows are available; merging the code alone does not enable them.
 
-- [Upgrade `urm-app-staging` to Blaze](https://console.firebase.google.com/project/urm-app-staging/usage/details)
+Use the release controller for admission changes. During a controlled migration the deployment guard blocks independent site releases. Keep the retired App Hosting domain separate from the active site.
 
-## 2. Create App Hosting backend in staging project
+### Local verification
 
-Run after Blaze is enabled:
+Emulator-backed tests use the unchanged `firebase.test.json` configuration. Browser test helpers derive their emulator endpoints from that file and pass these development-only overrides to Vite.
 
-```bash
-firebase apphosting:backends:create --project urm-app-staging --location us-central1
-```
+| Service | Public port override | Normal dev default |
+| --- | --- | --- |
+| Auth | `NEXT_PUBLIC_FIREBASE_AUTH_EMULATOR_PORT` | 9099 |
+| Firestore | `NEXT_PUBLIC_FIREBASE_FIRESTORE_EMULATOR_PORT` | 8081 |
+| Realtime Database | `NEXT_PUBLIC_FIREBASE_DATABASE_EMULATOR_PORT` | 9000 |
+| Storage | `NEXT_PUBLIC_FIREBASE_STORAGE_EMULATOR_PORT` | 9199 |
+| Functions | `NEXT_PUBLIC_FIREBASE_FUNCTIONS_EMULATOR_PORT` | 5001 |
 
-When prompted, set backend id to `web-staging` and root dir to `apps/web`.
+Hosts remain `127.0.0.1`; overrides must be integer ports from 1 through 65535. These values do not select a publishing mode or change production endpoints. An existing Admin Auth emulator endpoint supplied by `firebase emulators:exec` is preserved.
 
-After the backend is created, open the backend settings in Firebase Console and set:
+Authenticated media tests build the production app once and reuse its verified standalone output for media checks and a fresh cold-navigation server. They sign in through the existing Google button and Firebase Auth emulator account picker, using a separate Google-linked demo administrator. Real named-query bundles and uploader directory records come from isolated demo Firebase services; exact test-only routes serve six catalog endpoints and the uploader-directory callable. Owned WAV routes isolate playback regressions; actual uploaded assets still require a live end-to-end check. Failed media runs retain their test traces for three days.
 
-- Live branch: `staging`
-- Environment name: `staging`
+`NEXT_PUBLIC_FIREBASE_DEMO_EMULATORS=true` is reserved for the production-mode CI build: it requires the exact `demo-temporal-ci` configuration, dedicated test ports, loopback origins and isolated Admin environment. Invalid targets fail before SDK initialization. Staging and production deployments leave this flag absent and use their real Firebase projects. The CI artifact receipt binds build output to its compiled configuration; these checks establish neither live staging readiness nor real-device performance.
 
-With environment name `staging`, App Hosting will merge [`apphosting.yaml`](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/apphosting.yaml) with [`apphosting.staging.yaml`](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/apphosting.staging.yaml) for staging rollouts.
+Catalog failures offer a retry and pause new upload submissions while preserving local audio and destination choices. Accepted uploads continue through their existing receipts and recovery paths without requiring a catalog refresh.
 
-If the backend already exists with the old repository-root setting, update the App Hosting backend root directory to `apps/web` before the next rollout.
+Functions test commands run `typecheck:tests` before starting emulators. This checks the complete Functions and orchestration test roots with strict TypeScript, then Jest uses isolated file transforms to avoid repeating the same project type check in each worker. Tests still run serially with the worker memory limit. GitHub Actions receives Jest annotations and a final summary.
 
-## 2b. Leave automatic App Hosting rollouts enabled
+Before a direct, focused Jest invocation, run `pnpm --dir functions run typecheck:tests` to retain the complete type check. Firebase Functions compile to ES2022 for the configured Node 22 runtime.
 
-App Hosting should continue rolling out from Firebase Console on pushes to the `staging` branch:
+The Storage emulator does not currently enforce Cloud Storage's atomic `ifGenerationMatch: 0` create-only condition or preserve historical object generations. The sandbox SDK suite checks that limitation explicitly. Its concurrent-copy test supplies the missing create-only condition only at the exact test object's stream boundary; the first write, source reads, byte measurements, and Firestore transactions still use the real emulator SDKs. This is not proof that the emulator implements Cloud Storage preconditions.
 
-- Open App Hosting backend settings for `web-staging`.
-- Confirm the backend is connected to the `staging` branch.
-- Confirm automatic rollouts remain enabled.
+Cloud Storage's [documented precondition contract](https://docs.cloud.google.com/storage/docs/request-preconditions) remains the production requirement. A separate check against a fresh private object in the staging bucket confirmed one successful write and three precondition rejections under four concurrent create-only uploads, with read-back bytes matching the winner. That Storage-only check does not establish full publishing-flow readiness.
 
-## 3. Configure App Hosting secrets for staging
+## 1. Verify the staging project
 
-Create/grant each secret in `urm-app-staging`:
+Use the existing `urm-app-staging` project. The backend runs on the Blaze plan with zero minimum instances.
 
-```bash
-firebase apphosting:secrets:set ADMIN_REQUEST_RECIPIENTS --project urm-app-staging
-firebase apphosting:secrets:set RUNTIME_ALERT_RECIPIENTS --project urm-app-staging
-firebase apphosting:secrets:set ADMIN_BASE_URL --project urm-app-staging
-firebase apphosting:secrets:set SUBSPLASH_EMAIL --project urm-app-staging
-firebase apphosting:secrets:set SUBSPLASH_PASSWORD --project urm-app-staging
-firebase apphosting:secrets:set ALGOLIA_SEARCH_API_KEY --project urm-app-staging
-firebase apphosting:secrets:set WEB_APP_SENTRY_DSN --project urm-app-staging
-firebase apphosting:secrets:set IMAGE_PROCESSING_FUNCTION_URL --project urm-app-staging
-```
+## 2. Verify classic Hosting
 
-If access is not auto-granted:
+The staging site is `urm-app-staging.web.app`, with the custom domain
+`staging.uploader.upperroommedia.org`. See [Web builds and Hosting](WEB_HOSTING.md)
+for the deployment and rollback checks. The previous `web-staging` App Hosting
+backend is a fallback during migration. Do not enable automatic builds on both.
+The workflow uses the public build configuration from `apps/web/apphosting.staging.yaml`.
 
-```bash
-firebase apphosting:secrets:grantaccess <SECRET_NAME> --project urm-app-staging --backend web-staging
-```
+## 3. Configure browser build inputs
+
+Grant the staging deploy identity access to `ALGOLIA_APP_ID`, `WEB_APP_SENTRY_DSN` and `WEB_APP_SENTRY_AUTH_TOKEN` in `urm-app-staging`. Keep private service credentials in their backend codebases.
 
 ## 3b. Configure Cloud Functions secrets/env (staging)
 
@@ -133,6 +129,25 @@ Map RTDB deploy target to the staging instance:
 firebase target:apply database rtdb urm-app-staging-815ca --project urm-app-staging
 ```
 
+## 4b. Allow Storage rules to read their Firestore reservations
+
+Storage rules validate each durable upload against its Firestore job. Grant the
+[documented cross-service role](https://firebase.google.com/docs/rules/manage-deploy#manage_permissions_for_cross-service)
+to staging's existing Firebase Storage service agent:
+
+```bash
+gcloud projects add-iam-policy-binding urm-app-staging \
+  --member=serviceAccount:service-251680231116@gcp-sa-firebasestorage.iam.gserviceaccount.com \
+  --role=roles/firebaserules.firestoreServiceAgent --condition=None
+```
+
+The Firebase CLI's non-interactive rules deployment skips its interactive check
+for this permission. A successful rules deployment therefore does not establish
+upload readiness. The Temporal controller verifies the role before backend
+readiness and admission opening; pausing remains available if the role is missing.
+Allow IAM changes to propagate, then verify a real authenticated source upload.
+Keep job ownership, reservation size and immutable-source rules enforced.
+
 ## 5. Configure GitHub OIDC for staging deploy workflow
 
 Create a Workload Identity Provider and service account with Firebase deploy permissions, then add these repository secrets:
@@ -144,8 +159,8 @@ Create a Workload Identity Provider and service account with Firebase deploy per
 
 1. Open a PR from any feature branch into `staging` and confirm `staging-selective-deploy` passes.
 2. Merge into `staging` and confirm selective deploy executes.
-3. Confirm Firebase Console starts the automatic App Hosting rollout from `staging`; the selective backend workflow does not trigger an additional rollout.
-4. Confirm the staging App Hosting backend picks up `apps/web/apphosting.staging.yaml`.
+3. For web changes, confirm `staging-classic-hosting` deploys only the staging Hosting site.
+4. Verify the public custom domain serves the same Vite shell as `urm-app-staging.web.app` and that the admin status API rejects anonymous calls.
 5. Open PR `staging -> main` and confirm `main-from-staging` passes.
 6. Open PR `feature -> main` and confirm `main-from-staging` fails.
 
@@ -166,15 +181,42 @@ pnpm exec firebase deploy --project urm-app-staging --config firebase.kits.json 
 
 Staging's original Algolia extensions remain installed. The attempted replacement `images-index` instance was removed and its backfill queue paused. Search is unavailable until an Algolia application and project-specific search/write credentials are restored. Do not reuse production indexes or production write-key bindings for staging.
 
+The staging web configuration also sets `NEXT_PUBLIC_ALGOLIA_SEARCH_ENABLED=false` at build time. All browser search clients, secured-key initialization and Algolia preconnects honor this setting, so inherited credentials cannot send requests to the missing application. Speaker, list and image selection retain bounded Firestore browsing with pagination and retry controls; full-text search displays an unavailable message. Browsing never substitutes an unbounded collection scan.
+
 When staging search is restored:
 
 1. Create or recover a staging Algolia application and separate indexes.
 2. Update all five staging instance configurations and their Secret Manager write-key bindings, plus App Hosting/Functions `ALGOLIA_SEARCH_API_KEY` and the staging web application ID.
-3. Remove `--without-search` from the staging workflow after configuration is ready.
+3. Remove `--without-search` from the staging workflow after configuration is ready, set `NEXT_PUBLIC_ALGOLIA_SEARCH_ENABLED=true` in `apps/web/apphosting.staging.yaml`, and build a new App Hosting rollout. A runtime-only change cannot update an already compiled browser bundle.
 4. Deploy the replacements, resume/recreate the managed backfill queues as needed, and verify indexing and real web search before retiring the original extensions.
 
 Email authentication was verified in both projects without sending real messages. Continue to use local/mocked delivery for package tests and avoid creating email queue messages merely to smoke-test deployment. Preserve the delivery lease and configured Firestore TTL.
 
-For the image API, set the project-specific `IMAGE_PROCESSING_FUNCTION_URL` App Hosting secret to the deployed staging kit handler and grant it to `web-staging`. The secret must be available at BUILD and RUNTIME; a new App Hosting rollout is required to update the compiled rewrite. Keep the original image extension until the hosted `/_fah/image/process` route has been verified against its replacement.
+The browser calls the staging image kit directly for responsive images. Verify the generated dimensions and content type after deployment.
 
 The CLI version, isolated kit lockfiles, deployment separation, and dedicated-emulator testing requirements are shared with production. Default `pnpm dev` excludes extensions/kits; use `pnpm dev:mail` only after building the email kit as described in the root README.
+
+### Private thumbnail smoke test
+
+The staging images worker reads the original from the images bucket. The
+Subsplash simulator also writes a private copy into the default bucket.
+On a worker identity change, verify the new images service account has
+`roles/storage.objectCreator` and `roles/storage.objectViewer` on the staging
+project with this IAM condition on both bindings.
+
+```
+resource.type == 'storage.googleapis.com/Object' &&
+resource.name.startsWith('projects/_/buckets/urm-app-staging.firebasestorage.app/objects/_providerSandbox/urm-app-staging-publishing-v1/allocations/')
+```
+
+Keep these bindings exclusive to the staging simulator. An allocation can
+succeed even when subsequent byte transfer fails with ImageProviderFailure.
+Check the pending activity before resubmitting an upload. An existing
+uploadImageBytes retry can reuse the same allocation after access propagates.
+
+Test a square image over 320 pixels. Check the canonical image has cardPreview
+and the authenticated previews/card document contains a bounded WebP and the
+source URL fingerprint. Anonymous requests must fail. Run image.delete through
+the normal review flow, verify the source and preview disappear, and record
+any intentionally retained simulator allocation. Never delete shared provider
+art to make a test pass.

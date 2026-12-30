@@ -156,6 +156,22 @@ describe('shouldDropClientSentryEvent', () => {
     ).toBe(true);
   });
 
+  it.each([
+    'https://firebase.googleapis.com.example.org/',
+    'https://example.org/?next=https://firebase.googleapis.com',
+    'https://firebase.googleapis.com@example.org/',
+    'http://firebase.googleapis.com/',
+    'not a URL',
+  ])('keeps load failures on unrelated URLs %s', (url) => {
+    expect(
+      shouldDropClientSentryEvent({
+        exception: { values: [{ type: 'TypeError', value: 'Load failed' }] },
+        request: { url },
+        message: 'https://firebase.googleapis.com',
+      })
+    ).toBe(false);
+  });
+
   it('drops firebase installations request failures', () => {
     expect(
       shouldDropClientSentryEvent({

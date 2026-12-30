@@ -3,8 +3,7 @@
  * - Same functionality as EditSermonForm dialog but as a full page
  * - Only allows editing existing sermon data, not uploading new
  */
-import { useRouter } from 'next/router';
-import Head from 'next/head';
+import { useRouter } from '../../../../routing/useRouter';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
@@ -14,7 +13,7 @@ import Alert from '@mui/material/Alert';
 import Breadcrumbs from '@mui/material/Breadcrumbs';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import NavigateNextIcon from '@mui/icons-material/NavigateNext';
-import Link from 'next/link';
+import Link from '../../../../routing/Link';
 
 import AppLayout from '../../../../layout/AppLayout';
 import firestore, { doc, getDoc, collection } from '../../../../firebase/firestore';
@@ -89,10 +88,10 @@ const EditSermonPage = () => {
       }
 
       const sermonData = sermonDoc.data();
-      
+
       // Check permissions
       const canEdit = (canPublish || user.canUpload()) && canEditSermonMetadata(sermonData);
-      
+
       if (!canEdit) {
         const isProcessingLocked = isSermonProcessingLocked(sermonData);
         const message = isProcessingLocked
@@ -114,9 +113,7 @@ const EditSermonPage = () => {
             },
           });
         }
-        setError(
-          message
-        );
+        setError(message);
         setLoading(false);
         return;
       }
@@ -141,9 +138,9 @@ const EditSermonPage = () => {
   // Fetch sermon audio URL for trimmer
   useEffect(() => {
     if (!sermon || !showAudioTrimmer) return;
-    
+
     setSermonUrl({ url: undefined, status: 'loading' });
-    getDownloadURL(ref(storage, `${UNPROCESSED_SERMONS_BUCKET}/${sermon.id}`))
+    getDownloadURL(ref(storage, sermon.audioArtifacts?.sourcePath || `${UNPROCESSED_SERMONS_BUCKET}/${sermon.id}`))
       .then((url) => {
         setSermonUrl({ url, status: 'success' });
       })
@@ -192,11 +189,7 @@ const EditSermonPage = () => {
     return (
       <Box sx={{ p: 3 }}>
         <Alert severity="error">{error || listsError?.message || 'Sermon not found'}</Alert>
-        <Button
-          startIcon={<ArrowBackIcon />}
-          onClick={() => router.push('/admin/sermons')}
-          sx={{ mt: 2 }}
-        >
+        <Button startIcon={<ArrowBackIcon />} onClick={() => router.push('/admin/sermons')} sx={{ mt: 2 }}>
           Back to Sermons
         </Button>
       </Box>
@@ -205,18 +198,14 @@ const EditSermonPage = () => {
 
   return (
     <>
-      <Head>
-        <title>Edit: {sermon.title} | Admin | Upper Room Media</title>
-      </Head>
+      <title>Edit: {sermon.title} | Admin | Upper Room Media</title>
 
       <Box sx={{ maxWidth: 1200, mx: 'auto', py: 2, px: { xs: 2, sm: 3 } }}>
         {/* Breadcrumbs */}
         <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 2 }}>
           <Breadcrumbs separator={<NavigateNextIcon fontSize="small" />}>
             <Link href="/admin/sermons" style={{ textDecoration: 'none' }}>
-              <Typography sx={{ color: 'text.secondary', '&:hover': { color: 'primary.main' } }}>
-                Sermons
-              </Typography>
+              <Typography sx={{ color: 'text.secondary', '&:hover': { color: 'primary.main' } }}>Sermons</Typography>
             </Link>
             <Link href={`/admin/sermons/${sermonId}`} style={{ textDecoration: 'none' }}>
               <Typography sx={{ color: 'text.secondary', '&:hover': { color: 'primary.main' } }}>
@@ -227,19 +216,15 @@ const EditSermonPage = () => {
               Edit
             </Typography>
           </Breadcrumbs>
-          <Button
-            variant="outlined"
-            size="small"
-            onClick={handleClose}
-          >
+          <Button variant="outlined" size="small" onClick={handleClose}>
             Cancel
           </Button>
         </Box>
 
         {/* Uploader Component with existing sermon - same props as EditSermonForm */}
-        <VerifiedUserUploaderComponent 
+        <VerifiedUserUploaderComponent
           existingSermon={sermon}
-          existingList={sermonLists as List[] || []}
+          existingList={(sermonLists as List[]) || []}
           existingSermonUrl={sermonUrl}
           setEditFormOpen={handleClose}
         />

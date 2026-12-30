@@ -1,3 +1,4 @@
+import { testCallableAuth } from '../helpers/callableAuth';
 /**
  * Integration tests for network failure robustness
  * Uses real Firestore emulator (not mocks)
@@ -61,7 +62,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
 
     const mediaItem = { id: 'media-1', type: 'media-item' as const };
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId],
         mediaItem,
@@ -106,7 +107,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
 
     const mediaItem = { id: 'new-item', type: 'media-item' as const };
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId],
         mediaItem,
@@ -151,7 +152,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
 
     const mediaItem = { id: 'new-item', type: 'media-item' as const };
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId],
         mediaItem,
@@ -217,7 +218,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
 
     const mediaItem = { id: 'new-item', type: 'media-item' as const };
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId],
         mediaItem,
@@ -264,7 +265,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     networkFailureInjector.registerFailure(`patchList:${listId}`, () => true);
     const mediaItem = { id: 'new-item', type: 'media-item' as const };
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId],
         mediaItem,
@@ -311,7 +312,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     });
 
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId],
         mediaItem: { id: 'new-item', type: 'media-item' },
@@ -362,7 +363,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     });
 
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId],
         mediaItem: { id: 'new-item', type: 'media-item' },
@@ -432,7 +433,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
 
     const mediaItem = { id: 'new-item', type: 'media-item' as const };
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listA],
         mediaItem,
@@ -524,7 +525,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     networkFailureInjector.registerFailure(`patchListAfterMutation:${overflowListId}`, () => true);
 
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [rootListId],
         mediaItem: { id: 'brand-new-overflow-item', type: 'media-item' },
@@ -566,7 +567,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
 
     const mediaItem = { id: 'media-1', type: 'media-item' as const };
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId],
         mediaItem,
@@ -634,7 +635,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     
     const mediaItem = { id: 'multi-list-item', type: 'media-item' as const };
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId1, listId2, listId3, listId4],
         mediaItem,
@@ -660,7 +661,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     expect(result[1].status).toBe('error');
     if (result[1].status === 'error') {
       expect(result[1].error).toBeDefined();
-      expect(result[1].error).toContain('Subsplash getListRows failed');
+      expect(result[1].error).toContain('Subsplash getListRowsWithTotal failed');
       expect(result[1].error).toContain('multi-list-test-2');
       // Error responses should not have listItemId
       expect('listItemId' in result[1]).toBe(false);
@@ -763,7 +764,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     
     const mediaItem = { id: 'error-test-item', type: 'media-item' as const };
     const request: TestRequest = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId1, listId2, listId3],
         mediaItem,
@@ -791,7 +792,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
       expect(typeof result[1].error).toBe('string');
       expect(result[1].error.length).toBeGreaterThan(0);
       // Error should contain information about the failure
-      expect(result[1].error).toMatch(/Subsplash getListRows failed|Failed to fetch list rows/i);
+      expect(result[1].error).toMatch(/Subsplash getListRowsWithTotal failed|Failed to fetch list rows/i);
     }
     
     // Verify patchList failure case
@@ -897,7 +898,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     subsplashMock.failNextPatchesWithUnknownRow(listId, 'stale-row');
 
     const result = await addToListHandler({
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId],
         mediaItem: { id: 'new-item', type: 'media-item' },
@@ -987,7 +988,7 @@ describe('addToList - Network Failure Robustness (Real Firestore Emulator)', () 
     subsplashMock.failNextPatchesWithUnknownRow(listId, 'stale-row', 2);
 
     const result = await addToListHandler({
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         destinationListIds: [listId],
         mediaItem: { id: 'new-item', type: 'media-item' },

@@ -1,31 +1,26 @@
-import { updateUnreservedAudioDocument } from './mosesBacklogRecovery';
-import type { MosesBacklogStorage } from './mosesBacklogStorage';
+import { downloadMosesGuestFile } from './temporal/moses-download';
+import { isMosesYouTubeRenderHost } from './temporal/youtube-render-target';
+import { uploadYouTubeRenderStream } from './temporal/hetzner-render-output';
 import { CancelToken } from './CancelToken';
 import { Bucket, File } from '@google-cloud/storage';
-import { Database, Reference } from 'firebase-admin/database';
-import { unlink } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { Database } from 'firebase-admin/database';
 import {
   convertStringToMilliseconds,
   createTempFile,
   logMemoryUsage,
   throwErrorOnSpecificStderr,
   getFFmpegPath,
-  getFFprobePath,
-  normalizeYouTubeUrl,
   unlinkSafeTempFile,
 } from './utils';
 import { CustomMetadata, AudioSource } from './types';
 import { downloadYouTubeAudioToFile } from './processYouTubeUrl';
-import { mosesOnly, MosesUnavailable, downloadMosesGuestAudio, getMosesGuestSection, readMosesGuestAudioConfig } from './mosesGuestAudio';
-import { mosesGuestMediaInputArgs, verifyMosesGuestAudio } from './mosesGuestMedia';
-import { finished } from 'stream';
+import { pipeline } from 'node:stream/promises';
 import { spawn } from 'child_process';
 import { sermonStatus, sermonStatusType } from './types';
 import { createLoggerWithContext } from './WinstonLogger';
 import { LogContext } from './context';
 import { ffmpegSemaphore, ytDlpDownloadSemaphore } from './concurrency';
-import { setProcessAudioProgress } from './processAudioProgress';
+import { setProcessAudioProgress, type ProcessAudioProgressTarget } from './processAudioProgress';
 
 function buildQueuedStageLabel(args: { action: string; active: number; waiting: number; limit: number }): string {
   const queuedBehind = args.waiting + (args.active >= args.limit ? args.active : 0);
@@ -41,7 +36,12 @@ function buildQueuedStageLabel(args: { action: string; active: number; waiting: 
 }
 
 // Parse ffmpeg stderr for progress and duration
-function parseFFmpegProgress(stderrLine: string): { time?: string; duration?: string; speed?: string; bitrate?: string } {
+function parseFFmpegProgress(stderrLine: string): {
+  time?: string;
+  duration?: string;
+  speed?: string;
+  bitrate?: string;
+} {
   const result: { time?: string; duration?: string; speed?: string; bitrate?: string } = {};
 
   // Parse time: time=00:01:23.45
@@ -76,32 +76,28 @@ const trimAndTranscode = async (
   audioSource: AudioSource,
   outputFilePath: string,
   tempFiles: Set<string>,
-  realtimeDBRef: Reference,
+  realtimeDBRef: ProcessAudioProgressTarget,
   realtimeDB: Database,
-  docRef: FirebaseFirestore.DocumentReference,
+  docRef: { update(change: { status: sermonStatus }): Promise<unknown> },
   sermonStatus: sermonStatus,
   customMetadata: CustomMetadata,
   startTime?: number,
   duration?: number,
   ctx?: LogContext,
-  mosesEligible = false,
-  deferredRecovery = false,
-  backlogStorage?: MosesBacklogStorage,
-  verifySource?: () => Promise<unknown>
+  sourceBucket: Bucket = bucket,
+  outputIdentity?: Readonly<Record<string, string>>,
+  onYouTubeProviderFailure?: (error: unknown) => void,
+  retainYouTubeSource?: (path: string) => Promise<void>,
+  authorizeOutputUpload?: () => Promise<void>,
+  recordOutputGeneration?: (generation: string) => void
 ): Promise<File> => {
   const log = createLoggerWithContext(ctx);
   const outputFile = bucket.file(outputFilePath);
   const contentDisposition = customMetadata.title
     ? `inline; filename="${customMetadata.title}.mp3"`
     : 'inline; filename="untitled.mp3"';
-  const uploadOptions = {
-    contentType: 'audio/mpeg',
-    metadata: { contentDisposition, metadata: customMetadata },
-    timeout: 30 * 60 * 1000, // 30 minutes in milliseconds
-  };
+  let upload: Promise<void> | undefined;
   let inputSource: string | undefined;
-  let usingMosesGuestSource = false;
-  let inputStartTime = startTime;
   let proc: ReturnType<typeof spawn> | undefined;
   let releaseFfmpegSlot: (() => void) | undefined;
   let transcodingStarted = false;
@@ -215,7 +211,11 @@ const trimAndTranscode = async (
 
   const acquireSemaphoreSlot = async (
     action: string,
-    semaphore: { name: string; acquire: () => Promise<() => void>; snapshot: () => { active: number; waiting: number; limit: number } },
+    semaphore: {
+      name: string;
+      acquire: () => Promise<() => void>;
+      snapshot: () => { active: number; waiting: number; limit: number };
+    },
     onQueued?: (snapshot: { active: number; waiting: number; limit: number }) => Promise<void>
   ): Promise<() => void> => {
     const before = semaphore.snapshot();
@@ -257,8 +257,8 @@ const trimAndTranscode = async (
 
   try {
     if (audioSource.type === 'YouTubeUrl') {
-      const youtubeSourceFileBase = createTempFile(`youtube-${audioSource.id}`, tempFiles);
-      log.info('Acquiring YouTube audio', {
+      let youtubeSourceFileBase = createTempFile(`youtube-${audioSource.id}`, tempFiles);
+      log.info('Processing YouTube URL with yt-dlp local download', {
         url: audioSource.source,
         startTime,
         duration,
@@ -273,12 +273,17 @@ const trimAndTranscode = async (
         'youtube_download',
         ytDlpDownloadSemaphore,
         async (snapshot) => {
-          await setProcessAudioProgress(realtimeDBRef, 0, 'queued', buildQueuedStageLabel({
-            action: 'youtube_download',
-            active: snapshot.active,
-            waiting: snapshot.waiting,
-            limit: snapshot.limit,
-          })).catch((err) => {
+          await setProcessAudioProgress(
+            realtimeDBRef,
+            0,
+            'queued',
+            buildQueuedStageLabel({
+              action: 'youtube_download',
+              active: snapshot.active,
+              waiting: snapshot.waiting,
+              limit: snapshot.limit,
+            })
+          ).catch((err) => {
             log.error('Failed to set queued download progress state', {
               error: err instanceof Error ? err.message : String(err),
               active: snapshot.active,
@@ -288,84 +293,21 @@ const trimAndTranscode = async (
           });
         }
       );
-      let downloadedFile: string | undefined;
+      let downloadedFile: string;
       try {
-        if (mosesEligible && ctx) {
-          const config = readMosesGuestAudioConfig();
-          const canonicalUrl = normalizeYouTubeUrl(audioSource.source);
-          const videoId = canonicalUrl && new URL(canonicalUrl).searchParams.get('v');
-          const sectionRequired = deferredRecovery && process.env.MOSES_GUEST_AUDIO_SECTION_ENABLED === 'true';
-          const section = sectionRequired ? getMosesGuestSection(startTime, duration) : undefined;
-          if (sectionRequired && (!section || !config?.sectionEnabled || !videoId || !config.videoIds?.has(videoId))) {
-            throw new Error('Moses guest section is outside the authorized scope');
-          }
-          const primary = mosesOnly() || (!deferredRecovery && process.env.MOSES_GUEST_AUDIO_PRIMARY === 'true' && !config?.videoIds);
-          if (config && videoId && (primary || config.videoIds?.has(videoId))) {
-            const result = await downloadMosesGuestAudio({
-              config,
-              videoId,
-              section,
-              tempDir: dirname(youtubeSourceFileBase),
-              cancelToken,
-            });
-            if (result.status === 'downloaded') tempFiles.add(result.filePath);
-            if (result.status === 'cancelled' || cancelToken.isCancellationRequested) {
-              throw new Error('Moses guest audio acquisition was cancelled');
-            }
-            if (result.status === 'downloaded') {
-              const valid = await verifyMosesGuestAudio(result.filePath, getFFprobePath, section?.durationSeconds);
-              if (cancelToken.isCancellationRequested) throw new Error('Moses guest audio acquisition was cancelled');
-              if (valid) {
-                downloadedFile = result.filePath;
-                usingMosesGuestSource = true;
-                if (section) inputStartTime = 0;
-                if (deferredRecovery) ctx.mosesVerifiedTransfer = true;
-                ctx.youtubeSuccessfulAcquisitionAuthority = 'public_provider';
-                log.info('Moses supplied verified guest audio', {
-                  acquisitionHost: 'moses', authority: 'public_provider', transferScope: section ? 'section' : 'whole',
-                });
-                updateDownloadProgress(100);
-              } else {
-                await unlink(result.filePath);
-                tempFiles.delete(result.filePath);
-                if (mosesOnly()) throw new Error('Moses audio verification failed');
-                if (section) throw new Error('Moses guest section media verification failed');
-                log.info('Continuing YouTube acquisition on Hetzner', { mosesFallbackReason: 'invalid_audio' });
-              }
-            } else {
-              if (mosesOnly()) {
-                if (['format_pending', 'remote_busy', 'remote_error', 'transfer_interrupted', 'timeout'].includes(result.reason)) {
-                  throw new MosesUnavailable(result.reason);
-                }
-                throw new Error(`Moses could not acquire this YouTube video (${result.reason})`);
-              }
-              if (section && !['remote_refused', 'remote_busy'].includes(result.reason)) {
-                throw new Error('Unconfirmed Moses guest section attempt');
-              }
-              if (deferredRecovery && !['ineligible_video', 'remote_refused', 'remote_busy'].includes(result.reason)) {
-                throw new Error('Unconfirmed deferred guest audio attempt');
-              }
-              log.info('Continuing YouTube acquisition on Hetzner', { mosesFallbackReason: result.reason });
-            }
-          } else {
-            if (mosesOnly()) throw new Error('Missing Moses configuration or invalid video ID');
-            log.info('Continuing YouTube acquisition on Hetzner', {
-              mosesFallbackReason: config ? 'ineligible_video' : 'not_configured',
-            });
-          }
-        }
-        if (!downloadedFile) {
-          if (mosesOnly()) throw new Error('Moses audio was not acquired');
-          downloadedFile = await downloadYouTubeAudioToFile(
-            ytdlpPath,
-            audioSource.source,
-            youtubeSourceFileBase,
-            cancelToken,
-            updateDownloadProgress,
-            realtimeDB,
-            ctx
+        const download = (attempt: 1 | 2) => {
+          if (attempt === 2) youtubeSourceFileBase = createTempFile(`youtube-${audioSource.id}-retry`, tempFiles);
+          return downloadYouTubeAudioToFile(
+            ytdlpPath, audioSource.source, youtubeSourceFileBase, cancelToken, updateDownloadProgress, realtimeDB, ctx
           );
-        }
+        };
+        downloadedFile = isMosesYouTubeRenderHost()
+          ? await downloadMosesGuestFile(download, cancelToken.signal, details =>
+              log.warn('Moses guest download received an upstream HTTP error', details))
+          : await download(1);
+      } catch (error) {
+        if (!cancelToken.signal.aborted) onYouTubeProviderFailure?.(error);
+        throw error;
       } finally {
         releaseYtDlpSlot();
       }
@@ -374,6 +316,7 @@ const trimAndTranscode = async (
         tempFiles.add(downloadedFile);
       }
       inputSource = downloadedFile;
+      await retainYouTubeSource?.(inputSource);
     } else {
       // Process the audio source from storage
       const rawSourceFile = createTempFile(`raw-${audioSource.id}`, tempFiles);
@@ -383,7 +326,7 @@ const trimAndTranscode = async (
         });
       });
       log.debug('Downloading raw audio source', { source: audioSource.source, destination: rawSourceFile });
-      await bucket.file(audioSource.source).download({ destination: rawSourceFile });
+      await sourceBucket.file(audioSource.source).download({ destination: rawSourceFile });
       inputSource = rawSourceFile;
     }
 
@@ -398,10 +341,9 @@ const trimAndTranscode = async (
     const args: string[] = [];
 
     // Input options
-    if (inputStartTime !== undefined && inputStartTime !== null) {
-      args.push('-ss', inputStartTime.toString());
+    if (startTime !== undefined && startTime !== null) {
+      args.push('-ss', startTime.toString());
     }
-    if (usingMosesGuestSource) args.push(...mosesGuestMediaInputArgs);
     args.push('-i', inputSource);
     if (duration !== undefined && duration !== null) {
       args.push('-t', duration.toString());
@@ -439,37 +381,12 @@ const trimAndTranscode = async (
       },
     });
 
-    if (verifySource) await verifySource();
-    const writeStream = outputFile.createWriteStream(backlogStorage ? backlogStorage.uploadOptions(outputFilePath, uploadOptions) : uploadOptions);
+    if (authorizeOutputUpload) await authorizeOutputUpload();
+    cancelToken.signal.throwIfAborted();
     proc = spawn(ffmpegPath, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-
-    // Pipe output
-    if (!proc.stdout) {
-      throw new Error('FFmpeg stdout is null');
-    }
-    proc.stdout.pipe(writeStream);
-
-    // Handle EPIPE on write stream (can occur if storage write fails or is cancelled)
-    writeStream.on('error', (err: NodeJS.ErrnoException) => {
-      if (err.code === 'EPIPE') {
-        log.warn('Write stream EPIPE - storage may have closed connection', { code: err.code });
-      } else {
-        log.error('Write stream error', { error: err, code: err.code });
-      }
-      if (proc) {
-        proc.kill('SIGTERM');
-      }
-    });
-
-    proc.stdout.on('error', (err: NodeJS.ErrnoException) => {
-      if (err.code === 'EPIPE') {
-        log.debug('FFmpeg stdout EPIPE - write stream may have closed', { code: err.code });
-      } else {
-        log.error('FFmpeg stdout error', { error: err, code: err.code });
-      }
-    });
+    cancelToken.trackProcess(proc);
 
     let totalTimeMillis: number | undefined;
     let loggedDurationWarning = false;
@@ -480,32 +397,43 @@ const trimAndTranscode = async (
       throw new Error('FFmpeg process not initialized');
     }
 
-    // Capture proc in const for use in promise callbacks
+    // Observe spawn errors even if opening Storage throws before the pipe is created.
     const ffmpegProc = proc;
-
-    // Use Node.js stream.finished() to properly wait for GCS upload completion
-    // This handles 'finish', 'error', and premature 'close' events correctly
-    const writeStreamDone = new Promise<void>((resolveWrite, rejectWrite) => {
-      finished(writeStream, (err) => {
-        if (err) {
-          log.error('GCS write stream error', { error: err.message, code: (err as NodeJS.ErrnoException).code });
-          rejectWrite(err);
-        } else {
-          log.debug('GCS write stream finished - upload complete');
-          resolveWrite();
-        }
-      });
+    let spawnFailure: Error | undefined;
+    ffmpegProc.once('error', (error) => {
+      spawnFailure = error;
     });
-    if (backlogStorage) void writeStreamDone.catch(() => {});
+
+    if (!ffmpegProc.stdout) throw new Error('FFmpeg stdout is null');
+    cancelToken.signal.throwIfAborted();
+    const options = {
+      contentType: 'audio/mpeg' as const,
+      metadata: { contentDisposition, metadata: { ...customMetadata, ...outputIdentity } },
+      ...(outputIdentity ? { preconditionOpts: { ifGenerationMatch: 0 } } : {}),
+      timeout: 30 * 60 * 1000,
+    };
+    const writeStreamDone =
+      outputIdentity && recordOutputGeneration
+        ? uploadYouTubeRenderStream({
+            bucket,
+            path: outputFilePath,
+            input: ffmpegProc.stdout,
+            options,
+            identity: outputIdentity,
+            signal: cancelToken.signal,
+          }).then(({ generation }) => recordOutputGeneration(generation))
+        : pipeline(ffmpegProc.stdout, outputFile.createWriteStream(options), { signal: cancelToken.signal });
+    upload = writeStreamDone;
+    // Attach immediately. A failed upload must stop a still-running FFmpeg.
+    void writeStreamDone.catch(cancelToken.cancel);
 
     const promiseResult = await new Promise<File>((resolve, reject) => {
-      ffmpegProc.on('error', (err) => {
-        log.error('FFmpeg spawn error', { error: err });
-        reject(err);
-      });
-
       ffmpegProc.on('close', async (code, signal) => {
         log.debug('FFmpeg process closed', { exitCode: code, signal });
+        if (spawnFailure) {
+          reject(spawnFailure);
+          return;
+        }
 
         if (code !== 0) {
           log.error('FFmpeg process failed', {
@@ -529,14 +457,12 @@ const trimAndTranscode = async (
         // FFmpeg succeeded - now wait for GCS upload to complete
         try {
           await writeStreamDone;
-          backlogStorage?.recordUpload(outputFile);
           log.info('Trim and transcode completed successfully', {
             outputPath: outputFilePath,
             sourceType: audioSource.type,
             approach: audioSource.type === 'YouTubeUrl' ? 'ytdlp_download_to_file_then_ffmpeg' : 'standard',
             trimDecision: {
               startTime,
-              inputStartTime,
               requestedDuration: duration,
               note:
                 audioSource.type === 'YouTubeUrl'
@@ -571,7 +497,7 @@ const trimAndTranscode = async (
             ffmpegStderrTail: ffmpegStderrBuffer.trim() || null,
             error: err,
           });
-          ffmpegProc.kill('SIGTERM');
+          cancelToken.cancel();
           reject(err);
           return;
         }
@@ -602,7 +528,7 @@ const trimAndTranscode = async (
         if (progress.time) {
           if (cancelToken.isCancellationRequested) {
             log.warn('Cancellation requested, terminating processes');
-            ffmpegProc.kill('SIGTERM');
+            cancelToken.cancel();
             reject(new Error('Trim and Transcode operation was cancelled'));
             return;
           }
@@ -632,8 +558,8 @@ const trimAndTranscode = async (
               log.error('Failed to set initial transcode progress', { error: err });
             });
             previousPercent = initialTranscodePercent; // Start transcode progress tracking at current progress
-            // Recovery keeps its document generation in the sequential owner. RTDB reports this progress stage.
-            if (!deferredRecovery) await updateUnreservedAudioDocument(docRef, {
+            await docRef
+              .update({
                 status: {
                   ...sermonStatus,
                   audioStatus: sermonStatusType.PROCESSING,
@@ -725,6 +651,8 @@ const trimAndTranscode = async (
       });
     });
 
+    const result = await promiseResult;
+    cancelToken.signal.throwIfAborted();
     if (typeof inputSource === 'string') {
       await logMemoryUsage('Before raw audio delete', ctx, tempFiles);
       log.debug('Deleting raw audio temp file', { file: inputSource });
@@ -732,22 +660,15 @@ const trimAndTranscode = async (
       await logMemoryUsage('After raw audio delete', ctx, tempFiles);
     }
 
-    return promiseResult;
+    return result;
   } catch (error) {
     log.error('Trim and transcode failed', {
       error: error instanceof Error ? error.message : String(error),
       stack: error instanceof Error ? error.stack : undefined,
     });
 
-    // Cleanup: kill processes if they exist
-    if (proc) {
-      try {
-        log.debug('Terminating FFmpeg process due to error');
-        proc.kill('SIGTERM');
-      } catch (killError) {
-        log.warn('Failed to kill FFmpeg process', { error: killError });
-      }
-    }
+    cancelToken.cancel();
+    await Promise.allSettled([cancelToken.waitForProcesses(), upload]);
     if (inputSource) {
       try {
         await unlinkSafeTempFile(inputSource, tempFiles);

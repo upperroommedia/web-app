@@ -1,3 +1,4 @@
+import deferred from './deferred';
 /**
  * SeriesSelector: Single-select autocomplete for choosing a media series
  * - Users can only see series they own
@@ -15,13 +16,22 @@ import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
 import Typography from '@mui/material/Typography';
 import Tooltip from '@mui/material/Tooltip';
-import NewSeriesPopup from './NewSeriesPopup';
-import firestore, { query, collection, getDocs, where, limit, orderBy, QueryConstraint } from '../firebase/firestore';
+import firestore, {
+  query,
+  collection,
+  onSnapshot,
+  where,
+  limit,
+  orderBy,
+  QueryConstraint,
+} from '../firebase/firestore';
 import AddIcon from '@mui/icons-material/Add';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import { Series, seriesConverter } from '../types/Series';
 import useAuth from '../context/user/UserContext';
-import Link from 'next/link';
+import Link from '../routing/Link';
+
+const NewSeriesPopup = deferred(() => import('./NewSeriesPopup'));
 
 interface SeriesSelectorProps {
   selectedSeries: Series | null;
@@ -41,53 +51,32 @@ const SeriesSelector: FunctionComponent<SeriesSelectorProps> = (props) => {
 
   const isAdmin = user?.isAdmin() ?? false;
 
-  // Fetch series on mount and when input changes
+  const uid = user?.uid;
+  // One live, owner-scoped window, independent of search text. A save from another
+  // screen can become an option without replacing the user's current selection.
   useEffect(() => {
-    if (!user) return;
-
-    const fetchSeries = async () => {
-      setLoading(true);
-      try {
-        const targetLimit = 10;
-        const queryConstraints: QueryConstraint[] = [
-          limit(targetLimit),
-          orderBy('updatedAt', 'desc'),
-        ];
-
-        // Non-admins can only see their own series
-        if (!isAdmin) {
-          queryConstraints.push(where('ownerId', '==', user.uid));
-        }
-
-        const seriesQuery = query(
-          collection(firestore, 'series'),
-          ...queryConstraints
-        ).withConverter(seriesConverter);
-        
-        const seriesSnapshot = await getDocs(seriesQuery);
-        const seriesList = seriesSnapshot.docs.map((doc) => doc.data());
-        
-        // Filter by input value if provided
-        const filtered = inputValue
-          ? seriesList.filter((s) => 
-              s.name.toLowerCase().includes(inputValue.toLowerCase())
-            )
-          : seriesList;
-
-        setAllSeriesArray(filtered);
-      } catch (error) {
-        console.error('Error fetching series:', error);
+    setAllSeriesArray([]);
+    if (!uid) return;
+    setLoading(true);
+    const constraints: QueryConstraint[] = [limit(10), orderBy('updatedAt', 'desc')];
+    if (!isAdmin) constraints.push(where('ownerId', '==', uid));
+    const recent = query(collection(firestore, 'series'), ...constraints).withConverter(seriesConverter);
+    return onSnapshot(
+      recent,
+      (snapshot) => {
+        setAllSeriesArray(snapshot.docs.map((item) => item.data()));
+        setLoading(false);
+      },
+      () => {
         setAllSeriesArray([]);
+        setLoading(false);
       }
-      setLoading(false);
-    };
-
-    fetchSeries();
-  }, [user, isAdmin, inputValue]);
+    );
+  }, [uid, isAdmin]);
 
   // Add newly created series to the list and select it
   const handleSeriesCreated = (newSeries: Series) => {
-    setAllSeriesArray((prev) => [newSeries, ...prev]);
+    setAllSeriesArray((prev) => [newSeries, ...prev.filter((item) => item.id !== newSeries.id)]);
     props.setSelectedSeries(newSeries);
   };
 
@@ -162,11 +151,11 @@ const SeriesSelector: FunctionComponent<SeriesSelectorProps> = (props) => {
             />
           )}
         />
-        
+
         {/* Link to series details page if a series is selected */}
-        {props.selectedSeries && (
+        {props.selectedSeries && user?.canPublish() && (
           <Tooltip title="View series details">
-            <Link href={`/admin/series/${props.selectedSeries.id}`} passHref target="_blank">
+            <Link href={`/admin/series/${props.selectedSeries.id}`} target="_blank">
               <IconButton size="small" sx={{ flexShrink: 0 }}>
                 <OpenInNewIcon />
               </IconButton>
@@ -175,23 +164,25 @@ const SeriesSelector: FunctionComponent<SeriesSelectorProps> = (props) => {
         )}
 
         {/* Add new series button */}
-        <Tooltip title="Create new series">
-          <IconButton
-            size="small"
-            sx={{ flexShrink: 0 }}
-            onClick={() => setNewSeriesPopup(true)}
-            disabled={props.disabled}
-          >
-            <AddIcon />
-          </IconButton>
-        </Tooltip>
+        {user?.canPublish() && (
+          <Tooltip title="Create new series">
+            <Box component="span" sx={{ display: 'inline-flex', flexShrink: 0 }}>
+              <IconButton
+                size="small"
+                aria-label="Create new series"
+                onClick={() => setNewSeriesPopup(true)}
+                disabled={props.disabled}
+              >
+                <AddIcon />
+              </IconButton>
+            </Box>
+          </Tooltip>
+        )}
       </Box>
 
-      <NewSeriesPopup
-        open={newSeriesPopup}
-        setOpen={setNewSeriesPopup}
-        onSeriesCreated={handleSeriesCreated}
-      />
+      {newSeriesPopup && (
+        <NewSeriesPopup open={newSeriesPopup} setOpen={setNewSeriesPopup} onSeriesCreated={handleSeriesCreated} />
+      )}
     </>
   );
 };

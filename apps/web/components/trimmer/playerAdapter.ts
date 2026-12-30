@@ -14,7 +14,7 @@ export interface SeekOptions {
 }
 
 export type TrimmerPlayerSnapshotListener = (snapshot: TrimmerPlayerSnapshot) => void;
-export type TrimmerPlayerErrorListener = (message: string) => void;
+export type TrimmerPlayerErrorListener = (message: string, code?: number) => void;
 
 export interface TrimmerPlayerAdapter {
   load(videoId: string, startTimeSeconds?: number): Promise<void>;

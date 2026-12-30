@@ -17,7 +17,7 @@ const buildProcessAudioPlaceholder = (queueName: ProcessAudioTaskQueueName) =>
         maxRetrySeconds: 1800,
       },
       rateLimits: {
-        maxConcurrentDispatches: queueName === PROCESS_AUDIO_YOUTUBE_TASK_QUEUE_NAME ? 1 : 10,
+        maxConcurrentDispatches: 10,
         maxDispatchesPerSecond: 5,
       },
     },

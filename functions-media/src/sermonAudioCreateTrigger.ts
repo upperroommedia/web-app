@@ -3,11 +3,11 @@ import type { AddIntroOutroInputType } from '@upperroom/contracts/addIntroOutro/
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { Sermon, sermonStatusType } from '@upperroom/shared/types/SermonTypes';
 import { logger } from 'firebase-functions/v2';
-import { onDocumentCreated, type QueryDocumentSnapshot } from 'firebase-functions/v2/firestore';
+import { onDocumentCreated } from 'firebase-functions/v2/firestore';
 import { ensureFirebaseDownloadUrl } from '../../functions/src/storageDownloadUrl';
 import { getProcessAudioTargetUri } from './processAudioService';
-import { queueInitialMosesGuestPilot, queueOrReplaceProcessAudioRequest } from './processAudioQueueStore';
-import { isLegacyMosesPilotCreate, type PilotCreateEvent } from './legacyMosesGuestPilot';
+import { queueOrReplaceProcessAudioRequest } from './processAudioQueueStore';
+import { withLegacyAdmissionLease } from '../../functions/src/temporal/legacyAdmissionLease';
 
 type InitialAudioEnqueueDependencies = {
   fileExists: (path: string) => Promise<boolean>;
@@ -36,6 +36,10 @@ export const enqueueInitialSermonAudio = async (
   sermon: Sermon,
   dependencies: InitialAudioEnqueueDependencies
 ): Promise<InitialAudioEnqueueResult> => {
+  // Source-session confirmation atomically starts its own media job after bytes are verified.
+  if ((sermon as Sermon & { activeDurableJobs?: { upload?: unknown } }).activeDurableJobs?.upload) {
+    return { action: 'skipped', reason: 'not_pending' };
+  }
   if (sermon.status?.audioStatus !== sermonStatusType.PENDING) {
     return { action: 'skipped', reason: 'not_pending' };
   }
@@ -82,55 +86,132 @@ export const enqueueInitialSermonAudio = async (
 };
 
 const createProductionDependencies = (
-  bucket: Bucket, event: PilotCreateEvent, snapshot: QueryDocumentSnapshot
+  bucket: Bucket,
+  eventId: string,
+  legacyAdmissionLeaseId?: string
 ): InitialAudioEnqueueDependencies => ({
   fileExists: async (path) => (await bucket.file(path).exists())[0],
   getDownloadUrl: async (path) => ensureFirebaseDownloadUrl(bucket.file(path)),
   enqueue: async (payload) => {
-    const targetUri = getProcessAudioTargetUri('youtubeUrl' in payload ? 'youtube' : 'storage');
-    const { projectId, databaseURL } = firebaseAdmin.app().options;
-    const matchesLiveSource = async (requireUnedited: boolean, successor?: AddIntroOutroInputType) => {
-      const live = await snapshot.ref.get();
-      if (!live.exists || live.createTime?.isEqual(snapshot.createTime) !== true) return false;
-      if (successor) {
-        const sourceMatches = 'youtubeUrl' in successor ? live.get('youtubeUrl') === successor.youtubeUrl :
-          !live.get('youtubeUrl') && successor.storageFilePath === `sermons/${successor.id}`;
-        return sourceMatches && live.get('status.audioStatus') === sermonStatusType.PENDING &&
-          live.get('sourceStartTime') === successor.startTime && live.get('trimDurationSeconds') === successor.duration;
-      }
-      return ['youtubeUrl', 'sourceStartTime', 'trimDurationSeconds', 'subtitle', 'status.audioStatus']
-          .every(field => live.get(field) === snapshot.get(field)) &&
-        (!requireUnedited || (snapshot.createTime.isEqual(snapshot.updateTime) && live.updateTime?.isEqual(snapshot.updateTime) === true));
-    };
-    if (isLegacyMosesPilotCreate({
-      event, payload, targetUri, projectId, databaseURL,
-      snapshotPath: snapshot.ref.path, createdAtMs: snapshot.createTime.toMillis(),
-      originalYoutubeUrl: snapshot.get('youtubeUrl'),
-    })) {
-      return queueInitialMosesGuestPilot({
-        database: firebaseAdmin.database(), payload, eventId: event.id, targetUri,
-        isCurrentCreate: () => matchesLiveSource(true), isValidLegacySource: (next) => matchesLiveSource(false, next),
-      });
-    }
+    // The old browser completed file bytes before creating its canonical row.
+    // Capture only the configured bucket's exact original object identity; the
+    // shared source authority rejects a later overwrite by native creation time.
+    const original =
+      'storageFilePath' in payload && legacyAdmissionLeaseId
+        ? (await bucket.file(payload.storageFilePath).getMetadata())[0]
+        : undefined;
     return queueOrReplaceProcessAudioRequest({
-      database: firebaseAdmin.database(), payload, targetUri,
-      ownerId: `sermon-create:${event.id}`, onlyIfMissing: true,
-      initialCreate: { eventId: event.id, isValidLegacySource: (next) => matchesLiveSource(false, next) },
+      database: firebaseAdmin.database(),
+      payload,
+      targetUri:
+        process.env.TASK_ORCHESTRATOR_MEDIA === 'temporal'
+          ? ''
+          : getProcessAudioTargetUri('youtubeUrl' in payload ? 'youtube' : 'storage'),
+      ownerId: `sermon-create:${eventId}`,
+      onlyIfMissing: true,
+      legacyAdmissionLeaseId,
+      ...('storageFilePath' in payload && original
+        ? {
+            legacyConfiguredSourceBucket: bucket.name,
+            legacyOriginalStorageSource: {
+              kind: 'storage' as const,
+              bucket: original.bucket!,
+              path: original.name!,
+              generation: String(original.generation ?? ''),
+              timeCreated: original.timeCreated!,
+            },
+          }
+        : {}),
     });
   },
 });
 
 const sermonAudioCreateTrigger = onDocumentCreated({ document: 'sermons/{sermonId}', retry: true }, async (event) => {
   const snapshot = event.data;
-  if (!snapshot) {
-    return;
+  if (!snapshot || !snapshot.exists) {
+    // The Firestore emulator can emit a phantom create whose protobuf contains
+    // only an empty updateMask during fixture cleanup. It is not pending work.
+    // A missing production create payload is a delivery failure and must retry.
+    if (process.env.FUNCTIONS_EMULATOR === 'true' && snapshot && !snapshot.exists) {
+      logger.warn('Ignored emulator create event without a document', {
+        sermonId: event.params.sermonId,
+        eventId: event.id,
+      });
+      return;
+    }
+    throw new Error('Created sermon event has no document.');
   }
 
-  const result = await enqueueInitialSermonAudio(
-    event.params.sermonId,
-    snapshot.data() as Sermon,
-    createProductionDependencies(firebaseAdmin.storage().bucket(), event, snapshot)
-  );
+  const created = snapshot.data() as Sermon;
+  // Durable source confirmations own their enqueue and need no legacy continuation lookup.
+  const durableSource = (created as Sermon & { activeDurableJobs?: { upload?: unknown } }).activeDurableJobs?.upload;
+  const current = durableSource ? snapshot : await snapshot.ref.get();
+  if (!current.exists || !current.createTime?.isEqual(snapshot.createTime!)) return;
+  const sermon = current.data() as Sermon;
+  const enqueue = (leaseId?: string) =>
+    enqueueInitialSermonAudio(
+      event.params.sermonId,
+      sermon,
+      createProductionDependencies(firebaseAdmin.storage().bucket(), event.id, leaseId)
+    );
+  let result: InitialAudioEnqueueResult;
+  if (
+    !Number.isFinite(sermon.sourceStartTime) ||
+    sermon.sourceStartTime < 0 ||
+    !Number.isFinite(sermon.trimDurationSeconds) ||
+    (sermon.trimDurationSeconds ?? 0) <= 0
+  ) {
+    result = { action: 'skipped', reason: 'invalid_trim_settings' };
+  } else if (
+    process.env.TASK_ORCHESTRATOR_MEDIA === 'temporal' ||
+    durableSource ||
+    sermon.status?.audioStatus !== sermonStatusType.PENDING
+  ) {
+    // The durable path resolves canonical sources without writing public download tokens.
+    if (
+      process.env.TASK_ORCHESTRATOR_MEDIA === 'temporal' &&
+      !durableSource &&
+      sermon.status?.audioStatus === sermonStatusType.PENDING
+    ) {
+      const { submitServerDurableJob } = await import('../../functions/src/temporal/bridge');
+      await submitServerDurableJob({
+        kind: 'audio.process',
+        entity: { type: 'sermon', id: event.params.sermonId },
+        actorUid: 'system:firebase-event',
+        requestId: `sermon-create:${event.id}`,
+        payload: { startTime: sermon.sourceStartTime, duration: sermon.trimDurationSeconds },
+      });
+      result = { action: 'enqueued', queueAction: 'durable' };
+    } else result = await enqueue();
+  } else {
+    const projectId = firebaseAdmin.app().options.projectId;
+    if (!projectId || !created.uploaderId)
+      throw new Error('Legacy source requires its canonical project and uploader.');
+    result = await withLegacyAdmissionLease(
+      firebaseAdmin.firestore(),
+      {
+        projectId,
+        domain: 'media',
+        actorUid: 'system:firebase-event',
+        operation: 'sermonaudiocreatetrigger',
+        legacySourceUpload: {
+          sermonId: event.params.sermonId,
+          // Bind the immutable create snapshot, not a later edited canonical
+          // selection. The transaction compares it with the current document
+          // before bumper-token writes or queue effects can begin.
+          uploaderId: created.uploaderId,
+          sourceStartTime: created.sourceStartTime,
+          trimDurationSeconds: created.trimDurationSeconds!,
+          ...(created.youtubeUrl?.trim() ? { youtubeUrl: created.youtubeUrl.trim() } : {}),
+        },
+      },
+      async (lease) => {
+        // Bumper URL resolution may persist a download token: admission must precede it.
+        await lease.markEffectsStarted();
+        return enqueue(lease.leaseId);
+      }
+    );
+  }
 
   logger.info('Reconciled initial sermon audio queue request', {
     sermonId: event.params.sermonId,

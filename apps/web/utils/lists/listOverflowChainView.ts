@@ -146,7 +146,7 @@ export const buildListOverflowChainView = <T extends SortableListItem>(
       missingMirroredCount = 0;
     } else if (rootProjectionUsesPhysicalPlacement) {
       localCount = placementCountsByNode.get(node.firestoreListId) ?? 0;
-      missingMirroredCount = 0;
+      missingMirroredCount = Math.max(0, node.count - localCount);
     } else if (useRootLogicalProjection) {
       if (rootProjectionFullyCoversChain) {
         localCount = node.count;
@@ -247,7 +247,7 @@ export const buildListOverflowChainView = <T extends SortableListItem>(
             beforeItemId: item.id,
             localCount,
             physicalCount: node.count,
-            missingMirroredCount: 0,
+            missingMirroredCount: Math.max(0, node.count - localCount),
           };
         })
         .filter((value): value is ListOverflowChainBoundaryMarker => value !== null)

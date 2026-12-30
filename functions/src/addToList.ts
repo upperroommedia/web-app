@@ -1,3 +1,11 @@
+import {
+  createDurableWriteBatch,
+  commitDurableProjection,
+  isDurablePublishingOperation,
+  getPublishingListDestination,
+  timePublishing,
+  getPublishingMutationOperation,
+} from './temporal/publishing/durableOperationContext';
 import { CallableRequest, HttpsError, onCall } from 'firebase-functions/v2/https';
 import { isAxiosError } from 'axios';
 import { SUBSPLASH_MEDIA_ITEM_NOT_FOUND_CODE } from '@upperroom/contracts/addToList';
@@ -17,6 +25,7 @@ import { canUserRolePublish } from '@upperroom/shared/types/User';
 import { continuationConflict, resolvePublishContinuation } from './helpers/publishContinuation';
 import { OverflowBehavior } from '@upperroom/shared/types/List';
 import handleError from './handleError';
+import { withSubsplashLocks } from './locks/withSubsplashLocks';
 import { withListPublishLocks } from './locks/withListPublishLocks';
 import { withIdempotency } from './locks/withIdempotency';
 import { subsplashSecretsWithRuntimeAlerts } from './subsplashSecrets';
@@ -116,22 +125,15 @@ const normalizeString = (value: unknown): string | undefined => {
   return trimmed ? trimmed : undefined;
 };
 
-const assertSubsplashMediaItemExists = async (
-  mediaItem: SubsplashMediaItem,
-  token: string
-): Promise<void> => {
+export const assertSubsplashMediaItemExists = async (mediaItem: SubsplashMediaItem, token: string): Promise<void> => {
   try {
     await getSubsplashMediaItemDetails(mediaItem.id, token);
   } catch (error) {
     if (isAxiosError(error) && error.response?.status === 404) {
-      throw new HttpsError(
-        'not-found',
-        `Media item ${mediaItem.id} no longer exists in Subsplash.`,
-        {
-          code: SUBSPLASH_MEDIA_ITEM_NOT_FOUND_CODE,
-          media_item_id: mediaItem.id,
-        }
-      );
+      throw new HttpsError('not-found', `Media item ${mediaItem.id} no longer exists in Subsplash.`, {
+        code: SUBSPLASH_MEDIA_ITEM_NOT_FOUND_CODE,
+        media_item_id: mediaItem.id,
+      });
     }
 
     throw error;
@@ -209,12 +211,11 @@ const collectListResolutionDiagnostics = async ({
 
   return {
     finalRowsSnapshot: finalRowsSnapshot ? summarizeSubsplashRows(finalRowsSnapshot) : undefined,
-    latestRows: latestRowsResult.ok && latestRows
-      ? summarizeSubsplashRows(latestRows)
-      : { error: latestRowsResult.ok ? 'No latest rows returned' : latestRowsResult.error },
-    mediaItemDiagnostics: mediaItemDiagnostics.found
-      ? mediaItemDiagnostics.summary
-      : mediaItemDiagnostics,
+    latestRows:
+      latestRowsResult.ok && latestRows
+        ? summarizeSubsplashRows(latestRows)
+        : { error: latestRowsResult.ok ? 'No latest rows returned' : latestRowsResult.error },
+    mediaItemDiagnostics: mediaItemDiagnostics.found ? mediaItemDiagnostics.summary : mediaItemDiagnostics,
     rowsReferencingMediaItem: summarizeSubsplashRows(rowsReferencingMediaItem),
     rowsReferencingCurrentSeries: summarizeSubsplashRows(rowsReferencingCurrentSeries),
   };
@@ -224,7 +225,7 @@ const findItemInOverflowChain = async (
   rootSubsplashListId: string,
   itemToAdd: SubsplashMediaItem,
   token: string
-): Promise<{ listId: string; listItemId: string } | null> => {
+): Promise<{ listId: string; listItemId: string; position: number; rows: SubsplashListRow[] } | null> => {
   const visitedListIds = new Set<string>();
   let currentListId: string | undefined = rootSubsplashListId;
 
@@ -237,6 +238,8 @@ const findItemInOverflowChain = async (
       return {
         listId: currentListId,
         listItemId: matchingRow.id,
+        position: rows.indexOf(matchingRow) + 1,
+        rows,
       };
     }
 
@@ -256,7 +259,7 @@ const findItemInOverflowChainWithRetry = async (
   itemToAdd: SubsplashMediaItem,
   token: string,
   retryDelaysMs = [0, 50, 150, 300, 500]
-): Promise<{ listId: string; listItemId: string } | null> => {
+): Promise<{ listId: string; listItemId: string; position: number; rows: SubsplashListRow[] } | null> => {
   for (const delayMs of retryDelaysMs) {
     if (delayMs > 0) {
       await sleep(delayMs);
@@ -384,16 +387,16 @@ const computeOverflowContentKeepLimit = ({
   const adjustedKeepLimit = Math.min(logicalKeepLimit, physicalKeepLimit);
 
   if (adjustedKeepLimit < logicalKeepLimit) {
-      listDebugLog('addToList.computeOverflowContentKeepLimit.reserveSafetySlot', {
-        listId,
-        maxListSize,
-        physicalMaxRowCount,
-        updatedRowCount,
-        phantomRowCount,
-        effectiveVisibleCapacity,
-        logicalKeepLimit,
-        adjustedKeepLimit,
-      });
+    listDebugLog('addToList.computeOverflowContentKeepLimit.reserveSafetySlot', {
+      listId,
+      maxListSize,
+      physicalMaxRowCount,
+      updatedRowCount,
+      phantomRowCount,
+      effectiveVisibleCapacity,
+      logicalKeepLimit,
+      adjustedKeepLimit,
+    });
   }
 
   return adjustedKeepLimit;
@@ -435,12 +438,10 @@ const isSubsplashMaxRowExceededError = (error: unknown): boolean => {
     };
   };
 
-  const upstreamDetails = maybeError.details?.upstream?.errors;
-  if (Array.isArray(upstreamDetails)) {
-    return upstreamDetails.some((entry) => typeof entry?.detail === 'string' && entry.detail.includes('max number of list rows exceeded'));
-  }
-
-  return typeof maybeError.message === 'string' && maybeError.message.includes('max number of list rows exceeded');
+  return (
+    getSubsplashUpstreamErrorDetails(error).some((detail) => detail.includes('max number of list rows exceeded')) ||
+    (typeof maybeError.message === 'string' && maybeError.message.includes('max number of list rows exceeded'))
+  );
 };
 
 const getSubsplashUpstreamErrorDetails = (error: unknown): string[] => {
@@ -448,31 +449,33 @@ const getSubsplashUpstreamErrorDetails = (error: unknown): string[] => {
     return [];
   }
 
-  const details = (error as {
-    details?: {
-      upstream?: {
-        errors?: Array<{ detail?: unknown }>;
+  const normalized = (
+    error as {
+      details?: {
+        upstream?: {
+          errors?: Array<{ detail?: unknown }>;
+        };
       };
-    };
-  }).details?.upstream?.errors;
+    }
+  ).details?.upstream?.errors;
+  // The durable transport retains the original Axios error so its factual
+  // completion evidence is not lost. Legacy preflight recovery must recognize
+  // the original validation response as well as the normalized callable shape.
+  const original = isAxiosError(error) && error.response?.status === 400 ? error.response.data?.errors : undefined;
+  const details = Array.isArray(normalized) ? normalized : original;
 
   if (!Array.isArray(details)) {
     return [];
   }
 
-  return details
-    .map((entry) => entry?.detail)
-    .filter((detail): detail is string => typeof detail === 'string');
+  return details.map((entry) => entry?.detail).filter((detail): detail is string => typeof detail === 'string');
 };
 
 const isSubsplashUnknownListRowError = (error: unknown): boolean =>
   getSubsplashUpstreamErrorDetails(error).some((detail) => /unknown list row:/i.test(detail));
 
 class StaleListSnapshotPreflightError extends Error {
-  constructor(
-    readonly listId: string,
-    readonly originalError: unknown
-  ) {
+  constructor(readonly listId: string, readonly originalError: unknown) {
     super(`Subsplash returned a stale row snapshot for list ${listId}.`);
     this.name = 'StaleListSnapshotPreflightError';
   }
@@ -524,7 +527,11 @@ const applyRemoveOldestMutation = async ({
     try {
       finalRowsSnapshot = await patchListRows(listId, finalRows, token);
     } catch (error) {
-      if (!isSubsplashMaxRowExceededError(error) || visibleRowsAfterDelete.length >= finalRows.length) {
+      if (
+        isDurablePublishingOperation() ||
+        !isSubsplashMaxRowExceededError(error) ||
+        visibleRowsAfterDelete.length >= finalRows.length
+      ) {
         throw error;
       }
 
@@ -562,6 +569,7 @@ const applyRemoveOldestMutation = async ({
     });
     return finalRowsSnapshot;
   } catch (error) {
+    if (isDurablePublishingOperation()) throw error;
     listDebugWarn('addToList.processListStep.removeOldest.patchFailed', {
       listId,
       itemId,
@@ -609,7 +617,6 @@ const applyRemoveOldestMutation = async ({
       'Failed to update latest list in Subsplash and automatic rollback status could not be determined.'
     );
   }
-
 };
 
 // Helper to handle a single list processing step recursively
@@ -621,7 +628,8 @@ async function processListStepOnce(
   maxListSize: number = getConfiguredMaxListSize(),
   shouldSyncChainMetadata: boolean = true,
   shouldSearchLogicalChain: boolean = true,
-  shouldEnforceStrictPreflight: boolean = true
+  shouldEnforceStrictPreflight: boolean = true,
+  operationKey?: string
 ): Promise<{
   listItemId?: string;
   actualPlacement?: {
@@ -670,13 +678,19 @@ async function processListStepOnce(
     moreSermonsRef: listData.moreSermonsRef,
   });
 
+  let auditedRows: SubsplashListRow[] | undefined;
   if (shouldEnforceStrictPreflight) {
     listDebugLog('addToList.processListStep.strictPreflight.start', {
       listId,
       rootListId: explicitRootListId ?? listDoc.id,
       action: 'publish',
     });
-    await ensureCanPerformStrictPublishedMutation(explicitRootListId ?? listDoc.id, token, 'publish');
+    const audit = await ensureCanPerformStrictPublishedMutation(explicitRootListId ?? listDoc.id, token, 'publish');
+    if (getPublishingListDestination()) {
+      auditedRows = audit?.remoteNodes?.find(
+        (node) => node.firestoreListId === listDoc.id && node.subsplashListId === listId
+      )?.rows;
+    }
     listDebugLog('addToList.processListStep.strictPreflight.success', {
       listId,
       rootListId: explicitRootListId ?? listDoc.id,
@@ -684,16 +698,12 @@ async function processListStepOnce(
     });
   }
 
-  let existingPlacementsInChain = shouldSearchLogicalChain
-    ? await findAllItemPlacementsInOverflowChain(listId, itemToAdd, token)
-    : [];
-
   let {
     rows: currentRows,
     enforcedRowCount,
     phantomRowCount,
     maxItemCount: physicalMaxRowCount,
-  } = await getReconciledListState(listId, token);
+  } = await getReconciledListState(listId, token, auditedRows);
   const matchesItem = (row: SubsplashListRow) =>
     row.type === itemToAdd.type && getRemoteRowResourceId(row) === itemToAdd.id;
   let exists = currentRows.some(matchesItem);
@@ -713,16 +723,34 @@ async function processListStepOnce(
   });
 
   // Validate before deleting duplicates, promoting a row, or deciding how many rows fit.
+  // Use the same authoritative row snapshot for duplicate detection and
+  // capacity. A continuation still requires a complete chain audit.
+  let existingPlacementsInChain: Array<{ listId: string; listItemId: string }> = [];
   let continuationId = await resolvePublishContinuation(listDoc, currentRows, token, maxListSize);
   if (continuationId && !normalizeString(listData.moreSermonsRef)) {
     // The repaired chain now includes another page. Audit it before any provider mutation.
     await ensureCanPerformStrictPublishedMutation(explicitRootListId ?? listDoc.id, token, 'publish');
-    if (shouldSearchLogicalChain) {
-      existingPlacementsInChain = await findAllItemPlacementsInOverflowChain(listId, itemToAdd, token);
-    }
   }
 
-  await listDoc.ref.update({ updatedAtMillis: Timestamp.now().toMillis() });
+  if (shouldSearchLogicalChain) {
+    existingPlacementsInChain =
+      continuationId || normalizeString(listData.moreSermonsRef)
+        ? await findAllItemPlacementsInOverflowChain(listId, itemToAdd, token)
+        : currentRows.flatMap((row) => (matchesItem(row) && row.id ? [{ listId, listItemId: row.id }] : []));
+  }
+
+  // Durable metadata sync already touches this document after verification.
+  // An extra write here would also enqueue a redundant search generation.
+  const touchedAt = Timestamp.now().toMillis();
+  if (!shouldSyncChainMetadata || !getPublishingListDestination())
+    await commitDurableProjection(
+      async (tx) => {
+        tx.update(listDoc.ref, { updatedAtMillis: touchedAt });
+      },
+      async () => {
+        await listDoc.ref.update({ updatedAtMillis: touchedAt });
+      }
+    );
 
   if (existingPlacementsInChain.length > 0) {
     const currentPlacements = currentRows
@@ -731,8 +759,7 @@ async function processListStepOnce(
     const currentPlacementToKeep = currentPlacements[0]?.listItemId;
     const placementsToDelete = existingPlacementsInChain.filter(
       (placement) =>
-        placement.listId !== listId ||
-        (currentPlacementToKeep ? placement.listItemId !== currentPlacementToKeep : true)
+        placement.listId !== listId || (currentPlacementToKeep ? placement.listItemId !== currentPlacementToKeep : true)
     );
 
     if (placementsToDelete.length > 0) {
@@ -779,10 +806,7 @@ async function processListStepOnce(
     const existingRow = currentRows.find(matchesItem);
     existingListItemId = existingRow?.id;
     if (existingRow && existingRow.position !== 1) {
-      const reorderedRows = [
-        existingRow,
-        ...currentRows.filter((row) => row.id !== existingRow.id),
-      ];
+      const reorderedRows = [existingRow, ...currentRows.filter((row) => row.id !== existingRow.id)];
       finalRowsSnapshot = await patchListRows(listId, reorderedRows, token);
       currentRows = finalRowsSnapshot;
       listDebugLog('addToList.processListStep.promoteExistingRow.complete', {
@@ -898,7 +922,12 @@ async function processListStepOnce(
             subtitle,
           });
 
-          const newList = await createNewList(newTitle, token, subtitle);
+          const newList = await createNewList(
+            newTitle,
+            token,
+            subtitle,
+            operationKey ? `${operationKey}:overflow:${rootListId}:${newOverflowDepth}` : undefined
+          );
           nextListId = newList.id;
           listDebugLog('addToList.processListStep.createOverflowList.success', {
             listId,
@@ -994,7 +1023,9 @@ async function processListStepOnce(
             if (!resourceId || !canReconstructRemoteRow(itemRow)) {
               throw new HttpsError(
                 'failed-precondition',
-                `Row ${itemRow.id ?? 'unknown'} cannot be shifted into overflow because Subsplash did not provide a reconstructible resource identity.`
+                `Row ${
+                  itemRow.id ?? 'unknown'
+                } cannot be shifted into overflow because Subsplash did not provide a reconstructible resource identity.`
               );
             }
 
@@ -1025,15 +1056,23 @@ async function processListStepOnce(
           ? { ...existingLinkRow, position: itemsToKeep.length + 1 }
           : createListRow({ id: nextListId!, type: 'list' }, listId, itemsToKeep.length + 1);
         const finalRows = [...itemsToKeep, linkRow];
-        finalRowsSnapshot = await patchListRows(listId, finalRows, token);
+        finalRowsSnapshot = await patchListRows(listId, finalRows, token, {
+          continuationListId: nextListId,
+          pendingCanonicalWrites: pendingOverflowDoc
+            ? [
+                { path: pendingOverflowDoc.ref.path, data: pendingOverflowDoc.data, merge: false },
+                { path: listDoc.ref.path, data: pendingOverflowDoc.parentUpdate, merge: true },
+              ]
+            : undefined,
+        });
         listDebugLog('addToList.processListStep.overflowPatch.complete', {
           listId,
           nextListId,
           finalRowsSnapshot: summarizeSubsplashRows(finalRowsSnapshot),
         });
 
-        if (pendingOverflowDoc) {
-          const batch = firestoreDB.batch();
+        if (pendingOverflowDoc && !isDurablePublishingOperation()) {
+          const batch = createDurableWriteBatch(firestoreDB);
           batch.set(pendingOverflowDoc.ref, pendingOverflowDoc.data);
           batch.update(listDoc.ref, pendingOverflowDoc.parentUpdate);
           await batch.commit();
@@ -1081,7 +1120,11 @@ async function processListStepOnce(
       try {
         finalRowsSnapshot = await patchListRows(listId, updatedRows, token);
       } catch (error) {
-        if (!isSubsplashMaxRowExceededError(error) || listData.overflowBehavior !== OverflowBehavior.REMOVEOLDEST) {
+        if (
+          isDurablePublishingOperation() ||
+          !isSubsplashMaxRowExceededError(error) ||
+          listData.overflowBehavior !== OverflowBehavior.REMOVEOLDEST
+        ) {
           throw error;
         }
 
@@ -1150,7 +1193,7 @@ async function processListStepOnce(
       targetListId,
       item,
     });
-    await processListStep(targetListId, item, token, maxListSize, false, false, false);
+    await processListStep(targetListId, item, token, maxListSize, false, false, false, operationKey);
   }
 
   let actualPlacement:
@@ -1166,7 +1209,10 @@ async function processListStepOnce(
   // A successful PATCH can be visible in its acknowledgement before list reads catch up.
   // Keep the one-second retry budget and verify placement before synchronizing counts.
   const resolvedPlacement = await findItemInOverflowChainWithRetry(
-    listId, itemToAdd, token, [0, 25, 50, 100, 150, 250, 425]
+    listId,
+    itemToAdd,
+    token,
+    [0, 25, 50, 100, 150, 250, 425]
   );
   if (resolvedPlacement) {
     const physicalListQuery = await firestoreDB
@@ -1175,9 +1221,8 @@ async function processListStepOnce(
       .limit(1)
       .get();
     const physicalListDoc = physicalListQuery.docs[0];
-    const physicalRows = await getFullListRows(resolvedPlacement.listId, token);
-    const position = physicalRows.findIndex((row) => row.id === resolvedPlacement.listItemId) + 1;
-
+    // Position and row identity must come from the same post-PATCH read.
+    const position = resolvedPlacement.position;
     if (physicalListDoc && position > 0) {
       const physicalListData = physicalListDoc.data() as Record<string, unknown>;
       actualPlacement = {
@@ -1201,8 +1246,16 @@ async function processListStepOnce(
       listId,
       itemId: itemToAdd.id,
     });
-    await syncOverflowChainMetadata(listId, token, { preserveEmptyTail: true });
-    await syncRootMembershipPlacements(listId, token);
+    // Only use the fresh placement GET under this chain lease. PATCH
+    // acknowledgements and speculative reads cannot prove final membership.
+    const verified =
+      getPublishingListDestination() && resolvedPlacement
+        ? { listId: resolvedPlacement.listId, rows: resolvedPlacement.rows }
+        : undefined;
+    await timePublishing('list.metadata', () =>
+      syncOverflowChainMetadata(listId, token, { preserveEmptyTail: true, verified })
+    );
+    await timePublishing('list.membership', () => syncRootMembershipPlacements(listId, token, verified));
     listDebugLog('addToList.processListStep.syncMetadata.complete', {
       listId,
       itemId: itemToAdd.id,
@@ -1218,7 +1271,8 @@ async function processListStep(
   maxListSize: number = getConfiguredMaxListSize(),
   shouldSyncChainMetadata: boolean = true,
   shouldSearchLogicalChain: boolean = true,
-  shouldEnforceStrictPreflight: boolean = true
+  shouldEnforceStrictPreflight: boolean = true,
+  operationKey?: string
 ): ReturnType<typeof processListStepOnce> {
   const maxAttempts = 2;
 
@@ -1231,9 +1285,11 @@ async function processListStep(
         maxListSize,
         shouldSyncChainMetadata,
         shouldSearchLogicalChain,
-        shouldEnforceStrictPreflight
+        shouldEnforceStrictPreflight,
+        operationKey
       );
     } catch (error) {
+      if (isDurablePublishingOperation()) throw error;
       if (!(error instanceof StaleListSnapshotPreflightError)) {
         throw error;
       }
@@ -1263,19 +1319,16 @@ const recoverPlacementAfterFailedMutation = async ({
   rootListId: string;
   mediaItem: SubsplashMediaItem;
   token: string;
-}): Promise<
-  | {
-      listItemId?: string;
-      actualPlacement?: {
-        firestoreListId: string;
-        subsplashListId: string;
-        overflowDepth: number;
-        position: number;
-        listItemId?: string;
-      };
-    }
-  | null
-> => {
+}): Promise<{
+  listItemId?: string;
+  actualPlacement?: {
+    firestoreListId: string;
+    subsplashListId: string;
+    overflowDepth: number;
+    position: number;
+    listItemId?: string;
+  };
+} | null> => {
   const resolvedPlacement = await findItemInOverflowChainWithRetry(rootListId, mediaItem, token);
   if (!resolvedPlacement) {
     return null;
@@ -1328,54 +1381,76 @@ const recoverPlacementAfterFailedMutation = async ({
   };
 };
 
-const addToList = onCall(
-  { secrets: subsplashSecretsWithRuntimeAlerts, memory: '512MiB', timeoutSeconds: 180 },
-  async (request: CallableRequest<AddtoListInputType>): Promise<AddToListOutputType> => {
-    listDebugLog('addToList.callable.start', {
-      uid: request.auth?.uid,
-      destinationListIds: request.data?.destinationListIds,
-      mediaItem: request.data?.mediaItem,
-      maxListSize: request.data?.maxListSize,
-      operationKey: request.data?.operationKey,
+/** The worker holds the media lease once and every physical list lease in this
+ * destination's revalidated chain. Keep the recursive overflow writes ordered. */
+export async function addPublishingListDestination(
+  listId: string,
+  mediaItem: SubsplashMediaItem,
+  token: string,
+  operationKey: string,
+  underMediaLease: (check: () => Promise<void>) => Promise<void> = (check) => check()
+) {
+  if (!getPublishingListDestination() || getPublishingListDestination() !== getPublishingMutationOperation())
+    throw new Error('PROVIDER_MUTATION_PLAN_CONTEXT_REQUIRED');
+  await underMediaLease(() => assertSubsplashMediaItemExists(mediaItem, token));
+  return processListStep(listId, mediaItem, token, getConfiguredMaxListSize(), true, true, true, operationKey);
+}
+
+export const addToListDomain = async (
+  request: Pick<CallableRequest<AddtoListInputType>, 'data' | 'auth'>
+): Promise<AddToListOutputType> => {
+  listDebugLog('addToList.callable.start', {
+    uid: request.auth?.uid,
+    destinationListIds: request.data?.destinationListIds,
+    mediaItem: request.data?.mediaItem,
+    maxListSize: request.data?.maxListSize,
+    operationKey: request.data?.operationKey,
+  });
+
+  if (!canUserRolePublish(request.auth?.token.role)) {
+    throw new HttpsError('unauthenticated', 'The function must be called while authenticated.');
+  }
+
+  const { destinationListIds, mediaItem } = request.data;
+  if (!destinationListIds || !mediaItem) {
+    throw new HttpsError('invalid-argument', 'Missing destinationListIds or mediaItem.');
+  }
+
+  const operationKey = getOperationKey(request.data.operationKey);
+
+  try {
+    const token = await authenticateSubsplash();
+    const maxListSize = request.data.maxListSize ?? getConfiguredMaxListSize();
+    const lockKeys = [...destinationListIds.map((listId) => `list:${listId}`), `media-item:${mediaItem.id}`];
+    listDebugLog('addToList.callable.authenticated', {
+      destinationListIds,
+      mediaItemId: mediaItem.id,
+      maxListSize,
+      lockKeys,
+      operationKey,
     });
 
-    if (!canUserRolePublish(request.auth?.token.role)) {
-      throw new HttpsError('unauthenticated', 'The function must be called while authenticated.');
-    }
-
-    const { destinationListIds, mediaItem } = request.data;
-    if (!destinationListIds || !mediaItem) {
-      throw new HttpsError('invalid-argument', 'Missing destinationListIds or mediaItem.');
-    }
-
-    const operationKey = getOperationKey(request.data.operationKey);
-
-    try {
-      const token = await authenticateSubsplash();
-      const maxListSize = request.data.maxListSize ?? getConfiguredMaxListSize();
-      const lockKeys = [...destinationListIds.map((listId) => `list:${listId}`), `media-item:${mediaItem.id}`];
-      listDebugLog('addToList.callable.authenticated', {
+    const runMutation = async (): Promise<AddToListOutputType> => {
+      listDebugLog('addToList.callable.runMutation.start', {
         destinationListIds,
         mediaItemId: mediaItem.id,
-        maxListSize,
-        lockKeys,
-        operationKey,
       });
+      await assertSubsplashMediaItemExists(mediaItem, token);
+      const mutateOne = async (listId: string) => {
+        const result = await processListStep(listId, mediaItem, token, maxListSize, true, true, true, operationKey);
+        return { listId, listItemId: result.listItemId, actualPlacement: result.actualPlacement };
+      };
+      const results = isDurablePublishingOperation()
+        ? await (async () => {
+            const outcomes: Array<PromiseFulfilledResult<Awaited<ReturnType<typeof mutateOne>>>> = [];
+            for (const listId of destinationListIds)
+              outcomes.push({ status: 'fulfilled', value: await mutateOne(listId) });
+            return outcomes;
+          })()
+        : await Promise.allSettled(destinationListIds.map(mutateOne));
 
-      const runMutation = async (): Promise<AddToListOutputType> => {
-        listDebugLog('addToList.callable.runMutation.start', {
-          destinationListIds,
-          mediaItemId: mediaItem.id,
-        });
-        await assertSubsplashMediaItemExists(mediaItem, token);
-        const results = await Promise.allSettled(
-          destinationListIds.map(async (listId) => {
-            const result = await processListStep(listId, mediaItem, token, maxListSize);
-            return { listId, listItemId: result.listItemId, actualPlacement: result.actualPlacement };
-          })
-        );
-
-        const outputs = await Promise.all(results.map(async (result, index): Promise<OutputTypes> => {
+      const outputs = await Promise.all(
+        results.map(async (result, index): Promise<OutputTypes> => {
           if (result.status === 'fulfilled') {
             return {
               listId: destinationListIds[index],
@@ -1446,56 +1521,86 @@ const addToList = onCall(
             status: 'error',
             ...errorPayload,
           };
-        }));
+        })
+      );
 
-        return outputs;
-      };
+      return outputs;
+    };
 
-      const executeLockedMutation = async (): Promise<AddToListOutputType> => {
-        return withListPublishLocks(lockKeys, runMutation, operationKey);
-      };
-
-      const output = operationKey
-        ? await withIdempotency(operationKey, executeLockedMutation)
-        : await executeLockedMutation();
-      listDebugLog('addToList.callable.success', {
-        destinationListIds,
-        mediaItemId: mediaItem.id,
-        output,
+    const executeLockedMutation = async (): Promise<AddToListOutputType> => {
+      if (!isDurablePublishingOperation()) return withListPublishLocks(lockKeys, runMutation, operationKey);
+      return withSubsplashLocks(lockKeys, runMutation, {
+        ...(operationKey ? { operationKey } : {}),
       });
-      return output;
-    } catch (error) {
-      const errorPayload = getErrorPayload(error);
-      if (errorPayload.errorCode === 'aborted') {
-        listDebugWarn('addToList.callable.lockAborted', {
-          destinationListIds,
-          mediaItemId: mediaItem.id,
-          errorPayload,
-        });
-        return destinationListIds.map(
-          (listId): OutputTypes => ({
-            listId,
-            status: 'error',
-            ...errorPayload,
-          })
-        );
-      }
+    };
 
-      const err = error as unknown;
-      listDebugError('addToList.callable.failed', {
+    const output = operationKey
+      ? await withIdempotency(operationKey, executeLockedMutation)
+      : await executeLockedMutation();
+    listDebugLog('addToList.callable.success', {
+      destinationListIds,
+      mediaItemId: mediaItem.id,
+      output,
+    });
+    return output;
+  } catch (error) {
+    const errorPayload = getErrorPayload(error);
+    if (errorPayload.errorCode === 'aborted') {
+      listDebugWarn('addToList.callable.lockAborted', {
         destinationListIds,
         mediaItemId: mediaItem.id,
         errorPayload,
       });
-      throw handleError(err, {
-        suppressReporting: isMissingSubsplashMediaItemError(err),
-        context: {
-          functionName: 'addtolist',
-          destinationListIds,
-          mediaItemId: mediaItem.id,
-        },
-      });
+      return destinationListIds.map(
+        (listId): OutputTypes => ({
+          listId,
+          status: 'error',
+          ...errorPayload,
+        })
+      );
     }
+
+    const err = error as unknown;
+    listDebugError('addToList.callable.failed', {
+      destinationListIds,
+      mediaItemId: mediaItem.id,
+      errorPayload,
+    });
+    throw handleError(err, {
+      suppressReporting: isMissingSubsplashMediaItemError(err),
+      context: {
+        functionName: 'addtolist',
+        destinationListIds,
+        mediaItemId: mediaItem.id,
+      },
+    });
+  }
+};
+
+const addToList = onCall(
+  { secrets: subsplashSecretsWithRuntimeAlerts, memory: '512MiB', timeoutSeconds: 180 },
+  async (request: Parameters<typeof addToListDomain>[0]) => {
+    if (!canUserRolePublish(request.auth?.token.role)) {
+      throw new HttpsError('unauthenticated', 'The function must be called while authenticated.');
+    }
+    if (!request.auth?.uid) {
+      const { HttpsError } = await import('firebase-functions/v2/https');
+      throw new HttpsError('unauthenticated', 'Authentication is required.');
+    }
+    const { withLegacyAdmissionLease } = await import('./temporal/legacyAdmissionLease');
+    return withLegacyAdmissionLease(
+      firebaseAdmin.firestore(),
+      {
+        domain: 'publishing',
+        actorUid: request.auth.uid,
+        operation: 'addToList',
+        projectId: firebaseAdmin.app().options.projectId || '',
+      },
+      async (lease) => {
+        await lease.markEffectsStarted();
+        return addToListDomain(request);
+      }
+    );
   }
 );
 

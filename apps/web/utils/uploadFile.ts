@@ -1,193 +1,256 @@
-import firestore, { deleteDoc, doc, writeBatch, getDocs, query, collection, orderBy, limit } from '../firebase/firestore';
-import storage, { ref, uploadBytesResumable, UploadMetadata, deleteObject } from '../firebase/storage';
-
-import { Dispatch, SetStateAction } from 'react';
-import { UploadableFile } from '../components/DropZone';
-import { sermonConverter } from '../types/Sermon';
-import { Sermon, uploadStatus } from '../types/SermonTypes';
-import { ImageType } from '../types/Image';
-import { List } from '../types/List';
-import { sermonListConverter } from '../types/SermonList';
-import { createFunctionV2 } from './createFunction';
-import { AddIntroOutroInputType } from '@upperroom/contracts/addIntroOutro/types';
-import { getIntroAndOutro } from './uploadUtils';
-import { UploadProgress } from '../context/types';
-import { createOperationKey } from './callableConcurrency';
+import firestore, { doc, getDocFromServer } from '../firebase/firestore';
+import type { Dispatch, SetStateAction } from 'react';
+import type { DurableAdmissionReceipt, DurableJob } from '@upperroom/contracts/temporal';
+import type { UploadableFile } from '../components/DropZone';
+import type { Sermon } from '../types/SermonTypes';
+import type { List } from '../types/List';
+import type { UploadProgress } from '../context/types';
+import { submitDurableIntent, submitDurableCommand } from './durableJobs';
 import { retryStorageUpload } from './retryStorageUpload';
+import {
+  buildStableUploadPayload,
+  getUploadAdmissionIdentity,
+  forgetUploadAdmissionIdentity,
+} from './uploadAdmissionIdentity';
 
-export type AudioSource =
-  | {
-      type: 'YoutubeUrl';
-      source: string;
-    }
-  | {
-      type: 'File';
-      source: UploadableFile;
-    };
-
+export type AudioTransferProgress = UploadProgress & {
+  phase?: 'checking' | 'admitting' | 'transferring' | 'confirming' | 'admitted';
+};
+export type AudioSource = { type: 'YoutubeUrl'; source: string } | { type: 'File'; source: UploadableFile };
+export type SourceUploadSession = NonNullable<DurableAdmissionReceipt['sourceUpload']>;
+export type SourceFingerprint = NonNullable<SourceUploadSession['expectedFile']['fingerprint']>;
+export type AudioAdmissionReceipt = DurableAdmissionReceipt & { sermonId?: string; alreadyComplete?: boolean };
 type UploadFileProps = {
   audioSource: AudioSource;
-  setUploadProgress: Dispatch<SetStateAction<UploadProgress>>;
+  setUploadProgress: Dispatch<SetStateAction<AudioTransferProgress>>;
   trimStart: number;
   sermon: Sermon;
   sermonList: List[];
+  receipt?: AudioAdmissionReceipt;
+  /** Explicit source retry; the server reuses the original canonical sermon and settings. */
+  retryOfJobId?: string;
+  publishAfterProcessing?: boolean;
+  onAdmission?: (receipt: AudioAdmissionReceipt) => void;
 };
 
-const addFirestoreDocument = async (
-  sermon: Sermon,
-  sermonList: List[],
-  setUploadProgress: Dispatch<SetStateAction<UploadProgress>>
-) => {
-  const batch = writeBatch(firestore);
-  batch.set(doc(firestore, 'sermons', sermon.id).withConverter(sermonConverter), {
-    ...sermon,
-    searchPending: true,
-    searchIndexedAtMillis: undefined,
-    searchSyncError: undefined,
-  });
-  
-  // Add sermon to list subcollections
-  sermonList.forEach((list) => {
-    const listItemRef = doc(firestore, 'lists', list.id, 'listItems', sermon.id);
-    batch.set(listItemRef, sermon);
-    const sermonListRef = doc(firestore, 'sermons', sermon.id, 'sermonLists', list.id).withConverter(sermonListConverter);
-    batch.set(sermonListRef, {
-      ...list,
-      uploadStatus: { status: uploadStatus.NOT_UPLOADED },
-      publishGeneration: 0,
-    });
-  });
-  
-  // Add sermon to series subcollection if seriesId is set
-  if (sermon.seriesId) {
-    const latestPositionSnapshot = await getDocs(
-      query(
-        collection(firestore, `series/${sermon.seriesId}/seriesItems`),
-        orderBy('position', 'desc'),
-        limit(1)
-      )
-    );
-    const latestPosition = latestPositionSnapshot.docs[0]?.data()?.position;
-    const newPosition = typeof latestPosition === 'number' ? latestPosition + 1 : 1;
-    const seriesItemRef = doc(firestore, 'series', sermon.seriesId, 'seriesItems', sermon.id);
-    batch.set(seriesItemRef, {
-      id: sermon.id,
-      position: newPosition,
-      publishedToSubsplash: false,
-      sermonSubsplashId: sermon.subsplashId || null,
-      addedAt: new Date(),
-    });
+/** Hash every byte in bounded chunks; selecting a similarly named file is never enough to resume. */
+export async function fingerprintAudioFile(file: File): Promise<SourceFingerprint> {
+  const chunkBytes = 4 * 1024 * 1024;
+  const chunks: Uint8Array[] = [];
+  for (let start = 0; start < file.size; start += chunkBytes) {
+    const chunk = await file.slice(start, Math.min(start + chunkBytes, file.size)).arrayBuffer();
+    chunks.push(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', chunk)));
   }
-  
-  await batch.commit();
-  
-  // Update series item count after batch commit if sermon has seriesId
-  if (sermon.seriesId) {
-    try {
-      const { getDoc, updateDoc, increment } = await import('../firebase/firestore');
-      const seriesRef = doc(firestore, 'series', sermon.seriesId);
-      const seriesDoc = await getDoc(seriesRef);
-      if (seriesDoc.exists()) {
-        await updateDoc(seriesRef, {
-          itemCount: increment(1),
-          updatedAt: new Date(),
-        });
-      }
-    } catch (err) {
-      console.error('Error updating series item count:', err);
+  const digests = new Uint8Array(chunks.length * 32);
+  chunks.forEach((chunk, index) => digests.set(chunk, index * 32));
+  const value = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', digests));
+  return {
+    algorithm: 'sha256-chunks-v1',
+    chunkBytes,
+    value: Array.from(value, (byte) => byte.toString(16).padStart(2, '0')).join(''),
+  };
+}
+
+export async function readAudioJob(jobId: string): Promise<DurableJob> {
+  const snapshot = await getDocFromServer(doc(firestore, 'durableJobs', jobId));
+  if (!snapshot.exists())
+    throw new Error('The upload request could not be found. Refresh the page before trying again.');
+  return snapshot.data() as DurableJob;
+}
+
+export function sourceUploadSession(job: DurableJob): SourceUploadSession {
+  const session = job.result?.sourceUpload as SourceUploadSession | undefined;
+  if (!session?.storagePath || !session.expectedFile || job.state !== 'awaiting_source') {
+    throw new Error('This task is no longer waiting for a file. Refresh its status before trying again.');
+  }
+  return session;
+}
+
+export async function transferAudioSource(
+  job: DurableJob,
+  file: File,
+  setProgress: Dispatch<SetStateAction<AudioTransferProgress>>,
+  fingerprint?: SourceFingerprint
+): Promise<void> {
+  const session = sourceUploadSession(job);
+  if (file.name !== session.expectedFile.name || file.size !== session.expectedFile.size) {
+    throw new Error('Choose the original audio file. Its name and size must match this upload request.');
+  }
+  setProgress({ error: false, percent: 0, phase: 'checking', message: 'Checking the selected audio file…' });
+  const actualFingerprint = fingerprint ?? (await fingerprintAudioFile(file));
+  if (
+    session.expectedFile.fingerprint &&
+    (actualFingerprint.algorithm !== session.expectedFile.fingerprint.algorithm ||
+      actualFingerprint.chunkBytes !== session.expectedFile.fingerprint.chunkBytes ||
+      actualFingerprint.value !== session.expectedFile.fingerprint.value)
+  )
+    throw new Error('This file has different content. Choose the original audio file to resume this upload.');
+  if (!session.expectedFile.fingerprint && file.lastModified !== session.expectedFile.lastModified) {
+    throw new Error('Choose the original audio file. Its modification time does not match this upload request.');
+  }
+  const { default: storage, ref, uploadBytesResumable, getMetadata } = await import('../firebase/storage');
+  const object = ref(storage, session.storagePath);
+  const validateSourceMetadata = (metadata: Awaited<ReturnType<typeof getMetadata>>) => {
+    if (
+      metadata.size !== file.size ||
+      metadata.customMetadata?.durableJobId !== job.jobId ||
+      metadata.customMetadata?.fingerprint !== JSON.stringify(actualFingerprint) ||
+      typeof metadata.generation !== 'string' ||
+      !metadata.generation
+    ) {
+      throw new Error(
+        'The saved source differs from this upload request. The original file was kept. Ask an administrator to review the upload.'
+      );
     }
-  }
-  
-  setUploadProgress({ error: false, message: 'Uploading...', percent: 99 });
-};
-
-const uploadFile = async (props: UploadFileProps) => {
-  props.setUploadProgress({ error: false, message: 'Uploading...', percent: 0 });
-  const audioSource = props.audioSource;
-  const sermonRef = ref(storage, `sermons/${props.sermon.id}`);
-  props.sermon.images = await Promise.all(
-    props.sermon.images.map(async (image): Promise<ImageType> => {
-      if (!image.subsplashId) {
-        // TODO[1] Upload image to subsplash and get subsplashId
-        throw new Error('Image does not have subsplashId please fix this before uploading');
-      }
-      return image;
-    })
-  );
-
-  if (audioSource.type === 'YoutubeUrl') {
-    await addFirestoreDocument(
-      { ...props.sermon, sourceStartTime: props.trimStart, youtubeUrl: audioSource.source },
-      props.sermonList,
-      props.setUploadProgress
-    );
-    // The retryable Firestore create trigger owns initial dispatch, including when Moses is offline.
-    props.setUploadProgress({ error: false, percent: 100, message: 'Upload Successful!' });
-  } else {
-    const { introRef, outroRef } = await getIntroAndOutro(props.sermon);
-    const metadata: UploadMetadata = {
-      customMetadata: {
-        startTime: props.trimStart.toString(),
-        duration: (props.sermon.trimDurationSeconds ?? 0).toString(),
-        introUrl: introRef,
-        outroUrl: outroRef,
-      },
-    };
+  };
+  const matchingExistingSource = async (): Promise<boolean> => {
+    let metadata: Awaited<ReturnType<typeof getMetadata>>;
     try {
-      await retryStorageUpload({
-        upload: () =>
-          new Promise<void>((resolve, reject) => {
-            uploadBytesResumable(sermonRef, audioSource.source.file, metadata).on(
-              'state_changed',
-              (snapshot) => {
-                const progress = (snapshot.bytesTransferred / snapshot.totalBytes) * 98;
-                props.setUploadProgress({
-                  error: false,
-                  percent: Math.round(progress),
-                  message: 'Uploading...',
-                });
-              },
-              reject,
-              resolve
-            );
-          }),
-        onRetry: (attempt, maxAttempts) => {
-          props.setUploadProgress({
-            error: false,
-            message: `Connection interrupted. Restarting upload (${attempt}/${maxAttempts})...`,
-            percent: 0,
-          });
-        },
-      });
-
-      await addFirestoreDocument(props.sermon, props.sermonList, props.setUploadProgress);
-      const generateAddIntroOutroTask = createFunctionV2<AddIntroOutroInputType>('addintrooutrotaskgenerator');
-      const data: AddIntroOutroInputType = {
-        id: props.sermon.id,
-        storageFilePath: sermonRef.fullPath,
-        startTime: props.trimStart,
-        duration: props.sermon.trimDurationSeconds ?? 0,
-        deleteOriginal: true,
-        introUrl: introRef,
-        outroUrl: outroRef,
-      };
-      await generateAddIntroOutroTask(data, {
-        metadata: { operationKey: createOperationKey('upload-file-add-intro-outro', props.sermon.id) },
-      });
-      props.setUploadProgress({ error: false, percent: 100, message: 'Upload Successful!' });
+      metadata = await getMetadata(object);
     } catch (error) {
-      console.error('Error uploading or processing file:', error);
-      props.setUploadProgress({
-        error: true,
-        message: `Error uploading file: ${JSON.stringify(error)}`,
-        percent: 0,
-      });
-      await Promise.all([
-        deleteDoc(doc(firestore, 'sermons', props.sermon.id)),
-        deleteObject(sermonRef).catch(() => undefined),
-      ]);
-      throw error;
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'storage/object-not-found')
+        return false;
+      throw new Error('The saved source could not be checked. Reconnect before resuming this upload.');
     }
+    validateSourceMetadata(metadata);
+    return true;
+  };
+  try {
+    await retryStorageUpload({
+      upload: async () => {
+        // Immutable source paths permit creation only. A lost acknowledgement must never cause an overwrite.
+        if (await matchingExistingSource()) return;
+        await new Promise<void>((resolve, reject) => {
+          uploadBytesResumable(object, file, {
+            contentType: file.type || 'application/octet-stream',
+            customMetadata: { durableJobId: job.jobId, fingerprint: JSON.stringify(actualFingerprint) },
+          }).on(
+            'state_changed',
+            (snapshot) => {
+              setProgress({
+                error: false,
+                phase: 'transferring',
+                percent: snapshot.totalBytes ? Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100) : 0,
+                message: 'Sending audio file…',
+              });
+            },
+            reject,
+            resolve
+          );
+        });
+      },
+      onRetry: (attempt, maxAttempts) =>
+        setProgress({
+          error: false,
+          phase: 'transferring',
+          percent: 0,
+          message: `Connection interrupted. Restarting file transfer (${attempt}/${maxAttempts})…`,
+        }),
+    });
+  } catch (error) {
+    // Upload may have completed remotely before its acknowledgement failed.
+    if (!(await matchingExistingSource())) throw error;
+  }
+  setProgress({ error: false, phase: 'confirming', percent: 100, message: 'Confirming file transfer…' });
+  const [metadata, currentJob] = await Promise.all([getMetadata(object), readAudioJob(job.jobId)]);
+  validateSourceMetadata(metadata);
+  // A prior completion request may have succeeded even if its response was lost.
+  if (currentJob.state === 'awaiting_source') {
+    await submitDurableCommand(currentJob, 'resume_upload', {
+      storagePath: object.fullPath,
+      generation: metadata.generation,
+    });
+  } else if (['cancel_requested', 'cancelled', 'superseded', 'failed'].includes(currentJob.state)) {
+    throw new Error('The task no longer accepts this file. Your uploaded source has been retained for review.');
+  }
+}
+
+const uploadFile = async (props: UploadFileProps): Promise<AudioAdmissionReceipt> => {
+  let receipt = props.retryOfJobId ? undefined : props.receipt;
+  props.setUploadProgress({ error: false, phase: 'checking', percent: 0, message: 'Checking the audio source…' });
+  try {
+    const file = props.audioSource.type === 'File' ? props.audioSource.source.file : undefined;
+    const fingerprint = file ? await fingerprintAudioFile(file) : undefined;
+    if (!receipt) {
+      props.setUploadProgress({ error: false, phase: 'admitting', percent: 0, message: 'Saving upload request…' });
+      const stablePayload = buildStableUploadPayload(
+        props.sermon,
+        props.sermonList,
+        props.trimStart,
+        file
+          ? {
+              type: 'file',
+              name: file.name,
+              size: file.size,
+              lastModified: file.lastModified,
+              contentType: file.type,
+              fingerprint,
+            }
+          : { type: 'youtube', url: props.audioSource.source }
+      );
+      const payload = {
+        ...stablePayload,
+        ...(props.retryOfJobId
+          ? { retryOfJobId: props.retryOfJobId }
+          : props.publishAfterProcessing
+          ? { publishAfterProcessing: true }
+          : {}),
+      };
+      const requestId = await getUploadAdmissionIdentity(payload);
+      receipt = await submitDurableIntent({
+        requestId,
+        kind: 'upload.create',
+        // This is a stable admission identity, not the canonical sermon ID assigned by the server.
+        entity: { type: 'sermon', id: requestId },
+        payload,
+      });
+      props.onAdmission?.(receipt);
+      await forgetUploadAdmissionIdentity(requestId, payload);
+    }
+    if (receipt.clientResult?.alreadyComplete === true) {
+      const sermonId = receipt.clientResult.sermonId;
+      if (typeof sermonId !== 'string' || !sermonId || sermonId.length > 200 || sermonId.includes('/'))
+        throw new Error(
+          'The processed sermon reference could not be confirmed. Ask an administrator to review this upload.'
+        );
+      receipt = { ...receipt, sermonId, alreadyComplete: true };
+      props.onAdmission?.(receipt);
+      props.setUploadProgress({
+        error: false,
+        phase: 'admitted',
+        percent: 100,
+        message: 'Audio is already processed. Open the saved sermon.',
+      });
+      return receipt;
+    }
+    const job = await readAudioJob(receipt.jobId);
+    if (job.entity.type !== 'sermon' || !job.entity.id)
+      throw new Error('The canonical sermon reference is unavailable. Ask an administrator to review this upload.');
+    receipt = { ...receipt, sermonId: job.entity.id };
+    props.onAdmission?.(receipt);
+    if (file) {
+      if (job.state === 'awaiting_source') await transferAudioSource(job, file, props.setUploadProgress, fingerprint);
+      else if (['failed', 'cancelled', 'superseded'].includes(job.state))
+        throw new Error('An administrator must review this upload before another file can be sent.');
+    }
+    props.setUploadProgress({
+      error: false,
+      phase: 'admitted',
+      percent: 100,
+      message: 'Request saved. You can track audio processing on the sermon page.',
+    });
+    return receipt;
+  } catch (error) {
+    props.setUploadProgress({
+      error: true,
+      percent: 0,
+      message:
+        error instanceof Error
+          ? error.message
+          : 'The request could not be confirmed. Your source has been kept. Check the sermon page before starting another upload.',
+    });
+    // Never delete the source or sermon on an ambiguous admission/transfer response.
+    throw error;
   }
 };
 export default uploadFile;

@@ -1,31 +1,30 @@
 /**
  * Login Page - Standalone login screen without navbar/sidebar
  */
-import Box from '@mui/system/Box';
+import Box from '@mui/material/Box';
 import Login from '../components/Login';
-import Head from 'next/head';
 import Typography from '@mui/material/Typography';
 import Avatar from '@mui/material/Avatar';
-import Image from 'next/image';
+import Image from '../components/Image';
 import Stack from '@mui/material/Stack';
 import Paper from '@mui/material/Paper';
 
 export default function LoginPage() {
   return (
     <>
-      <Head>
-        <title>Login | Upper Room Media</title>
-        <meta property="og:title" content="Login | Upper Room Media" key="title" />
-      </Head>
+      <title>Login | Upper Room Media</title>
+      <meta property="og:title" content="Login | Upper Room Media" key="title" />
 
       <Box
         sx={{
-          minHeight: '100vh',
+          flex: 1,
+          pt: 'max(16px, env(safe-area-inset-top, 0px))',
+          pb: 'max(16px, env(safe-area-inset-bottom, 0px))',
           display: 'flex',
           justifyContent: 'center',
           alignItems: 'center',
           bgcolor: 'background.default',
-          p: 2,
+          px: 2,
         }}
       >
         <Paper
@@ -52,7 +51,7 @@ export default function LoginPage() {
                   position: 'relative',
                 }}
               >
-                <Image src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="48px" priority />
+                <Image unoptimized src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="48px" priority />
               </Avatar>
               <Box>
                 <Typography

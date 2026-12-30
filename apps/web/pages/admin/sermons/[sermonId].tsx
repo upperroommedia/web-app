@@ -1,3 +1,4 @@
+import { useAdminDebug } from '../../../context/user/AdminDebugContext';
 /**
  * Sermon Details Page
  * - View full sermon metadata
@@ -6,13 +7,17 @@
  * - Inline publishing status (no popup)
  * - Edit and Delete actions
  */
-import { useCallback, useEffect, useState } from 'react';
-import { useRouter } from 'next/router';
-import Head from 'next/head';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useRouter } from '../../../routing/useRouter';
 import Box from '@mui/material/Box';
+import Accordion from '@mui/material/Accordion';
+import AccordionSummary from '@mui/material/AccordionSummary';
+import AccordionDetails from '@mui/material/AccordionDetails';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import Typography from '@mui/material/Typography';
 import Button from '@mui/material/Button';
 import CircularProgress from '@mui/material/CircularProgress';
+import LinearProgress from '@mui/material/LinearProgress';
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import Divider from '@mui/material/Divider';
@@ -24,7 +29,6 @@ import TextField from '@mui/material/TextField';
 import Autocomplete from '@mui/material/Autocomplete';
 import ListItem from '@mui/material/ListItem';
 import InputAdornment from '@mui/material/InputAdornment';
-import Tooltip from '@mui/material/Tooltip';
 import Dialog from '@mui/material/Dialog';
 import DialogTitle from '@mui/material/DialogTitle';
 import DialogContent from '@mui/material/DialogContent';
@@ -34,45 +38,47 @@ import EditIcon from '@mui/icons-material/Edit';
 import DeleteIcon from '@mui/icons-material/Delete';
 import PlayCircleIcon from '@mui/icons-material/PlayCircle';
 import PauseCircleIcon from '@mui/icons-material/PauseCircle';
-import CheckCircleIcon from '@mui/icons-material/CheckCircle';
-import ErrorIcon from '@mui/icons-material/Error';
-import PendingIcon from '@mui/icons-material/Pending';
 import NavigateNextIcon from '@mui/icons-material/NavigateNext';
-import RefreshIcon from '@mui/icons-material/Refresh';
 import CalendarTodayIcon from '@mui/icons-material/CalendarToday';
 import UploadIcon from '@mui/icons-material/Upload';
 import AddIcon from '@mui/icons-material/Add';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
-import Link from 'next/link';
+import Link from '../../../routing/Link';
 import { alpha, useTheme } from '@mui/material/styles';
 
 import AppLayout from '../../../layout/AppLayout';
+import SeriesCover from '../../../components/SeriesCover';
+import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import AvatarWithDefaultImage from '../../../components/AvatarWithDefaultImage';
 import DeleteEntityPopup from '../../../components/DeleteEntityPopup';
 import SermonPublishPanel from '../../../components/SermonPublishPanel';
-import firestore, { doc, getDoc, getDocs, collection, updateDoc, setDoc, query, orderBy, where, limit, serverTimestamp } from '../../../firebase/firestore';
+import firestore, { doc, getDoc, getDocs, collection, query, where, limit } from '../../../firebase/firestore';
 import storage, { ref, getDownloadURL } from '../../../firebase/storage';
 import { sermonStatusType } from '../../../types/SermonTypes';
 import { sermonConverter } from '../../../types/Sermon';
 import { Series, seriesConverter } from '../../../types/Series';
 import useAuth from '../../../context/user/UserContext';
 import useAudioPlayer from '../../../context/audio/audioPlayerContext';
-import { useMediaState, useMediaRemote } from '@vidstack/react';
+import { usePlaybackActions, usePlaybackPlaying } from '@/context/audio/audioPlayback';
 import { createFunctionV2 } from '../../../utils/createFunction';
-import { createOperationKey } from '../../../utils/callableConcurrency';
-import { AddIntroOutroInputType } from '@upperroom/contracts/addIntroOutro/types';
 import UserAvatar from '../../../components/UserAvatar';
 import { DirectoryUser, User } from '../../../types/User';
 import { GetUsersByIdsInputType, GetUsersByIdsOutputType } from '@upperroom/contracts/getUsersByIds';
 import { useDocument } from 'react-firebase-hooks/firestore';
-import { useObject } from 'react-firebase-hooks/database';
-import database, { ref as dbRef } from '../../../firebase/database';
-import LinearProgress from '@mui/material/LinearProgress';
 import MuiLink from '@mui/material/Link';
-import { getIntroAndOutro } from '../../../utils/uploadUtils';
-import { canEditSermonMetadata, isSermonProcessingLocked, isSermonPublishedExternally } from '../../../utils/sermonEditing';
-import { parseProcessingProgress } from '../../../utils/processAudioProgress';
-import { reportHandledError, reportHandledMessage } from '../../../utils/reportHandledError';
+import {
+  canEditSermonMetadata,
+  isSermonProcessingLocked,
+  isSermonPublishedExternally,
+} from '../../../utils/sermonEditing';
+import { reportHandledError } from '../../../utils/reportHandledError';
+import { submitDurableIntent } from '../../../utils/durableJobs';
+import EntityJobHistory from '../../../components/jobs/EntityJobHistory';
+import JobStatusPanel from '../../../components/jobs/JobStatusPanel';
+import { publicationStatus, publishingJob, sermonDeletionStatus } from '../../../utils/sermonActivity';
+import { useDurableJob, useEntityJobSummary } from '../../../hooks/useDurableJobs';
+import { getSermonProcessing } from '../../../utils/sermonProcessing';
+import { getSermonFinalAudioPath } from '../../../utils/uploadUtils';
 
 const getErrorField = (error: unknown, field: 'code' | 'details' | 'message'): string | undefined => {
   if (field === 'message' && error instanceof Error && error.message) {
@@ -94,17 +100,19 @@ const SermonDetailsPage = () => {
   const theme = useTheme();
   const sermonId = router.query.sermonId as string;
   const { currentSermon, setCurrentSermon } = useAudioPlayer();
-  const remote = useMediaRemote();
-  const playing = useMediaState('playing');
+  const remote = usePlaybackActions();
+  const playing = usePlaybackPlaying();
   const pageContainerSx = { maxWidth: 1400, mx: 'auto', width: '100%', px: { xs: 0.5, sm: 2, md: 3 } };
 
   const [series, setSeries] = useState<Series | null>(null);
   const [uploader, setUploader] = useState<DirectoryUser | User | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
-  const [showStatusTooltip, setShowStatusTooltip] = useState(false);
   const [deletePopup, setDeletePopup] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [isRetryingProcessing, setIsRetryingProcessing] = useState(false);
+  const [deleteRequest, setDeleteRequest] = useState<{ jobId: string; sermonId: string; uid: string }>();
+  const request =
+    deleteRequest && deleteRequest.sermonId === sermonId && deleteRequest.uid === user?.uid ? deleteRequest : undefined;
+  const receipt = useDurableJob(request?.jobId);
 
   // Publishing-related series assignment state
   const [addToSeriesDialogOpen, setAddToSeriesDialogOpen] = useState(false);
@@ -113,6 +121,9 @@ const SermonDetailsPage = () => {
   const [selectedOwnedSeriesId, setSelectedOwnedSeriesId] = useState('');
   const [ownedSeriesSearchQuery, setOwnedSeriesSearchQuery] = useState('');
   const [isAddingToSeries, setIsAddingToSeries] = useState(false);
+  const { enabled: debugMode } = useAdminDebug();
+  const [relatedJobId, setRelatedJobId] = useState<string>();
+  const { job: relatedJob } = useDurableJob(debugMode ? relatedJobId : undefined);
 
   // Real-time sermon document listener
   const [sermonSnapshot, sermonLoading, sermonError] = useDocument(
@@ -122,31 +133,38 @@ const SermonDetailsPage = () => {
     }
   );
   const sermon = sermonSnapshot?.data();
-  // Real-time processing progress from Firebase Realtime Database
-  const [progressSnapshot] = useObject(sermonId ? dbRef(database, `addIntroOutro/${sermonId}`) : null);
-  const processingProgressState = parseProcessingProgress(progressSnapshot?.val());
-  const processingProgress = processingProgressState?.percent ?? 0;
-  const processingStageLabel = processingProgressState?.stageLabel ?? 'Processing';
-  const isQueuedForProcessing = processingProgressState?.stage === 'queued';
-  const isProcessingProgressIndeterminate = isQueuedForProcessing || !processingProgressState?.hasPercent;
-
+  const processingEntity = useMemo(() => ({ type: 'sermon' as const, id: sermonId ?? '' }), [sermonId]);
+  const { jobs: sermonJobs, stale: sermonJobsStale } = useEntityJobSummary(processingEntity, sermon?.activeDurableJobs);
+  const deletion = request
+    ? sermonDeletionStatus(receipt.jobs, sermonId, receipt.stale || Boolean(receipt.error), request)
+    : sermonDeletionStatus(sermonJobs, sermonId, sermonJobsStale);
+  const processing =
+    sermon &&
+    getSermonProcessing(
+      sermonJobs,
+      sermonSnapshot?.metadata.fromCache ? undefined : sermon.status.audioStatus,
+      sermonJobsStale
+    );
   const isAdmin = user?.isAdmin() ?? false;
   const canPublish = user?.canPublish() ?? false;
   const isCurrentlyPlaying = currentSermon?.id === sermonId && playing;
-  const buildSeriesPreview = useCallback((seriesId: string): Series => ({
-    id: seriesId,
-    name: sermon?.seriesName || 'Series',
-    subtitle: '',
-    summary: '',
-    images: sermon?.seriesImage ? [sermon.seriesImage] : [],
-    itemCount: 0,
-    publishedItemCount: 0,
-    status: 'draft',
-    subsplashId: '',
-    ownerId: '',
-    createdAt: null,
-    updatedAt: null,
-  }), [sermon?.seriesImage, sermon?.seriesName]);
+  const buildSeriesPreview = useCallback(
+    (seriesId: string): Series => ({
+      id: seriesId,
+      name: sermon?.seriesName || 'Series',
+      subtitle: '',
+      summary: '',
+      images: sermon?.seriesImage ? [sermon.seriesImage] : [],
+      itemCount: 0,
+      publishedItemCount: 0,
+      status: 'draft',
+      subsplashId: '',
+      ownerId: '',
+      createdAt: null,
+      updatedAt: null,
+    }),
+    [sermon?.seriesImage, sermon?.seriesName]
+  );
   const refreshSeriesState = useCallback(async (seriesId: string) => {
     const latestSeriesSnapshot = await getDoc(doc(firestore, 'series', seriesId).withConverter(seriesConverter));
     if (latestSeriesSnapshot.exists()) {
@@ -156,18 +174,27 @@ const SermonDetailsPage = () => {
     }
   }, []);
 
-  const [resolvedSourceAudio, setResolvedSourceAudio] = useState<{ sermonId: string; url: string } | null>(null);
+  const [resolvedSourceAudio, setResolvedSourceAudio] = useState<{
+    sermonId: string;
+    storagePath: string;
+    url: string;
+  } | null>(null);
   const sourceSermonId = sermon?.id;
   const sourceYouTubeUrl = sermon?.youtubeUrl;
-  const sourceAudioUrl = !sourceYouTubeUrl && resolvedSourceAudio && resolvedSourceAudio.sermonId === sourceSermonId
-    ? resolvedSourceAudio.url
-    : null;
+  const sourceStoragePath = sermon ? getSermonFinalAudioPath(sermon) : undefined;
+  const sourceAudioUrl =
+    !sourceYouTubeUrl &&
+    resolvedSourceAudio &&
+    resolvedSourceAudio.sermonId === sourceSermonId &&
+    resolvedSourceAudio.storagePath === sourceStoragePath
+      ? resolvedSourceAudio.url
+      : null;
   useEffect(() => {
     let cancelled = false;
-    if (!sourceSermonId || sourceYouTubeUrl) return;
-    getDownloadURL(ref(storage, `sermons/${sourceSermonId}`))
+    if (!sourceSermonId || !sourceStoragePath || sourceYouTubeUrl) return;
+    getDownloadURL(ref(storage, sourceStoragePath))
       .then((url) => {
-        if (!cancelled) setResolvedSourceAudio({ sermonId: sourceSermonId, url });
+        if (!cancelled) setResolvedSourceAudio({ sermonId: sourceSermonId, storagePath: sourceStoragePath, url });
       })
       .catch(() => {
         if (!cancelled) setResolvedSourceAudio(null);
@@ -175,7 +202,7 @@ const SermonDetailsPage = () => {
     return () => {
       cancelled = true;
     };
-  }, [sourceSermonId, sourceYouTubeUrl]);
+  }, [sourceSermonId, sourceYouTubeUrl, sourceStoragePath]);
 
   // Fetch series and uploader when relevant ids change (narrow deps to avoid refetch on every sermon snapshot)
   useEffect(() => {
@@ -241,7 +268,7 @@ const SermonDetailsPage = () => {
 
   // Handle delete
   const handleDelete = useCallback(async () => {
-    if (!sermon || isDeleting) return;
+    if (!sermon || !user?.uid || isDeleting || deletion?.blocked) return;
 
     setIsDeleting(true);
     try {
@@ -249,25 +276,13 @@ const SermonDetailsPage = () => {
         setCurrentSermon(undefined);
       }
 
-      const deleteIntentQuery: Record<string, string> = {
-        deleteIntent: 'sermon',
-        deleteSermonId: sermon.id,
-      };
-
-      if (sermon.seriesId) {
-        deleteIntentQuery.deleteSeriesId = sermon.seriesId;
-      }
-      if (sermon.subsplashId) {
-        deleteIntentQuery.deleteSubsplashId = sermon.subsplashId;
-      }
-      if (sermon.soundCloudTrackId) {
-        deleteIntentQuery.deleteSoundCloudTrackId = sermon.soundCloudTrackId;
-      }
-
-      await router.replace({
-        pathname: '/admin/sermons',
-        query: deleteIntentQuery,
+      const accepted = await submitDurableIntent({
+        kind: 'sermon.delete',
+        entity: { type: 'sermon', id: sermon.id },
+        payload: {},
       });
+      setDeleteRequest({ uid: user.uid, sermonId: sermon.id, jobId: accepted.jobId });
+      setDeletePopup(false);
     } catch (err) {
       console.error('Error deleting sermon:', err);
       const message = err instanceof Error ? err.message : 'Failed to start delete';
@@ -279,66 +294,10 @@ const SermonDetailsPage = () => {
         },
       });
       alert(message);
+    } finally {
       setIsDeleting(false);
     }
-  }, [sermon, currentSermon, isDeleting, setCurrentSermon, router, sermonId]);
-
-  const retryProcessing = useCallback(async () => {
-    if (!sermon || isRetryingProcessing) return;
-    if (typeof sermon.trimDurationSeconds !== 'number' || sermon.trimDurationSeconds <= 0) {
-      reportHandledMessage('This sermon cannot be reprocessed because it does not have saved trim-source settings.', {
-        area: 'sermon-details',
-        action: 'retry-processing-missing-trim-settings',
-        level: 'warning',
-        extras: {
-          sermonId: sermon.id,
-        },
-      });
-      alert('This sermon cannot be reprocessed because it does not have saved trim-source settings.');
-      return;
-    }
-
-    setIsRetryingProcessing(true);
-    try {
-      const generateAddIntroOutroTask = createFunctionV2<AddIntroOutroInputType>('addintrooutrotaskgenerator');
-      const { introRef, outroRef } = await getIntroAndOutro(sermon);
-      const payload: AddIntroOutroInputType = sermon.youtubeUrl
-        ? {
-          id: sermon.id,
-          youtubeUrl: sermon.youtubeUrl,
-          startTime: sermon.sourceStartTime,
-          duration: sermon.trimDurationSeconds ?? 0,
-          deleteOriginal: true,
-          introUrl: introRef,
-          outroUrl: outroRef,
-        }
-        : {
-          id: sermon.id,
-          storageFilePath: `sermons/${sermon.id}`,
-          startTime: sermon.sourceStartTime,
-          duration: sermon.trimDurationSeconds ?? 0,
-          deleteOriginal: true,
-          introUrl: introRef,
-          outroUrl: outroRef,
-        };
-
-      await generateAddIntroOutroTask(payload, {
-        metadata: { operationKey: createOperationKey('sermon-details-retry-processing', sermon.id) },
-      });
-    } catch (retryError) {
-      console.error('Error retrying sermon processing:', retryError);
-      reportHandledError(retryError, {
-        area: 'sermon-details',
-        action: 'retry-processing',
-        extras: {
-          sermonId: sermon.id,
-        },
-      });
-      alert(getErrorMessage(retryError, 'Failed to retry sermon processing'));
-    } finally {
-      setIsRetryingProcessing(false);
-    }
-  }, [isRetryingProcessing, sermon]);
+  }, [sermon, currentSermon, isDeleting, setCurrentSermon, sermonId, deletion?.blocked, user?.uid]);
 
   const openAddToSeriesDialog = useCallback(async () => {
     if (!user?.uid) {
@@ -388,43 +347,12 @@ const SermonDetailsPage = () => {
 
     setIsAddingToSeries(true);
     try {
-      const selectedSeriesRef = doc(firestore, 'series', selectedOwnedSeriesId).withConverter(seriesConverter);
-      const selectedSeriesSnapshot = await getDoc(selectedSeriesRef);
-      if (!selectedSeriesSnapshot.exists()) {
-        throw new Error('Selected series no longer exists.');
-      }
-
-      const selectedSeries = selectedSeriesSnapshot.data();
-      if (selectedSeries.ownerId !== user.uid) {
-        throw new Error('You can only add sermons to series you own.');
-      }
-      if (sermon.seriesId && sermon.seriesId !== selectedSeries.id) {
-        throw new Error('This sermon is already assigned to another series.');
-      }
-
-      const latestPositionSnapshot = await getDocs(
-        query(
-          collection(firestore, `series/${selectedSeries.id}/seriesItems`),
-          orderBy('position', 'desc'),
-          limit(1)
-        )
-      );
-      const latestPosition = latestPositionSnapshot.docs[0]?.data()?.position;
-      const nextPosition = typeof latestPosition === 'number' ? latestPosition + 1 : 1;
-
-      await setDoc(
-        doc(firestore, `series/${selectedSeries.id}/seriesItems`, sermon.id),
-        {
-          id: sermon.id,
-          position: nextPosition,
-          publishedToSubsplash: false,
-          ...(sermon.subsplashId ? { sermonSubsplashId: sermon.subsplashId } : {}),
-          addedAt: serverTimestamp(),
-        }
-      );
-      await updateDoc(doc(firestore, 'sermons', sermon.id), { seriesId: selectedSeries.id });
-
-      await refreshSeriesState(selectedSeries.id);
+      const receipt = await submitDurableIntent({
+        kind: 'series.membership',
+        entity: { type: 'series', id: selectedOwnedSeriesId },
+        payload: { operation: 'add', input: { sermonIds: [sermon.id], publishEligible: false } },
+      });
+      setRelatedJobId(receipt.jobId);
       setAddToSeriesDialogOpen(false);
       setSelectedOwnedSeriesId('');
       setOwnedSeriesSearchQuery('');
@@ -442,7 +370,7 @@ const SermonDetailsPage = () => {
     } finally {
       setIsAddingToSeries(false);
     }
-  }, [isAddingToSeries, refreshSeriesState, selectedOwnedSeriesId, sermon, user?.uid]);
+  }, [isAddingToSeries, selectedOwnedSeriesId, sermon, user?.uid]);
 
   // Play/pause toggle
   const handlePlayPause = () => {
@@ -463,40 +391,40 @@ const SermonDetailsPage = () => {
   };
 
   // Get status chip info
-  const getStatusInfo = () => {
-    if (!sermon) return null;
-    const status = sermon.status.audioStatus;
-    if (status === sermonStatusType.PROCESSED) {
-      return { color: 'success' as const, icon: <CheckCircleIcon fontSize="small" />, label: 'Processed' };
-    }
-    if (status === sermonStatusType.PROCESSING) {
-      return { color: 'warning' as const, icon: <PendingIcon fontSize="small" />, label: 'Processing' };
-    }
-    if (status === sermonStatusType.ERROR) {
-      return { color: 'error' as const, icon: <ErrorIcon fontSize="small" />, label: 'Error' };
-    }
-    return { color: 'default' as const, icon: <PendingIcon fontSize="small" />, label: status };
-  };
 
-  const statusInfo = getStatusInfo();
   const selectedOwnedSeries = ownedSeriesOptions.find((candidate) => candidate.id === selectedOwnedSeriesId) || null;
   const uploaderName = uploader
-    ? (`${uploader.firstName ?? ''} ${uploader.lastName ?? ''}`.trim() || uploader.displayName || uploader.email)
+    ? `${uploader.firstName ?? ''} ${uploader.lastName ?? ''}`.trim() || uploader.displayName || uploader.email
     : 'Unknown';
-  const derivedSeriesSubtitle = series ? `${series.publishedItemCount || 0} part series` : null;
-  const seriesCardImage = series?.images?.find((img) => img.type === 'wide')
-    || series?.images?.find((img) => img.type === 'banner')
-    || series?.images?.find((img) => img.type === 'square');
+  const publication =
+    canPublish && sermon?.status.audioStatus === sermonStatusType.PROCESSED
+      ? publicationStatus(sermon, publishingJob(sermonJobs, sermon), sermonJobsStale)
+      : undefined;
 
   // Check if user can edit/delete
   const canEdit = sermon && (canPublish || user?.canUpload()) && canEditSermonMetadata(sermon);
 
-  const canDelete = sermon && (
-    canPublish ||
-    (user?.canUpload() &&
-      !isSermonPublishedExternally(sermon) &&
-      !isSermonProcessingLocked(sermon))
+  const canDelete =
+    sermon &&
+    (canPublish || (user?.canUpload() && !isSermonPublishedExternally(sermon) && !isSermonProcessingLocked(sermon)));
+
+  const deletionNotice = deletion && (
+    <Alert role="status" severity={deletion.warning ? 'warning' : deletion.busy ? 'info' : 'success'}>
+      <Typography fontWeight={600}>{deletion.label}</Typography>
+      {deletion.detail}
+      {deletion.busy && <LinearProgress aria-label={deletion.label} sx={{ mt: 1 }} />}
+    </Alert>
   );
+  if (deletion?.blocked || (deletion && !sermon)) {
+    return (
+      <Box sx={{ ...pageContainerSx, py: 2 }}>
+        {deletionNotice}
+        <Button startIcon={<ArrowBackIcon />} onClick={() => router.push('/admin/sermons')} sx={{ mt: 2 }}>
+          Back to Sermons
+        </Button>
+      </Box>
+    );
+  }
 
   if (sermonLoading) {
     return (
@@ -510,11 +438,7 @@ const SermonDetailsPage = () => {
     return (
       <Box sx={{ ...pageContainerSx, py: 2 }}>
         <Alert severity="error">{error || 'Sermon not found'}</Alert>
-        <Button
-          startIcon={<ArrowBackIcon />}
-          onClick={() => router.push('/admin/sermons')}
-          sx={{ mt: 2 }}
-        >
+        <Button startIcon={<ArrowBackIcon />} onClick={() => router.push('/admin/sermons')} sx={{ mt: 2 }}>
           Back to Sermons
         </Button>
       </Box>
@@ -523,19 +447,29 @@ const SermonDetailsPage = () => {
 
   return (
     <>
-      <Head>
-        <title>{sermon.title} | Admin | Upper Room Media</title>
-      </Head>
+      <title>{sermon.title} | Admin | Upper Room Media</title>
 
       <Box sx={pageContainerSx}>
+        {deletionNotice}
         {/* Breadcrumbs */}
         <Breadcrumbs separator={<NavigateNextIcon fontSize="small" />} sx={{ mb: { xs: 1, sm: 2 } }}>
           <Link href="/admin/sermons" style={{ textDecoration: 'none' }}>
-            <Typography sx={{ color: 'text.secondary', '&:hover': { color: 'primary.main' }, fontSize: { xs: '0.8rem', sm: '1rem' } }}>
+            <Typography
+              sx={{
+                color: 'text.secondary',
+                '&:hover': { color: 'primary.main' },
+                fontSize: { xs: '0.8rem', sm: '1rem' },
+              }}
+            >
               Sermons
             </Typography>
           </Link>
-          <Typography color="text.primary" fontWeight={500} noWrap sx={{ maxWidth: { xs: 200, sm: 'none' }, fontSize: { xs: '0.8rem', sm: '1rem' } }}>
+          <Typography
+            color="text.primary"
+            fontWeight={500}
+            noWrap
+            sx={{ maxWidth: { xs: 200, sm: 'none' }, fontSize: { xs: '0.8rem', sm: '1rem' } }}
+          >
             {sermon.title}
           </Typography>
         </Breadcrumbs>
@@ -619,13 +553,63 @@ const SermonDetailsPage = () => {
                       {sermon.title}
                     </Typography>
 
+                    {processing && (processing.pending || processing.processing || processing.stopped) && (
+                      <Stack spacing={0.75} sx={{ mb: 1.5, maxWidth: 420 }} data-testid="sermon-detail-processing">
+                        <Typography variant="body2" fontWeight={600} role="status">
+                          {processing.label === 'Queued'
+                            ? 'Audio queued · Waiting for processing to start. You can leave this page.'
+                            : processing.label}
+                          {processing.percent !== undefined ? ` · ${processing.percent}%` : ''}
+                        </Typography>
+                        {processing.showBar && (
+                          <LinearProgress
+                            aria-label={processing.label}
+                            variant={processing.percent === undefined ? 'indeterminate' : 'determinate'}
+                            value={processing.percent}
+                          />
+                        )}
+                      </Stack>
+                    )}
+                    {publication && (
+                      <Stack
+                        role="status"
+                        aria-live="polite"
+                        spacing={0.5}
+                        sx={{ mb: 1.5, maxWidth: 540 }}
+                        data-testid="sermon-detail-publishing"
+                      >
+                        <Typography
+                          variant="body2"
+                          fontWeight={600}
+                          color={publication.warning ? 'warning.main' : 'text.primary'}
+                        >
+                          {publication.label}
+                        </Typography>
+                        <Typography variant="body2" color="text.secondary">
+                          {publication.detail}
+                        </Typography>
+                        {publication.busy && <LinearProgress aria-label={publication.label} />}
+                      </Stack>
+                    )}
                     {sermon.subtitle && (
-                      <Typography variant="h6" color="text.secondary" gutterBottom sx={{ fontSize: { xs: '0.9rem', sm: '1rem', md: '1.25rem' } }}>
+                      <Typography
+                        variant="h6"
+                        color="text.secondary"
+                        gutterBottom
+                        sx={{ fontSize: { xs: '0.9rem', sm: '1rem', md: '1.25rem' } }}
+                      >
                         {sermon.subtitle}
                       </Typography>
                     )}
 
-                    <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap sx={{ mt: 0.75 }}>
+                    <Stack
+                      direction="row"
+                      spacing={0.75}
+                      alignItems="center"
+                      flexWrap="wrap"
+                      useFlexGap
+                      sx={{ mt: 0.75 }}
+                    >
                       {sermon.speakers.map((speaker) => (
                         <Chip
                           key={speaker.id}
@@ -693,100 +677,61 @@ const SermonDetailsPage = () => {
                       <Stack spacing={0.5}>
                         <Stack direction="row" spacing={0.5} alignItems="center">
                           <CalendarTodayIcon sx={{ fontSize: { xs: 14, sm: 18 }, color: 'text.secondary' }} />
-                          <Typography variant="body2" color="text.secondary" sx={{ fontSize: { xs: '0.7rem', sm: '0.85rem' } }}>
-                            <strong>Date:</strong> {new Date(sermon.dateMillis).toLocaleDateString('en-US', { dateStyle: 'medium' })}
+                          <Typography
+                            variant="body2"
+                            color="text.secondary"
+                            sx={{ fontSize: { xs: '0.7rem', sm: '0.85rem' } }}
+                          >
+                            <strong>Date:</strong>{' '}
+                            {new Date(sermon.dateMillis).toLocaleDateString('en-US', { dateStyle: 'medium' })}
                           </Typography>
                         </Stack>
                         <Stack direction="row" spacing={0.5} alignItems="center">
                           <UploadIcon sx={{ fontSize: { xs: 14, sm: 18 }, color: 'text.secondary' }} />
-                          <Typography variant="body2" color="text.secondary" sx={{ fontSize: { xs: '0.7rem', sm: '0.85rem' } }}>
-                            <strong>Uploaded:</strong> {new Date(sermon.createdAtMillis).toLocaleDateString('en-US', { dateStyle: 'medium' })}
+                          <Typography
+                            variant="body2"
+                            color="text.secondary"
+                            sx={{ fontSize: { xs: '0.7rem', sm: '0.85rem' } }}
+                          >
+                            <strong>Uploaded:</strong>{' '}
+                            {new Date(sermon.createdAtMillis).toLocaleDateString('en-US', { dateStyle: 'medium' })}
                           </Typography>
                         </Stack>
                         {sermon.durationSeconds > 0 && (
-                          <Typography variant="body2" color="text.secondary" sx={{ fontSize: { xs: '0.7rem', sm: '0.85rem' } }}>
+                          <Typography
+                            variant="body2"
+                            color="text.secondary"
+                            sx={{ fontSize: { xs: '0.7rem', sm: '0.85rem' } }}
+                          >
                             <strong>Duration:</strong> {formatDuration(sermon.durationSeconds)}
                           </Typography>
                         )}
                       </Stack>
 
-                      <Stack direction="row" spacing={1.5} alignItems="center" flexWrap="wrap" useFlexGap>
-                        {statusInfo && sermon.status.audioStatus !== sermonStatusType.PROCESSED && (
-                          <Box>
-                            {sermon.status.audioStatus === sermonStatusType.ERROR ? (
-                              <Stack direction="row" spacing={0.5} alignItems="center">
-                                <Tooltip
-                                  open={showStatusTooltip}
-                                  onOpen={() => setShowStatusTooltip(true)}
-                                  onClose={() => setShowStatusTooltip(false)}
-                                  placement="top"
-                                  title={sermon.status.message || 'Error'}
-                                >
-                                  <Box
-                                    onClick={() => setShowStatusTooltip((previousOpen) => !previousOpen)}
-                                    sx={{ display: 'inline-flex', cursor: 'pointer' }}
-                                  >
-                                    <Chip
-                                      icon={statusInfo.icon}
-                                      label={statusInfo.label}
-                                      size="small"
-                                      color={statusInfo.color}
-                                      variant="outlined"
-                                    />
-                                  </Box>
-                                </Tooltip>
-                                <Tooltip title="Retry processing">
-                                  <span>
-                                    <Button
-                                      size="small"
-                                      color="error"
-                                      variant="text"
-                                      startIcon={isRetryingProcessing ? <CircularProgress size={14} color="inherit" /> : <RefreshIcon fontSize="small" />}
-                                      onClick={retryProcessing}
-                                      disabled={isRetryingProcessing}
-                                      sx={{ minWidth: 'auto', px: 1, py: 0.25 }}
-                                    >
-                                      Retry
-                                    </Button>
-                                  </span>
-                                </Tooltip>
-                              </Stack>
-                            ) : (
-                              <Chip
-                                icon={statusInfo.icon}
-                                label={
-                                  sermon.status.audioStatus === sermonStatusType.PROCESSING
-                                    ? processingProgressState
-                                      ? `${processingStageLabel}${processingProgressState.hasPercent && processingProgress > 0 ? ` (${processingProgress}%)` : ''}`
-                                      : statusInfo.label
-                                    : statusInfo.label
-                                }
-                                size="small"
-                                color={statusInfo.color}
-                                variant="outlined"
-                              />
-                            )}
-                            {sermon.status.audioStatus === sermonStatusType.PROCESSING && processingProgressState && (
-                              <Box sx={{ mt: 1, maxWidth: 220 }}>
-                                <LinearProgress
-                                  variant={isProcessingProgressIndeterminate ? 'indeterminate' : 'determinate'}
-                                  value={isProcessingProgressIndeterminate ? undefined : processingProgress}
-                                  sx={{
-                                    height: 6,
-                                    borderRadius: 3,
-                                    overflow: 'hidden',
-                                    bgcolor: alpha(theme.palette.warning.main, 0.15),
-                                    '& .MuiLinearProgress-bar': {
-                                      bgcolor: 'warning.main',
-                                      borderRadius: 0,
-                                    }
-                                  }}
-                                />
-                              </Box>
-                            )}
-                          </Box>
-                        )}
-                      </Stack>
+                      {debugMode && user?.isAdmin() && (
+                        <Accordion
+                          key={sermon.id}
+                          disableGutters
+                          elevation={0}
+                          slotProps={{ transition: { unmountOnExit: true } }}
+                          sx={{ width: '100%', border: 1, borderColor: 'divider', '&:before': { display: 'none' } }}
+                        >
+                          <AccordionSummary
+                            expandIcon={<ExpandMoreIcon />}
+                            id="sermon-advanced-activity-summary"
+                            aria-controls="sermon-advanced-activity-content"
+                          >
+                            <Typography variant="body2">Advanced activity</Typography>
+                          </AccordionSummary>
+                          <AccordionDetails>
+                            <EntityJobHistory
+                              entity={{ type: 'sermon', id: sermon.id }}
+                              activeRefs={sermon.activeDurableJobs}
+                            />
+                            {relatedJob && <JobStatusPanel job={relatedJob} />}
+                          </AccordionDetails>
+                        </Accordion>
+                      )}
                     </Stack>
                   </Stack>
                 </Stack>
@@ -812,7 +757,11 @@ const SermonDetailsPage = () => {
                       size="small"
                       startIcon={<EditIcon />}
                       onClick={() => router.push(`/admin/sermons/${sermonId}/edit`)}
-                      sx={{ flex: { xs: 1, sm: 'initial' }, fontSize: { xs: '0.75rem', sm: '0.8rem' }, minHeight: { xs: 38, sm: 40 } }}
+                      sx={{
+                        flex: { xs: 1, sm: 'initial' },
+                        fontSize: { xs: '0.75rem', sm: '0.8rem' },
+                        minHeight: { xs: 38, sm: 40 },
+                      }}
                     >
                       Edit
                     </Button>
@@ -824,7 +773,11 @@ const SermonDetailsPage = () => {
                       size="small"
                       startIcon={<DeleteIcon />}
                       onClick={() => setDeletePopup(true)}
-                      sx={{ flex: { xs: 1, sm: 'initial' }, fontSize: { xs: '0.75rem', sm: '0.8rem' }, minHeight: { xs: 38, sm: 40 } }}
+                      sx={{
+                        flex: { xs: 1, sm: 'initial' },
+                        fontSize: { xs: '0.75rem', sm: '0.8rem' },
+                        minHeight: { xs: 38, sm: 40 },
+                      }}
                     >
                       Delete
                     </Button>
@@ -851,11 +804,21 @@ const SermonDetailsPage = () => {
                   </Stack>
                   {sermon.youtubeUrl && typeof sermon.sourceStartTime === 'number' && (
                     <Stack direction="row" spacing={0.5} alignItems="center" justifyContent="flex-end">
-                      <Typography variant="body2" color="text.secondary" sx={{ fontSize: { xs: '0.7rem', sm: '0.8rem' } }}>
+                      <Typography
+                        variant="body2"
+                        color="text.secondary"
+                        sx={{ fontSize: { xs: '0.7rem', sm: '0.8rem' } }}
+                      >
                         <strong>Source:</strong>
                       </Typography>
                       <MuiLink
-                        href={sermon.sourceStartTime > 0 ? `${sermon.youtubeUrl}${sermon.youtubeUrl.includes('?') ? '&' : '?'}t=${Math.floor(sermon.sourceStartTime)}` : sermon.youtubeUrl}
+                        href={
+                          sermon.sourceStartTime > 0
+                            ? `${sermon.youtubeUrl}${sermon.youtubeUrl.includes('?') ? '&' : '?'}t=${Math.floor(
+                                sermon.sourceStartTime
+                              )}`
+                            : sermon.youtubeUrl
+                        }
                         target="_blank"
                         rel="noopener noreferrer"
                         variant="body2"
@@ -868,8 +831,12 @@ const SermonDetailsPage = () => {
                   )}
                   {sourceAudioUrl && (
                     <Stack direction="row" spacing={0.5} alignItems="center" justifyContent="flex-end">
-                      <Typography variant="body2" color="text.secondary" sx={{ fontSize: { xs: '0.7rem', sm: '0.8rem' } }}>
-                        <strong>Source:</strong>
+                      <Typography
+                        variant="body2"
+                        color="text.secondary"
+                        sx={{ fontSize: { xs: '0.7rem', sm: '0.8rem' } }}
+                      >
+                        <strong>Audio:</strong>
                       </Typography>
                       <MuiLink
                         href={sourceAudioUrl}
@@ -878,7 +845,7 @@ const SermonDetailsPage = () => {
                         variant="body2"
                         sx={{ fontSize: { xs: '0.7rem', sm: '0.8rem' } }}
                       >
-                        File Upload{sermon.sourceStartTime > 0 ? ` ${formatDuration(sermon.sourceStartTime)}` : ''}
+                        {sourceStoragePath !== `sermons/${sermon.id}` ? 'Processed audio' : 'Original upload'}
                       </MuiLink>
                       <OpenInNewIcon sx={{ fontSize: { xs: 14, sm: 16 }, color: 'primary.main' }} />
                     </Stack>
@@ -891,10 +858,19 @@ const SermonDetailsPage = () => {
 
             {/* Description */}
             <Box sx={{ mb: { xs: 2, sm: 3 } }}>
-              <Typography variant="subtitle1" fontWeight={600} gutterBottom sx={{ fontSize: { xs: '0.9rem', sm: '1rem' } }}>
+              <Typography
+                variant="subtitle1"
+                fontWeight={600}
+                gutterBottom
+                sx={{ fontSize: { xs: '0.9rem', sm: '1rem' } }}
+              >
                 Description
               </Typography>
-              <Typography variant="body2" color="text.secondary" sx={{ whiteSpace: 'pre-wrap', fontSize: { xs: '0.8rem', sm: '0.9rem' } }}>
+              <Typography
+                variant="body2"
+                color="text.secondary"
+                sx={{ whiteSpace: 'pre-wrap', fontSize: { xs: '0.8rem', sm: '0.9rem' } }}
+              >
                 {sermon.description || 'No description provided.'}
               </Typography>
             </Box>
@@ -902,12 +878,26 @@ const SermonDetailsPage = () => {
             {/* Topics */}
             {sermon.topics && sermon.topics.length > 0 && (
               <Box sx={{ mb: { xs: 2, sm: 3 } }}>
-                <Typography variant="subtitle1" fontWeight={600} gutterBottom sx={{ fontSize: { xs: '0.9rem', sm: '1rem' } }}>
+                <Typography
+                  variant="subtitle1"
+                  fontWeight={600}
+                  gutterBottom
+                  sx={{ fontSize: { xs: '0.9rem', sm: '1rem' } }}
+                >
                   Topics
                 </Typography>
                 <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
                   {sermon.topics.map((topic) => (
-                    <Chip key={topic} label={topic} size="small" variant="outlined" sx={{ height: { xs: 22, sm: 26 }, '& .MuiChip-label': { fontSize: { xs: '0.7rem', sm: '0.8rem' } } }} />
+                    <Chip
+                      key={topic}
+                      label={topic}
+                      size="small"
+                      variant="outlined"
+                      sx={{
+                        height: { xs: 22, sm: 26 },
+                        '& .MuiChip-label': { fontSize: { xs: '0.7rem', sm: '0.8rem' } },
+                      }}
+                    />
                   ))}
                 </Stack>
               </Box>
@@ -918,42 +908,69 @@ const SermonDetailsPage = () => {
               <>
                 <Divider sx={{ my: { xs: 2, sm: 3 } }} />
                 <Box sx={{ mb: { xs: 2, sm: 3 } }}>
-                  <Typography variant="subtitle1" fontWeight={600} gutterBottom sx={{ fontSize: { xs: '0.9rem', sm: '1rem' } }}>
+                  <Typography
+                    variant="subtitle1"
+                    fontWeight={600}
+                    gutterBottom
+                    sx={{ fontSize: { xs: '0.9rem', sm: '1rem' } }}
+                  >
                     Series
                   </Typography>
-                  <Link href={`/admin/series/${series.id}`} style={{ textDecoration: 'none' }}>
-                    <Card
-                      variant="outlined"
-                      sx={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: { xs: 1, sm: 2 },
-                        p: { xs: 1, sm: 2 },
-                        cursor: 'pointer',
-                        transition: 'all 0.15s',
-                        '&:hover': { borderColor: 'primary.main', bgcolor: alpha(theme.palette.primary.main, 0.04) },
-                      }}
-                    >
-                      <AvatarWithDefaultImage
-                        width={104}
-                        height={58}
-                        altName={series.name}
-                        borderRadius={6}
-                        image={seriesCardImage}
-                      />
-                      <Box sx={{ flex: 1, minWidth: 0 }}>
-                        <Typography variant="subtitle1" fontWeight={600} sx={{ fontSize: { xs: '0.85rem', sm: '1rem' } }}>
-                          {series.name}
-                        </Typography>
-                        <Typography variant="body2" color="text.secondary" sx={{ fontSize: { xs: '0.75rem', sm: '0.85rem' } }}>
-                          {derivedSeriesSubtitle}
-                        </Typography>
-                        <Typography variant="caption" color="text.secondary" sx={{ fontSize: { xs: '0.7rem', sm: '0.75rem' } }}>
-                          {series.itemCount} items
-                        </Typography>
-                      </Box>
-                    </Card>
-                  </Link>
+                  <Card
+                    {...(canPublish
+                      ? {
+                          component: Link,
+                          href: '/admin/series/' + series.id,
+                          'aria-label': 'View series ' + series.name,
+                        }
+                      : {})}
+                    variant="outlined"
+                    sx={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: { xs: 1.25, sm: 2 },
+                      pr: 1.25,
+                      borderRadius: '12px',
+                      color: 'inherit',
+                      textDecoration: 'none',
+                      '&:hover': canPublish
+                        ? { borderColor: 'primary.main', bgcolor: alpha(theme.palette.primary.main, 0.04) }
+                        : undefined,
+                      '&:focus-visible': { outline: '3px solid', outlineColor: 'primary.main', outlineOffset: 2 },
+                    }}
+                  >
+                    <Box sx={{ width: 'clamp(80px, 31%, 160px)', flexShrink: 0 }}>
+                      <SeriesCover series={series} sizes="(max-width: 600px) 30vw, 160px" />
+                    </Box>
+                    <Box sx={{ flex: 1, minWidth: 0, py: 1.25 }}>
+                      <Typography
+                        dir="auto"
+                        sx={{
+                          fontWeight: 700,
+                          fontSize: { xs: '0.9375rem', sm: '1.0625rem' },
+                          lineHeight: 1.3,
+                          overflowWrap: 'anywhere',
+                          overflow: 'hidden',
+                          display: '-webkit-box',
+                          WebkitBoxOrient: 'vertical',
+                          WebkitLineClamp: 2,
+                        }}
+                      >
+                        {series.name}
+                      </Typography>
+                      <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, fontSize: '0.8125rem' }}>
+                        {series.itemCount
+                          ? series.itemCount === 1
+                            ? '1 sermon'
+                            : series.itemCount + ' sermons'
+                          : canPublish
+                          ? 'View series'
+                          : 'Series'}
+                        {series.publishedItemCount > 0 ? ' · ' + series.publishedItemCount + ' published' : ''}
+                      </Typography>
+                    </Box>
+                    {canPublish && <ChevronRightIcon sx={{ color: 'text.secondary', fontSize: 22 }} />}
+                  </Card>
                 </Box>
               </>
             )}
@@ -963,11 +980,12 @@ const SermonDetailsPage = () => {
               <>
                 <Divider sx={{ my: { xs: 2, sm: 3 } }} />
                 <Box>
-                  <Typography variant="subtitle1" fontWeight={600} gutterBottom>
+                  <Typography data-guide="progress" variant="subtitle1" fontWeight={600} gutterBottom>
                     Publish Sermon
                   </Typography>
                   <SermonPublishPanel
                     sermon={sermon}
+                    showActivityHistory={false}
                     onUpdate={() => {
                       if (sermon.seriesId) {
                         void refreshSeriesState(sermon.seriesId);
@@ -1029,7 +1047,9 @@ const SermonDetailsPage = () => {
                     sx={{ marginRight: '12px' }}
                   />
                   <Box sx={{ minWidth: 0 }}>
-                    <Typography variant="body2" noWrap>{option.name}</Typography>
+                    <Typography variant="body2" noWrap>
+                      {option.name}
+                    </Typography>
                     <Typography variant="caption" color="text.secondary" noWrap>
                       {option.publishedItemCount || 0} part series
                     </Typography>
@@ -1055,7 +1075,9 @@ const SermonDetailsPage = () => {
                           borderRadius={5}
                         />
                       </InputAdornment>
-                    ) : params.InputProps.startAdornment,
+                    ) : (
+                      params.InputProps.startAdornment
+                    ),
                   }}
                 />
               )}
@@ -1075,7 +1097,9 @@ const SermonDetailsPage = () => {
           <Button
             variant="contained"
             onClick={addSermonToSelectedSeries}
-            disabled={isAddingToSeries || loadingOwnedSeries || ownedSeriesOptions.length === 0 || !selectedOwnedSeriesId}
+            disabled={
+              isAddingToSeries || loadingOwnedSeries || ownedSeriesOptions.length === 0 || !selectedOwnedSeriesId
+            }
             startIcon={isAddingToSeries ? <CircularProgress size={16} color="inherit" /> : <AddIcon fontSize="small" />}
           >
             Add To Series

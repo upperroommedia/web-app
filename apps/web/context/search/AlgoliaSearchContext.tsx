@@ -1,18 +1,28 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import type { SearchClient } from 'algoliasearch';
-import { algoliasearch } from 'algoliasearch';
+import { phase } from '../../utils/pageTiming';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type { LiteClient } from 'algoliasearch/lite';
 import useAuth from '../user/UserContext';
 import { createFunction } from '../../utils/createFunction';
 import type {
   GenerateSecuredApiKeyInputType,
   GenerateSecuredApiKeyOutputType,
 } from '@upperroom/contracts/generateAlgoliaSecureApiKey';
-import { isDevelopment } from '../../firebase/firebase';
+import { isEmulatorMode } from '../../firebase/firebase';
 import { createMockAlgoliaSearchClient } from '../../utils/mockAlgoliaSearchClient';
+import {
+  browserAlgoliaAppId,
+  browserSearchUnavailableMessage,
+  externalSearchDisabled,
+} from '../../utils/algolia/browserSearch';
+
+type SearchClient = Pick<LiteClient, 'search' | 'clearCache'>;
 
 type AlgoliaSearchContextValue = {
+  subscribe: () => () => void;
+  resume: () => void;
   appId: string | null;
   searchClient: SearchClient | null;
+  sharedSearchClient: SearchClient | null;
   loading: boolean;
   error: string | null;
   clearCache: () => Promise<void>;
@@ -22,20 +32,28 @@ type AlgoliaSearchContextValue = {
 
 const AlgoliaSearchContext = createContext<AlgoliaSearchContextValue | null>(null);
 
-const clientCache = new Map<string, SearchClient>();
-
-const getClientKey = (appId: string, apiKey: string) => `${appId}:${apiKey}`;
-
-const getOrCreateSearchClient = (appId: string, apiKey: string): SearchClient => {
-  const cacheKey = getClientKey(appId, apiKey);
-  const cachedClient = clientCache.get(cacheKey);
-  if (cachedClient) {
-    return cachedClient;
-  }
-
-  const nextClient = algoliasearch(appId, apiKey);
-  clientCache.set(cacheKey, nextClient);
-  return nextClient;
+// Keep the client identity stable while renewing credentials so InstantSearch
+// and selectors retain the user's current query and selection.
+const rotatingClient = (initial: SearchClient) => {
+  let current = initial;
+  const methods = new Map<PropertyKey, (...args: unknown[]) => unknown>();
+  return {
+    client: new Proxy(initial, {
+      get(_target, property) {
+        const value = Reflect.get(current, property);
+        if (typeof value !== 'function') return value;
+        let method = methods.get(property);
+        if (!method) {
+          method = (...args) => Reflect.apply(Reflect.get(current, property), current, args);
+          methods.set(property, method);
+        }
+        return method;
+      },
+    }),
+    replace(next: SearchClient) {
+      current = next;
+    },
+  };
 };
 
 const getCallableErrorCode = (error: unknown): string | null => {
@@ -49,101 +67,207 @@ const getCallableErrorCode = (error: unknown): string | null => {
 
 export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode }) => {
   const { user } = useAuth();
-  const appId = process.env.NEXT_PUBLIC_ALGOLIA_APP_ID ?? null;
-  const adminApiKey = process.env.NEXT_PUBLIC_ALGOLIA_API_KEY ?? null;
-  const [apiKey, setApiKey] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
+  const appId = browserAlgoliaAppId;
+  const [credentials, setCredentials] = useState<{
+    ownerUid: string;
+    expiresAt: number;
+    role: string | undefined;
+    sermons: ReturnType<typeof rotatingClient>;
+    shared: ReturnType<typeof rotatingClient>;
+  } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(!isEmulatorMode && !appId ? browserSearchUnavailableMessage : null);
   const [sermonSearchRevision, setSermonSearchRevision] = useState(0);
+  const [consumers, setConsumers] = useState(0);
+  const requested = consumers > 0;
+  const resumeRequest = useRef<(() => void) | undefined>(undefined);
+  const resume = useCallback(() => resumeRequest.current?.(), []);
+  const ownerUid = user?.uid;
+  const ownerRole = user?.role;
+  const allowed = Boolean(user?.canUpload());
+  // Keep only the server-issued five-minute authorization between in-app
+  // visits. Search clients and result caches still die with the last consumer.
+  // Nothing is persisted, shared across tabs, or renewed by this expiry timer.
+  const authorization = useRef<GenerateSecuredApiKeyOutputType | null>(null);
+  const expiryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => {
+    return () => {
+      clearTimeout(expiryTimer.current);
+      authorization.current = null;
+    };
+  }, [appId, ownerUid, ownerRole, allowed]);
+  const currentUser = useRef(user);
+  useEffect(() => {
+    currentUser.current = user;
+  }, [user]);
+  const subscribe = useCallback(() => {
+    setConsumers((count) => count + 1);
+    return () => setConsumers((count) => count - 1);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-
-    const initSearchKey = async () => {
-      if (!appId || !user) {
-        setApiKey(null);
-        setLoading(false);
-        setError(null);
-        return;
-      }
-
-      if (user.isAdmin()) {
-        setApiKey(adminApiKey);
-        setLoading(false);
-        setError(null);
-        return;
-      }
-
-      if (!user.canUpload()) {
-        setApiKey(null);
-        setLoading(false);
-        setError(null);
-        return;
-      }
-
-      setLoading(true);
-      setError(null);
-
-      try {
-        const generateSecuredApiKey = createFunction<
-          GenerateSecuredApiKeyInputType,
-          GenerateSecuredApiKeyOutputType
-        >('generatesecuredapikey');
-        let securedKey: GenerateSecuredApiKeyOutputType;
-        try {
-          securedKey = await generateSecuredApiKey({ userId: user.uid });
-        } catch (generateError) {
-          if (getCallableErrorCode(generateError) !== 'functions/unauthenticated') {
-            throw generateError;
-          }
-
-          await user.getIdToken(true);
-          securedKey = await generateSecuredApiKey({ userId: user.uid });
-        }
-        if (!cancelled) {
-          setApiKey(securedKey);
-        }
-      } catch (initError) {
-        if (!cancelled) {
-          setApiKey(null);
-          setError(initError instanceof Error ? initError.message : 'Failed to initialize Algolia search.');
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      }
-    };
-
-    void initSearchKey();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [adminApiKey, appId, user]);
-
-  const searchClient = useMemo(() => {
-    if (isDevelopment && user) {
-      return createMockAlgoliaSearchClient({
-        userId: user.uid,
-        canSearchAllSermons: user.isAdmin(),
-      });
-    }
-
-    if (!appId || !apiKey) {
-      return null;
-    }
-
-    return getOrCreateSearchClient(appId, apiKey);
-  }, [apiKey, appId, user]);
-
-  const clearCache = useCallback(async () => {
-    if (!searchClient || !('clearCache' in searchClient) || typeof searchClient.clearCache !== 'function') {
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    if (!requested || isEmulatorMode || !appId || externalSearchDisabled || !allowed || !ownerUid) {
+      setCredentials(null);
+      setLoading(false);
+      setError(!isEmulatorMode && (!appId || externalSearchDisabled) ? browserSearchUnavailableMessage : null);
       return;
     }
+    // A visible search view gets one initial request. Timers can renew only after
+    // real activity. A background tab or an abandoned retry must never keep a service warm.
+    let firstRequest = true;
+    let due = true;
+    let pending = false;
+    let lastInput = -Infinity;
+    const schedule = (delay: number) => {
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        due = true;
+        if (Date.now() - lastInput <= 90_000) void init();
+      }, delay);
+    };
+    const init = async () => {
+      if (cancelled || pending || !due || document.visibilityState !== 'visible') return;
+      pending = true;
+      due = false;
+      setLoading(true);
+      setError(null);
+      try {
+        const generate = createFunction<GenerateSecuredApiKeyInputType, GenerateSecuredApiKeyOutputType>(
+          'generatesecuredapikey'
+        );
+        // Start the small browser client alongside the protected read. Handle
+        // import failure even if credentials fail or this consumer unmounts.
+        const vendor = import('algoliasearch/lite').catch(() => null);
+        const prior = firstRequest ? authorization.current : null;
+        firstRequest = false;
+        let result: GenerateSecuredApiKeyOutputType;
+        if (prior && prior.expiresAt > Date.now() + 60_000) {
+          result = prior;
+        } else {
+          try {
+            result = await generate({});
+          } catch (error) {
+            if (cancelled || getCallableErrorCode(error) !== 'functions/unauthenticated') throw error;
+            const account = currentUser.current;
+            if (!account || account.uid !== ownerUid || account.role !== ownerRole) return;
+            await account.getIdToken(true);
+            if (cancelled || document.visibilityState !== 'visible') {
+              due = true;
+              return;
+            }
+            result = await generate({});
+          }
+          if (cancelled) return;
+          if (
+            !result.apiKey ||
+            !result.sharedApiKey ||
+            !Number.isFinite(result.expiresAt) ||
+            result.expiresAt <= Date.now()
+          ) {
+            throw new Error('Search credentials are invalid or expired.');
+          }
+          authorization.current = result;
+          clearTimeout(expiryTimer.current);
+          expiryTimer.current = setTimeout(() => {
+            if (authorization.current === result) authorization.current = null;
+          }, result.expiresAt - Date.now());
+        }
+        phase('search_key');
+        const module = await vendor;
+        if (cancelled) return;
+        if (!module) throw new Error('Search could not load. Please retry.');
+        const { liteClient } = module;
+        const nextSermons = liteClient(appId, result.apiKey);
+        const nextShared = liteClient(appId, result.sharedApiKey);
+        setCredentials((previous) => {
+          if (
+            previous &&
+            previous.ownerUid === ownerUid &&
+            previous.role === ownerRole &&
+            previous.expiresAt > Date.now()
+          ) {
+            previous.sermons.replace(nextSermons);
+            previous.shared.replace(nextShared);
+            return { ...previous, expiresAt: result.expiresAt };
+          }
+          return {
+            ownerUid,
+            role: ownerRole,
+            expiresAt: result.expiresAt,
+            sermons: rotatingClient(nextSermons),
+            shared: rotatingClient(nextShared),
+          };
+        });
+        schedule(Math.max(1000, result.expiresAt - Date.now() - 60_000));
+      } catch (error) {
+        if (!cancelled) {
+          clearTimeout(expiryTimer.current);
+          authorization.current = null;
+          setCredentials(null);
+          setError(error instanceof Error ? error.message : 'Failed to initialize Algolia search.');
+          schedule(30_000);
+        }
+      } finally {
+        pending = false;
+        if (!cancelled) setLoading(false);
+      }
+    };
+    void init();
+    const onActivity = () => {
+      if (document.visibilityState !== 'visible') return;
+      lastInput = Date.now();
+      if (due) void init();
+    };
+    // A screen reader can activate the resume button without a pointer or key event.
+    resumeRequest.current = onActivity;
+    const events = ['focus', 'pointerdown', 'keydown', 'wheel'] as const;
+    for (const event of events) window.addEventListener(event, onActivity, { passive: true });
+    document.addEventListener('visibilitychange', onActivity);
+    return () => {
+      cancelled = true;
+      resumeRequest.current = undefined;
+      clearTimeout(refreshTimer);
+      for (const event of events) window.removeEventListener(event, onActivity);
+      document.removeEventListener('visibilitychange', onActivity);
+    };
+  }, [appId, ownerUid, ownerRole, allowed, requested]);
 
-    await searchClient.clearCache();
-  }, [searchClient]);
+  // Renewal can be slow or stall. The previous key must still expire on time.
+  useEffect(() => {
+    if (!credentials) return;
+    const timer = setTimeout(
+      () => setCredentials((current) => (current === credentials ? null : current)),
+      Math.max(0, credentials.expiresAt - Date.now())
+    );
+    return () => clearTimeout(timer);
+  }, [credentials]);
+
+  // Verified demo builds use the same real Firestore search adapter as development.
+  const mockClient = useMemo(
+    () =>
+      isEmulatorMode && user?.canUpload()
+        ? createMockAlgoliaSearchClient({ userId: user.uid, canSearchAllSermons: user.isAdmin() })
+        : null,
+    [user]
+  );
+  // Check the UID and role during render: logout and role changes cannot expose an old
+  // client's cached results during the frame before effect cleanup runs.
+  const active =
+    credentials &&
+    credentials.ownerUid === user?.uid &&
+    credentials.role === user?.role &&
+    user?.canUpload() &&
+    credentials.expiresAt > Date.now()
+      ? credentials
+      : null;
+  const searchClient = mockClient ?? active?.sermons.client ?? null;
+  const sharedSearchClient = mockClient ?? active?.shared.client ?? null;
+
+  const clearCache = useCallback(async () => {
+    await Promise.all([searchClient, sharedSearchClient].map((client) => client?.clearCache()));
+  }, [searchClient, sharedSearchClient]);
 
   const invalidateSermonSearch = useCallback(async () => {
     await clearCache();
@@ -153,21 +277,41 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
   const value = useMemo<AlgoliaSearchContextValue>(
     () => ({
       appId,
+      subscribe,
+      resume,
       searchClient,
-      loading,
+      sharedSearchClient,
+      loading:
+        !searchClient && (loading || (!requested && !!appId && !externalSearchDisabled && !isEmulatorMode && allowed)),
       error,
       clearCache,
       sermonSearchRevision,
       invalidateSermonSearch,
     }),
-    [appId, clearCache, error, invalidateSermonSearch, loading, searchClient, sermonSearchRevision]
+    [
+      appId,
+      clearCache,
+      error,
+      invalidateSermonSearch,
+      loading,
+      searchClient,
+      sharedSearchClient,
+      sermonSearchRevision,
+      subscribe,
+      resume,
+      requested,
+      allowed,
+    ]
   );
 
   return <AlgoliaSearchContext.Provider value={value}>{children}</AlgoliaSearchContext.Provider>;
 };
 
-export const useAlgoliaSearch = (): AlgoliaSearchContextValue => {
+export const useAlgoliaSearch = (enabled = true): AlgoliaSearchContextValue => {
   const context = useContext(AlgoliaSearchContext);
+
+  const subscribe = enabled ? context?.subscribe : undefined;
+  useEffect(() => subscribe?.(), [subscribe]);
 
   if (!context) {
     throw new Error('useAlgoliaSearch must be used within an AlgoliaSearchProvider');

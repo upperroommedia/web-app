@@ -12,7 +12,7 @@ jest.mock('../../firebase/functions', () => ({
   httpsCallableFromURL: (...args: unknown[]) => httpsCallableFromURLMock(...args),
 }));
 
-jest.mock('@sentry/nextjs', () => ({
+jest.mock('@sentry/react', () => ({
   __esModule: true,
   startSpan: (options: unknown, callback: () => Promise<unknown>) => startSpanMock(options, callback),
   withScope: (
@@ -314,5 +314,34 @@ describe('createFunction helpers', () => {
 
     await expect(invoke({ mediaItem: { id: 'stale-media' } })).rejects.toBe(error);
     expect(captureExceptionMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('shared staging read transport', () => {
+  afterEach(() => {
+    jest.dontMock('../../utils/stagingRead');
+    jest.resetModules();
+  });
+
+  it('uses one same-origin request, never retries denials and falls back on a missing rewrite', async () => {
+    jest.resetModules();
+    const url = 'https://urm-app-staging.web.app/api/reads/listusers';
+    jest.doMock('../../utils/stagingRead', () => ({ stagingReadUrl: () => url }));
+    const fallback = jest.fn().mockResolvedValue({ data: 'legacy' });
+    const read = jest
+      .fn()
+      .mockResolvedValueOnce({ data: 'shared' })
+      .mockRejectedValueOnce({ code: 'functions/permission-denied' })
+      .mockRejectedValueOnce({ code: 'functions/not-found' });
+    httpsCallableMock.mockReturnValue(fallback);
+    httpsCallableFromURLMock.mockReset().mockReturnValue(read);
+    const { createFunctionV2 } = await import('../../utils/createFunction');
+    const invoke = createFunctionV2('listusers');
+    await expect(invoke({})).resolves.toBe('shared');
+    expect(httpsCallableFromURLMock).toHaveBeenCalledWith({ app: 'functions-instance' }, url);
+    await expect(invoke({})).rejects.toMatchObject({ code: 'functions/permission-denied' });
+    expect(fallback).not.toHaveBeenCalled();
+    await expect(invoke({})).resolves.toBe('legacy');
+    expect(fallback).toHaveBeenCalledTimes(1);
   });
 });

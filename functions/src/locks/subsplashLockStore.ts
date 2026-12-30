@@ -13,8 +13,7 @@ import {
 
 const LOCK_ROOT_PATH = 'subsplashLocks';
 
-const sleep = async (durationMs: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, durationMs));
+const sleep = async (durationMs: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, durationMs));
 
 const getLockRef = (lockKey: string): ReturnType<ReturnType<typeof firebaseAdmin.database>['ref']> => {
   return firebaseAdmin.database().ref(`${LOCK_ROOT_PATH}/${encodeURIComponent(lockKey)}`);
@@ -163,10 +162,7 @@ export interface HeartbeatHandle {
   stop: () => void;
 }
 
-export const startHeartbeat = (
-  lockKey: string,
-  options: HeartbeatOptions
-): HeartbeatHandle => {
+export const startHeartbeat = (lockKey: string, options: HeartbeatOptions): HeartbeatHandle => {
   const intervalMs = options.intervalMs ?? DEFAULT_LOCK_HEARTBEAT_INTERVAL_MS;
   const leaseTtlMs = options.leaseTtlMs ?? DEFAULT_LOCK_LEASE_TTL_MS;
   const ref = getLockRef(lockKey);
@@ -209,10 +205,7 @@ export const startHeartbeat = (
   };
 };
 
-export const releaseLock = async (
-  lockKey: string,
-  ownerToken: string
-): Promise<void> => {
+export const releaseLock = async (lockKey: string, ownerToken: string): Promise<void> => {
   const ref = getLockRef(lockKey);
 
   const tx = await ref.transaction((currentValue) => {
@@ -232,3 +225,13 @@ export const releaseLock = async (
     throw new Error(`Cannot release lock ${lockKey}; ownership mismatch.`);
   }
 };
+
+export async function observeBusyList(key: string) {
+  if (!/^list:[a-zA-Z0-9_-]{1,160}$/.test(key)) return;
+  const { waitForListRelease } = await import('./waitForListRelease');
+  const ref = getLockRef(key);
+  await waitForListRelease((notify, failed) => {
+    const listener = ref.on('value', (snap) => notify(snap.val()), failed);
+    return () => ref.off('value', listener);
+  });
+}

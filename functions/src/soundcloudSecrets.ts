@@ -6,9 +6,10 @@
  * After the initial admin consent flow, we persist the refresh token in
  * Firestore and refresh access tokens automatically for publish/edit/delete.
  */
-import axios, { isAxiosError } from 'axios';
+import axios from './providerSandbox/http';
+import { isAxiosError } from 'axios';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { defineSecret } from 'firebase-functions/params';
 import { HttpsError } from 'firebase-functions/v2/https';
 import { logger } from 'firebase-functions/v2';
@@ -18,6 +19,14 @@ import { functionsSentryDsnSecret } from './sentry';
 import { createSoundCloudReconnectRequiredError } from './soundcloudAuthErrors';
 import { getHtmlEdgeBlock } from './helpers/upstreamHttpErrors';
 import { providerEgressRelayTokenSecret } from './providerRelay';
+import { currentSandboxProfile } from './providerSandbox/http';
+import {
+  getSandboxOAuthConfiguration,
+  isSandboxSoundCloudRefreshGrantUsable,
+  SANDBOX_SOUNDCLOUD_ORIGIN,
+  sandboxSoundCloudAuthDocumentPath,
+  buildSandboxSoundCloudAuthorizeUrl,
+} from './providerSandbox/oauth';
 
 const SOUND_CLOUD_TOKEN_URL = 'https://secure.soundcloud.com/oauth/token';
 const SOUND_CLOUD_AUTH_STATE_COLLECTION = '_integrationAuth';
@@ -30,6 +39,13 @@ const REFRESH_LEASE_MS = 45 * 1000;
 const REFRESH_WAIT_MS = 750;
 const MAX_REFRESH_WAIT_ATTEMPTS = 60;
 const MAX_EDGE_BLOCK_RETRIES = 3;
+// OAuth callables have an explicit 60s runtime limit. Only new explicit consent
+// may supersede a claim after twice that bound; expiry never proves no effect.
+const OAUTH_ABANDONED_AFTER_SECONDS = 120;
+type OAuthAdmission = { admissionLeaseId: string };
+const oauthAttemptRef = (attempt: string) => soundcloudAuthStateRef().collection('oauthAttempts').doc(attempt);
+const nativeTimeReached = (now: Timestamp, deadline: Timestamp): boolean =>
+  now.seconds > deadline.seconds || (now.seconds === deadline.seconds && now.nanoseconds >= deadline.nanoseconds);
 
 export type SoundCloudAuthState = {
   accessToken?: string;
@@ -41,6 +57,8 @@ export type SoundCloudAuthState = {
   refreshLeaseOwner?: string;
   refreshLeaseExpiresAtMillis?: number;
   updatedAtMillis?: number;
+  oauthExchangeOwner?: string;
+  reconnectRequiredAtMillis?: number;
 };
 
 type RefreshGrantResponse = {
@@ -81,6 +99,8 @@ type PendingSoundCloudAuthorizationSession = {
   redirectUri: string;
   createdAtMillis: number;
   expiresAtMillis: number;
+  exchangeAttempt?: string;
+  exchangeStatus?: 'active' | 'uncertain';
 };
 
 export type CreateSoundCloudAuthorizationSessionInput = {
@@ -96,36 +116,43 @@ export type CreateSoundCloudAuthorizationSessionResult = {
 const soundcloudClientIdSecret = defineSecret('SOUNDCLOUD_CLIENT_ID');
 const soundcloudClientSecretSecret = defineSecret('SOUNDCLOUD_CLIENT_SECRET');
 
-const soundcloudAuthStateRef = firebaseAdmin
-  .firestore()
-  .collection(SOUND_CLOUD_AUTH_STATE_COLLECTION)
-  .doc(SOUND_CLOUD_AUTH_STATE_DOC);
+const soundcloudAuthStateRef = () => {
+  const profile = currentSandboxProfile();
+  return profile
+    ? firebaseAdmin.firestore().doc(sandboxSoundCloudAuthDocumentPath(profile))
+    : firebaseAdmin.firestore().collection(SOUND_CLOUD_AUTH_STATE_COLLECTION).doc(SOUND_CLOUD_AUTH_STATE_DOC);
+};
 
 const soundcloudPendingAuthSessionRef = (adminUid: string) =>
-  soundcloudAuthStateRef.collection(SOUND_CLOUD_PENDING_AUTH_COLLECTION).doc(adminUid);
+  soundcloudAuthStateRef().collection(SOUND_CLOUD_PENDING_AUTH_COLLECTION).doc(adminUid);
 
 const readConfiguredValue = (value: string | undefined): string | null => {
   const trimmed = value?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : null;
 };
 
-const getConfiguredClientId = (): string | null =>
-  readConfiguredValue(soundcloudClientIdSecret.value()) ?? readConfiguredValue(process.env.SOUNDCLOUD_CLIENT_ID);
+const getConfiguredClientId = (): string | null => {
+  const profile = currentSandboxProfile();
+  return profile
+    ? getSandboxOAuthConfiguration(profile).clientId
+    : readConfiguredValue(soundcloudClientIdSecret.value()) ?? readConfiguredValue(process.env.SOUNDCLOUD_CLIENT_ID);
+};
 
-const getConfiguredClientSecret = (): string | null =>
-  readConfiguredValue(soundcloudClientSecretSecret.value()) ?? readConfiguredValue(process.env.SOUNDCLOUD_CLIENT_SECRET);
+const getConfiguredClientSecret = (): string | null => {
+  const profile = currentSandboxProfile();
+  return profile
+    ? getSandboxOAuthConfiguration(profile).clientSecret
+    : readConfiguredValue(soundcloudClientSecretSecret.value()) ??
+        readConfiguredValue(process.env.SOUNDCLOUD_CLIENT_SECRET);
+};
 
 const getBootstrapRefreshToken = (): string | null =>
-  readConfiguredValue(process.env.SOUNDCLOUD_REFRESH_TOKEN);
+  currentSandboxProfile() ? null : readConfiguredValue(process.env.SOUNDCLOUD_REFRESH_TOKEN);
 
 const nowMillis = (): number => Date.now();
 
 const toBase64Url = (bytes: Uint8Array): string =>
-  Buffer.from(bytes)
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
+  Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 
 const createPkcePair = (): { codeVerifier: string; codeChallenge: string } => {
   const codeVerifier = toBase64Url(randomBytes(64));
@@ -141,6 +168,7 @@ const isAccessTokenFresh = (
 ): state is SoundCloudAuthState => {
   return Boolean(
     state?.accessToken &&
+      state.reconnectRequiredAtMillis === undefined &&
       state.accessTokenExpiresAtMillis &&
       state.accessTokenExpiresAtMillis - ACCESS_TOKEN_REFRESH_BUFFER_MS > currentTimeMillis
   );
@@ -152,8 +180,10 @@ const sleep = async (durationMs: number): Promise<void> =>
   });
 
 const getSoundCloudSetupError = (): HttpsError =>
-  createSoundCloudReconnectRequiredError(
-    'SoundCloud OAuth is not configured. Set SOUNDCLOUD_CLIENT_ID and SOUNDCLOUD_CLIENT_SECRET, then connect SoundCloud from Admin > Advanced.'
+  new HttpsError(
+    'failed-precondition',
+    'SoundCloud OAuth is not configured. Set SOUNDCLOUD_CLIENT_ID and SOUNDCLOUD_CLIENT_SECRET, then connect SoundCloud from Admin > Advanced.',
+    { code: 'SOUNDCLOUD_OAUTH_CONFIGURATION_REQUIRED' }
   );
 
 const getSoundCloudNotConnectedError = (): HttpsError =>
@@ -181,7 +211,7 @@ const normalizeRedirectUri = (redirectUri: string): string => {
 };
 
 const readAuthState = async (): Promise<SoundCloudAuthState | null> => {
-  const snapshot = await soundcloudAuthStateRef.get();
+  const snapshot = await soundcloudAuthStateRef().get();
   if (!snapshot.exists) {
     return null;
   }
@@ -200,7 +230,8 @@ const deletePendingSoundCloudAuthorizationSession = async (adminUid: string, sta
 
 const readPendingSoundCloudAuthorizationSession = async (
   adminUid: string,
-  state: string
+  state: string,
+  beforeEffects: () => Promise<void>
 ): Promise<PendingSoundCloudAuthorizationSession> => {
   const currentTimeMillis = nowMillis();
   const pendingSessionRef = soundcloudPendingAuthSessionRef(adminUid);
@@ -231,6 +262,7 @@ const readPendingSoundCloudAuthorizationSession = async (
   const validatedPendingSession = pendingSession as PendingSoundCloudAuthorizationSession;
 
   if (validatedPendingSession.expiresAtMillis <= currentTimeMillis) {
+    await beforeEffects();
     await deletePendingSoundCloudAuthorizationSession(adminUid, state);
     throw new HttpsError(
       'failed-precondition',
@@ -258,7 +290,8 @@ const createTokenPayload = (pairs: Record<string, string>): URLSearchParams => {
 
 const postSoundCloudTokenGrant = async (
   payload: URLSearchParams,
-  invalidGrantMessage: string
+  invalidGrantMessage: string,
+  retryEdgeBlocks = true
 ): Promise<Required<RefreshGrantResponse>> => {
   try {
     const response = await (async () => {
@@ -273,7 +306,7 @@ const postSoundCloudTokenGrant = async (
           });
         } catch (error) {
           const edgeBlock = getHtmlEdgeBlock(error);
-          if (!edgeBlock || attempt >= MAX_EDGE_BLOCK_RETRIES) {
+          if (!retryEdgeBlocks || !edgeBlock || attempt >= MAX_EDGE_BLOCK_RETRIES) {
             throw error;
           }
 
@@ -281,7 +314,7 @@ const postSoundCloudTokenGrant = async (
             attempt: attempt + 1,
             requestId: edgeBlock.requestId,
           });
-          await sleep(300 * (2 ** attempt));
+          await sleep(300 * 2 ** attempt);
         }
       }
     })();
@@ -320,7 +353,11 @@ const postSoundCloudTokenGrant = async (
       logger.error('SoundCloud token exchange failed', { status, soundCloudError });
 
       if (status === 400 || status === 401) {
-        throw createSoundCloudReconnectRequiredError(invalidGrantMessage, soundCloudError);
+        const invalidGrant = error.code === 'invalid_grant' || soundCloudError?.error === 'invalid_grant';
+        if (invalidGrant) throw createSoundCloudReconnectRequiredError(invalidGrantMessage, soundCloudError, true);
+        throw new HttpsError('failed-precondition', 'SoundCloud rejected the OAuth request.', {
+          code: 'SOUNDCLOUD_OAUTH_REQUEST_REJECTED',
+        });
       }
 
       throw new HttpsError('internal', 'SoundCloud token exchange failed unexpectedly.', soundCloudError);
@@ -332,10 +369,12 @@ const postSoundCloudTokenGrant = async (
 
 const writeTokenState = async (
   tokens: Required<RefreshGrantResponse>,
-  options?: {
+  options: {
     connectedAtMillis?: number;
     connectedByUid?: string;
     connectedByEmail?: string;
+    state: string;
+    exchangeAttempt: string;
   }
 ): Promise<ExchangeSoundCloudAuthorizationCodeResult> => {
   const updatedAtMillis = nowMillis();
@@ -348,6 +387,7 @@ const writeTokenState = async (
     accessTokenExpiresAtMillis,
     connectedAtMillis,
     updatedAtMillis,
+    reconnectRequiredAtMillis: FieldValue.delete(),
     refreshLeaseOwner: FieldValue.delete(),
     refreshLeaseExpiresAtMillis: FieldValue.delete(),
   };
@@ -359,7 +399,26 @@ const writeTokenState = async (
     updateData.connectedByEmail = options.connectedByEmail;
   }
 
-  await soundcloudAuthStateRef.set(updateData, { merge: true });
+  const pendingRef = soundcloudPendingAuthSessionRef(options.connectedByUid!);
+  await firebaseAdmin.firestore().runTransaction(async (transaction) => {
+    const pending = await transaction.get(pendingRef);
+    const auth = await transaction.get(soundcloudAuthStateRef());
+    const attempt = await transaction.get(oauthAttemptRef(options.exchangeAttempt));
+    if (
+      attempt.get('status') !== 'active' ||
+      pending.get('state') !== options.state ||
+      pending.get('exchangeAttempt') !== options.exchangeAttempt ||
+      auth.get('oauthExchangeOwner') !== options.exchangeAttempt
+    )
+      throw new HttpsError('aborted', 'SoundCloud connection ownership changed during authorization.');
+    transaction.set(
+      soundcloudAuthStateRef(),
+      { ...updateData, oauthExchangeOwner: FieldValue.delete() },
+      { merge: true }
+    );
+    transaction.delete(pendingRef);
+    transaction.update(attempt.ref, { status: 'succeeded', completedAt: auth.readTime });
+  });
 
   return {
     connected: true,
@@ -370,7 +429,8 @@ const writeTokenState = async (
 };
 
 export const createSoundCloudAuthorizationSession = async (
-  input: CreateSoundCloudAuthorizationSessionInput
+  input: CreateSoundCloudAuthorizationSessionInput,
+  beforeEffects: () => Promise<void> = async () => undefined
 ): Promise<CreateSoundCloudAuthorizationSessionResult> => {
   const clientId = getConfiguredClientId();
   const clientSecret = getConfiguredClientSecret();
@@ -384,19 +444,83 @@ export const createSoundCloudAuthorizationSession = async (
   }
 
   const redirectUri = normalizeRedirectUri(input.redirectUri);
+  const profile = currentSandboxProfile();
+  if (profile && redirectUri !== SANDBOX_SOUNDCLOUD_ORIGIN + SOUND_CLOUD_CALLBACK_PATH) {
+    throw new HttpsError(
+      'invalid-argument',
+      'Open Advanced settings on the canonical staging site to connect SoundCloud.'
+    );
+  }
   const { codeVerifier, codeChallenge } = createPkcePair();
   const state = createOAuthState();
   const createdAtMillis = nowMillis();
   const expiresAtMillis = createdAtMillis + PENDING_SOUND_CLOUD_AUTH_TTL_MS;
 
-  await soundcloudPendingAuthSessionRef(adminUid).set({
-    state,
-    codeVerifier,
-    redirectUri,
-    createdAtMillis,
-    expiresAtMillis,
+  await beforeEffects();
+  await firebaseAdmin.firestore().runTransaction(async (transaction) => {
+    const auth = await transaction.get(soundcloudAuthStateRef());
+    const oldOwner = auth.get('oauthExchangeOwner');
+    if (oldOwner) {
+      if (typeof oldOwner !== 'string' || !/^[a-f0-9-]{36}$/.test(oldOwner))
+        throw new HttpsError('failed-precondition', 'SoundCloud authorization ownership needs operator review.');
+      const oldAttempt = await transaction.get(oauthAttemptRef(oldOwner));
+      const original = oldAttempt.data();
+      if (
+        !original ||
+        original.schemaVersion !== 1 ||
+        original.attemptId !== oldOwner ||
+        original.status !== 'active' ||
+        !(original.claimedAt instanceof Timestamp) ||
+        !(original.abandonedAfter instanceof Timestamp) ||
+        original.abandonedAfter.seconds !== original.claimedAt.seconds + OAUTH_ABANDONED_AFTER_SECONDS ||
+        original.abandonedAfter.nanoseconds !== original.claimedAt.nanoseconds
+      )
+        throw new HttpsError('failed-precondition', 'SoundCloud authorization attempt needs operator review.');
+      if (!nativeTimeReached(auth.readTime, original.abandonedAfter))
+        throw new HttpsError(
+          'unavailable',
+          'A SoundCloud connection is already being authorized. Wait before starting another.'
+        );
+      if (original.admissionLeaseId) {
+        const originalLease = await transaction.get(
+          firebaseAdmin.firestore().collection('legacyAdmissionLeases').doc(original.admissionLeaseId)
+        );
+        if (
+          !originalLease.exists ||
+          originalLease.get('leaseId') !== original.admissionLeaseId ||
+          originalLease.get('domain') !== 'accounts' ||
+          originalLease.get('actorUid') !== original.adminUid ||
+          originalLease.get('operation') !== 'exchangeSoundCloudAuthCode' ||
+          originalLease.get('effectsStarted') !== true ||
+          !['active', 'needs_attention'].includes(originalLease.get('state'))
+        )
+          throw new HttpsError('failed-precondition', 'The original SoundCloud admission needs operator review.');
+      }
+      // Preserve the original claim and admission. This records supersession of
+      // ownership only, never completion or proof of no provider effect.
+      transaction.update(oldAttempt.ref, {
+        status: 'superseded',
+        outcome: 'unknown',
+        supersededAt: auth.readTime,
+        supersededByAdminUid: adminUid,
+        supersedingSessionStateHash: createHash('sha256').update(state).digest('hex'),
+      });
+      transaction.set(soundcloudAuthStateRef(), { oauthExchangeOwner: FieldValue.delete() }, { merge: true });
+    }
+    transaction.set(soundcloudPendingAuthSessionRef(adminUid), {
+      state,
+      codeVerifier,
+      redirectUri,
+      createdAtMillis,
+      expiresAtMillis,
+    });
   });
 
+  if (profile)
+    return {
+      authorizeUrl: buildSandboxSoundCloudAuthorizeUrl(profile, { redirectUri, state, codeChallenge, clientId }),
+      expiresAtMillis,
+    };
   const authorizeUrl = new URL('https://secure.soundcloud.com/authorize');
   authorizeUrl.searchParams.set('response_type', 'code');
   authorizeUrl.searchParams.set('client_id', clientId);
@@ -412,7 +536,9 @@ export const createSoundCloudAuthorizationSession = async (
 };
 
 export const exchangeSoundCloudAuthorizationCode = async (
-  input: ExchangeSoundCloudAuthorizationCodeInput
+  input: ExchangeSoundCloudAuthorizationCodeInput,
+  beforeEffects: () => Promise<void> = async () => undefined,
+  admission?: OAuthAdmission
 ): Promise<ExchangeSoundCloudAuthorizationCodeResult> => {
   const clientId = getConfiguredClientId();
   const clientSecret = getConfiguredClientSecret();
@@ -431,7 +557,12 @@ export const exchangeSoundCloudAuthorizationCode = async (
     throw new HttpsError('permission-denied', 'Only admins can connect SoundCloud.');
   }
 
-  const pendingSession = await readPendingSoundCloudAuthorizationSession(connectedByUid, state);
+  const pendingSession = await readPendingSoundCloudAuthorizationSession(connectedByUid, state, beforeEffects);
+  if (pendingSession.exchangeAttempt)
+    throw new HttpsError(
+      'failed-precondition',
+      'This authorization has already been attempted. Start a new connection from Admin > Advanced.'
+    );
   const payload = createTokenPayload({
     grant_type: 'authorization_code',
     client_id: clientId,
@@ -441,18 +572,121 @@ export const exchangeSoundCloudAuthorizationCode = async (
     code,
   });
 
-  const tokens = await postSoundCloudTokenGrant(
-    payload,
-    'SoundCloud authorization failed. Start the connection flow again from Admin > Advanced and approve access.'
-  );
-
-  const result = await writeTokenState(tokens, {
-    connectedAtMillis: nowMillis(),
-    connectedByUid,
-    connectedByEmail: readConfiguredValue(input.connectedByEmail ?? undefined) ?? undefined,
+  const pendingRef = soundcloudPendingAuthSessionRef(connectedByUid);
+  const exchangeAttempt = randomUUID();
+  await beforeEffects();
+  await firebaseAdmin.firestore().runTransaction(async (transaction) => {
+    const pending = await transaction.get(pendingRef);
+    const auth = await transaction.get(soundcloudAuthStateRef());
+    if (
+      !pending.exists ||
+      pending.get('state') !== state ||
+      pending.get('exchangeAttempt') ||
+      pending.get('expiresAtMillis') <= nowMillis()
+    )
+      throw new HttpsError(
+        'failed-precondition',
+        'This authorization has already been attempted or expired. Start a new connection from Admin > Advanced.'
+      );
+    // Never race a single-use refresh grant or another administrator's connection.
+    const admissionSnapshot = admission
+      ? await transaction.get(
+          firebaseAdmin.firestore().collection('legacyAdmissionLeases').doc(admission.admissionLeaseId)
+        )
+      : undefined;
+    if (
+      admissionSnapshot &&
+      (!admissionSnapshot.exists ||
+        admissionSnapshot.get('leaseId') !== admission?.admissionLeaseId ||
+        admissionSnapshot.get('state') !== 'active' ||
+        admissionSnapshot.get('domain') !== 'accounts' ||
+        admissionSnapshot.get('actorUid') !== connectedByUid ||
+        admissionSnapshot.get('operation') !== 'exchangeSoundCloudAuthCode' ||
+        admissionSnapshot.get('effectsStarted') !== true)
+    )
+      throw new HttpsError('failed-precondition', 'SoundCloud authorization admission ownership changed.');
+    const refreshOwner = auth.get('refreshLeaseOwner');
+    const refreshExpiry = auth.get('refreshLeaseExpiresAtMillis');
+    const refreshLiveOrUnknown =
+      refreshOwner &&
+      (typeof refreshExpiry !== 'number' ||
+        !Number.isFinite(refreshExpiry) ||
+        refreshExpiry > auth.readTime.toMillis());
+    if (auth.get('oauthExchangeOwner') || refreshLiveOrUnknown)
+      throw new HttpsError(
+        'unavailable',
+        'SoundCloud authorization is busy. Try again after the current connection finishes.'
+      );
+    transaction.update(pendingRef, { exchangeAttempt, exchangeStatus: 'active' });
+    transaction.create(oauthAttemptRef(exchangeAttempt), {
+      schemaVersion: 1,
+      attemptId: exchangeAttempt,
+      status: 'active',
+      adminUid: connectedByUid,
+      sessionStateHash: createHash('sha256').update(state).digest('hex'),
+      claimedAt: auth.readTime,
+      abandonedAfter: new Timestamp(auth.readTime.seconds + OAUTH_ABANDONED_AFTER_SECONDS, auth.readTime.nanoseconds),
+      ...(admissionSnapshot
+        ? {
+            admissionLeaseId: admission!.admissionLeaseId,
+            admissionReleaseRevision: admissionSnapshot.get('releaseRevision'),
+            admissionAcquiredAt: admissionSnapshot.get('acquiredAt'),
+          }
+        : {}),
+      ...(refreshOwner ? { fencedExpiredRefreshOwner: refreshOwner } : {}),
+    });
+    // Clearing an expired refresh owner is a fence: its late response cannot
+    // satisfy the refresh transaction's existing owner/token compare-and-set.
+    transaction.set(
+      soundcloudAuthStateRef(),
+      {
+        oauthExchangeOwner: exchangeAttempt,
+        ...(refreshOwner
+          ? { refreshLeaseOwner: FieldValue.delete(), refreshLeaseExpiresAtMillis: FieldValue.delete() }
+          : {}),
+      },
+      { merge: true }
+    );
   });
-  await deletePendingSoundCloudAuthorizationSession(connectedByUid, state);
-  return result;
+  try {
+    const tokens = await postSoundCloudTokenGrant(
+      payload,
+      'SoundCloud authorization failed. Start a new connection from Admin > Advanced.',
+      false
+    );
+    return await writeTokenState(tokens, {
+      connectedAtMillis: nowMillis(),
+      connectedByUid,
+      connectedByEmail: readConfiguredValue(input.connectedByEmail ?? undefined) ?? undefined,
+      state,
+      exchangeAttempt,
+    });
+  } catch {
+    // A timeout or persistence failure cannot prove that the one-time grant was not consumed.
+    // Keep the attempted session and its drain-visible uncertain admission; fresh consent is a new intent.
+    try {
+      await firebaseAdmin.firestore().runTransaction(async (transaction) => {
+        const pending = await transaction.get(pendingRef);
+        const auth = await transaction.get(soundcloudAuthStateRef());
+        const attempt = await transaction.get(oauthAttemptRef(exchangeAttempt));
+        if (attempt.get('status') === 'active')
+          transaction.update(attempt.ref, { status: 'uncertain', outcome: 'unknown', failedAt: auth.readTime });
+        if (pending.get('exchangeAttempt') === exchangeAttempt)
+          transaction.update(pendingRef, { exchangeStatus: 'uncertain' });
+        if (auth.get('oauthExchangeOwner') === exchangeAttempt)
+          transaction.set(soundcloudAuthStateRef(), { oauthExchangeOwner: FieldValue.delete() }, { merge: true });
+      });
+    } catch {
+      logger.error(
+        'SoundCloud authorization cleanup could not be confirmed; attempt retained for explicit consent recovery.',
+        { exchangeAttempt }
+      );
+    }
+    throw new HttpsError(
+      'failed-precondition',
+      'The SoundCloud authorization outcome could not be confirmed. Start a new connection from Admin > Advanced; do not retry this authorization code.'
+    );
+  }
 };
 
 export const getSoundCloudAuthStatus = async (): Promise<SoundCloudAuthStatus> => {
@@ -461,12 +695,18 @@ export const getSoundCloudAuthStatus = async (): Promise<SoundCloudAuthStatus> =
   const clientId = getConfiguredClientId();
   const configured = Boolean(clientId && getConfiguredClientSecret());
   const tokenSource = state?.refreshToken ? 'firestore' : bootstrapRefreshToken ? 'secret' : 'none';
+  const sandbox = currentSandboxProfile();
+  const connected =
+    tokenSource !== 'none' &&
+    state?.reconnectRequiredAtMillis === undefined &&
+    (!sandbox ||
+      Boolean(state?.refreshToken && (await isSandboxSoundCloudRefreshGrantUsable(sandbox, state.refreshToken))));
 
   return {
     clientId,
     callbackPath: SOUND_CLOUD_CALLBACK_PATH,
     configured,
-    connected: tokenSource !== 'none',
+    connected,
     tokenSource,
     ...(typeof state?.accessTokenExpiresAtMillis === 'number'
       ? { accessTokenExpiresAtMillis: state.accessTokenExpiresAtMillis }
@@ -497,14 +737,20 @@ const refreshSoundCloudTokens = async (refreshToken: string): Promise<Required<R
   );
 };
 
-const clearRefreshLease = async (leaseOwner: string): Promise<void> => {
+const clearRefreshLease = async (leaseOwner: string, rejectedGrant?: string): Promise<void> => {
   await firebaseAdmin.firestore().runTransaction(async (transaction) => {
-    const snapshot = await transaction.get(soundcloudAuthStateRef);
+    const snapshot = await transaction.get(soundcloudAuthStateRef());
     if (snapshot.data()?.refreshLeaseOwner !== leaseOwner) return;
-    transaction.set(soundcloudAuthStateRef, {
-      refreshLeaseOwner: FieldValue.delete(),
-      refreshLeaseExpiresAtMillis: FieldValue.delete(),
-    }, { merge: true });
+    const rejectedCurrentGrant = rejectedGrant !== undefined && snapshot.get('refreshToken') === rejectedGrant;
+    transaction.set(
+      soundcloudAuthStateRef(),
+      {
+        refreshLeaseOwner: FieldValue.delete(),
+        refreshLeaseExpiresAtMillis: FieldValue.delete(),
+        ...(rejectedCurrentGrant && { reconnectRequiredAtMillis: nowMillis() }),
+      },
+      { merge: true }
+    );
   });
 };
 
@@ -526,8 +772,11 @@ const acquireRefreshLease = async (
   const currentTimeMillis = nowMillis();
 
   return firebaseAdmin.firestore().runTransaction(async (transaction) => {
-    const snapshot = await transaction.get(soundcloudAuthStateRef);
+    const snapshot = await transaction.get(soundcloudAuthStateRef());
     const state = (snapshot.exists ? (snapshot.data() as SoundCloudAuthState) : null) ?? {};
+
+    if (state.oauthExchangeOwner) return { kind: 'wait' as const };
+    if (state.reconnectRequiredAtMillis !== undefined) throw getSoundCloudNotConnectedError();
 
     if (!forceRefresh && isAccessTokenFresh(state, currentTimeMillis)) {
       return { kind: 'token' as const, accessToken: state.accessToken! };
@@ -546,7 +795,7 @@ const acquireRefreshLease = async (
     }
 
     transaction.set(
-      soundcloudAuthStateRef,
+      soundcloudAuthStateRef(),
       {
         refreshToken: activeRefreshToken,
         refreshLeaseOwner: leaseOwner,
@@ -580,25 +829,36 @@ const resolveSoundCloudAccessToken = async (forceRefresh: boolean): Promise<stri
     try {
       const refreshedTokens = await refreshSoundCloudTokens(resolution.refreshToken);
       return await firebaseAdmin.firestore().runTransaction(async (transaction) => {
-        const snapshot = await transaction.get(soundcloudAuthStateRef);
+        const snapshot = await transaction.get(soundcloudAuthStateRef());
         const state = snapshot.data() as SoundCloudAuthState | undefined;
         if (state?.refreshLeaseOwner !== resolution.leaseOwner || state.refreshToken !== resolution.refreshToken) {
           if (isAccessTokenFresh(state ?? null, nowMillis())) return state!.accessToken!;
           throw new HttpsError('unavailable', 'SoundCloud authorization changed during token refresh. Please retry.');
         }
         const updatedAtMillis = nowMillis();
-        transaction.set(soundcloudAuthStateRef, {
-          accessToken: refreshedTokens.access_token,
-          refreshToken: refreshedTokens.refresh_token,
-          accessTokenExpiresAtMillis: updatedAtMillis + refreshedTokens.expires_in * 1000,
-          updatedAtMillis,
-          refreshLeaseOwner: FieldValue.delete(),
-          refreshLeaseExpiresAtMillis: FieldValue.delete(),
-        }, { merge: true });
+        transaction.set(
+          soundcloudAuthStateRef(),
+          {
+            accessToken: refreshedTokens.access_token,
+            refreshToken: refreshedTokens.refresh_token,
+            accessTokenExpiresAtMillis: updatedAtMillis + refreshedTokens.expires_in * 1000,
+            updatedAtMillis,
+            reconnectRequiredAtMillis: FieldValue.delete(),
+            refreshLeaseOwner: FieldValue.delete(),
+            refreshLeaseExpiresAtMillis: FieldValue.delete(),
+          },
+          { merge: true }
+        );
         return refreshedTokens.access_token;
       });
     } catch (error) {
-      await clearRefreshLease(resolution.leaseOwner);
+      const invalidGrant =
+        error instanceof HttpsError &&
+        error.details &&
+        typeof error.details === 'object' &&
+        'invalidGrant' in error.details &&
+        error.details.invalidGrant === true;
+      await clearRefreshLease(resolution.leaseOwner, invalidGrant ? resolution.refreshToken : undefined);
       throw error;
     }
   }
@@ -643,4 +903,8 @@ export const soundcloudSecretsWithRuntimeAlerts = [
   functionsSentryDsnSecret,
 ];
 
-export const soundcloudOAuthSecrets = [soundcloudClientIdSecret, soundcloudClientSecretSecret, providerEgressRelayTokenSecret];
+export const soundcloudOAuthSecrets = [
+  soundcloudClientIdSecret,
+  soundcloudClientSecretSecret,
+  providerEgressRelayTokenSecret,
+];

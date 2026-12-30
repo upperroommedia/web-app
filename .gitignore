@@ -9,11 +9,10 @@
 # testing
 /coverage
 
-# next.js
-/.next/
+# Web build outputs, including leftovers from the previous compiler
 **/.next/
-/out/
 next-env.d.ts
+/out/
 
 # production
 /build
@@ -79,3 +78,11 @@ firebase.dev.json
 
 # Local pnpm download cache
 /.pnpm-store/
+
+# Generated Temporal worker output and local browser artifacts
+/apps/temporal-worker/lib/
+/.playwright-cli/
+
+# Google Actions OIDC credentials are local auth artifacts, never source or image content.
+/gha-creds-*.json
+/firebase.web.staging.generated.json

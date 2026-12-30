@@ -1,27 +1,22 @@
 import { defineConfig, globalIgnores } from 'eslint/config';
-import nextVitals from 'eslint-config-next/core-web-vitals';
-import nextTs from 'eslint-config-next/typescript';
+import parser from '@typescript-eslint/parser';
+import typescript from '@typescript-eslint/eslint-plugin';
+import hooks from 'eslint-plugin-react-hooks';
+import react from 'eslint-plugin-react';
 
 export default defineConfig([
-  ...nextVitals,
-  ...nextTs,
   {
     files: ['**/*.{js,jsx,ts,tsx}'],
+    languageOptions: { parser, parserOptions: { ecmaFeatures: { jsx: true } } },
+    plugins: { '@typescript-eslint': typescript, 'react-hooks': hooks, react },
     rules: {
+      ...hooks.configs.recommended.rules,
       'no-restricted-imports': [
         'error',
         {
           patterns: ['@mui/*/*/*', '!@mui/material/test-utils/*'],
         },
       ],
-      // React Compiler is not enabled yet. Keep its incremental adoption
-      // diagnostics visible without blocking the existing Hooks checks.
-      // https://react.dev/reference/eslint-plugin-react-hooks
-      'react-hooks/preserve-manual-memoization': 'warn',
-      'react-hooks/purity': 'warn',
-      'react-hooks/refs': 'warn',
-      'react-hooks/set-state-in-effect': 'warn',
-      'react-hooks/static-components': 'warn',
       'react/no-danger': 'off',
       'react/react-in-jsx-scope': 'off',
       'no-console': ['warn', { allow: ['warn', 'error'] }],
@@ -43,7 +38,7 @@ export default defineConfig([
     },
   },
   globalIgnores([
-    '.next/**',
+    'dist/**',
     '.vercel/**',
     'out/**',
     'output/**',
@@ -54,6 +49,5 @@ export default defineConfig([
     'functions-media/**',
     'functions-image/**',
     'functions-integrations/**',
-    'next-env.d.ts',
   ]),
 ]);

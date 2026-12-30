@@ -1,4 +1,5 @@
-import axios, { AxiosRequestConfig } from 'axios';
+import axios from './providerSandbox/http';
+import { AxiosRequestConfig } from 'axios';
 import { logger } from 'firebase-functions';
 import { onObjectFinalized } from 'firebase-functions/v2/storage';
 import { authenticateSubsplash, createAxiosConfig } from './subsplashUtils';
@@ -15,7 +16,7 @@ import { HttpsError } from 'firebase-functions/v2/https';
 // import { modifyImage, ResizedImageResult } from './resize-image';
 import fs from 'fs';
 import os from 'os';
-import { mkdirp } from 'mkdirp';
+import { mkdtemp, rm } from 'fs/promises';
 import path from 'path';
 import computeMetadataForImage from './computeMetadataForImage';
 import { firestoreAdminImagesConverter } from './firestoreDataConverter';
@@ -23,6 +24,10 @@ import { getFirebaseImagesBucket } from '@upperroom/shared/shared/firebaseProjec
 import { subsplashSecretsWithRuntimeAlerts } from './subsplashSecrets';
 import { ensureFirebaseDownloadUrl } from './storageDownloadUrl';
 import handleError from './handleError';
+import { withLegacyAdmissionLease } from './temporal/legacyAdmissionLease';
+import { enqueueSystemImage } from './temporal/images/admission';
+import { assertProviderMutationTransportAllowed } from './temporal/publishing/providerTransportPolicy';
+import { createHash } from 'node:crypto';
 // import { resize } from 'imagemagick';
 
 // const adminImageConvertor = {
@@ -41,6 +46,7 @@ const uploadImageToSubsplash = async (
   contentType: string
 ): Promise<string> => {
   //add resized image references to firestore image data
+  assertProviderMutationTransportAllowed('subsplash');
   logger.log('Getting subsplash info for new image upload');
   const bearerToken = await authenticateSubsplash();
   const requestData = {
@@ -51,7 +57,7 @@ const uploadImageToSubsplash = async (
   };
   const config = createAxiosConfig('https://core.subsplash.com/files/v1/images', bearerToken, 'POST', requestData);
   // contains s3 presigned url
-  const subsplashResponse = (await axios(config)).data;
+  const subsplashResponse = (await axios({ ...config, maxRedirects: 0, timeout: 30_000 })).data;
   if (!subsplashResponse.id) {
     throw new Error('No id was returned from subsplash');
   }
@@ -61,12 +67,12 @@ const uploadImageToSubsplash = async (
   if (!uploadURL) {
     throw new Error('No upload link was returned from subsplash');
   }
-  logger.log('Subsplash Upload Response:', subsplashResponse);
   const file = fs.readFileSync(originalFile);
   //upload data to s3 signedUrl
   const uploadConfig: AxiosRequestConfig = {
     url: uploadURL,
     method: 'PUT',
+    maxRedirects: 0,
     data: file,
     headers: {
       'Content-Type': contentType,
@@ -75,9 +81,8 @@ const uploadImageToSubsplash = async (
     },
   };
   // logger.log('Axios config', uploadConfig);
-  axios(uploadConfig)
-    .then((response) => logger.log(response.statusText))
-    .catch((err) => logger.log('Axios Error', err));
+  assertProviderMutationTransportAllowed('subsplash');
+  await axios({ ...uploadConfig, timeout: 120_000 });
 
   return id;
 };
@@ -87,13 +92,13 @@ const handleImageUpload = onObjectFinalized(
     bucket: getFirebaseImagesBucket(),
     timeoutSeconds: 300,
     memory: '1GiB',
+    retry: true,
     secrets: subsplashSecretsWithRuntimeAlerts,
   },
   async (storageEvent): Promise<void> => {
     const object = storageEvent.data;
     const filePath = object.name ? object.name : '';
     const metadata = object.metadata;
-    logger.log(object);
     logger.log('Object Finalized', filePath);
     if (!filePath.startsWith('speaker-images/') || filePath.endsWith('speaker-images/')) {
       logger.log(filePath);
@@ -123,75 +128,106 @@ const handleImageUpload = onObjectFinalized(
       throw new HttpsError('invalid-argument', 'Image name is not valid');
     }
     logger.log('ImageName', imageName);
-    logger.log('Data', object);
 
-    let originalFile = '';
-    try {
-      originalFile = path.join(os.tmpdir(), filePath);
-      const tempLocalDir = path.dirname(originalFile);
-      const bucket = firebaseAdmin.storage().bucket(object.bucket);
-
-      // Create the temp directory where the storage file will be downloaded.
-      logger.log(`Creating temporary directory: '${tempLocalDir}'`);
-      await mkdirp(tempLocalDir);
-      logger.log(`Created temporary directory: '${tempLocalDir}'`);
-
-      // Download file from bucket.
-      const remoteFile = bucket.file(filePath);
-      logger.log(`Downloading image file: '${filePath}'`);
-      await remoteFile.download({ destination: originalFile });
-      logger.log(`Downloaded image file: '${filePath}' to '${originalFile}'`);
-
-      const downloadUrl = await ensureFirebaseDownloadUrl(remoteFile);
-      logger.log('uploading to subsplash');
-      const imageType = metadata.type as ImageSizeType;
-      const [subsplashImageId, computedImageMetadata] = await Promise.all([
-        uploadImageToSubsplash(imageName, originalFile, imageType, object.contentType),
-        computeMetadataForImage(originalFile),
-      ]);
-
-      // uploading to firestore
-      const image: ImageType = {
-        ...computedImageMetadata,
-        id: subsplashImageId,
-        subsplashId: subsplashImageId,
-        size: 'original',
-        type: imageType,
-        downloadLink: downloadUrl,
-        name: imageName,
-        dateAddedMillis: new Date().getTime(),
-      };
-      logger.log('adding image with metadata to firestore', image);
-      await firebaseAdmin
-        .firestore()
-        .collection('images')
-        .withConverter(firestoreAdminImagesConverter)
-        .doc(subsplashImageId)
-        .set(image);
-    } catch (e) {
-      handleError(e, {
-        alertCode: 'HANDLE_IMAGE_UPLOAD_RUNTIME_FAILURE',
-        summary: 'handleImageUpload failed while processing a finalized storage object.',
-        context: { functionName: 'handleImageUpload', filePath },
+    if (process.env.TASK_ORCHESTRATOR_IMAGES === 'temporal') {
+      const projectId = firebaseAdmin.app().options.projectId ?? process.env.GCLOUD_PROJECT ?? '';
+      await enqueueSystemImage({
+        firestore: firebaseAdmin.firestore(),
+        projectId,
+        eventId: storageEvent.id,
+        intent: {
+          operation: 'ingest',
+          imageId: createHash('sha256').update(`${object.bucket}:${filePath}:${object.generation}`).digest('hex'),
+          source: {
+            bucket: object.bucket,
+            path: filePath,
+            generation: String(object.generation),
+            contentType: object.contentType,
+          },
+          name: imageName,
+          type: metadata.type as ImageSizeType,
+        },
       });
-      return logger.error(e);
-    } finally {
-      if (originalFile) {
-        logger.log(`Deleting temporary original file: '${originalFile}'`);
-        fs.unlinkSync(originalFile);
-        logger.log(`Deleted temporary original file: '${originalFile}'`);
-      }
-      // Delete the original file
-      // if (remoteFile) {
-      //   try {
-      //     logger.log(`Deleting original file from storage bucket: '${remoteFile}'`);
-      //     await remoteFile.delete();
-      //     logger.log(`Deleted original file from storage bucket: '${remoteFile}'`);
-      //   } catch (err) {
-      //     logger.warn("Error when deleting temporary files", err);
-      //   }
-      // }
+      return;
     }
+
+    const contentType = object.contentType;
+    return withLegacyAdmissionLease(
+      firebaseAdmin.firestore(),
+      {
+        domain: 'images',
+        actorUid: 'system:firebase-event',
+        operation: 'uploadimage',
+        projectId: firebaseAdmin.app().options.projectId ?? process.env.GCLOUD_PROJECT ?? '',
+      },
+      async (lease) => {
+        let originalFile = '';
+        let temporaryDirectory = '';
+        try {
+          temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), 'urm-image-'));
+          originalFile = path.join(temporaryDirectory, 'source');
+          const bucket = firebaseAdmin.storage().bucket(object.bucket);
+
+          // Create the temp directory where the storage file will be downloaded.
+
+          // Download file from bucket.
+          const remoteFile = bucket.file(filePath, { generation: object.generation });
+          logger.log(`Downloading image file: '${filePath}'`);
+          await remoteFile.download({ destination: originalFile });
+          logger.log(`Downloaded image file: '${filePath}' to '${originalFile}'`);
+
+          // Download tokens and provider allocation are mutations. Register their start
+          // before either can occur so a pause cannot silently drain this invocation.
+          await lease.markEffectsStarted();
+          const downloadUrl = await ensureFirebaseDownloadUrl(remoteFile);
+          logger.log('uploading to subsplash');
+          const imageType = metadata.type as ImageSizeType;
+          const [subsplashImageId, computedImageMetadata] = await Promise.all([
+            uploadImageToSubsplash(imageName, originalFile, imageType, contentType),
+            computeMetadataForImage(originalFile),
+          ]);
+
+          // uploading to firestore
+          const image: ImageType = {
+            ...computedImageMetadata,
+            id: subsplashImageId,
+            subsplashId: subsplashImageId,
+            size: 'original',
+            type: imageType,
+            downloadLink: downloadUrl,
+            name: imageName,
+            dateAddedMillis: new Date().getTime(),
+          };
+          logger.log('adding image metadata to firestore', { imageId: subsplashImageId });
+          await firebaseAdmin
+            .firestore()
+            .collection('images')
+            .withConverter(firestoreAdminImagesConverter)
+            .doc(subsplashImageId)
+            .set(image);
+        } catch (e) {
+          if (e instanceof HttpsError) throw e;
+          handleError(e, {
+            alertCode: 'HANDLE_IMAGE_UPLOAD_RUNTIME_FAILURE',
+            summary: 'handleImageUpload failed while processing a finalized storage object.',
+            context: { functionName: 'handleImageUpload', filePath },
+          });
+          throw new Error('Image ingestion failed; retry required');
+        } finally {
+          if (temporaryDirectory) await rm(temporaryDirectory, { recursive: true, force: true });
+          // Delete the original file
+          // if (remoteFile) {
+          //   try {
+          //     logger.log(`Deleting original file from storage bucket: '${remoteFile}'`);
+          //     await remoteFile.delete();
+          //     logger.log(`Deleted original file from storage bucket: '${remoteFile}'`);
+          //   } catch (err) {
+          //     logger.warn("Error when deleting temporary files", err);
+          //   }
+          // }
+        }
+      }
+    );
   }
 );
 

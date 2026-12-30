@@ -1,10 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import Skeleton from '@mui/material/Skeleton';
+import { subscribeVisibleIds } from '../utils/subscribeVisibleIds';
+import { rememberPage, previewPage } from '../utils/browsePreview';
+import { phase, milestone } from '../utils/pageTiming';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useHits, useInstantSearch } from 'react-instantsearch';
 import List from '@mui/material/List';
+import Button from '@mui/material/Button';
 import Box from '@mui/material/Box';
 import { BoxProps } from '@mui/system/Box';
 import useAudioPlayer from '../context/audio/audioPlayerContext';
-import { useMediaState } from '@vidstack/react';
+import { usePlaybackPlaying } from '../context/audio/audioPlayback';
 import SermonListCardSkeloten from './skeletons/SermonListCardSkeloten';
 import Typography from '@mui/material/Typography';
 import SermonListCard from './SermonListCard';
@@ -13,6 +18,8 @@ import TrackProgressComponent from './TrackProgressComponent';
 import firestore, {
   collection,
   documentId,
+  startAt,
+  endAt,
   limit,
   onSnapshot,
   orderBy,
@@ -24,12 +31,17 @@ import { Sermon } from '../types/SermonTypes';
 import { useCollection } from 'react-firebase-hooks/firestore';
 import { normalizeAlgoliaSermonHit, type AlgoliaSermonHit } from '../utils/algolia/searchRecords';
 import {
+  hasPendingSermonLeavingSearch,
+  sermonPageState,
   reconcileAdminSermonSearchResults,
+  sermonResultCount,
 } from '../utils/sermonSearchResults';
+import { useVisibleJobs } from '../hooks/useDurableJobs';
+import { trackedSermons } from '../utils/sermonActivity';
 import useAuth from '../context/user/UserContext';
 
-const FIRESTORE_IN_QUERY_LIMIT = 10;
-const HYDRATION_SKELETON_DELAY_MS = 1000;
+const FIRESTORE_IN_QUERY_LIMIT = 30;
+
 const UNAUTHENTICATED_UPLOADER_SENTINEL = '__unauthenticated__';
 
 const chunkIds = (ids: string[], chunkSize: number): string[][] => {
@@ -42,20 +54,40 @@ const chunkIds = (ids: string[], chunkSize: number): string[][] => {
   return chunks;
 };
 
-const useDelayedTrue = (value: boolean, delayMs: number): boolean => {
-  const [delayedValue, setDelayedValue] = useState(false);
+export const sermonListSx = {
+  maxWidth: 1200,
+  width: '100%',
+  overflow: 'hidden',
+  px: { xs: 0, sm: 1 },
+  py: { xs: 0.5, sm: 1 },
+};
 
-  useEffect(() => {
-    const timeoutId = window.setTimeout(() => {
-      setDelayedValue(value);
-    }, value ? delayMs : 0);
-
-    return () => {
-      window.clearTimeout(timeoutId);
-    };
-  }, [delayMs, value]);
-
-  return value && delayedValue;
+export const SermonRowsLoading = ({ hidden, browse = true }: { hidden?: string[]; browse?: boolean }) => {
+  const { user } = useAuth();
+  const labels = browse ? previewPage(user, 'sermons', hidden) : [];
+  if (labels.length)
+    return (
+      <Box component="li" aria-busy="true" sx={{ listStyle: 'none' }}>
+        <Typography variant="caption" color="text.secondary">
+          Refreshing sermons…
+        </Typography>
+        {labels.map(({ id, label }) => (
+          <Box key={id} sx={{ display: 'flex', alignItems: 'center', gap: 2, py: 1 }}>
+            <Skeleton variant="rounded" width={70} height={70} sx={{ flexShrink: 0 }} />
+            <Typography noWrap fontWeight={600}>
+              {label}
+            </Typography>
+          </Box>
+        ))}
+      </Box>
+    );
+  return (
+    <Box component="li" aria-label="Loading sermons" sx={{ listStyle: 'none' }}>
+      {Array.from({ length: 8 }, (_, index) => (
+        <SermonListCardSkeloten key={index} />
+      ))}
+    </Box>
+  );
 };
 
 const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAdmin: boolean }) => {
@@ -70,8 +102,10 @@ const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAd
     resolvedIds: new Set<string>(),
     verificationFailed: false,
   });
-  const sermonIdsKey = useMemo(() => sermonIds.join('\u0000'), [sermonIds]);
-  const viewerKey = viewer.isAdmin ? 'admin' : `uploader:${viewer.uid ?? UNAUTHENTICATED_UPLOADER_SENTINEL}`;
+  const sermonIdsKey = useMemo(() => [...new Set(sermonIds)].sort().join('\u0000'), [sermonIds]);
+  const viewerKey = viewer.isAdmin
+    ? `admin:${viewer.uid}`
+    : `uploader:${viewer.uid ?? UNAUTHENTICATED_UPLOADER_SENTINEL}`;
   const subscriptionKey = `${viewerKey}\u0000${sermonIdsKey}`;
 
   useEffect(() => {
@@ -81,8 +115,8 @@ const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAd
 
     const subscribedIds = sermonIdsKey.split('\u0000');
     let active = true;
-    const chunkSnapshots = new Map<number, { ids: string[]; records: Record<string, Sermon>; resolved: boolean }>();
-    const failedChunkIds = new Set<number>();
+    const chunkSnapshots = new Map<string, { ids: string[]; records: Record<string, Sermon>; resolved: boolean }>();
+    const failedChunkIds = new Set<string>();
     const updateState = () => {
       if (!active) return;
       const nextLiveSermonsById: Record<string, Sermon> = {};
@@ -103,36 +137,40 @@ const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAd
       });
     };
 
-    const unsubscribeCallbacks = chunkIds(subscribedIds, FIRESTORE_IN_QUERY_LIMIT).map((idChunk, chunkIndex) => {
-      const queryConstraints = [
-        where(documentId(), 'in', idChunk),
-        ...(viewer.isAdmin ? [] : [where('uploaderId', '==', viewer.uid ?? UNAUTHENTICATED_UPLOADER_SENTINEL)]),
-      ];
-      const sermonsQuery = query(
-        collection(firestore, 'sermons').withConverter(sermonConverter),
-        ...queryConstraints
-      );
-
-      return onSnapshot(
-        sermonsQuery,
-        { includeMetadataChanges: true },
-        (snapshot) => {
-          const nextChunkRecords: Record<string, Sermon> = {};
-          snapshot.docs.forEach((docSnapshot) => {
-            nextChunkRecords[docSnapshot.id] = docSnapshot.data();
-          });
-          chunkSnapshots.set(chunkIndex, {
-            ids: idChunk,
-            records: nextChunkRecords,
-            resolved: !snapshot.metadata.fromCache,
-          });
-          updateState();
+    const unsubscribeCallbacks = chunkIds(subscribedIds, FIRESTORE_IN_QUERY_LIMIT).map((batch) => {
+      return subscribeVisibleIds(
+        batch,
+        !viewer.isAdmin,
+        (idChunk, useCursor, fail) => {
+          const key = idChunk[0];
+          const sermonsQuery = query(
+            collection(firestore, 'sermons').withConverter(sermonConverter),
+            ...(viewer.isAdmin ? [] : [where('uploaderId', '==', viewer.uid ?? UNAUTHENTICATED_UPLOADER_SENTINEL)]),
+            ...(useCursor
+              ? [orderBy(documentId()), startAt(idChunk[0]), endAt(idChunk[0])]
+              : [where(documentId(), 'in', idChunk)])
+          );
+          return onSnapshot(
+            sermonsQuery,
+            { includeMetadataChanges: true },
+            (snapshot) => {
+              const records: Record<string, Sermon> = {};
+              snapshot.docs.forEach((docSnapshot) => {
+                records[docSnapshot.id] = docSnapshot.data();
+              });
+              chunkSnapshots.set(key, { ids: idChunk, records, resolved: !snapshot.metadata.fromCache });
+              updateState();
+            },
+            (error) => {
+              chunkSnapshots.delete(key);
+              fail(error);
+              updateState();
+            }
+          );
         },
-        (error) => {
+        (ids, error) => {
           console.error('Failed to hydrate visible sermon hits from Firestore', error);
-          failedChunkIds.add(chunkIndex);
-          chunkSnapshots.delete(chunkIndex);
-          updateState();
+          failedChunkIds.add(ids[0]);
         }
       );
     });
@@ -166,29 +204,23 @@ interface SearchResultSermonListProps extends BoxProps {
 
 const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResultSermonListProps) => {
   const { hits } = useHits();
-  const { status, results, indexUiState } = useInstantSearch();
+  const { status, results, indexUiState, refresh } = useInstantSearch({ catchError: true });
   const { currentSermonId, setCurrentSermon } = useAudioPlayer();
   const { user } = useAuth();
-  const playing = useMediaState('playing');
+  const playing = usePlaybackPlaying();
   const userUid = user?.uid;
   const isAdmin = user?.isAdmin() ?? false;
   const hasSettledResults = !results.__isArtificial && status === 'idle';
-  const pendingSermonsQuery = useMemo(
-    () => {
-      const queryConstraints = [
-        where('searchPending', '==', true),
-        ...(isAdmin ? [] : [where('uploaderId', '==', userUid ?? UNAUTHENTICATED_UPLOADER_SENTINEL)]),
-        orderBy('editedAtMillis', 'desc'),
-        limit(20),
-      ];
+  const pendingSermonsQuery = useMemo(() => {
+    const queryConstraints = [
+      where('searchPending', '==', true),
+      ...(isAdmin ? [] : [where('uploaderId', '==', userUid ?? UNAUTHENTICATED_UPLOADER_SENTINEL)]),
+      orderBy('editedAtMillis', 'desc'),
+      limit(20),
+    ];
 
-      return query(
-        collection(firestore, 'sermons').withConverter(sermonConverter),
-        ...queryConstraints
-      );
-    },
-    [isAdmin, userUid]
-  );
+    return query(collection(firestore, 'sermons').withConverter(sermonConverter), ...queryConstraints);
+  }, [isAdmin, userUid]);
   const [pendingSermonsSnapshot, , pendingSermonsError] = useCollection(pendingSermonsQuery, {
     snapshotListenOptions: { includeMetadataChanges: true },
   });
@@ -210,25 +242,70 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
     [hiddenSermonIdSet, hits]
   );
   const visibleHitIds = useMemo(() => normalizedHits.map((hit) => hit.id), [normalizedHits]);
-  const refinementList = (indexUiState as { refinementList?: Record<string, string[]> }).refinementList ?? {};
-  const hasActiveRefinements = Object.values(refinementList).some((values) => values.length > 0);
-  const currentPage = typeof indexUiState.page === 'number' ? indexUiState.page : 0;
-  const showPendingOverlay = !indexUiState.query && !hasActiveRefinements && currentPage === 0;
-  const { liveSermonsById, resolvedIds: resolvedLiveSermonIds, verificationFailed } = useLiveVisibleSermons(visibleHitIds, {
+  const { query: searchText, refinementList } = indexUiState;
+  // Filtering the already verified first page must not resubscribe on each keystroke.
+  const showPendingOverlay = results.page === 0;
+  const active = useVisibleJobs(true);
+  const recent = useVisibleJobs();
+  const [clock, setClock] = useState(() => Date.now());
+  const { ids: trackedIds, nextExpiry } = useMemo(
+    () =>
+      trackedSermons(
+        [...(active.stale ? [] : active.jobs), ...(recent.stale ? [] : recent.jobs)],
+        showPendingOverlay ? userUid : undefined,
+        clock
+      ),
+    [active.stale, active.jobs, recent.stale, recent.jobs, showPendingOverlay, userUid, clock]
+  );
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timeout = window.setTimeout(() => setClock(Date.now()), Math.max(0, nextExpiry - Date.now()));
+    return () => window.clearTimeout(timeout);
+  }, [nextExpiry]);
+  // Indexed rows already have a server-scoped listener. Activity updates
+  // should never trigger a second read of those same documents.
+  const extraTrackedIds =
+    results.__isArtificial && status !== 'error'
+      ? []
+      : trackedIds.filter((id) => !visibleHitIds.includes(id) && !hiddenSermonIdSet.has(id));
+  const trackedLive = useLiveVisibleSermons(extraTrackedIds, { uid: userUid, isAdmin });
+  const tracked = useMemo(
+    () =>
+      trackedIds.flatMap((id) => {
+        const sermon = trackedLive.liveSermonsById[id];
+        return !hiddenSermonIdSet.has(id) && trackedLive.resolvedIds.has(id) && sermon ? [sermon] : [];
+      }),
+    [trackedIds, trackedLive, hiddenSermonIdSet]
+  );
+  const lastServerPending = useRef<{ query: typeof pendingSermonsQuery; ids: Set<string> } | undefined>(undefined);
+  useEffect(() => {
+    if (!pendingSermonsServerConfirmed) return;
+    const current = new Set(pendingSermons.map(({ id }) => id));
+    const previous = lastServerPending.current;
+    lastServerPending.current = { query: pendingSermonsQuery, ids: current };
+    if (
+      previous?.query === pendingSermonsQuery &&
+      hasPendingSermonLeavingSearch(previous.ids, current, visibleHitIds, hiddenSermonIdSet)
+    )
+      refresh();
+  }, [hiddenSermonIdSet, pendingSermons, pendingSermonsQuery, pendingSermonsServerConfirmed, refresh, visibleHitIds]);
+
+  const {
+    liveSermonsById,
+    resolvedIds: resolvedLiveSermonIds,
+    verificationFailed,
+  } = useLiveVisibleSermons(visibleHitIds, {
     uid: userUid,
     isAdmin,
   });
-  const unresolvedVisibleHitIds = useMemo(
-    () =>
-      visibleHitIds.filter((sermonId) => !resolvedLiveSermonIds.has(sermonId)),
-    [resolvedLiveSermonIds, visibleHitIds]
-  );
-  const unresolvedVisibleHitCount = unresolvedVisibleHitIds.length;
-  const hasUnresolvedVisibleHits = unresolvedVisibleHitCount > 0;
-  const { visiblePendingSermons, visibleAlgoliaHits, displayRows } = useMemo(
+  const hasUnresolvedVisibleHits = visibleHitIds.some((id) => !resolvedLiveSermonIds.has(id));
+  const { visiblePendingSermons, displayRows } = useMemo(
     () =>
       reconcileAdminSermonSearchResults({
         algoliaHits: normalizedHits,
+        searchText,
+        filters: refinementList,
+        tracked,
         pendingSermons: (pendingSermons ?? []).filter((sermon) => !hiddenSermonIdSet.has(sermon.id)),
         pendingSermonsServerConfirmed,
         showPendingOverlay,
@@ -241,58 +318,87 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
       hiddenSermonIdSet,
       liveSermonsById,
       normalizedHits,
+      searchText,
+      refinementList,
+      tracked,
       pendingSermons,
       pendingSermonsServerConfirmed,
       resolvedLiveSermonIds,
       showPendingOverlay,
     ]
   );
-  const hasVisibleHits = visibleAlgoliaHits.length > 0;
-  const hasVisiblePending = showPendingOverlay && visiblePendingSermons.length > 0;
-  const isHydratingVisibleHits = hasSettledResults && visibleHitIds.length > 0 && hasUnresolvedVisibleHits;
-  const isLoadingState = status === 'stalled' && !hasVisibleHits && !hasVisiblePending && unresolvedVisibleHitCount === 0;
-  const shouldRenderHits = hasVisibleHits || hasSettledResults || hasVisiblePending;
-  const shouldShowHydrationSkeletons = useDelayedTrue(
-    shouldRenderHits && unresolvedVisibleHitCount > 0 && !verificationFailed,
-    HYDRATION_SKELETON_DELAY_MS
+  const jobsFailed = showPendingOverlay && Boolean(active.error || recent.error);
+  const failed = Boolean(
+    status === 'error' || verificationFailed || pendingSermonsError || trackedLive.verificationFailed || jobsFailed
   );
-  const shouldShowEmptyState =
-    shouldRenderHits &&
-    !isHydratingVisibleHits &&
-    visibleAlgoliaHits.length === 0 &&
-    (!showPendingOverlay || visiblePendingSermons.length === 0);
+  const [opened, setOpened] = useState(false);
+  const { ready, waiting } = sermonPageState({
+    opened,
+    failed,
+    hasSettledResults,
+    artificial: Boolean(results.__isArtificial),
+    hitsVerified: !hasUnresolvedVisibleHits,
+    firstPage: showPendingOverlay,
+    pendingVerified: pendingSermonsServerConfirmed,
+    activityVerified: !active.loading && !active.stale && !recent.loading && !recent.stale,
+    trackedVerified: extraTrackedIds.every((id) => trackedLive.resolvedIds.has(id)),
+  });
+  useEffect(() => {
+    if (hasSettledResults) phase('search_hits');
+    if (failed) milestone('sermons', 'error', 'error');
+    else if (ready) {
+      setOpened(true);
+      milestone('sermons', 'ready', displayRows.length ? 'content' : 'empty');
+    }
+  }, [hasSettledResults, failed, ready, displayRows.length]);
 
+  const browse =
+    showPendingOverlay && !searchText && !Object.values(refinementList ?? {}).some((values) => values.length);
+  useEffect(() => {
+    if (failed) rememberPage(user, 'sermons', []);
+    else if (ready && browse && hasSettledResults)
+      rememberPage(
+        user,
+        'sermons',
+        displayRows.map(({ sermon }) => ({ id: sermon.id, label: sermon.title }))
+      );
+  }, [user, failed, ready, browse, hasSettledResults, displayRows]);
+  const extraRows = visiblePendingSermons.filter(({ id }) => !visibleHitIds.includes(id)).length;
   return (
-    <Box display="flex" justifyContent="start" flex={3} overflow="hidden" {...props}>
-      <List
-        sx={{
-          maxWidth: '1200px',
-          width: '100%',
-          overflow: 'hidden',
-          px: { xs: 0, sm: 1 },
-          py: { xs: 0.5, sm: 1 },
-        }}
+    <Box display="flex" flexDirection="column" justifyContent="start" flex={3} overflow="hidden" {...props}>
+      <Typography
+        variant="subtitle1"
+        sx={{ px: { xs: 1, sm: 1.5 }, fontSize: { xs: '0.65rem', sm: '0.8rem' }, color: 'text.secondary' }}
       >
+        {failed
+          ? 'Search incomplete'
+          : !ready
+          ? 'Loading...'
+          : sermonResultCount(results.nbHits, hits.length, displayRows.length, extraRows)}
+      </Typography>
+      <List aria-busy={waiting} sx={sermonListSx}>
         {status === 'error' && (
-          <Typography component="div">
-            <Box fontWeight="bold" display="inline">
-              Error: Algolia search errored please try again later
-            </Box>
-          </Typography>
+          <Box component="li" role="alert" sx={{ listStyle: 'none', px: 1 }}>
+            Search results couldn’t load.{' '}
+            <Button onClick={() => refresh()} size="small">
+              Retry search
+            </Button>
+          </Box>
         )}
         {pendingSermonsError && (
           <Typography color="error.main" sx={{ px: { xs: 0.5, sm: 1 } }}>
             Pending uploads could not be refreshed. Reload this page to retry.
           </Typography>
         )}
-        {verificationFailed && (
+        {(verificationFailed || trackedLive.verificationFailed) && (
           <Typography color="error.main" sx={{ px: { xs: 0.5, sm: 1 } }}>
             Sermon upload status could not be verified. Reload this page to retry.
           </Typography>
         )}
-        {isLoadingState &&
-          [...Array(20)].map((_, i) => <SermonListCardSkeloten key={`sermonListCardSkeloten_${i}`} />)}
-        {shouldRenderHits &&
+        {jobsFailed && <Typography color="error.main">Recent activity could not be refreshed.</Typography>}
+        {waiting ? (
+          <SermonRowsLoading hidden={hiddenSermonIds} browse={browse && !failed} />
+        ) : (
           displayRows.map(({ sermon, enableProcessingProgress }) => (
             <SermonListCard
               key={sermon.id}
@@ -315,12 +421,11 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
               subscriptionOwnedByParent
               enableProcessingProgress={enableProcessingProgress}
             />
-          ))}
-        {shouldShowHydrationSkeletons &&
-          unresolvedVisibleHitIds.map((sermonId) => <SermonListCardSkeloten key={`hydrating-sermon-${sermonId}`} />)}
-        {shouldShowEmptyState && (
+          ))
+        )}
+        {ready && !failed && !displayRows.length && (
           <Typography sx={{ px: { xs: 0.5, sm: 1 } }} color="text.secondary">
-            No sermons found. Upload a sermon to get started.
+            {searchText ? `No results for "${searchText}".` : 'No sermons found. Upload a sermon to get started.'}
           </Typography>
         )}
       </List>

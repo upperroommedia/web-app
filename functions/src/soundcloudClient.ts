@@ -1,3 +1,5 @@
+import { assertSynchronousProviderMutationCompleted } from './temporal/publishing/providerMutationCompletion';
+import { assertProviderMutationTransportAllowed } from './temporal/publishing/providerTransportPolicy';
 /**
  * SoundCloud API client for upload, update, and delete of tracks.
  * Uses OAuth 2.1 access token (Authorization: OAuth <token>).
@@ -6,7 +8,9 @@
  * refresh state server-side and refresh access tokens automatically.
  */
 
-import axios, { AxiosError, isAxiosError } from 'axios';
+import axios from './providerSandbox/http';
+import { currentSandboxProfile, sandboxStageAsset, sandboxTrackMutation } from './providerSandbox/http';
+import { AxiosError, isAxiosError } from 'axios';
 import FormData from 'form-data';
 import { Bucket } from '@google-cloud/storage';
 import { createSoundCloudReconnectRequiredError } from './soundcloudAuthErrors';
@@ -26,13 +30,35 @@ function authHeaders(accessToken: string): Record<string, string> {
   };
 }
 
+/** Stable original owner binding for a provider creation, independent of later OAuth reconnects. */
+export const normalizeSoundCloudAccountId = (account: { urn?: unknown; id?: unknown; id_str?: unknown }): string => {
+  const urn = typeof account.urn === 'string' ? /^soundcloud:users:([0-9]+)$/.exec(account.urn.trim())?.[1] : undefined;
+  const numeric =
+    urn ??
+    (typeof account.id_str === 'string' && /^[0-9]+$/.test(account.id_str) ? account.id_str : undefined) ??
+    (typeof account.id === 'number' && Number.isSafeInteger(account.id) && account.id >= 0
+      ? String(account.id)
+      : typeof account.id === 'string' && /^[0-9]+$/.test(account.id)
+      ? account.id
+      : undefined);
+  if (!numeric) throw new Error('SoundCloud account response is missing a stable user identifier.');
+  return `soundcloud:users:${numeric}`;
+};
+export const getAuthenticatedSoundCloudAccountId = async (accessToken: string): Promise<string> =>
+  normalizeSoundCloudAccountId(
+    (await axios.get(`${SOUNDCLOUD_API_BASE}/me`, { headers: authHeaders(accessToken), timeout: 30_000 })).data ?? {}
+  );
+
 export interface UploadTrackParams {
   bucket: Bucket;
   audioStoragePath: string;
+  audioGeneration?: string;
   imageSource?: string;
   title: string;
   tags: string[];
   description: string;
+  /** Authenticated provider metadata copied during an explicitly approved replacement. */
+  providerMetadata?: Record<string, string | boolean | number>;
 }
 
 type SoundCloudTrackResponse = {
@@ -97,7 +123,7 @@ function getTrackIdentifier(track: SoundCloudTrackResponse | undefined): string 
 /**
  * SoundCloud tag_list is space-separated. Multi-word tags are often quoted.
  */
-function formatTagList(tags: string[]): string {
+export function formatTagList(tags: string[]): string {
   return tags.map((t) => (t.includes(' ') ? `"${t}"` : t)).join(' ');
 }
 
@@ -169,13 +195,35 @@ async function createBucketStreamSource(
   bucket: Bucket,
   storagePath: string,
   fallbackFilename: string,
-  fallbackContentType: string
+  fallbackContentType: string,
+  generation?: string
 ): Promise<MultipartStreamSource> {
   const file = bucket.file(storagePath);
   const [metadata] = await file.getMetadata();
   const filename = inferMultipartFilename(storagePath, fallbackFilename);
+  let stream: Readable;
+  if (generation === undefined) {
+    stream = file.createReadStream();
+  } else {
+    if (!/^[1-9][0-9]{0,29}$/.test(generation) || metadata.generation !== generation)
+      throw new Error('The retained audio generation changed.');
+    try {
+      // Keep the generation as a decimal string. The SDK FileOptions value
+      // is coerced to Number, which can select a different object generation.
+      const [url] = await file.getSignedUrl({
+        action: 'read',
+        version: 'v4',
+        expires: Date.now() + 60_000,
+        queryParams: { generation },
+      });
+      const source = await axios.get<Readable>(url, { responseType: 'stream', timeout: 60_000, maxRedirects: 0 });
+      stream = source.data;
+    } catch {
+      throw new Error('The retained audio could not be opened.');
+    }
+  }
   return {
-    stream: file.createReadStream(),
+    stream,
     filename,
     contentType: metadata.contentType || fallbackContentType,
     knownLength: parseKnownLength(metadata.size),
@@ -184,7 +232,7 @@ async function createBucketStreamSource(
 
 async function createImageSourceStream(bucket: Bucket, source: string): Promise<MultipartStreamSource> {
   if (/^https?:\/\//i.test(source)) {
-    const response = await axios.get<Readable>(source, { responseType: 'stream' });
+    const response = await axios.get<Readable>(source, { responseType: 'stream', timeout: 60_000 });
     const filename = inferFilenameFromUrl(source, 'artwork.jpg');
     return {
       stream: response.data,
@@ -199,62 +247,117 @@ async function createImageSourceStream(bucket: Bucket, source: string): Promise<
   return createBucketStreamSource(bucket, source, 'artwork.jpg', inferImageContentTypeFromFilename(source));
 }
 
-const isTransientUploadRejection = (error: unknown): boolean =>
-  isAxiosError(error) &&
-  error.config?.method === 'post' &&
-  error.response?.status === 400 &&
-  typeof error.response.data === 'string' &&
-  /^\s*<(?:!doctype|html)\b/i.test(error.response.data);
-
-/**
- * Upload a track to SoundCloud. Downloads audio (and optional image) from
- * Firebase Storage, then POSTs multipart/form-data to SoundCloud.
- */
-export async function uploadTrack(accessToken: string, params: UploadTrackParams): Promise<SoundCloudTrackResult> {
-  try {
-    return await uploadTrackAttempt(accessToken, params);
-  } catch (error) {
-    // Retry only an explicit rejection, never an ambiguous transport failure.
-    // Rebuild the multipart body; consumed streams cannot be replayed safely.
-    if (!isTransientUploadRejection(error)) throw error;
-    logger.warn('SoundCloud upload edge rejected the request; retrying once', { upstream_status: 400 });
-  }
-
-  await delay(250);
-  try {
-    return await uploadTrackAttempt(accessToken, params);
-  } catch (error) {
-    if (!isTransientUploadRejection(error)) throw error;
-    logger.warn('SoundCloud upload edge rejected both attempts', { upstream_status: 400 });
-    throw new HttpsError('unavailable', 'SoundCloud temporarily rejected the upload. Please retry shortly.', {
-      code: 'SOUNDCLOUD_UPLOAD_EDGE_REJECTED',
-      upstream_status: 400,
-    });
-  }
+/** Preparation performs only source reads. A provider creation receipt must wrap post(), not this function. */
+export interface PreparedSoundCloudUpload {
+  post(accessToken: string): Promise<SoundCloudTrackResult>;
+  dispose(): void;
+}
+export async function prepareMultipartUpload(params: UploadTrackParams): Promise<PreparedSoundCloudUpload> {
+  return prepareUploadAttempt(params, true);
 }
 
-async function uploadTrackAttempt(accessToken: string, params: UploadTrackParams): Promise<SoundCloudTrackResult> {
-  const audioSource = await createBucketStreamSource(params.bucket, params.audioStoragePath, 'audio.mp3', 'audio/mpeg');
-  let imageSource: MultipartStreamSource | undefined;
+async function prepareUploadAttempt(params: UploadTrackParams, canRetry: boolean): Promise<PreparedSoundCloudUpload> {
+  if (currentSandboxProfile()) {
+    // Resolve exact source generations before the receipt-wrapped post; do not create
+    // FormData or buffer/parse the audio. The engine reads the bounded Storage stream.
+    const audio = await sandboxStageAsset(params.audioStoragePath, params.bucket.name);
+    if (params.audioGeneration !== undefined && audio.generation !== params.audioGeneration)
+      throw new Error('The retained audio generation changed.');
+    const artwork = params.imageSource ? await sandboxStageAsset(params.imageSource, params.bucket.name) : undefined;
+    let disposed = false,
+      posted = false;
+    return {
+      dispose: () => {
+        disposed = true;
+      },
+      async post(accessToken) {
+        if (disposed || posted) throw new Error('A prepared SoundCloud upload can only be posted once.');
+        posted = true;
+        assertProviderMutationTransportAllowed('soundcloud');
+        const track = await sandboxTrackMutation(
+          {
+            audio,
+            artwork,
+            metadata: {
+              ...params.providerMetadata,
+              title: params.title,
+              tag_list: formatTagList(params.tags),
+              description: params.description,
+            },
+          },
+          accessToken
+        );
+        const trackIdentifier = getTrackIdentifier(track);
+        if (!trackIdentifier) throw new Error('Simulated upload response is missing track identity');
+        return {
+          trackIdentifier,
+          ...(typeof track.permalink_url === 'string' ? { permalinkUrl: track.permalink_url } : {}),
+        };
+      },
+    };
+  }
+  const streams: Readable[] = [];
   const form = new FormData();
+  let disposed = false;
+  let posted = false;
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    for (const stream of streams) stream.destroy();
+    // FormData's delayed wrappers can keep source listeners alive after a cached receipt replay.
+    form.destroy();
+  };
   try {
+    const audioSource = await createBucketStreamSource(
+      params.bucket,
+      params.audioStoragePath,
+      'audio.mp3',
+      'audio/mpeg',
+      params.audioGeneration
+    );
+    streams.push(audioSource.stream);
     form.append('track[title]', params.title);
-    // Large recordings exceed the tunnel upload limit. Send only the ID of an
-    // already-readable sermon. The authenticated relay reads its own bucket.
+    // A relay lookup by ID alone must never substitute a different object generation.
     const sermonId = /^intro-outro-sermons\/([a-zA-Z0-9_-]{1,128})$/.exec(params.audioStoragePath)?.[1];
-    const relayAudio = process.env.PROVIDER_EGRESS_RELAY_TOKEN?.trim() &&
-      ['urm-app', 'urm-app-staging'].includes(process.env.GCLOUD_PROJECT ?? '') &&
-      (audioSource.knownLength ?? 0) >= 80 * 1024 * 1024 && sermonId;
-    if (!relayAudio) form.append('track[asset_data]', audioSource.stream, {
-      filename: audioSource.filename,
-      contentType: audioSource.contentType,
-      knownLength: audioSource.knownLength,
-    });
+    const relayAudio =
+      process.env.GCLOUD_PROJECT === 'urm-app' &&
+      process.env.PROVIDER_EGRESS_RELAY_TOKEN?.trim() &&
+      !params.audioGeneration &&
+      (audioSource.knownLength ?? 0) >= 80 * 1024 * 1024 &&
+      sermonId;
+    if (!relayAudio)
+      form.append('track[asset_data]', audioSource.stream, {
+        filename: audioSource.filename,
+        contentType: audioSource.contentType,
+        knownLength: audioSource.knownLength,
+      });
     form.append('track[tag_list]', formatTagList(params.tags));
     form.append('track[description]', params.description);
+    const preservable = [
+      'sharing',
+      'embeddable_by',
+      'purchase_url',
+      'genre',
+      'label_name',
+      'release',
+      'release_date',
+      'streamable',
+      'downloadable',
+      'license',
+      'commentable',
+      'reveal_stats',
+      'reveal_comments',
+      'isrc',
+      'artist',
+    ];
+    for (const field of preservable) {
+      const value = params.providerMetadata?.[field];
+      if (value !== undefined) form.append(`track[${field}]`, String(value));
+    }
 
     if (params.imageSource) {
-      imageSource = await createImageSourceStream(params.bucket, params.imageSource);
+      const imageSource = await createImageSourceStream(params.bucket, params.imageSource);
+      streams.push(imageSource.stream);
       form.append('track[artwork_data]', imageSource.stream, {
         filename: imageSource.filename,
         contentType: imageSource.contentType,
@@ -262,30 +365,79 @@ async function uploadTrackAttempt(accessToken: string, params: UploadTrackParams
       });
     }
 
-    const resp = await axios.post(`${SOUNDCLOUD_API_BASE}/tracks`, form, {
-      headers: {
-        ...authHeaders(accessToken),
-        ...form.getHeaders(),
-        ...(relayAudio ? { 'x-urm-sermon-id': relayAudio, 'x-urm-audio-bytes': String(audioSource.knownLength) } : {}),
-      },
-      maxBodyLength: Infinity,
-      maxContentLength: Infinity,
-    });
-
-    const trackIdentifier = getTrackIdentifier(resp.data);
-    if (trackIdentifier == null) {
-      throw new Error('SoundCloud upload response missing track identifier');
-    }
     return {
-      trackIdentifier,
-      ...(typeof resp.data?.permalink_url === 'string' && resp.data.permalink_url.trim().length > 0
-        ? { permalinkUrl: resp.data.permalink_url.trim() }
-        : {}),
+      dispose,
+      async post(accessToken) {
+        if (disposed || posted) throw new Error('A prepared SoundCloud upload can only be posted once.');
+        posted = true;
+        assertProviderMutationTransportAllowed('soundcloud');
+        let resp;
+        try {
+          resp = await axios.post(`${SOUNDCLOUD_API_BASE}/tracks`, form, {
+            headers: {
+              ...authHeaders(accessToken),
+              ...form.getHeaders(),
+              ...(relayAudio
+                ? { 'x-urm-sermon-id': relayAudio, 'x-urm-audio-bytes': String(audioSource.knownLength) }
+                : {}),
+            },
+            maxRedirects: 0,
+            maxBodyLength: Infinity,
+            maxContentLength: Infinity,
+            timeout: 540_000,
+          });
+        } catch (error) {
+          // Only an explicit HTML rejection of this POST is replayable. Keep both
+          // attempts inside one provider receipt. Never retry an ambiguous outcome.
+          if (
+            !isAxiosError(error) ||
+            error.config?.method !== 'post' ||
+            error.response?.status !== 400 ||
+            typeof error.response.data !== 'string' ||
+            !/^\s*<(?:!doctype|html)\b/i.test(error.response.data)
+          )
+            throw error;
+          dispose();
+          if (!canRetry)
+            throw new HttpsError('unavailable', 'SoundCloud temporarily rejected the upload. Please retry shortly.', {
+              code: 'SOUNDCLOUD_UPLOAD_EDGE_REJECTED',
+              upstream_status: 400,
+            });
+          logger.warn('SoundCloud upload edge rejected the request; retrying once', { upstream_status: 400 });
+          await delay(250);
+          const next = await prepareUploadAttempt(params, false);
+          try {
+            return await next.post(accessToken);
+          } finally {
+            next.dispose();
+          }
+        }
+
+        const trackIdentifier = getTrackIdentifier(resp.data);
+        if (trackIdentifier == null) {
+          throw new Error('SoundCloud upload response missing track identifier');
+        }
+        return {
+          trackIdentifier,
+          ...(typeof resp.data?.permalink_url === 'string' && resp.data.permalink_url.trim().length > 0
+            ? { permalinkUrl: resp.data.permalink_url.trim() }
+            : {}),
+        };
+      },
     };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
+
+/** Backwards-compatible direct upload; every allocated source stream is closed on all outcomes. */
+export async function uploadTrack(accessToken: string, params: UploadTrackParams): Promise<SoundCloudTrackResult> {
+  const upload = await prepareMultipartUpload(params);
+  try {
+    return await upload.post(accessToken);
   } finally {
-    audioSource.stream.destroy();
-    imageSource?.stream.destroy();
-    form.destroy();
+    upload.dispose();
   }
 }
 
@@ -306,7 +458,28 @@ export async function updateTrack(
   trackId: string,
   params: UpdateTrackParams
 ): Promise<SoundCloudTrackResult | undefined> {
+  assertProviderMutationTransportAllowed('soundcloud');
   const trackIdentifier = trackId.trim();
+  if (currentSandboxProfile()) {
+    const artwork =
+      params.imageSource && params.bucket ? await sandboxStageAsset(params.imageSource, params.bucket.name) : undefined;
+    const track = await sandboxTrackMutation(
+      {
+        trackId: trackIdentifier,
+        artwork,
+        metadata: {
+          ...(params.title != null ? { title: params.title } : {}),
+          ...(params.description != null ? { description: params.description } : {}),
+          ...(params.tags != null ? { tag_list: formatTagList(params.tags) } : {}),
+        },
+      },
+      accessToken
+    );
+    return {
+      trackIdentifier,
+      ...(typeof track.permalink_url === 'string' ? { permalinkUrl: track.permalink_url } : {}),
+    };
+  }
   const hasArtwork = params.imageSource && params.bucket;
   if (hasArtwork) {
     const form = new FormData();
@@ -326,7 +499,10 @@ export async function updateTrack(
       },
       maxBodyLength: Infinity,
       maxContentLength: Infinity,
+      timeout: 60_000,
+      maxRedirects: 0,
     });
+    assertSynchronousProviderMutationCompleted(response);
     return {
       trackIdentifier,
       ...(typeof response.data?.permalink_url === 'string' && response.data.permalink_url.trim().length > 0
@@ -346,8 +522,11 @@ export async function updateTrack(
           ...authHeaders(accessToken),
           'Content-Type': 'application/json',
         },
+        timeout: 60_000,
+        maxRedirects: 0,
       }
     );
+    assertSynchronousProviderMutationCompleted(response);
     return {
       trackIdentifier,
       ...(typeof response.data?.permalink_url === 'string' && response.data.permalink_url.trim().length > 0
@@ -360,10 +539,19 @@ export async function updateTrack(
 /**
  * Delete a track by id.
  */
-export async function deleteTrack(accessToken: string, trackId: string): Promise<void> {
-  await axios.delete(`${SOUNDCLOUD_API_BASE}/tracks/${encodeTrackIdentifier(trackId)}`, {
+export async function deleteTrack(
+  accessToken: string,
+  trackId: string,
+  options?: { onResponse?: (response: { status: number }) => void }
+): Promise<void> {
+  assertProviderMutationTransportAllowed('soundcloud');
+  const response = await axios.delete(`${SOUNDCLOUD_API_BASE}/tracks/${encodeTrackIdentifier(trackId)}`, {
     headers: authHeaders(accessToken),
+    timeout: 30_000,
+    maxRedirects: 0,
   });
+  assertSynchronousProviderMutationCompleted(response);
+  options?.onResponse?.({ status: response.status });
 }
 
 /**

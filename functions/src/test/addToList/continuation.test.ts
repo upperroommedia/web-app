@@ -1,8 +1,18 @@
-import { OverflowBehavior } from '@upperroom/shared/types/List';
+// Register the transport and callable mocks before loading any publishing code.
 import { subsplashMock, type AddToListHandler } from './mocks';
+import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
+import {
+  beginProviderMutationPlan,
+  runDurablePublishingOperation,
+  runPublishingListDestination,
+} from '../../temporal/publishing/durableOperationContext';
+import { testCallableAuth } from '../helpers/callableAuth';
+import { OverflowBehavior } from '@upperroom/shared/types/List';
 import { clearFirestore, createListDocument, getListBySubsplashId } from './firestoreHelpers';
-import addToList from '../../addToList';
-import markOverflow from '../../markListOverflowLink';
+import addToList, { addPublishingListDestination } from '../../addToList';
+import { preparePublishingContinuation } from '../../helpers/publishContinuation';
+import { freezeListMutationProjection } from '../../helpers/addToListHelpers';
+import { markListOverflowLinkDomain as markOverflow } from '../../markListOverflowLink';
 import { ensureCanPerformStrictPublishedMutation } from '../../helpers/publishedListDrift';
 import { getRemoteRowResourceId } from '../../helpers/remoteChainItems';
 import type { SubsplashListRow } from '../../types/Subsplash';
@@ -29,7 +39,7 @@ const row = (
 const publish = async (id: string, maxListSize = 200) =>
   (
     await (addToList as unknown as AddToListHandler)({
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: { destinationListIds: [root], mediaItem: { type: 'media-item', id }, maxListSize },
     })
   )[0];
@@ -194,13 +204,78 @@ it('blocks a duplicate stored continuation even when one matching row is termina
   expect(subsplashMock.getHistory()).toEqual([]);
 });
 
+it('retries a top sermon through the Temporal destination without reclassifying a series', async () => {
+  await seed(5, more, more);
+  await child();
+  subsplashMock.listRows.get(root)![2] = row(root, 3, 'psalms', 'list');
+  await createListDocument({ subsplashId: 'psalms', title: 'Psalms', overflowBehavior, isRootList: true });
+  const original = await read('psalms');
+  const operation = 'publishing:job:lists:destination:speaker';
+  const result = await runDurablePublishingOperation(
+    'job',
+    () =>
+      runPublishingListDestination(operation, async () => {
+        await beginProviderMutationPlan({
+          operation,
+          resources: [root, more].map((resourceId) => ({
+            provider: 'subsplash',
+            account: 'app:9XTSHD',
+            resourceType: 'list',
+            resourceId,
+          })),
+        });
+        return addPublishingListDestination(root, { type: 'media-item', id: 'media-1' }, 'fake-token', operation);
+      }),
+    async (write) => firebaseAdmin.firestore().runTransaction(write),
+    { purpose: 'desired', beginProviderMutationPlan: async () => {} }
+  );
+  expect(result.listItemId).toBe('row-speaker-1');
+  expect(await read('psalms')).toEqual(original);
+  expect((await read(root))?.moreSermonsRef).toBe(more);
+  expect(subsplashMock.getHistory()).toEqual([]);
+});
+
+it('rejects duplicate continuation rows in a Temporal projection before freezing any writes', async () => {
+  await seed(4, more, more);
+  await child();
+  const rows = subsplashMock.getListRows(root);
+  rows[2] = row(root, 3, more, 'list');
+  await expect(
+    runDurablePublishingOperation(
+      'job',
+      async () => {
+        await beginProviderMutationPlan({ operation: 'destination', resources: [] });
+        return freezeListMutationProjection({ listId: root, rows, method: 'PATCH', step: 'patch', payload: {} });
+      },
+      async (write) => firebaseAdmin.firestore().runTransaction(write),
+      { purpose: 'desired', beginProviderMutationPlan: async () => {} }
+    )
+  ).rejects.toThrow('PUBLISHING_LIST_CONTINUATION_INVALID');
+  expect(subsplashMock.getHistory()).toEqual([]);
+});
+
+it('recovers a lost Temporal edge before the destination plan can omit the child lease', async () => {
+  await seed(4, more);
+  await child();
+  const authorize = jest.fn().mockResolvedValue(undefined);
+  await runDurablePublishingOperation(
+    'job',
+    () => preparePublishingContinuation(root, 'owner', 'fake-token', authorize),
+    async (write) => firebaseAdmin.firestore().runTransaction(write),
+    { purpose: 'desired' }
+  );
+  expect(authorize).toHaveBeenCalledTimes(1);
+  expect((await read(root))?.moreSermonsRef).toBe(more);
+  expect(subsplashMock.getHistory()).toEqual([]);
+});
+
 it.each(['stored', 'remote'])('refuses manual conversion of a %s standalone series', async (kind) => {
   await seed(4, 'psalms');
   subsplashMock.createList('psalms', 'Psalms');
   if (kind === 'stored') await createListDocument({ subsplashId: 'psalms', title: 'Psalms', overflowBehavior });
   const before = await read('psalms');
   const request = {
-    auth: { token: { role: 'admin' } },
+    auth: testCallableAuth('admin'),
     data: { rootListId: 'owner', physicalFirestoreListId: 'owner', rowId: 'row-speaker-4' },
   };
   await expect((markOverflow as unknown as (input: typeof request) => Promise<unknown>)(request)).rejects.toMatchObject(

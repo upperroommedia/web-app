@@ -1,4 +1,14 @@
 env:
+  - variable: NEXT_PUBLIC_ALGOLIA_APP_ID
+    value: 2VZFOFLFHE
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_ALGOLIA_SEARCH_ENABLED
+    value: 'true'
+    availability:
+      - BUILD
+      - RUNTIME
   - variable: NEXT_PUBLIC_FIREBASE_PROJECT_ID
     value: urm-app-staging
     availability:

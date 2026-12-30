@@ -7,6 +7,7 @@ import {
   normalizeSoundCloudApiError,
   updateTrack,
   uploadTrack,
+  prepareMultipartUpload,
 } from '../../soundcloudClient';
 import { Readable } from 'node:stream';
 
@@ -17,12 +18,14 @@ const mockedAxios = axios as jest.Mocked<typeof axios>;
 type MockFile = {
   getMetadata: jest.Mock;
   createReadStream: jest.Mock;
+  getSignedUrl: jest.Mock;
 };
 
 const createBucket = (): Bucket & { __file: MockFile } => {
   const file = {
     getMetadata: jest.fn(async () => [{ size: '9', contentType: 'audio/mpeg' }]),
     createReadStream: jest.fn(() => Readable.from(['file-data'])),
+    getSignedUrl: jest.fn(async () => ['https://storage.example/pinned-audio']),
   };
 
   return {
@@ -47,8 +50,13 @@ describe('soundcloudClient', () => {
         expect(String((body as { _streams: unknown[] })._streams)).not.toContain('track[asset_data]');
         return { data: { urn: 'soundcloud:tracks:12345' } };
       });
-      await uploadTrack('test', { bucket, audioStoragePath: 'intro-outro-sermons/large-sermon',
-        title: 'Sermon', tags: [], description: '' });
+      await uploadTrack('test', {
+        bucket,
+        audioStoragePath: 'intro-outro-sermons/large-sermon',
+        title: 'Sermon',
+        tags: [],
+        description: '',
+      });
       expect(mockedAxios.post).toHaveBeenCalledTimes(1);
     } finally {
       process.env = old;
@@ -57,15 +65,10 @@ describe('soundcloudClient', () => {
 
   it('prefers the documented urn identifier in upload responses', async () => {
     const bucket = createBucket();
-    let multipartStreams: unknown[] = [];
-    mockedAxios.post.mockImplementationOnce(async (_url, body) => {
-      multipartStreams = [...(body as { _streams: unknown[] })._streams];
-      return {
-        data: {
-          urn: 'soundcloud:tracks:12345',
-          id: 12345,
-        },
-      };
+    let postedParts: unknown[] = [];
+    mockedAxios.post.mockImplementation(async (_url, form) => {
+      postedParts = [...(form as { _streams: unknown[] })._streams];
+      return { data: { urn: 'soundcloud:tracks:12345', id: 12345 } };
     });
 
     const trackResult = await uploadTrack('access-token', {
@@ -82,7 +85,7 @@ describe('soundcloudClient', () => {
     expect(bucket.__file.getMetadata).toHaveBeenCalled();
     expect(bucket.__file.createReadStream).toHaveBeenCalled();
     expect(
-      multipartStreams.some(
+      postedParts.some(
         (entry) => typeof entry === 'string' && entry.includes('filename="e9a3bcad-4764-4938-a33b-957459d20b8e.mp3"')
       )
     ).toBe(true);
@@ -106,6 +109,7 @@ describe('soundcloudClient', () => {
 
   it('URL-encodes track identifiers for metadata updates', async () => {
     mockedAxios.put.mockResolvedValue({
+      status: 200,
       data: {
         permalink_url: 'https://soundcloud.com/upper-room-media/test-track',
       },
@@ -128,7 +132,7 @@ describe('soundcloudClient', () => {
   });
 
   it('URL-encodes track identifiers for deletes', async () => {
-    mockedAxios.delete.mockResolvedValue({ data: {} });
+    mockedAxios.delete.mockResolvedValue({ status: 204, data: {} });
 
     await deleteTrack('access-token', 'soundcloud:tracks:12345');
 
@@ -163,14 +167,10 @@ describe('soundcloudClient', () => {
         'content-length': '10',
       },
     } as never);
-    let multipartStreams: unknown[] = [];
-    mockedAxios.post.mockImplementationOnce(async (_url, body) => {
-      multipartStreams = [...(body as { _streams: unknown[] })._streams];
-      return {
-        data: {
-          urn: 'soundcloud:tracks:999',
-        },
-      };
+    let postedParts: unknown[] = [];
+    mockedAxios.post.mockImplementation(async (_url, form) => {
+      postedParts = [...(form as { _streams: unknown[] })._streams];
+      return { data: { urn: 'soundcloud:tracks:999' } };
     });
 
     const extensionlessArtworkUrl =
@@ -184,11 +184,12 @@ describe('soundcloudClient', () => {
       description: 'Description',
     });
 
-    expect(mockedAxios.get).toHaveBeenCalledWith(extensionlessArtworkUrl, {
-      responseType: 'stream',
-    });
+    expect(mockedAxios.get).toHaveBeenCalledWith(
+      extensionlessArtworkUrl,
+      expect.objectContaining({ responseType: 'stream' })
+    );
     expect(
-      multipartStreams.some((entry) => typeof entry === 'string' && entry.includes('filename="square-artwork-id.jpg"'))
+      postedParts.some((entry) => typeof entry === 'string' && entry.includes('filename="square-artwork-id.jpg"'))
     ).toBe(true);
   });
 
@@ -196,6 +197,7 @@ describe('soundcloudClient', () => {
     const bucket = createBucket();
     bucket.__file.getMetadata.mockResolvedValueOnce([{ size: '10', contentType: 'image/jpeg' }]);
     mockedAxios.put.mockResolvedValue({
+      status: 200,
       data: {
         permalink_url: 'https://soundcloud.com/upper-room-media/test-track',
       },
@@ -209,4 +211,90 @@ describe('soundcloudClient', () => {
     expect(bucket.__file.getMetadata).toHaveBeenCalled();
     expect(bucket.__file.createReadStream).toHaveBeenCalled();
   });
+  it('does not start a provider POST when safe source metadata preparation fails', async () => {
+    const bucket = createBucket();
+    bucket.__file.getMetadata.mockRejectedValueOnce(new Error('Storage unavailable'));
+    await expect(
+      prepareMultipartUpload({ bucket, audioStoragePath: 'audio.mp3', title: 'Track', tags: [], description: '' })
+    ).rejects.toThrow('Storage unavailable');
+    expect(mockedAxios.post).not.toHaveBeenCalled();
+    expect(bucket.__file.createReadStream).not.toHaveBeenCalled();
+  });
+  it('destroys an allocated audio stream when artwork preparation fails', async () => {
+    const bucket = createBucket();
+    const stream = Readable.from(['audio']);
+    bucket.__file.createReadStream.mockReturnValue(stream);
+    mockedAxios.get.mockRejectedValueOnce(new Error('Artwork unavailable'));
+    await expect(
+      prepareMultipartUpload({
+        bucket,
+        audioStoragePath: 'audio.mp3',
+        imageSource: 'https://storage.example/image',
+        title: 'Track',
+        tags: [],
+        description: '',
+      })
+    ).rejects.toThrow('Artwork unavailable');
+    expect(stream.destroyed).toBe(true);
+    expect(mockedAxios.post).not.toHaveBeenCalled();
+  });
+  it('closes prepared streams without posting when a durable receipt is replayed or lost', async () => {
+    const bucket = createBucket();
+    const stream = Readable.from(['audio']);
+    bucket.__file.createReadStream.mockReturnValue(stream);
+    const prepared = await prepareMultipartUpload({
+      bucket,
+      audioStoragePath: 'audio.mp3',
+      title: 'Track',
+      tags: [],
+      description: '',
+    });
+    expect(mockedAxios.post).not.toHaveBeenCalled();
+    prepared.dispose();
+    prepared.dispose();
+    expect(stream.destroyed).toBe(true);
+    await expect(prepared.post('token')).rejects.toThrow('only be posted once');
+    expect(mockedAxios.post).not.toHaveBeenCalled();
+  });
+  it('closes source streams after a provider response is lost', async () => {
+    const bucket = createBucket();
+    const stream = Readable.from(['audio']);
+    bucket.__file.createReadStream.mockReturnValue(stream);
+    mockedAxios.post.mockRejectedValueOnce(new Error('Response lost'));
+    await expect(
+      uploadTrack('token', { bucket, audioStoragePath: 'audio.mp3', title: 'Track', tags: [], description: '' })
+    ).rejects.toThrow('Response lost');
+    expect(stream.destroyed).toBe(true);
+    expect(mockedAxios.post).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('opens only the exact retained audio generation for a pinned publish', async () => {
+  jest.clearAllMocks();
+  const bucket = createBucket();
+  const generation = '90071992547409931';
+  bucket.__file.getMetadata.mockResolvedValueOnce([{ generation, size: '5', contentType: 'audio/mpeg' }]);
+  const stream = Readable.from(['audio']);
+  mockedAxios.get.mockResolvedValueOnce({ data: stream });
+  const input = {
+    bucket,
+    audioStoragePath: 'audio.mp3',
+    audioGeneration: generation,
+    title: 'Track',
+    tags: [],
+    description: '',
+  };
+  const prepared = await prepareMultipartUpload(input);
+  expect(bucket.__file.getSignedUrl).toHaveBeenCalledWith(expect.objectContaining({ queryParams: { generation } }));
+  expect(bucket.__file.createReadStream).not.toHaveBeenCalled();
+  expect(mockedAxios.get).toHaveBeenCalledWith(
+    'https://storage.example/pinned-audio',
+    expect.objectContaining({ responseType: 'stream', maxRedirects: 0 })
+  );
+  prepared.dispose();
+  expect(stream.destroyed).toBe(true);
+  bucket.__file.getMetadata.mockResolvedValueOnce([{ generation: '3', size: '5', contentType: 'audio/mpeg' }]);
+  await expect(prepareMultipartUpload(input)).rejects.toThrow('retained audio generation changed');
+  expect(bucket.__file.getSignedUrl).toHaveBeenCalledTimes(1);
+  expect(mockedAxios.post).not.toHaveBeenCalled();
 });

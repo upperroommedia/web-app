@@ -8,7 +8,7 @@
     "rootDir": "..",
     "sourceMap": true,
     "strict": true,
-    "target": "es2017",
+    "target": "es2022",
     "esModuleInterop": true,
     "skipLibCheck": true,
     "paths": {
@@ -17,6 +17,9 @@
       ],
       "@upperroom/shared/*": [
         "../packages/shared/*"
+      ],
+      "@upperroom/orchestration/*": [
+        "../packages/orchestration/src/*"
       ]
     },
     "types": [

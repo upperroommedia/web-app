@@ -1,6 +1,7 @@
 /** @type {import('ts-jest').JestConfigWithTsJest} */
 module.exports = {
   testEnvironment: 'node',
+  setupFiles: ['<rootDir>/../../scripts/firebase-test-isolation.cjs'],
   transform: {
     '^.+\\.tsx?$': [
       'ts-jest',
@@ -9,5 +10,5 @@ module.exports = {
       },
     ],
   },
-  modulePathIgnorePatterns: ['<rootDir>/.next/', '<rootDir>/.vercel/'],
+  modulePathIgnorePatterns: ['<rootDir>/dist/', '<rootDir>/output/'],
 };

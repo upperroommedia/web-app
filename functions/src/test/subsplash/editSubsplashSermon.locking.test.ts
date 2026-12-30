@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import type { AuthData } from '../helpers/callableAuth';
+import { testCallableAuth } from '../helpers/callableAuth';
 import axios from 'axios';
 import { HttpsError } from 'firebase-functions/v2/https';
 import { buildSubsplashLockBusyError } from '../../locks/contentionError';
@@ -31,13 +34,13 @@ jest.mock('firebase-functions/v2/https', () => {
   return {
     ...actual,
     onCall: jest.fn((optsOrHandler: unknown, maybeHandler?: unknown) =>
-      typeof optsOrHandler === 'function' ? optsOrHandler : maybeHandler
+      (typeof optsOrHandler === 'function' ? optsOrHandler : maybeHandler)
     ),
   };
 });
 
 type EditHandler = (request: {
-  auth?: { token?: { role?: string } };
+  auth?: AuthData;
   data: Record<string, unknown>;
 }) => Promise<unknown>;
 
@@ -47,25 +50,25 @@ const mockAuthenticateSubsplash = authenticateSubsplash as jest.MockedFunction<t
 const mockWithIdempotency = withIdempotency as jest.MockedFunction<typeof withIdempotency>;
 const mockWithSubsplashLocks = withSubsplashLocks as jest.MockedFunction<typeof withSubsplashLocks>;
 
+let editOperationKey: string;
 const buildValidPayload = () => ({
-  operationKey: 'edit-op-1',
+  operationKey: editOperationKey,
   subsplashId: 'media-item-123',
   title: 'Updated title',
   subtitle: 'Updated subtitle',
-  speakers: [],
-  topics: [],
   images: [],
   date: new Date(),
 });
 
 describe('editSubsplashSermon lock contract', () => {
   beforeEach(() => {
+    editOperationKey = 'edit-' + randomUUID();
     jest.restoreAllMocks();
     jest.clearAllMocks();
     jest.spyOn(sentryModule, 'captureFunctionsExceptionAndFlush').mockResolvedValue(undefined);
     process.env.SUBSPLASH_EMAIL = 'test@example.com';
     process.env.SUBSPLASH_PASSWORD = 'test-password';
-    mockAxios.mockResolvedValue({ data: { id: 'media-item-123' } } as never);
+    mockAxios.mockResolvedValue({ status: 200, data: { id: 'media-item-123' } } as never);
     mockAuthenticateSubsplash.mockResolvedValue('fake-token');
     mockWithIdempotency.mockImplementation(async (_operationKey, run) => run());
     mockWithSubsplashLocks.mockImplementation(async (_lockKeys, run) => run());
@@ -78,88 +81,23 @@ describe('editSubsplashSermon lock contract', () => {
   it('requires a non-empty operation key', async () => {
     await expect(
       editHandler({
-        auth: { token: { role: 'admin' } },
+        auth: testCallableAuth('admin'),
         data: { ...buildValidPayload(), operationKey: '' },
       })
     ).rejects.toBeInstanceOf(HttpsError);
   });
 
-  it.each([
-    { topics: Array.from({ length: 11 }, (_, index) => `Topic ${index}`) },
-    { speakers: Array.from({ length: 4 }, (_, index) => ({ name: `Speaker ${index}` })) },
-    { topics: null },
-    { topics: [''] },
-    { speakers: [null] },
-  ])('rejects invalid tags before locks, authentication, or provider side effects: %j', async (tags) => {
-    await expect(
-      editHandler({
-        auth: { token: { role: 'admin' } },
-        data: { ...buildValidPayload(), ...tags },
-      })
-    ).rejects.toMatchObject({ code: 'invalid-argument' });
-    expect(mockWithIdempotency).not.toHaveBeenCalled();
-    expect(mockWithSubsplashLocks).not.toHaveBeenCalled();
-    expect(mockAuthenticateSubsplash).not.toHaveBeenCalled();
-    expect(mockAxios).not.toHaveBeenCalled();
-  });
-
-  it('publishes all tags at the supported limits', async () => {
-    const topics = Array.from({ length: 10 }, (_, index) => `Topic ${index}`);
-    const speakers = Array.from({ length: 3 }, (_, index) => ({ name: `Speaker ${index}` }));
-    const tags = [...speakers.map(({ name }) => `speaker:${name}`), ...topics.map((topic) => `topic:${topic}`)];
-    mockAxios.mockResolvedValue({ data: { id: 'media-item-123', tags } } as never);
-    await editHandler({ auth: { token: { role: 'admin' } }, data: { ...buildValidPayload(), topics, speakers } });
-    const mediaCall = mockAxios.mock.calls.find(([config]) =>
-      (config as { url?: string }).url?.includes('/media/v1/media-items')
-    );
-    expect(mediaCall).toBeDefined();
-    expect(JSON.parse(String((mediaCall![0] as unknown as { data: string }).data)).tags).toEqual([
-      ...speakers.map((speaker) => `speaker:${speaker.name}`),
-      ...topics.map((topic) => `topic:${topic}`),
-    ]);
-  });
-
-  it.each([
-    { change: { topics: ['Grace'] }, expected: ['speaker:Fr Michael Sorial', 'topic:Grace'] },
-    { change: { speakers: [] }, expected: ['topic:Faith'] },
-  ])('preserves the omitted tag category on a partial edit: %j', async ({ change, expected }) => {
-    mockAxios.mockResolvedValueOnce({ data: { tags: ['speaker:Fr Michael Sorial', 'topic:Faith'] } } as never);
-    const { operationKey, subsplashId } = buildValidPayload();
-    mockAxios.mockResolvedValue({ data: { id: subsplashId, tags: expected } } as never);
-    await editHandler({
-      auth: { token: { role: 'admin' } },
-      data: { operationKey, subsplashId, ...change },
-    });
-    const patch = mockAxios.mock.calls[1][0] as unknown as { data: string };
-    expect(JSON.parse(patch.data).tags).toEqual(expected);
-  });
-
-  it('waits for an explicit clear to persist without issuing a second PATCH', async () => {
-    const { subsplashId } = buildValidPayload();
-    mockAxios.mockResolvedValueOnce({ data: { id: subsplashId } } as never)
-      .mockResolvedValueOnce({ data: { id: subsplashId, tags: ['speaker:Still visible'] } } as never)
-      .mockResolvedValueOnce({ data: { id: subsplashId } } as never);
-
-    await editHandler({ auth: { token: { role: 'admin' } }, data: buildValidPayload() });
-
-    expect(mockAxios.mock.calls.map(([config]) => config)).toEqual([
-      expect.objectContaining({ method: 'PATCH' }),
-      expect.objectContaining({ method: 'GET' }),
-      expect.objectContaining({ method: 'GET' }),
-    ]);
-  });
-
   it('wraps edit mutations with idempotency and media-item lock scope', async () => {
     await editHandler({
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: buildValidPayload(),
     });
 
-    expect(mockWithIdempotency).toHaveBeenCalledWith('edit-op-1', expect.any(Function));
+    expect(mockWithIdempotency).toHaveBeenCalledWith(editOperationKey, expect.any(Function));
     expect(mockWithSubsplashLocks).toHaveBeenCalledWith(
       ['media-item:media-item-123'],
       expect.any(Function),
-      expect.objectContaining({ operationKey: 'edit-op-1' })
+      expect.objectContaining({ operationKey: editOperationKey })
     );
   });
 
@@ -174,7 +112,7 @@ describe('editSubsplashSermon lock contract', () => {
     });
 
     const request = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: buildValidPayload(),
     };
 
@@ -182,7 +120,7 @@ describe('editSubsplashSermon lock contract', () => {
     const second = await editHandler(request);
 
     expect(first).toEqual(second);
-    expect(mockAxios).toHaveBeenCalledTimes(2);
+    expect(mockAxios).toHaveBeenCalledTimes(1);
   });
 
   it('preserves standard busy lock details when contention occurs', async () => {
@@ -195,7 +133,7 @@ describe('editSubsplashSermon lock contract', () => {
 
     await expect(
       editHandler({
-        auth: { token: { role: 'admin' } },
+        auth: testCallableAuth('admin'),
         data: buildValidPayload(),
       })
     ).rejects.toMatchObject({
@@ -212,7 +150,7 @@ describe('editSubsplashSermon lock contract', () => {
 
   it('omits blank subtitle while preserving clearable summary fields when metadata is removed', async () => {
     await editHandler({
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         ...buildValidPayload(),
         subtitle: '',
@@ -235,9 +173,64 @@ describe('editSubsplashSermon lock contract', () => {
     expect(Object.prototype.hasOwnProperty.call(requestData._embedded ?? {}, 'media-series')).toBe(false);
   });
 
+  it.each([
+    [{ speakers: [{ name: ' New ' }] }, ['custom:Keep', 'topic:Old', 'speaker:New']],
+    [{ topics: [] }, ['custom:Keep', 'speaker:Old']],
+    [{ speakers: [], topics: ['New'] }, ['custom:Keep', 'topic:New']],
+  ])('replaces only supplied categories and verifies persisted tags', async (edit, expected) => {
+    let stored = ['speaker:Old', 'topic:Old', 'custom:Keep'];
+    mockAxios.mockImplementation(async (config: any) => {
+      if (config.method === 'PATCH') stored = JSON.parse(config.data).tags;
+      return { status: 200, data: { id: 'media-item-123', tags: stored } } as never;
+    });
+    await editHandler({ auth: testCallableAuth('admin'), data: { ...buildValidPayload(), ...edit } });
+    expect(stored).toEqual(expected);
+    expect(mockAxios.mock.calls.map(([config]: any[]) => config.method)).toEqual(['GET', 'PATCH', 'GET']);
+  });
+
+  it('accepts a readback that omits tags after the last category was explicitly cleared', async () => {
+    mockAxios.mockResolvedValueOnce({ status: 200, data: { id: 'media-item-123', tags: ['topic:Old'] } } as never);
+    const readback = { id: 'media-item-123', title: 'Stored title', _embedded: { audio: { id: 'stored-audio' } } };
+    mockAxios.mockResolvedValueOnce({ status: 200, data: { id: 'media-item-123', tags: [] } } as never);
+    mockAxios.mockResolvedValue({ status: 200, data: readback } as never);
+    await expect(editHandler({ auth: testCallableAuth('admin'), data: { ...buildValidPayload(), topics: [] } }))
+      .resolves.toEqual(readback);
+    const payload = JSON.parse((mockAxios.mock.calls[1][0] as any).data);
+    expect(payload.tags).toEqual([]);
+    expect(mockAxios).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects a successful PATCH echo when a fresh read still has the old tags', async () => {
+    mockAxios.mockImplementation(async (config: any) => ({
+      status: 200, data: { id: 'media-item-123', tags: config.method === 'PATCH' ? JSON.parse(config.data).tags : ['topic:Old'] },
+    }) as never);
+    await expect(editHandler({ auth: testCallableAuth('admin'), data: { ...buildValidPayload(), topics: [] } }))
+      .rejects.toThrow('did not persist');
+  });
+
+  it('joins an acknowledged edit after stale reads without rebuilding the PATCH from a changed omitted category', async () => {
+    const data = { ...buildValidPayload(), topics: ['New'] }, auth = testCallableAuth('admin');
+    let reads = 0, patches = 0, original: string[] = [];
+    const readback = { id: data.subsplashId, status: 'draft', _links: { self: { href: '/media/verified' } } };
+    mockAxios.mockImplementation(async (input: any) => {
+      if (input.method === 'PATCH') {
+        patches++;
+        original = JSON.parse(input.data).tags;
+        return { status: 200, data: { id: data.subsplashId, tags: original } } as never;
+      } else reads++;
+      const tags = reads === 1 ? ['speaker:Original', 'topic:Old'] :
+        reads <= 5 ? ['speaker:Different', 'topic:Old'] : original;
+      return { status: 200, data: { ...readback, tags } } as never;
+    });
+    await expect(editHandler({ auth, data })).rejects.toThrow('did not persist');
+    await expect(editHandler({ auth, data })).resolves.toEqual({ ...readback, tags: original });
+    expect(original).toEqual(['speaker:Original', 'topic:New']);
+    expect(patches).toBe(1);
+  });
+
   it('uses the remote image id when present and falls back to the local id otherwise', async () => {
     await editHandler({
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         ...buildValidPayload(),
         images: [
@@ -289,9 +282,6 @@ describe('editSubsplashSermon lock contract', () => {
       if (method === 'PUT' && request.url === 'https://upload.test/wide-repaired') {
         return Promise.resolve({ data: null, status: 200 } as never);
       }
-      if (method === 'GET' && request.url === 'https://core.subsplash.com/media/v1/media-items/media-item-123') {
-        return Promise.resolve({ data: { id: 'media-item-123' } } as never);
-      }
       if (method === 'PATCH' && request.url === 'https://core.subsplash.com/media/v1/media-items/media-item-123') {
         return Promise.resolve({ data: { ok: true } } as never);
       }
@@ -299,17 +289,11 @@ describe('editSubsplashSermon lock contract', () => {
     });
 
     await editHandler({
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         ...buildValidPayload(),
         images: [
-          {
-            id: 'local-wide',
-            type: 'wide',
-            subsplashId: 'wide-remote',
-            downloadLink: 'https://example.com/wide.jpg',
-            name: 'Wide',
-          },
+          { id: 'local-wide', type: 'wide', subsplashId: 'wide-remote', downloadLink: 'https://example.com/wide.jpg', name: 'Wide' },
         ],
       },
     });

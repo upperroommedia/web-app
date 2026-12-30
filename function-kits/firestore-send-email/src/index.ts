@@ -1,3 +1,5 @@
+import { assertLegacyEmailTransportAllowed, emailCaptureProfile } from './temporal/capture';
+import { randomUUID } from 'node:crypto';
 /**
  * Copyright 2019 Google LLC
  *
@@ -29,6 +31,10 @@ import * as nodemailer from "nodemailer";
 import { expr } from "firebase-functions/params";
 import { setGlobalOptions } from "firebase-functions/v2/options";
 import { migratedOptions } from "./system-options";
+import { assertLegacyEmailRelease, assertNewLegacyEmailClaim } from "./temporal/release";
+import { secureMailOptions } from "./temporal/secure-options";
+import { enqueueTemporalEmail } from "./temporal/ingress";
+import { getEmailExpireAt as getExpireAt, getEmailExpiryPolicy } from "./temporal/expiry";
 
 const systemOptions = migratedOptions();
 setGlobalOptions(systemOptions);
@@ -111,35 +117,10 @@ function validateFieldArray(field: string, array?: string[]) {
   }
 }
 
-function getExpireAt(startTime: Timestamp) {
-  const now = startTime.toDate();
-  const value = config.TTLExpireValue;
-  switch (config.TTLExpireType) {
-    case "hour":
-      now.setHours(now.getHours() + value);
-      break;
-    case "day":
-      now.setDate(now.getDate() + value);
-      break;
-    case "week":
-      now.setDate(now.getDate() + value * 7);
-      break;
-    case "month":
-      now.setMonth(now.getMonth() + value);
-      break;
-    case "year":
-      now.setFullYear(now.getFullYear() + value);
-      break;
-    default:
-      // Optionally handle unknown types
-      throw new Error(`Unknown TTLExpireType: ${config.TTLExpireType}`);
-  }
-  return Timestamp.fromDate(now);
-}
 
 async function deliver(ref: DocumentReference): Promise<void> {
-  // Fetch the Firestore document
-  const snapshot = await ref.get();
+  // Fetch and fence ownership before preparing any SMTP side effect.
+  const snapshot = await db.runTransaction(async tx => {await assertLegacyEmailRelease(tx, db); return tx.get(ref);});
   if (!snapshot.exists) {
     return;
   }
@@ -154,11 +135,13 @@ async function deliver(ref: DocumentReference): Promise<void> {
   logs.attemptingDelivery(ref);
 
   // Prepare the Firestore document for delivery updates
+  let smtpStarted = false, smtpAcknowledged = false;
   const update = {
     "delivery.attempts": FieldValue.increment(1),
     "delivery.endTime": FieldValue.serverTimestamp(),
     "delivery.error": null,
     "delivery.leaseExpireTime": null,
+    "delivery.smtpSubmissionState": "not_submitted",
   };
 
   try {
@@ -191,9 +174,30 @@ async function deliver(ref: DocumentReference): Promise<void> {
       ipPoolName: payload.sendGrid?.ipPoolName,
     };
 
-    logs.info("Sending queued email", { documentPath: ref.path });
-    const result = (await transport.sendMail(mailOptions)) as any;
+    const securedOptions = secureMailOptions(mailOptions);
 
+    // Template/UID preparation may wait on Firestore. Recheck the actual owner,
+    // delivery lease and document immediately before starting non-idempotent SMTP.
+    const stillOwns = await db.runTransaction(async tx => {
+      await assertLegacyEmailRelease(tx, db);
+      const current = await tx.get(ref);
+      const delivery = current.data()?.delivery as Delivery & {orchestrator?: string; smtpClaimId?: string; smtpSubmissionState?: string};
+      if (!current.exists || !delivery || delivery.state !== "PROCESSING" || delivery.orchestrator === "temporal" || delivery.leaseExpireTime?.toMillis() !== snapshot.data().delivery.leaseExpireTime?.toMillis()) return false;
+      if (!delivery.smtpClaimId || delivery.smtpClaimId !== snapshot.data().delivery.smtpClaimId || delivery.smtpSubmissionState !== "not_submitted") return false;
+      if (!delivery.leaseExpireTime || delivery.leaseExpireTime.toMillis() < Date.now()) {
+        tx.update(ref, {"delivery.state": "ERROR", "delivery.error": "Lease expired before SMTP submission.", "delivery.endTime": FieldValue.serverTimestamp()});
+        return false;
+      }
+      tx.update(ref, {"delivery.smtpSubmissionState": "started", "delivery.smtpSubmissionStartedAt": FieldValue.serverTimestamp()});
+      return true;
+    });
+    if (!stillOwns) return;
+    logs.info("Sending queued email", { documentPath: ref.path });
+    smtpStarted = true;
+    const result = (await transport.sendMail(securedOptions)) as any;
+
+    smtpAcknowledged = true;
+    update["delivery.smtpSubmissionState"] = "accepted";
     const info: SendMailInfoLike = {
       messageId: result.messageId || null,
       sendgridQueueId: result.queueId || null,
@@ -211,18 +215,17 @@ async function deliver(ref: DocumentReference): Promise<void> {
   } catch (e) {
     // Update Firestore document to indicate failure
     update["delivery.state"] = "ERROR";
+    update["delivery.smtpSubmissionState"] = smtpAcknowledged ? "accepted" : smtpStarted ? "unknown" : "not_submitted";
     update["delivery.error"] = e.toString();
     logs.deliveryError(ref, e);
   }
 
   // Update the Firestore document transactionally to allow retries (#48)
-  return db.runTransaction((transaction) => {
-    // We could check state here is still PROCESSING, but we don't
-    // since the email sending will have been attempted regardless of what the
-    // delivery state was at that point, so we just update the state to reflect
-    // the result of the last attempt so as to not potentially cause duplicate sends.
+  return db.runTransaction(async transaction => {
+    const current = await transaction.get(ref);
+    const delivery = current.data()?.delivery as Delivery & {orchestrator?: string; smtpClaimId?: string; smtpSubmissionState?: string};
+    if (!current.exists || !delivery || delivery.orchestrator === "temporal" || (delivery.state !== "PROCESSING" && !(delivery.state === "ERROR" && delivery.smtpSubmissionState === "unknown")) || delivery.smtpClaimId !== snapshot.data().delivery.smtpClaimId || delivery.leaseExpireTime?.toMillis() !== snapshot.data().delivery.leaseExpireTime?.toMillis()) return;
     transaction.update(ref, update);
-    return Promise.resolve();
   });
 }
 
@@ -238,6 +241,8 @@ async function processWrite(
   // changed while the transaction was inflight.
   if (change.after.exists) {
     const payloadAfter = change.after.data() as QueuePayload;
+    // Once admitted, the durable receipt owns delivery even during a flag rollback.
+    if ((payloadAfter.delivery as Delivery & {orchestrator?: string})?.orchestrator === "temporal") return;
     // The email has already been delivered, so we don't need to do anything.
     if (
       payloadAfter &&
@@ -257,15 +262,20 @@ async function processWrite(
     }
   }
 
-  const shouldAttemptDelivery = await db.runTransaction<boolean>(
+  const decision = await db.runTransaction<{
+    attemptDelivery: boolean;
+    publish?: () => Promise<unknown>;
+  }>(
     async (transaction) => {
       const snapshot = await transaction.get(ref);
       // Record no longer exists, so no need to attempt delivery.
       if (!snapshot.exists) {
-        return false;
+        return {attemptDelivery: false};
       }
 
+      await assertLegacyEmailRelease(transaction, db);
       const payload = snapshot.data() as QueuePayload;
+      if ((payload.delivery as Delivery & {orchestrator?: string})?.orchestrator === "temporal") return {attemptDelivery: false};
 
       // We expect the payload to contain a message object describing the email
       // to be sent, or a template, or a SendGrid template.
@@ -276,7 +286,7 @@ async function processWrite(
         typeof payload.sendGrid !== "object"
       ) {
         logs.invalidMessage(payload.message);
-        return false;
+        return {attemptDelivery: false};
       }
 
       // The record has most likely just been created by a client, so we need to
@@ -297,29 +307,23 @@ async function processWrite(
         // don't want to do it in this transaction. Since the transaction will
         // update the record again the cloud function will be triggered again
         // and delivery will be attempted at that point.
-        return false;
+        return {attemptDelivery: false};
       }
 
       const state = payload.delivery.state;
       // The email has already been delivered, so we don't need to do anything.
       if (state === "SUCCESS") {
-        await events.recordSuccessEvent(change);
-        return false;
+        return {attemptDelivery: false, publish: () => events.recordSuccessEvent(change)};
       }
 
       // The email has previously failed to be delivered, so we can't do anything.
       if (state === "ERROR") {
-        await events.recordErrorEvent(change, payload, payload.delivery.error);
-        return false;
+        return {attemptDelivery: false, publish: () => events.recordErrorEvent(change, payload, payload.delivery.error)};
       }
 
       if (state === "PROCESSING") {
-        await events.recordProcessingEvent(change);
-        if ((!payload.delivery.leaseExpireTime || payload.delivery.leaseExpireTime.toMillis() < Date.now())) {
-          const error = "Message processing lease expired.";
-
-          /** Send error event */
-          await events.recordErrorEvent(change, payload, error);
+        const expired = !payload.delivery.leaseExpireTime || payload.delivery.leaseExpireTime.toMillis() < Date.now();
+        if (expired) {
 
           // The lease has expired, so we should not attempt to deliver the email again,
           // but we set the state to ERROR so clients can see that the email failed.
@@ -328,36 +332,61 @@ async function processWrite(
             // Keeping error to avoid any breaking changes in the next minor update.
             // Error to be removed for the next major release.
             "delivery.error": "Message processing lease expired.",
+            "delivery.smtpSubmissionState": (payload.delivery as Delivery & {smtpSubmissionState?: string}).smtpSubmissionState === "not_submitted" ? "not_submitted" : "unknown",
           });
         }
-        // Already being processed, so we don't need to do anything.
-        return false;
+        // Return only the winning attempt's event plan; retries publish nothing.
+        return {attemptDelivery: false, publish: async () => {
+          await events.recordProcessingEvent(change);
+          if (expired) await events.recordErrorEvent(change, payload, "Message processing lease expired.");
+        }};
       }
 
       if (state === "PENDING" || state === "RETRY") {
+        const submission = (payload.delivery as Delivery & {smtpSubmissionState?: string}).smtpSubmissionState;
+        if ((submission && submission !== "not_submitted") || (!submission && (state === "RETRY" || (payload.delivery.attempts || 0) > 0)))
+          throw new Error("EMAIL_SMTP_OUTCOME_REQUIRES_REVIEW");
+        await assertNewLegacyEmailClaim(transaction, db, snapshot, config.mailCollection);
         const eventFn =
           state === "PENDING"
             ? events.recordPendingEvent
             : events.recordRetryEvent;
-        await eventFn(change, payload);
 
         // We can attempt to deliver the email in these states, so we set the state to PROCESSING
         // and set a lease time to prevent delivery from being attempted forever.
         transaction.update(ref, {
           "delivery.state": "PROCESSING",
+          "delivery.smtpClaimId": randomUUID(),
+          "delivery.smtpSubmissionState": "not_submitted",
           "delivery.leaseExpireTime": Timestamp.fromMillis(Date.now() + deliveryLeaseMillis),
         });
-        return true;
+        return {attemptDelivery: true, publish: () => eventFn(change, payload)};
       }
 
       // We don't know what the state is, so we can't do anything. This should never happen.
-      return false;
+      return {attemptDelivery: false};
     }
   );
 
-  if (shouldAttemptDelivery) {
-    await deliver(ref);
+  // Firestore can rerun the callback. Only its committed result may publish.
+  // Handler retries can still lose or duplicate publications; SMTP is not atomic with Eventarc.
+  let publicationFailed = false;
+  let publicationError: unknown;
+  try {
+    await decision.publish?.();
+  } catch (error) {
+    publicationFailed = true;
+    publicationError = error;
   }
+  try {
+    // A failed event must not strand a newly committed PROCESSING claim unsent.
+    if (decision.attemptDelivery) await deliver(ref);
+  } catch (deliveryError) {
+    if (publicationFailed)
+      throw Object.assign(new Error("Email publication and delivery both failed"), {errors: [publicationError, deliveryError]});
+    throw deliveryError;
+  }
+  if (publicationFailed) throw publicationError;
 }
 
 export const processQueue = onDocumentWritten(
@@ -374,6 +403,23 @@ export const processQueue = onDocumentWritten(
   },
   async (event) => {
     if (!event.data) return;
+    const authoritativeApp = getApps()[0] ?? initializeApp();
+    const authoritativeDb = getFirestore(authoritativeApp, config.database);
+    emailCaptureProfile(authoritativeApp.options.projectId);
+    if (process.env.TASK_ORCHESTRATOR_EMAILS === "temporal") {
+      if (!event.data.after.exists) return;
+      const app = getApps()[0] ?? initializeApp();
+      const projectId = app.options.projectId || process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT;
+      if (!projectId) throw new Error("Email orchestration project is missing");
+      await enqueueTemporalEmail(getFirestore(app, config.database), event.data.after.ref.path, projectId,
+        config.TTLExpireType && config.TTLExpireType !== "never" ? getExpireAt : undefined, getEmailExpiryPolicy());
+      return;
+    }
+    if (event.data.after.data()?.delivery?.orchestrator === "temporal") return;
+    const app = getApps()[0] ?? initializeApp();
+    const ownershipDb = getFirestore(app, config.database);
+    await ownershipDb.runTransaction(tx => assertLegacyEmailRelease(tx, ownershipDb));
+    assertLegacyEmailTransportAllowed(app.options.projectId);
     await initialize();
     logs.start();
 

@@ -1,3 +1,6 @@
+import { readYouTubeRenderTarget } from './temporal/youtube-render-target';
+import { tmpdir } from 'node:os';
+import { prepareLegacyMediaAdmission } from '@upperroom/orchestration/legacy-media-execution';
 import {
   sentryEnabled,
   sentryEnvironment,
@@ -5,20 +8,26 @@ import {
   sentryRelease,
   sentryTracesSampleRate,
 } from './instrument';
-import { readBacklogEditDelivery, updateUnreservedAudioDocument, type BacklogEditDelivery } from './mosesBacklogRecovery';
+import { hostIsolationEnabled } from './host/resources';
+import { runIsolatedLegacyWork, runIsolatedHostCanary } from './host/isolated';
+import { createHetznerAcquisitionRouter } from './temporal/hetzner-acquisition-http';
 import express, { Request } from 'express';
+import {
+  authenticateNativeMediaCaller,
+  assertBoundNativeMediaTask,
+  nativeCallerConfiguration,
+} from './legacyMediaIngress';
+import { withNativeMediaHttpExecution, pinOriginalLegacySourceBucket } from './legacyMediaHttp';
 import { createProviderRelayRouter } from './providerRelay';
 import { rateLimit } from 'express-rate-limit';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import * as Sentry from '@sentry/node';
 import { executeWithTimeout, getAudioSource, getFFmpegPath, logMemoryUsage, validateAddIntroOutroData } from './utils';
 import { ProcessAudioInputType, sermonStatusType, uploadStatus, sermonStatus } from './types';
 import { isAxiosError } from 'axios';
 import { isMissingSermonDocumentError, isProcessAudioAlreadyRunningError, processAudio } from './processAudio';
-import { MosesUnavailable, mosesOnly, readMosesGuestAudioConfig } from './mosesGuestAudio';
 import { CancelToken } from './CancelToken';
-import { reconcileMosesRecovery } from './mosesDeferredRecovery';
-import { readVerifiedMosesPilotIntentNonce, RecoveryReceiptUnavailable, verifyMosesRecoveryDelivery, type VerifiedMosesRecoveryDelivery } from './mosesGuestTaskIdentity';
 import { firestoreAdminSermonConverter } from './firestoreAdminDataConverter';
 import { TIMEOUT_SECONDS } from './consts';
 import firebaseAdmin from './firebaseAdmin';
@@ -36,25 +45,18 @@ import { toYouTubeAlertCode, type YouTubeFailureClass } from './youtubeExtractio
 import {
   cleanupDeletedSermonProcessAudioState,
   completeProcessAudioFailure,
-  settleMosesAttempt,
   completeProcessAudioSuccess,
   deferYouTubeRequestForAuthentication,
   deferPostLiveArchiveYouTubeRequest,
   extractCloudTaskId,
   getYouTubeQueueScopeDiagnostics,
-  hasMosesBacklogFence,
-  ReservedBacklogDelivery,
   releaseYouTubeAuthAlertReservation,
   resumeDeferredYouTubeQueueOnStartup,
 } from './processAudioQueueStore';
 import type { BrowserFallbackErrorResponse } from '@upperroom/contracts/browserFallback';
 import { getProcessAudioConcurrencyConfig } from './concurrency';
 import { shouldCaptureProcessAudioFailure } from './processAudioFailureReporting';
-import {
-  getYouTubeFailureDisposition,
-  type StoredProcessAudioRequestState,
-  type YouTubeAcquisitionEvidence,
-} from '@upperroom/contracts/processAudioQueue';
+import { getYouTubeFailureDisposition, type YouTubeAcquisitionEvidence } from '@upperroom/contracts/processAudioQueue';
 import {
   buildYouTubeReadinessSnapshot,
   clampYouTubeMediaByteCanaryIntervalMs,
@@ -260,15 +262,29 @@ logger.info('Loading storage, realtimeDB and firestore');
 const bucket = firebaseAdmin.storage().bucket();
 const realtimeDB = firebaseAdmin.database();
 const db = firebaseAdmin.firestore();
-
-function shouldRecoverOrphanedHetznerStateOnStartup(): boolean {
-  if (runtimeProfile !== 'hetzner') {
-    return false;
-  }
-
-  const explicit = process.env.PROCESS_AUDIO_RECOVER_ORPHANED_STATE_ON_STARTUP?.trim().toLowerCase();
-  return !['0', 'false', 'no'].includes(explicit || '');
-}
+const temporalYouTubeRenderMode = process.env.PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER || 'off';
+const temporalYouTubeRenderTarget = readYouTubeRenderTarget(process.env.PROCESS_AUDIO_TEMPORAL_YOUTUBE_RENDER_TARGET);
+if (
+  !['off', 'verify', 'enabled'].includes(temporalYouTubeRenderMode) ||
+  (temporalYouTubeRenderTarget === 'moses' && temporalYouTubeRenderMode === 'off') ||
+  (temporalYouTubeRenderMode !== 'off' &&
+    (runtimeProfile !== 'hetzner' || firebaseAdmin.app().options.projectId !== 'urm-app-staging'))
+)
+  throw new Error('Temporal YouTube rendering requires an enabled or verification staging render host.');
+const temporalYouTubeRenderEnabled = temporalYouTubeRenderMode === 'enabled';
+const temporalYouTubeRuntimeId = temporalYouTubeRenderEnabled ? randomUUID() : undefined;
+const legacyYouTubeWorkEnabled = temporalYouTubeRenderMode === 'off';
+app.use(
+  '/internal/temporal/youtube/acquisitions',
+  createHetznerAcquisitionRouter({
+    firestore: db,
+    auth: firebaseAdmin.auth(),
+    bucket,
+    renderEnabled: temporalYouTubeRenderEnabled,
+    runtimeId: temporalYouTubeRuntimeId,
+    renderTarget: temporalYouTubeRenderTarget,
+  })
+);
 
 async function readPersistedYouTubeMediaByteCanaries(): Promise<{
   guest: YouTubeMediaByteCanaryDiagnostic;
@@ -310,6 +326,7 @@ async function reconcileFromFreshAuthenticatedCanary(
   report: YouTubeMediaByteCanaryReport,
   operation: string
 ): Promise<void> {
+  if (!legacyYouTubeWorkEnabled) return;
   await recoverDeferredYouTubeAfterCanary(
     report,
     (generation) =>
@@ -328,14 +345,27 @@ async function executeYouTubeMediaByteCanary(
   scope: YouTubeMediaByteCanaryReport['scope']
 ): Promise<{ report: YouTubeMediaByteCanaryReport; committed: boolean }> {
   return youtubeMediaByteCanaryExecution.run(async () => {
-    if (!youtubeProcessingEnabled || runtimeProfile !== 'hetzner' || !ytdlpPath) {
+    if (temporalYouTubeRenderEnabled || !youtubeProcessingEnabled || runtimeProfile !== 'hetzner' || !ytdlpPath) {
       throw new Error('YouTube media-byte canaries are available only on the Hetzner YouTube worker.');
     }
     const operation = scope === 'guest' ? 'youtube-guest-media-canary' : 'youtube-auth-media-canary';
-    const report =
-      scope === 'guest'
-        ? await runGuestYouTubeMediaByteCanary(ytdlpPath, realtimeDB, createContext(undefined, operation))
-        : await runAuthenticatedYouTubeMediaByteCanary(ytdlpPath, realtimeDB, createContext(undefined, operation));
+    const projectId = firebaseAdmin.app().options.projectId;
+    if (hostIsolationEnabled(runtimeProfile) && projectId !== 'urm-app' && projectId !== 'urm-app-staging')
+      throw new Error('Host project unconfirmed');
+    const report = hostIsolationEnabled(runtimeProfile)
+      ? await runIsolatedHostCanary({
+          projectId: projectId as 'urm-app' | 'urm-app-staging',
+          scope,
+          ctx: createContext(undefined, operation),
+        })
+      : scope === 'guest'
+      ? await runGuestYouTubeMediaByteCanary(ytdlpPath, realtimeDB, createContext(undefined, operation))
+      : await runAuthenticatedYouTubeMediaByteCanary(
+          ytdlpPath,
+          realtimeDB,
+          createContext(undefined, operation),
+          temporalYouTubeRenderMode === 'verify'
+        );
     if (report.scope !== scope) {
       throw new Error(`YouTube media-byte canary returned scope ${report.scope}; expected ${scope}.`);
     }
@@ -473,146 +503,12 @@ function startDeferredYouTubeAuthReconciler(): void {
   interval.unref?.();
 }
 
+/** Legacy Cloud Tasks retry their immutable admission after the existing mutex expires.
+ * Startup must never clear shared Temporal progress, locks, or canonical sermon state.
+ * Uncertain historical records require the audited release reconciliation tooling.
+ */
 async function recoverOrphanedHetznerProcessAudioStateOnStartup(): Promise<void> {
-  if (!shouldRecoverOrphanedHetznerStateOnStartup()) {
-    return;
-  }
-
-  const startupLogger = createLoggerWithContext(createContext(undefined, 'startup-recovery'));
-  startupLogger.info('Scanning for orphaned process-audio state after worker startup');
-
-  const [locksSnapshot, requestsSnapshot, progressSnapshot] = await Promise.all([
-    realtimeDB.ref('processAudioLocks').get(),
-    realtimeDB.ref('processAudioRequests').get(),
-    realtimeDB.ref('addIntroOutro').get(),
-  ]);
-
-  const lockEntries = (locksSnapshot.val() as Record<string, unknown> | null) ?? {};
-  const requestEntries = (requestsSnapshot.val() as Record<string, StoredProcessAudioRequestState> | null) ?? {};
-  const progressEntries = (progressSnapshot.val() as Record<string, unknown> | null) ?? {};
-  const sermonIds = new Set<string>([
-    ...Object.keys(lockEntries),
-    ...Object.keys(requestEntries),
-    ...Object.keys(progressEntries),
-  ]);
-
-  if (sermonIds.size === 0) {
-    startupLogger.info('No orphaned process-audio state found on startup');
-    return;
-  }
-
-  let recoveredCount = 0;
-
-  for (const sermonId of sermonIds) {
-    const requestState = requestEntries[sermonId];
-    const hasRunningRequest = !!requestState?.runningRequestId;
-    const hasLock = sermonId in lockEntries;
-    const hasProgress = sermonId in progressEntries;
-
-    if (!hasRunningRequest && !hasLock && !hasProgress) {
-      continue;
-    }
-
-    recoveredCount += 1;
-    startupLogger.warn('Recovering orphaned process-audio state after restart', {
-      sermonId,
-      runningRequestId: requestState?.runningRequestId ?? null,
-      runningTaskId: requestState?.runningTaskId ?? null,
-      runningAt: requestState?.runningAt ?? null,
-      hasLock,
-      hasProgress,
-    });
-
-    const updates: Array<Promise<unknown>> = [
-      realtimeDB
-        .ref(`processAudioLocks/${sermonId}`)
-        .remove()
-        .catch((error) => {
-          startupLogger.error('Failed to remove orphaned process-audio lock', {
-            sermonId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }),
-      realtimeDB
-        .ref(`addIntroOutro/${sermonId}`)
-        .remove()
-        .catch((error) => {
-          startupLogger.error('Failed to remove orphaned process progress node', {
-            sermonId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }),
-    ];
-
-    if (requestState) {
-      updates.push(
-        realtimeDB
-          .ref(`processAudioRequests/${sermonId}`)
-          .set({
-            ...requestState,
-            runningRequestId: null,
-            runningTaskId: null,
-            runningRequestVersion: null,
-            runningAt: null,
-            updatedAt: new Date().toISOString(),
-          } satisfies StoredProcessAudioRequestState)
-          .catch((error) => {
-            startupLogger.error('Failed to clear orphaned process-audio request state', {
-              sermonId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          })
-      );
-    }
-
-    updates.push(
-      db
-        .collection('sermons')
-        .withConverter(firestoreAdminSermonConverter)
-        .doc(sermonId)
-        .get()
-        .then(async (snapshot) => {
-          if (!snapshot.exists) {
-            return;
-          }
-          const sermon = snapshot.data();
-          if (sermon?.status?.audioStatus !== sermonStatusType.PROCESSING) {
-            return;
-          }
-          await snapshot.ref.update({
-            status: {
-              ...sermon.status,
-              audioStatus: sermonStatusType.ERROR,
-              message: 'Audio processing was interrupted during worker restart. Retry required.',
-            },
-          });
-        })
-        .catch((error) => {
-          startupLogger.error('Failed to mark sermon as interrupted after startup recovery', {
-            sermonId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        })
-    );
-
-    await Promise.all(updates);
-  }
-
-  const { authenticated: authenticatedCanary } = await readPersistedYouTubeMediaByteCanaries();
-  const deferredQueueRecovery = isAuthenticatedCanaryEligibleForRecovery(authenticatedCanary)
-    ? await resumeDeferredYouTubeQueueOnStartup({
-        database: realtimeDB,
-        ctx: createContext(undefined, 'startup-recovery'),
-        authenticatedRecoveryGeneration: authenticatedCanary.checkedAt,
-      })
-    : { resumed: false, nextProbeSermonId: null, deferredRemaining: 0 };
-
-  startupLogger.info('Completed orphaned process-audio startup recovery', {
-    recoveredCount,
-    deferredQueueResumed: deferredQueueRecovery.resumed,
-    deferredQueueNextProbeSermonId: deferredQueueRecovery.nextProbeSermonId,
-    deferredQueueRemaining: deferredQueueRecovery.deferredRemaining,
-  });
+  return;
 }
 
 // Log Firestore connection details after initialization
@@ -658,8 +554,10 @@ const startupRecoveryPromise = recoverOrphanedHetznerProcessAudioStateOnStartup(
   })
   .finally(() => {
     startupRecoverySettled = true;
-    startDeferredYouTubeAuthReconciler();
-    startYouTubeMediaByteCanaryScheduler();
+    if (legacyYouTubeWorkEnabled) {
+      startDeferredYouTubeAuthReconciler();
+      startYouTubeMediaByteCanaryScheduler();
+    }
   });
 void startupRecoveryPromise;
 
@@ -679,7 +577,44 @@ app.get('/', (req, res) => {
   `);
 });
 
-app.get(['/healthz', '/internal/audio-health'], async (req, res) => {
+app.get('/healthz', async (req, res) => {
+  const releaseChallenge = req.query.releaseChallenge;
+  if (releaseChallenge !== undefined) {
+    res.set('Cache-Control', 'no-store');
+    if (!temporalYouTubeRenderEnabled) {
+      res.sendStatus(404);
+      return;
+    }
+    if (typeof releaseChallenge !== 'string' || !/^[a-f0-9]{64}$/.test(releaseChallenge)) {
+      res.sendStatus(400);
+      return;
+    }
+    if (temporalYouTubeRenderTarget === 'moses') {
+      try {
+        const { reserveMediaWorkspace } = await import('./temporal/resources');
+        const release = await reserveMediaWorkspace(tmpdir());
+        release();
+      } catch {
+        res.sendStatus(503);
+        return;
+      }
+    }
+    res.status(200).json({
+      ok: true,
+      service: 'process-audio',
+      releaseChallenge,
+      temporalYouTubeRenderPinProtocol: 1,
+      temporalYouTubeRenderMode,
+      temporalYouTubeRenderTarget,
+      ...(temporalYouTubeRenderTarget === 'moses' ? { temporalYouTubeGuestOnly: true } : {}),
+      temporalYouTubeRuntimeId,
+      sentryEnabled,
+      sentryEnvironment,
+      sentryRelease,
+    });
+    return;
+  }
+
   const youtubeBrowserAuthHealth = youtubeProcessingEnabled ? await getYouTubeBrowserAuthHealth() : null;
 
   res.status(200).json({
@@ -687,9 +622,10 @@ app.get(['/healthz', '/internal/audio-health'], async (req, res) => {
     service: 'process-audio',
     revision: process.env.K_REVISION || 'local',
     runtimeProfile,
-    youtubeProcessingEnabled: youtubeProcessingEnabled || mosesOnly(),
-    mosesOnly: mosesOnly(),
-    mosesConfigured: !!readMosesGuestAudioConfig(),
+    temporalYouTubeRenderMode,
+    temporalYouTubeRenderTarget,
+    temporalYouTubeRuntimeId,
+    youtubeProcessingEnabled,
     sentryEnabled,
     sentryEnvironment,
     sentryRelease: sentryRelease ?? null,
@@ -706,7 +642,9 @@ app.get(['/healthz', '/internal/audio-health'], async (req, res) => {
     poTokenProviderConfigured: youtubeProcessingEnabled && !!process.env.YTDLP_POT_PROVIDER_BASE_URL,
     ytDlpJsRuntime: ytDlpJsRuntimeInfo?.runtime ?? null,
     ytDlpUseCookiesForPublicVideos: youtubeProcessingEnabled
-      ? process.env.YTDLP_USE_COOKIES_FOR_PUBLIC_VIDEOS || 'false'
+      ? temporalYouTubeRenderTarget === 'moses'
+        ? 'false'
+        : process.env.YTDLP_USE_COOKIES_FOR_PUBLIC_VIDEOS || 'false'
       : null,
     ytDlpSleepRequestsSeconds,
     ytDlpSleepIntervalSeconds,
@@ -937,7 +875,10 @@ app.get('/readyz', async (req, res) => {
   }
 });
 
-app.post('/process-audio', processAudioRateLimit, async (request: Request<{}, {}, { data: ProcessAudioInputType }>, res) => {
+const legacyProcessAudioHandler = async (
+  request: Request<{}, {}, { data: ProcessAudioInputType }>,
+  res: express.Response
+) => {
   const timeoutMillis = (TIMEOUT_SECONDS - 30) * 1000; // 30s less than timeoutSeconds
   const data = request.body?.data;
 
@@ -967,505 +908,524 @@ app.post('/process-audio', processAudioRateLimit, async (request: Request<{}, {}
 
   const audioSource = getAudioSource(data);
   const taskId = extractCloudTaskId(request.headers['x-cloudtasks-taskname']);
-  const docRef = db.collection('sermons').withConverter(firestoreAdminSermonConverter).doc(data.id);
-  const sermonStatus: sermonStatus = {
-    subsplash: uploadStatus.NOT_UPLOADED,
-    soundCloud: uploadStatus.NOT_UPLOADED,
-    audioStatus: sermonStatusType.PROCESSING,
-  };
-
-  const recoveryNamed = request.headersDistinct['x-cloudtasks-taskname']?.some((name) => name.split('/').pop()?.startsWith('mr-'));
-  let recovery: VerifiedMosesRecoveryDelivery | undefined;
-  if (recoveryNamed) {
-    try {
-      recovery = await verifyMosesRecoveryDelivery(request.body, request.headersDistinct, process.env, undefined,
-        async path => (await realtimeDB.ref(path).get()).val());
-    } catch (error) {
-      res.status(error instanceof RecoveryReceiptUnavailable ? 503 : 403).json({ reason: 'recovery_unconfirmed' });
-      return;
-    }
-  }
-  if (recoveryNamed && (!recovery || !youtubeProcessingEnabled)) {
-    res.status(403).json({ reason: 'invalid_recovery_delivery' });
-    return;
-  }
-  let edit: BacklogEditDelivery | undefined;
-  const stopReservedDelivery = async (admitEdit = false): Promise<boolean> => {
-    try {
-      if (!(await hasMosesBacklogFence(realtimeDB, data.id))) return false;
-      if (admitEdit) {
-        const delivery = await readBacklogEditDelivery(realtimeDB, docRef, request.body, request.headersDistinct);
-        if (delivery === 'settled') {
-          res.status(200).send();
-          return true;
-        }
-        edit = delivery;
-        if (edit) return false;
-      }
-      res.status(202).json({ skipped: true, reason: 'reserved_audio_recovery' });
-    } catch {
-      res.status(503).json({ reason: 'audio_ownership_unconfirmed' });
-    }
-    return true;
-  };
-  if (!recovery && await stopReservedDelivery(true)) return;
-
-  const exclusive = audioSource.type === 'YouTubeUrl' && mosesOnly();
-  if (exclusive && (!taskId || !readMosesGuestAudioConfig())) {
-    log.error('Missing Cloud Tasks identity or Moses configuration', { taskId });
-    res.status(503).json({ reason: 'moses_configuration' });
-    return;
-  }
-  if (audioSource.type === 'YouTubeUrl' && !youtubeProcessingEnabled && !exclusive) {
-    const message = 'This process-audio runtime only supports storage-backed audio processing.';
-    log.error('Rejected unsupported YouTube request for storage-only runtime', {
-      runtimeProfile,
-      runtimeHost,
-      runtimeEnv,
-      taskId,
+  const existingRequest = await realtimeDB.ref(`processAudioRequests/${data.id}`).get();
+  assertBoundNativeMediaTask(data, taskId, existingRequest.exists() ? existingRequest.val() : null);
+  if ('storageFilePath' in data) {
+    const [object] = await bucket.file(data.storageFilePath).getMetadata();
+    await prepareLegacyMediaAdmission({
+      firestore: db,
+      projectId: firebaseAdmin.app().options.projectId!,
+      payload: data,
+      existingAdmissionOnly: true,
+      configuredSourceBucket: bucket.name,
+      originalStorageSource: {
+        kind: 'storage',
+        bucket: object.bucket!,
+        path: object.name!,
+        generation: String(object.generation ?? ''),
+        timeCreated: object.timeCreated!,
+      },
     });
+  }
+  return await withNativeMediaHttpExecution(
+    { firestore: db, projectId: firebaseAdmin.app().options.projectId!, payload: data, taskId: taskId! },
+    res,
+    async (originalSource) => {
+      const sourceBucket = pinOriginalLegacySourceBucket(bucket, originalSource);
+      const docRef = db.collection('sermons').withConverter(firestoreAdminSermonConverter).doc(data.id);
+      const sermonStatus: sermonStatus = {
+        subsplash: uploadStatus.NOT_UPLOADED,
+        soundCloud: uploadStatus.NOT_UPLOADED,
+        audioStatus: sermonStatusType.PROCESSING,
+      };
 
-    try {
-      await completeProcessAudioFailure({
-        database: realtimeDB,
-        payload: data,
-        requestId: ctx.requestId,
-        taskId,
-      });
-    } catch (queueStateError) {
-      if (queueStateError instanceof ReservedBacklogDelivery) {
-        res.status(202).json({ skipped: true, reason: 'reserved_audio_recovery' });
+      if (audioSource.type === 'YouTubeUrl' && !youtubeProcessingEnabled) {
+        const message = 'This process-audio runtime only supports storage-backed audio processing.';
+        log.error('Rejected unsupported YouTube request for storage-only runtime', {
+          runtimeProfile,
+          runtimeHost,
+          runtimeEnv,
+          taskId,
+        });
+
+        try {
+          await completeProcessAudioFailure({
+            database: realtimeDB,
+            payload: data,
+            requestId: ctx.requestId,
+            taskId,
+          });
+        } catch (queueStateError) {
+          res.locals.legacySettlementFailed = true;
+          log.error('Failed to update process-audio queue state after unsupported request rejection', {
+            error: queueStateError instanceof Error ? queueStateError.message : String(queueStateError),
+          });
+        }
+
+        try {
+          await docRef.update({
+            status: {
+              ...sermonStatus,
+              audioStatus: sermonStatusType.ERROR,
+              message,
+            },
+          });
+        } catch (updateError) {
+          res.locals.legacySettlementFailed = true;
+          log.error('Failed to update document status after unsupported request rejection', { error: updateError });
+        }
+
+        res.status(409).json({ error: message });
         return;
       }
-      log.error('Failed to update process-audio queue state after unsupported request rejection', {
-        error: queueStateError instanceof Error ? queueStateError.message : String(queueStateError),
-      });
-    }
-
-    try {
-      await updateUnreservedAudioDocument(docRef, {
-        status: {
-          ...sermonStatus,
-          audioStatus: sermonStatusType.ERROR,
-          message,
-        },
-      });
-    } catch (updateError) {
-      log.error('Failed to update document status after unsupported request rejection', { error: updateError });
-    }
-
-    res.status(409).json({ error: message });
-    return;
-  }
-
-  try {
-    if (recovery && await reconcileMosesRecovery(realtimeDB, recovery, ctx.requestId, () => docRef.get(), bucket) === 'completed') {
-      res.status(200).send();
-      return;
-    }
-    const verifiedMosesPilotIntentNonce = !recovery && !edit && !('storageFilePath' in data) && !data.skipTranscode
-      ? await readVerifiedMosesPilotIntentNonce(audioSource, request.headersDistinct)
-      : undefined;
-    const cancelToken = new CancelToken();
-    const processAudioResult = await executeWithTimeout(
-      () =>
-        processAudio(
-          ytdlpPath ?? 'yt-dlp',
-          cancelToken,
-          bucket,
-          realtimeDB,
-          db,
-          audioSource,
-          docRef,
-          sermonStatus,
-          data.startTime,
-          data.duration,
-          data.deleteOriginal,
-          data.skipTranscode,
-          data.introUrl,
-          data.outroUrl,
-          ctx,
-          taskId,
-          verifiedMosesPilotIntentNonce,
-          recovery,
-          edit,
-          data
-        ),
-      cancelToken.cancel,
-      timeoutMillis
-    );
-    if (recovery) {
-      const outcome = await reconcileMosesRecovery(realtimeDB, recovery, ctx.requestId, () => docRef.get(), bucket);
-      if (outcome !== 'completed') throw new Error('Deferred audio recovery remains unconfirmed');
-      res.status(200).send();
-      return;
-    }
-    if (edit) {
-      res.status(200).send();
-      return;
-    }
-    if (processAudioResult.staleTask) {
-      log.info('Acknowledged superseded process-audio task', { taskId });
-      res.status(202).json({ skipped: true, reason: 'stale_task' });
-      return;
-    }
-    if (processAudioResult.youtubeSuccessfulAcquisitionAuthority) {
-      ctx.youtubeSuccessfulAcquisitionAuthority = processAudioResult.youtubeSuccessfulAcquisitionAuthority;
-    }
-    const completion = await completeProcessAudioSuccess({
-      database: realtimeDB,
-      payload: data,
-      requestId: ctx.requestId,
-      taskId,
-      ctx,
-      alreadyProcessed: processAudioResult.alreadyProcessed,
-      markSuccessorPending: () => updateUnreservedAudioDocument(docRef, { 'status.audioStatus': sermonStatusType.PENDING }),
-      verifiedMosesPilotIntentNonce,
-    }).catch((error: unknown) => {
-      if (!processAudioResult.alreadyProcessed || !verifiedMosesPilotIntentNonce) throw error;
-      // The audio was already complete. A failed queue read or write cannot establish which delivery owns it.
-      log.error('Could not confirm queue completion for an already-processed pilot', { taskId });
-      return 'unconfirmed' as const;
-    });
-    if (completion === 'unconfirmed') {
-      res.status(503).json({ reason: 'queue_completion_unconfirmed' });
-      return;
-    }
-    if (completion === 'stale') {
-      log.info('Acknowledged superseded process-audio task', { taskId });
-      res.status(202).json({ skipped: true, reason: 'stale_task' });
-      return;
-    }
-    log.info('Request completed successfully');
-    res.status(200).send();
-  } catch (e) {
-    if (edit) {
-      res.status(503).json({ reason: 'edited_audio_unconfirmed' });
-      return;
-    }
-    if (recovery) {
-      // The reserved row and its receipt retain custody. Never apply ordinary task failure/defer effects here.
-      log.warn('Deferred audio recovery remains held', { taskId });
-      res.status(503).json({ reason: 'recovery_unconfirmed' });
-      return;
-    }
-    if (e instanceof ReservedBacklogDelivery) {
-      res.status(202).json({ skipped: true, reason: 'reserved_audio_recovery' });
-      return;
-    }
-    if (await stopReservedDelivery()) return;
-    let message = 'Something Went Wrong';
-    if (isAxiosError(e)) {
-      // Check Axios errors first since AxiosError extends Error
-      message = e.message;
-    } else if (e instanceof Error) {
-      message = e.message;
-    }
-
-    if (isMissingSermonDocumentError(e)) {
-      log.warn(
-        'Sermon document disappeared before audio processing could begin; clearing queue state and skipping task',
-        {
-          sermonId: data.id,
-          documentPath: e.documentPath,
-          taskId,
-        }
-      );
 
       try {
-        await cleanupDeletedSermonProcessAudioState({
+        const cancelToken = new CancelToken();
+        const processAudioResult = await executeWithTimeout(
+          () =>
+            (hostIsolationEnabled(runtimeProfile)
+              ? runIsolatedLegacyWork({
+                  projectId: firebaseAdmin.app().options.projectId as 'urm-app' | 'urm-app-staging',
+                  data,
+                  bucketName: bucket.name,
+                  originalSource,
+                  taskId: taskId ?? null,
+                  ctx,
+                  cancelToken,
+                })
+              : processAudio(
+                  ytdlpPath ?? 'yt-dlp',
+                  cancelToken,
+                  bucket,
+                  realtimeDB,
+                  db,
+                  audioSource,
+                  docRef,
+                  sermonStatus,
+                  data.startTime,
+                  data.duration,
+                  data.deleteOriginal,
+                  data.skipTranscode,
+                  data.introUrl,
+                  data.outroUrl,
+                  ctx,
+                  taskId,
+                  sourceBucket
+                )
+            )
+              .catch((error) => {
+                cancelToken.cancel();
+                throw error;
+              })
+              .finally(() => cancelToken.waitForProcesses()),
+          cancelToken.cancel,
+          timeoutMillis
+        );
+        if (processAudioResult.youtubeSuccessfulAcquisitionAuthority) {
+          ctx.youtubeSuccessfulAcquisitionAuthority = processAudioResult.youtubeSuccessfulAcquisitionAuthority;
+        }
+        await completeProcessAudioSuccess({
           database: realtimeDB,
           payload: data,
           requestId: ctx.requestId,
           taskId,
           ctx,
+          alreadyProcessed: processAudioResult.alreadyProcessed,
         });
-      } catch (cleanupError) {
-        log.error('Failed to clear process-audio queue state for deleted sermon', {
-          error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
-          sermonId: data.id,
-          taskId,
-        });
-        res.status(500).json({ error: message });
-        return;
-      }
-
-      res.status(200).json({ skipped: true, reason: 'sermon_deleted' });
-      return;
-    }
-
-    if (isProcessAudioAlreadyRunningError(e)) {
-      log.info('Duplicate process-audio request detected while another request is already running', {
-        sermonId: data.id,
-        activeRequestId: e.activeRequestId,
-        lockAgeMs: e.lockAgeMs,
-        taskId,
-      });
-      res.status(exclusive ? 503 : 202).json({
-        active: true,
-        reason: 'already_running',
-        activeRequestId: e.activeRequestId,
-      });
-      return;
-    }
-
-    if (exclusive && taskId) {
-      // Temporary source availability and transfer failures keep their queued request. Only confirmed
-      // acquisition/processing failures spend the bounded Cloud Tasks retry budget.
-      const deferred = e instanceof MosesUnavailable;
-      const retryCount = Number(request.headers['x-cloudtasks-taskretrycount'] ?? 0);
-      try {
-        const outcome = await settleMosesAttempt({
-          database: realtimeDB, sermonId: data.id, taskId, requestId: ctx.requestId,
-          terminal: !deferred && retryCount >= 2,
-          writeStatus: async terminal => {
-            await updateUnreservedAudioDocument(docRef, {
-              'status.audioStatus': terminal ? sermonStatusType.ERROR : sermonStatusType.PENDING,
-              'status.message': terminal ? 'Moses could not process this video. Check the source and retry.' :
-                deferred ? e.message : 'Retrying audio processing',
-            });
-          },
-        });
-        const reason = deferred ? e.reason : 'processing_failed';
-        if (outcome === 'terminal') log.error('Moses processing failed', { sermonId: data.id, taskId, retryCount, reason });
-        else log.info('Moses delivery retained or superseded', { sermonId: data.id, taskId, outcome, reason });
-        // Offline work is durable in RTDB. Let the scheduler wake it when Moses is ready.
-        res.status(outcome === 'retry' && !deferred ? 503 : 200).json({ outcome, reason });
-      } catch {
-        log.error('Moses delivery settlement unconfirmed', { taskId });
-        res.status(503).json({ reason: 'settlement_unconfirmed' });
-      }
-      return;
-    }
-
-    const browserFallbackError = (e as Error & { browserFallbackError?: Partial<BrowserFallbackErrorResponse> })
-      ?.browserFallbackError;
-    const reportedAcquisitionEvidence = (
-      e as Error & {
-        youtubeAcquisitionEvidence?: YouTubeAcquisitionEvidence & {
-          terminalFailureClass?: 'account_required_content';
-          browserFallbackFailureClass?: string;
-        };
-      }
-    )?.youtubeAcquisitionEvidence;
-    const browserFallbackUnavailable =
-      browserFallbackError?.code === 'auth_required' || browserFallbackError?.code === 'session_unhealthy';
-    const youtubeAcquisitionEvidence =
-      audioSource.type === 'YouTubeUrl'
-        ? reportedAcquisitionEvidence ??
-          (browserFallbackUnavailable
-            ? {
-                attemptedModes: ['public_provider', 'cookie_provider'],
-                authenticatedFailureClass: 'browser_fallback_failed',
-                requiresAuthenticationRecovery: true,
-              }
-            : undefined)
-        : undefined;
-    const youtubeFailureDisposition = youtubeAcquisitionEvidence
-      ? getYouTubeFailureDisposition(youtubeAcquisitionEvidence)
-      : undefined;
-    const youtubeTerminalFailureClass = getTerminalYouTubeAcquisitionFailureClass(youtubeAcquisitionEvidence);
-    const youtubeFailureDispositionContext = youtubeTerminalFailureClass
-      ? { action: 'terminal', code: 'YOUTUBE_ACCOUNT_ACCESS_DENIED', retryable: false }
-      : youtubeFailureDisposition;
-    const youtubeFailureClass =
-      youtubeTerminalFailureClass ??
-      (youtubeAcquisitionEvidence?.requiresAuthenticationRecovery
-        ? youtubeAcquisitionEvidence.authenticatedFailureClass
-        : youtubeAcquisitionEvidence?.guestFailureClass);
-    const youtubeAlertCode = youtubeFailureClass
-      ? toYouTubeAlertCode(youtubeFailureClass as YouTubeFailureClass)
-      : null;
-
-    const captureProcessAudioException = (): void => {
-      Sentry.withScope((scope) => {
-        scope.setTag('route', 'process-audio');
-        scope.setTag('runtimeHost', runtimeHost);
-        scope.setTag('runtimeEnv', runtimeEnv);
-        scope.setTag('audioSourceType', audioSource.type);
-        if (youtubeAcquisitionEvidence) {
-          scope.setTag('youtube.attempted_modes', youtubeAcquisitionEvidence.attemptedModes.join(','));
-          scope.setTag('youtube.requires_auth_recovery', youtubeAcquisitionEvidence.requiresAuthenticationRecovery);
-          scope.setTag('youtube.guest_failure_class', youtubeAcquisitionEvidence.guestFailureClass ?? 'none');
-          scope.setTag(
-            'youtube.authenticated_failure_class',
-            youtubeAcquisitionEvidence.authenticatedFailureClass ?? 'none'
-          );
-          scope.setTag(
-            'youtube.failure_disposition',
-            youtubeTerminalFailureClass ? 'terminal' : youtubeFailureDisposition?.action ?? 'none'
-          );
-          scope.setTag('youtube.terminal_failure_class', youtubeTerminalFailureClass ?? 'none');
-          scope.setTag(
-            'youtube.dependency_scope',
-            youtubeFailureDisposition?.action === 'defer' ? youtubeFailureDisposition.dependencyScope : 'none'
-          );
+        log.info('Request completed successfully');
+        res.status(200).send();
+      } catch (e) {
+        let message = 'Something Went Wrong';
+        if (isAxiosError(e)) {
+          // Check Axios errors first since AxiosError extends Error
+          message = e.message;
+        } else if (e instanceof Error) {
+          message = e.message;
         }
-        scope.setContext('processAudio', {
-          sermonId: data.id,
-          requestId: ctx.requestId,
-          taskId: taskId ?? null,
-          audioSource: audioSource.source,
-          youtubeProcessingEnabled,
+
+        if (isMissingSermonDocumentError(e)) {
+          log.warn(
+            'Sermon document disappeared before audio processing could begin; clearing queue state and skipping task',
+            {
+              sermonId: data.id,
+              documentPath: e.documentPath,
+              taskId,
+            }
+          );
+
+          try {
+            await cleanupDeletedSermonProcessAudioState({
+              database: realtimeDB,
+              payload: data,
+              requestId: ctx.requestId,
+              taskId,
+              ctx,
+            });
+          } catch (cleanupError) {
+            log.error('Failed to clear process-audio queue state for deleted sermon', {
+              error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+              sermonId: data.id,
+              taskId,
+            });
+            res.status(500).json({ error: message });
+            return;
+          }
+
+          res.status(200).json({ skipped: true, reason: 'sermon_deleted' });
+          return;
+        }
+
+        if (isProcessAudioAlreadyRunningError(e)) {
+          log.info('Duplicate process-audio request detected while another request is already running', {
+            sermonId: data.id,
+            activeRequestId: e.activeRequestId,
+            lockAgeMs: e.lockAgeMs,
+            taskId,
+          });
+          res.status(202).json({
+            active: true,
+            reason: 'already_running',
+            activeRequestId: e.activeRequestId,
+          });
+          return;
+        }
+
+        const browserFallbackError = (e as Error & { browserFallbackError?: Partial<BrowserFallbackErrorResponse> })
+          ?.browserFallbackError;
+        const reportedAcquisitionEvidence = (
+          e as Error & {
+            youtubeAcquisitionEvidence?: YouTubeAcquisitionEvidence & {
+              terminalFailureClass?: 'account_required_content';
+              browserFallbackFailureClass?: string;
+            };
+          }
+        )?.youtubeAcquisitionEvidence;
+        const browserFallbackUnavailable =
+          browserFallbackError?.code === 'auth_required' || browserFallbackError?.code === 'session_unhealthy';
+        const youtubeAcquisitionEvidence =
+          audioSource.type === 'YouTubeUrl'
+            ? reportedAcquisitionEvidence ??
+              (browserFallbackUnavailable
+                ? {
+                    attemptedModes: ['public_provider', 'cookie_provider'],
+                    authenticatedFailureClass: 'browser_fallback_failed',
+                    requiresAuthenticationRecovery: true,
+                  }
+                : undefined)
+            : undefined;
+        const youtubeFailureDisposition = youtubeAcquisitionEvidence
+          ? getYouTubeFailureDisposition(youtubeAcquisitionEvidence)
+          : undefined;
+        const youtubeTerminalFailureClass = getTerminalYouTubeAcquisitionFailureClass(youtubeAcquisitionEvidence);
+        const youtubeFailureDispositionContext = youtubeTerminalFailureClass
+          ? { action: 'terminal', code: 'YOUTUBE_ACCOUNT_ACCESS_DENIED', retryable: false }
+          : youtubeFailureDisposition;
+        const youtubeFailureClass =
+          youtubeTerminalFailureClass ??
+          (youtubeAcquisitionEvidence?.requiresAuthenticationRecovery
+            ? youtubeAcquisitionEvidence.authenticatedFailureClass
+            : youtubeAcquisitionEvidence?.guestFailureClass);
+        const youtubeAlertCode = youtubeFailureClass
+          ? toYouTubeAlertCode(youtubeFailureClass as YouTubeFailureClass)
+          : null;
+
+        const captureProcessAudioException = (): void => {
+          Sentry.withScope((scope) => {
+            scope.setTag('route', 'process-audio');
+            scope.setTag('runtimeHost', runtimeHost);
+            scope.setTag('runtimeEnv', runtimeEnv);
+            scope.setTag('audioSourceType', audioSource.type);
+            if (youtubeAcquisitionEvidence) {
+              scope.setTag('youtube.attempted_modes', youtubeAcquisitionEvidence.attemptedModes.join(','));
+              scope.setTag('youtube.requires_auth_recovery', youtubeAcquisitionEvidence.requiresAuthenticationRecovery);
+              scope.setTag('youtube.guest_failure_class', youtubeAcquisitionEvidence.guestFailureClass ?? 'none');
+              scope.setTag(
+                'youtube.authenticated_failure_class',
+                youtubeAcquisitionEvidence.authenticatedFailureClass ?? 'none'
+              );
+              scope.setTag(
+                'youtube.failure_disposition',
+                youtubeTerminalFailureClass ? 'terminal' : youtubeFailureDisposition?.action ?? 'none'
+              );
+              scope.setTag('youtube.terminal_failure_class', youtubeTerminalFailureClass ?? 'none');
+              scope.setTag(
+                'youtube.dependency_scope',
+                youtubeFailureDisposition?.action === 'defer' ? youtubeFailureDisposition.dependencyScope : 'none'
+              );
+            }
+            scope.setContext('processAudio', {
+              sermonId: data.id,
+              requestId: ctx.requestId,
+              taskId: taskId ?? null,
+              audioSource: audioSource.source,
+              youtubeProcessingEnabled,
+              browserFallbackConfigured,
+              browserFallbackEnabled,
+              ytDlpVersion: ytDlpVersion ?? null,
+              poTokenProviderConfigured: youtubeProcessingEnabled && !!process.env.YTDLP_POT_PROVIDER_BASE_URL,
+              youtubeAcquisitionEvidence: youtubeAcquisitionEvidence ?? null,
+              youtubeFailureDisposition: youtubeFailureDispositionContext ?? null,
+              browserFallbackError: browserFallbackError ?? null,
+              cookieRefreshAttempted: ctx.youtubeCookieRefreshAttempted ?? false,
+              cookieRefreshSucceeded: ctx.youtubeCookieRefreshSucceeded ?? false,
+            });
+
+            if (request.auth?.email) {
+              scope.setUser({
+                email: request.auth.email,
+                id: request.auth.sub,
+                username: request.auth.name,
+              });
+            }
+
+            Sentry.captureException(e);
+          });
+        };
+
+        log.error('Request failed', {
+          error: message,
+          errorType: e?.constructor?.name,
+          stack: e instanceof Error ? e.stack : undefined,
+          serviceRevision: process.env.K_REVISION || 'local',
           browserFallbackConfigured,
           browserFallbackEnabled,
-          ytDlpVersion: ytDlpVersion ?? null,
-          poTokenProviderConfigured: youtubeProcessingEnabled && !!process.env.YTDLP_POT_PROVIDER_BASE_URL,
+          poTokenProviderBaseUrl: process.env.YTDLP_POT_PROVIDER_BASE_URL || null,
           youtubeAcquisitionEvidence: youtubeAcquisitionEvidence ?? null,
-          youtubeFailureDisposition: youtubeFailureDispositionContext ?? null,
           browserFallbackError: browserFallbackError ?? null,
-          cookieRefreshAttempted: ctx.youtubeCookieRefreshAttempted ?? false,
-          cookieRefreshSucceeded: ctx.youtubeCookieRefreshSucceeded ?? false,
+          ytDlpSleepRequestsSeconds,
+          ytDlpSleepIntervalSeconds,
+          ytDlpMaxSleepIntervalSeconds,
         });
 
-        if (request.auth?.email) {
-          scope.setUser({
-            email: request.auth.email,
-            id: request.auth.sub,
-            username: request.auth.name,
+        if (youtubeAcquisitionEvidence) {
+          log.warn('Analyzed YouTube extraction failure', {
+            ...youtubeAcquisitionEvidence,
+            failureDisposition: youtubeFailureDispositionContext,
+            browserFallbackError: browserFallbackError ?? null,
+            browserFallbackConfigured,
+            browserFallbackEnabled,
+            poTokenProviderBaseUrl: process.env.YTDLP_POT_PROVIDER_BASE_URL || null,
+            ytDlpSleepRequestsSeconds,
+            ytDlpSleepIntervalSeconds,
+            ytDlpMaxSleepIntervalSeconds,
           });
         }
 
-        Sentry.captureException(e);
-      });
-    };
+        const cookieRefreshFailed =
+          audioSource.type === 'YouTubeUrl' &&
+          youtubeFailureClass === 'cookie_session_stale_or_challenged' &&
+          ctx.youtubeCookieRefreshAttempted === true &&
+          ctx.youtubeCookieRefreshSucceeded === false;
+        const alertCode = cookieRefreshFailed
+          ? 'YOUTUBE_COOKIE_REFRESH_STACK_DOWN'
+          : youtubeAlertCode ?? 'PROCESS_AUDIO_RUNTIME_FAILURE';
+        const alertSummary = cookieRefreshFailed
+          ? 'process-audio deferred a YouTube request because the shared browser refresh stack could not recover the authenticated session.'
+          : youtubeFailureClass && alertCode !== 'youtube_runtime_failure'
+          ? `process-audio Cloud Run request failed during YouTube extraction (${alertCode}).`
+          : 'process-audio Cloud Run request failed while processing sermon audio.';
+        let shouldEmitOperationalAlert = true;
+        let terminalYouTubeFailureMessage = youtubeTerminalFailureClass
+          ? 'YOUTUBE_ACCOUNT_ACCESS_DENIED: Public, cookie-backed, and browser-backed YouTube acquisition all completed, but the configured account cannot access this video. Verify the account membership, sharing, age, and regional permissions.'
+          : null;
 
-    log.error('Request failed', {
-      error: message,
-      errorType: e?.constructor?.name,
-      stack: e instanceof Error ? e.stack : undefined,
-      serviceRevision: process.env.K_REVISION || 'local',
-      browserFallbackConfigured,
-      browserFallbackEnabled,
-      poTokenProviderBaseUrl: process.env.YTDLP_POT_PROVIDER_BASE_URL || null,
-      youtubeAcquisitionEvidence: youtubeAcquisitionEvidence ?? null,
-      browserFallbackError: browserFallbackError ?? null,
-      ytDlpSleepRequestsSeconds,
-      ytDlpSleepIntervalSeconds,
-      ytDlpMaxSleepIntervalSeconds,
-    });
-
-    if (youtubeAcquisitionEvidence) {
-      log.warn('Analyzed YouTube extraction failure', {
-        ...youtubeAcquisitionEvidence,
-        failureDisposition: youtubeFailureDispositionContext,
-        browserFallbackError: browserFallbackError ?? null,
-        browserFallbackConfigured,
-        browserFallbackEnabled,
-        poTokenProviderBaseUrl: process.env.YTDLP_POT_PROVIDER_BASE_URL || null,
-        ytDlpSleepRequestsSeconds,
-        ytDlpSleepIntervalSeconds,
-        ytDlpMaxSleepIntervalSeconds,
-      });
-    }
-
-    const cookieRefreshFailed =
-      audioSource.type === 'YouTubeUrl' &&
-      youtubeFailureClass === 'cookie_session_stale_or_challenged' &&
-      ctx.youtubeCookieRefreshAttempted === true &&
-      ctx.youtubeCookieRefreshSucceeded === false;
-    const alertCode = cookieRefreshFailed
-      ? 'YOUTUBE_COOKIE_REFRESH_STACK_DOWN'
-      : youtubeAlertCode ?? 'PROCESS_AUDIO_RUNTIME_FAILURE';
-    const alertSummary = cookieRefreshFailed
-      ? 'process-audio deferred a YouTube request because the shared browser refresh stack could not recover the authenticated session.'
-      : youtubeFailureClass && alertCode !== 'youtube_runtime_failure'
-      ? `process-audio Cloud Run request failed during YouTube extraction (${alertCode}).`
-      : 'process-audio Cloud Run request failed while processing sermon audio.';
-    let shouldEmitOperationalAlert = true;
-    let terminalYouTubeFailureMessage = youtubeTerminalFailureClass
-      ? 'YOUTUBE_ACCOUNT_ACCESS_DENIED: Public, cookie-backed, and browser-backed YouTube acquisition all completed, but the configured account cannot access this video. Verify the account membership, sharing, age, and regional permissions.'
-      : null;
-
-    if (audioSource.type === 'YouTubeUrl' && youtubeFailureDisposition?.action === 'post_live_retry') {
-      const postLiveResult = await deferPostLiveArchiveYouTubeRequest({
-        database: realtimeDB,
-        payload: data,
-        requestId: ctx.requestId,
-        taskId,
-        failureClass: youtubeFailureClass ?? 'post_live_archive_not_ready',
-        failureMessage: message,
-      });
-
-      if (postLiveResult.scheduled) {
-        try {
-          await updateUnreservedAudioDocument(docRef, {
-            status: {
-              ...sermonStatus,
-              audioStatus: sermonStatusType.PENDING,
-              message: 'Waiting for YouTube to finish processing the livestream archive before retrying.',
-            },
+        if (audioSource.type === 'YouTubeUrl' && youtubeFailureDisposition?.action === 'post_live_retry') {
+          const postLiveResult = await deferPostLiveArchiveYouTubeRequest({
+            database: realtimeDB,
+            payload: data,
+            requestId: ctx.requestId,
+            taskId,
+            failureClass: youtubeFailureClass ?? 'post_live_archive_not_ready',
+            failureMessage: message,
           });
-        } catch (updateError) {
-          log.error('Failed to update document status after post-live archive defer', { error: updateError });
+
+          if (postLiveResult.scheduled) {
+            try {
+              await docRef.update({
+                status: {
+                  ...sermonStatus,
+                  audioStatus: sermonStatusType.PENDING,
+                  message: 'Waiting for YouTube to finish processing the livestream archive before retrying.',
+                },
+              });
+            } catch (updateError) {
+              res.locals.legacySettlementFailed = true;
+              log.error('Failed to update document status after post-live archive defer', { error: updateError });
+            }
+
+            log.info('Deferred post-live YouTube archive processing until the VOD is ready', {
+              sermonId: data.id,
+              requestId: ctx.requestId,
+              scheduledTaskId: postLiveResult.scheduledTaskId,
+              scheduledFor: postLiveResult.scheduledFor,
+              retryCount: postLiveResult.retryCount,
+              maxRetryCount: postLiveResult.maxRetryCount,
+            });
+
+            res.status(202).json({
+              deferred: true,
+              reason: youtubeFailureClass,
+              retryCount: postLiveResult.retryCount,
+              scheduledFor: postLiveResult.scheduledFor,
+            });
+            return;
+          }
+
+          log.warn('Post-live YouTube archive retry budget exhausted; treating as process-audio failure', {
+            sermonId: data.id,
+            requestId: ctx.requestId,
+            retryCount: postLiveResult.retryCount,
+            maxRetryCount: postLiveResult.maxRetryCount,
+          });
         }
 
-        log.info('Deferred post-live YouTube archive processing until the VOD is ready', {
-          sermonId: data.id,
-          requestId: ctx.requestId,
-          scheduledTaskId: postLiveResult.scheduledTaskId,
-          scheduledFor: postLiveResult.scheduledFor,
-          retryCount: postLiveResult.retryCount,
-          maxRetryCount: postLiveResult.maxRetryCount,
-        });
-
-        res.status(202).json({
-          deferred: true,
-          reason: youtubeFailureClass,
-          retryCount: postLiveResult.retryCount,
-          scheduledFor: postLiveResult.scheduledFor,
-        });
-        return;
-      }
-
-      log.warn('Post-live YouTube archive retry budget exhausted; treating as process-audio failure', {
-        sermonId: data.id,
-        requestId: ctx.requestId,
-        retryCount: postLiveResult.retryCount,
-        maxRetryCount: postLiveResult.maxRetryCount,
-      });
-    }
-
-    if (audioSource.type === 'YouTubeUrl' && youtubeFailureDisposition?.action === 'defer') {
-      const authDeferralResult = await deferYouTubeRequestForAuthentication({
-        database: realtimeDB,
-        payload: data,
-        requestId: ctx.requestId,
-        failureClass: youtubeFailureClass ?? 'authentication_recovery_required',
-        failureMessage: message,
-        probeMode: browserFallbackUnavailable ? 'browser_fallback' : 'cookie_provider',
-      });
-      shouldEmitOperationalAlert = authDeferralResult.shouldAlert;
-
-      if (authDeferralResult.deferred) {
-        try {
-          await updateUnreservedAudioDocument(docRef, {
-            status: {
-              ...sermonStatus,
-              audioStatus: sermonStatusType.PENDING,
-              message: `${youtubeFailureDisposition.code}: Waiting for the authenticated YouTube session to recover before retrying.`,
-            },
+        if (audioSource.type === 'YouTubeUrl' && youtubeFailureDisposition?.action === 'defer') {
+          const authDeferralResult = await deferYouTubeRequestForAuthentication({
+            database: realtimeDB,
+            payload: data,
+            requestId: ctx.requestId,
+            failureClass: youtubeFailureClass ?? 'authentication_recovery_required',
+            failureMessage: message,
+            probeMode: browserFallbackUnavailable ? 'browser_fallback' : 'cookie_provider',
           });
-        } catch (updateError) {
-          log.error('Failed to update document status after authenticated YouTube defer', { error: updateError });
+          shouldEmitOperationalAlert = authDeferralResult.shouldAlert;
+
+          if (authDeferralResult.deferred) {
+            try {
+              await docRef.update({
+                status: {
+                  ...sermonStatus,
+                  audioStatus: sermonStatusType.PENDING,
+                  message: `${youtubeFailureDisposition.code}: Waiting for the authenticated YouTube session to recover before retrying.`,
+                },
+              });
+            } catch (updateError) {
+              res.locals.legacySettlementFailed = true;
+              log.error('Failed to update document status after authenticated YouTube defer', { error: updateError });
+            }
+
+            if (
+              shouldCaptureProcessAudioFailure({
+                outcome: 'deferred',
+                shouldAlert: shouldEmitOperationalAlert,
+              })
+            ) {
+              captureProcessAudioException();
+            }
+
+            if (shouldEmitOperationalAlert) {
+              try {
+                await emitOperationalAlertEmail({
+                  alertCode: browserFallbackUnavailable ? 'browser_fallback_failed' : alertCode,
+                  youtubeAuthRecovery: true,
+                  summary:
+                    'process-audio deferred one YouTube request while the authenticated session recovers; guest-capable requests remain active.',
+                  error: e,
+                  sermonId: data?.id,
+                  context: {
+                    requestId: ctx.requestId,
+                    operation: ctx.operation,
+                    audioSourceType: audioSource.type,
+                    audioSource: audioSource.source,
+                    youtubeAcquisitionEvidence,
+                    dependencyScope: youtubeFailureDisposition.dependencyScope,
+                    blockerEpisodeId: authDeferralResult.blockerEpisodeId,
+                    authenticatedRecoveryAttemptCount: authDeferralResult.attemptCount,
+                    authenticatedRecoveryMaxAttemptCount: authDeferralResult.maxAttemptCount,
+                    browserFallbackError: browserFallbackError ?? null,
+                  },
+                });
+              } catch (alertError) {
+                log.error('Failed to queue operational alert email', {
+                  error: alertError instanceof Error ? alertError.message : String(alertError),
+                });
+                if (authDeferralResult.blockerEpisodeId && authDeferralResult.alertReservationId) {
+                  try {
+                    await releaseYouTubeAuthAlertReservation({
+                      database: realtimeDB,
+                      blockerEpisodeId: authDeferralResult.blockerEpisodeId,
+                      alertReservationId: authDeferralResult.alertReservationId,
+                    });
+                  } catch (releaseError) {
+                    log.error('Failed to release authenticated YouTube alert reservation after email failure', {
+                      error: releaseError instanceof Error ? releaseError.message : String(releaseError),
+                    });
+                  }
+                }
+              }
+            }
+
+            res.status(202).json({
+              deferred: true,
+              reason: youtubeFailureDisposition.code,
+              dependencyScope: youtubeFailureDisposition.dependencyScope,
+            });
+            return;
+          }
+
+          const exhaustedAuthRecoveryMessage =
+            `YOUTUBE_AUTH_RECOVERY_EXHAUSTED: The authenticated YouTube account could not access this video after ` +
+            `${authDeferralResult.attemptCount} attempts. Verify the account's access, membership, age, and regional permissions, then retry.`;
+          terminalYouTubeFailureMessage = exhaustedAuthRecoveryMessage;
+          Sentry.withScope((scope) => {
+            scope.setTag('route', 'process-audio');
+            scope.setTag('youtube.failure_disposition', 'terminal');
+            scope.setTag('youtube.terminal_code', 'YOUTUBE_AUTH_RECOVERY_EXHAUSTED');
+            scope.setTag('youtube.failure_class', youtubeFailureClass ?? 'unknown');
+            scope.setContext('youtubeAuthRecovery', {
+              sermonId: data.id,
+              requestId: ctx.requestId,
+              attemptCount: authDeferralResult.attemptCount,
+              maxAttemptCount: authDeferralResult.maxAttemptCount,
+              blockerEpisodeId: authDeferralResult.blockerEpisodeId,
+            });
+            Sentry.captureMessage(exhaustedAuthRecoveryMessage, 'error');
+          });
+          log.warn('Authenticated YouTube recovery budget exhausted; completing the request as a terminal error', {
+            sermonId: data.id,
+            requestId: ctx.requestId,
+            failureClass: youtubeFailureClass,
+            attemptCount: authDeferralResult.attemptCount,
+            maxAttemptCount: authDeferralResult.maxAttemptCount,
+            blockerEpisodeId: authDeferralResult.blockerEpisodeId,
+          });
         }
 
-        if (
-          shouldCaptureProcessAudioFailure({
-            outcome: 'deferred',
-            shouldAlert: shouldEmitOperationalAlert,
-          })
-        ) {
+        const finalFailureMessage = terminalYouTubeFailureMessage ?? message;
+        const finalAlertCode = youtubeTerminalFailureClass
+          ? 'YOUTUBE_ACCOUNT_ACCESS_DENIED'
+          : terminalYouTubeFailureMessage
+          ? 'YOUTUBE_AUTH_RECOVERY_EXHAUSTED'
+          : alertCode;
+        const finalAlertSummary = youtubeTerminalFailureClass
+          ? 'process-audio confirmed that the configured account cannot access a YouTube video after all acquisition authorities were exhausted.'
+          : terminalYouTubeFailureMessage
+          ? 'process-audio exhausted bounded authenticated YouTube recovery for an account or entitlement failure.'
+          : alertSummary;
+
+        if (shouldCaptureProcessAudioFailure({ outcome: 'unhandled' })) {
           captureProcessAudioException();
+        }
+
+        try {
+          await completeProcessAudioFailure({
+            database: realtimeDB,
+            payload: data,
+            requestId: ctx.requestId,
+            taskId,
+          });
+        } catch (queueStateError) {
+          res.locals.legacySettlementFailed = true;
+          log.error('Failed to update process-audio queue state after failure', {
+            error: queueStateError instanceof Error ? queueStateError.message : String(queueStateError),
+          });
         }
 
         if (shouldEmitOperationalAlert) {
           try {
             await emitOperationalAlertEmail({
-              alertCode: browserFallbackUnavailable ? 'browser_fallback_failed' : alertCode,
-              youtubeAuthRecovery: true,
-              summary:
-                'process-audio deferred one YouTube request while the authenticated session recovers; guest-capable requests remain active.',
+              alertCode: finalAlertCode,
+              summary: finalAlertSummary,
               error: e,
               sermonId: data?.id,
               context: {
@@ -1473,162 +1433,75 @@ app.post('/process-audio', processAudioRateLimit, async (request: Request<{}, {}
                 operation: ctx.operation,
                 audioSourceType: audioSource.type,
                 audioSource: audioSource.source,
-                youtubeAcquisitionEvidence,
-                dependencyScope: youtubeFailureDisposition.dependencyScope,
-                blockerEpisodeId: authDeferralResult.blockerEpisodeId,
-                authenticatedRecoveryAttemptCount: authDeferralResult.attemptCount,
-                authenticatedRecoveryMaxAttemptCount: authDeferralResult.maxAttemptCount,
-                browserFallbackError: browserFallbackError ?? null,
+                serviceRevision: process.env.K_REVISION || 'local',
+                runtimeHost,
+                runtimeEnv,
+                ytDlpVersion,
+                browserFallbackConfigured,
+                browserFallbackEnabled,
+                localBrowserProfileBrowser: localBrowserProfileDir ? localBrowserProfileBrowser : null,
+                poTokenProviderBaseUrl: process.env.YTDLP_POT_PROVIDER_BASE_URL || null,
+                youtubeFailureClass: youtubeFailureClass ?? null,
+                youtubeAcquisitionEvidence: youtubeAcquisitionEvidence ?? null,
+                youtubeFailureDisposition: youtubeFailureDispositionContext ?? null,
+                cookieRefreshAttempted: ctx.youtubeCookieRefreshAttempted ?? false,
+                cookieRefreshSucceeded: ctx.youtubeCookieRefreshSucceeded ?? false,
+                requesterEmail: request.auth?.email ?? null,
+                requesterUid: request.auth?.sub ?? null,
+                requesterName: request.auth?.name ?? null,
               },
             });
           } catch (alertError) {
             log.error('Failed to queue operational alert email', {
               error: alertError instanceof Error ? alertError.message : String(alertError),
             });
-            if (authDeferralResult.blockerEpisodeId && authDeferralResult.alertReservationId) {
-              try {
-                await releaseYouTubeAuthAlertReservation({
-                  database: realtimeDB,
-                  blockerEpisodeId: authDeferralResult.blockerEpisodeId,
-                  alertReservationId: authDeferralResult.alertReservationId,
-                });
-              } catch (releaseError) {
-                log.error('Failed to release authenticated YouTube alert reservation after email failure', {
-                  error: releaseError instanceof Error ? releaseError.message : String(releaseError),
-                });
-              }
-            }
           }
         }
 
-        res.status(202).json({
-          deferred: true,
-          reason: youtubeFailureDisposition.code,
-          dependencyScope: youtubeFailureDisposition.dependencyScope,
-        });
-        return;
-      }
-
-      const exhaustedAuthRecoveryMessage =
-        `YOUTUBE_AUTH_RECOVERY_EXHAUSTED: The authenticated YouTube account could not access this video after ` +
-        `${authDeferralResult.attemptCount} attempts. Verify the account's access, membership, age, and regional permissions, then retry.`;
-      terminalYouTubeFailureMessage = exhaustedAuthRecoveryMessage;
-      Sentry.withScope((scope) => {
-        scope.setTag('route', 'process-audio');
-        scope.setTag('youtube.failure_disposition', 'terminal');
-        scope.setTag('youtube.terminal_code', 'YOUTUBE_AUTH_RECOVERY_EXHAUSTED');
-        scope.setTag('youtube.failure_class', youtubeFailureClass ?? 'unknown');
-        scope.setContext('youtubeAuthRecovery', {
-          sermonId: data.id,
-          requestId: ctx.requestId,
-          attemptCount: authDeferralResult.attemptCount,
-          maxAttemptCount: authDeferralResult.maxAttemptCount,
-          blockerEpisodeId: authDeferralResult.blockerEpisodeId,
-        });
-        Sentry.captureMessage(exhaustedAuthRecoveryMessage, 'error');
-      });
-      log.warn('Authenticated YouTube recovery budget exhausted; completing the request as a terminal error', {
-        sermonId: data.id,
-        requestId: ctx.requestId,
-        failureClass: youtubeFailureClass,
-        attemptCount: authDeferralResult.attemptCount,
-        maxAttemptCount: authDeferralResult.maxAttemptCount,
-        blockerEpisodeId: authDeferralResult.blockerEpisodeId,
-      });
-    }
-
-    const finalFailureMessage = terminalYouTubeFailureMessage ?? message;
-    const finalAlertCode = youtubeTerminalFailureClass
-      ? 'YOUTUBE_ACCOUNT_ACCESS_DENIED'
-      : terminalYouTubeFailureMessage
-      ? 'YOUTUBE_AUTH_RECOVERY_EXHAUSTED'
-      : alertCode;
-    const finalAlertSummary = youtubeTerminalFailureClass
-      ? 'process-audio confirmed that the configured account cannot access a YouTube video after all acquisition authorities were exhausted.'
-      : terminalYouTubeFailureMessage
-      ? 'process-audio exhausted bounded authenticated YouTube recovery for an account or entitlement failure.'
-      : alertSummary;
-
-    if (shouldCaptureProcessAudioFailure({ outcome: 'unhandled' })) {
-      captureProcessAudioException();
-    }
-
-    try {
-      await completeProcessAudioFailure({
-        database: realtimeDB,
-        payload: data,
-        requestId: ctx.requestId,
-        taskId,
-      });
-    } catch (queueStateError) {
-      if (queueStateError instanceof ReservedBacklogDelivery) {
-        res.status(202).json({ skipped: true, reason: 'reserved_audio_recovery' });
-        return;
-      }
-      log.error('Failed to update process-audio queue state after failure', {
-        error: queueStateError instanceof Error ? queueStateError.message : String(queueStateError),
-      });
-    }
-
-    if (shouldEmitOperationalAlert) {
-      try {
-        await emitOperationalAlertEmail({
-          alertCode: finalAlertCode,
-          summary: finalAlertSummary,
-          error: e,
-          sermonId: data?.id,
-          context: {
-            requestId: ctx.requestId,
-            operation: ctx.operation,
-            audioSourceType: audioSource.type,
-            audioSource: audioSource.source,
-            serviceRevision: process.env.K_REVISION || 'local',
-            runtimeHost,
-            runtimeEnv,
-            ytDlpVersion,
-            browserFallbackConfigured,
-            browserFallbackEnabled,
-            localBrowserProfileBrowser: localBrowserProfileDir ? localBrowserProfileBrowser : null,
-            poTokenProviderBaseUrl: process.env.YTDLP_POT_PROVIDER_BASE_URL || null,
-            youtubeFailureClass: youtubeFailureClass ?? null,
-            youtubeAcquisitionEvidence: youtubeAcquisitionEvidence ?? null,
-            youtubeFailureDisposition: youtubeFailureDispositionContext ?? null,
-            cookieRefreshAttempted: ctx.youtubeCookieRefreshAttempted ?? false,
-            cookieRefreshSucceeded: ctx.youtubeCookieRefreshSucceeded ?? false,
-            requesterEmail: request.auth?.email ?? null,
-            requesterUid: request.auth?.sub ?? null,
-            requesterName: request.auth?.name ?? null,
-          },
-        });
-      } catch (alertError) {
-        log.error('Failed to queue operational alert email', {
-          error: alertError instanceof Error ? alertError.message : String(alertError),
-        });
+        try {
+          await docRef.update({
+            status: {
+              ...sermonStatus,
+              audioStatus: sermonStatusType.ERROR,
+              message: finalFailureMessage,
+            },
+          });
+        } catch (updateError) {
+          res.locals.legacySettlementFailed = true;
+          log.error('Failed to update document status', { error: updateError });
+        }
+        if (terminalYouTubeFailureMessage) {
+          res.status(200).json({
+            terminal: true,
+            reason: youtubeTerminalFailureClass ?? 'authentication_recovery_exhausted',
+            error: finalFailureMessage,
+          });
+        } else {
+          res.status(500).json({ error: finalFailureMessage });
+        }
+      } finally {
+        await logMemoryUsage('Final Memory Usage', ctx);
       }
     }
-
-    try {
-      await updateUnreservedAudioDocument(docRef, {
-        status: {
-          ...sermonStatus,
-          audioStatus: sermonStatusType.ERROR,
-          message: finalFailureMessage,
-        },
-      });
-    } catch (updateError) {
-      log.error('Failed to update document status', { error: updateError });
-    }
-    if (terminalYouTubeFailureMessage) {
-      res.status(200).json({
-        terminal: true,
-        reason: youtubeTerminalFailureClass ?? 'authentication_recovery_exhausted',
-        error: finalFailureMessage,
-      });
-    } else {
-      res.status(500).json({ error: finalFailureMessage });
-    }
-  } finally {
-    await logMemoryUsage('Final Memory Usage', ctx);
+  );
+};
+app.post('/process-audio', processAudioRateLimit, async (request, res) => {
+  try {
+    await authenticateNativeMediaCaller(request.headers.authorization, nativeCallerConfiguration());
+  } catch {
+    res.status(401).json({ error: 'An authorized server identity is required.' });
+    return;
+  }
+  if (!legacyYouTubeWorkEnabled) {
+    res.status(503).json({ error: 'This staging worker requires Temporal dispatch.' });
+    return;
+  }
+  try {
+    await legacyProcessAudioHandler(request, res);
+  } catch (error) {
+    logger.warn('Rejected fenced legacy audio execution', { code: error instanceof Error ? error.name : 'UNKNOWN' });
+    if (!res.headersSent)
+      res.status(503).json({ error: 'This legacy audio request is unavailable or no longer admitted.' });
   }
 });
 
@@ -1643,6 +1516,7 @@ const attachYouTubeDesktop =
         socketPath: process.env.PROCESS_AUDIO_NOVNC_SOCKET,
         audit: (event, uid) => logger.info(event, { uid }),
         recover: () => {
+          if (!legacyYouTubeWorkEnabled) return;
           void startupRecoveryPromise
             .then(() => youtubeAuthRecovery.run(true))
             .catch((error) => {

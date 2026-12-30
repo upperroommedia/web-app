@@ -17,6 +17,13 @@ describe('youtubeUrl helpers', () => {
     expect(normalizeYouTubeUrl('dQw4w9WgXcQ')).toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
   });
 
+  it('normalizes a link copied from the mobile YouTube site and rejects lookalikes', () => {
+    expect(normalizeYouTubeUrl('https://m.youtube.com/watch?v=axvWJfDgsi4&feature=share')).toBe(
+      'https://www.youtube.com/watch?v=axvWJfDgsi4'
+    );
+    expect(normalizeYouTubeUrl('https://m.youtube.com.example.org/watch?v=axvWJfDgsi4')).toBeNull();
+  });
+
   it('rejects non-YouTube URLs and arbitrary text', () => {
     expect(extractYouTubeVideoId('https://example.com/watch?v=dQw4w9WgXcQ')).toBeNull();
     expect(extractYouTubeVideoId('not a youtube value')).toBeNull();

@@ -1,12 +1,11 @@
-import Head from 'next/head';
 import { useState } from 'react';
-import * as Sentry from '@sentry/nextjs';
+import * as Sentry from '@sentry/react';
 import Box from '@mui/material/Box';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 import Button from '@mui/material/Button';
 import Alert from '@mui/material/Alert';
-import AppLayout from '../../layout/AppLayout';
+import AdminActivityLayout from '../../layout/AdminActivityLayout';
 import useAuth from '../../context/user/UserContext';
 
 const SentrySmokePage = () => {
@@ -37,9 +36,7 @@ const SentrySmokePage = () => {
 
   return (
     <>
-      <Head>
-        <title>Sentry Smoke Test | Upper Room Media</title>
-      </Head>
+      <title>Sentry Smoke Test | Upper Room Media</title>
       <Box sx={{ maxWidth: 720, mx: 'auto', py: 4, px: 3 }}>
         <Stack spacing={2}>
           <Typography variant="h4">Sentry Smoke Test</Typography>
@@ -49,17 +46,13 @@ const SentrySmokePage = () => {
           <Button variant="contained" onClick={handleTrigger}>
             Trigger Browser Sentry Error
           </Button>
-          {eventId && (
-            <Alert severity="success">
-              Captured test event with id: {eventId}
-            </Alert>
-          )}
+          {eventId && <Alert severity="success">Captured test event with id: {eventId}</Alert>}
         </Stack>
       </Box>
     </>
   );
 };
 
-SentrySmokePage.PageLayout = AppLayout;
+SentrySmokePage.PageLayout = AdminActivityLayout;
 
 export default SentrySmokePage;

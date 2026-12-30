@@ -1,4 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
+import { directorySource, useDirectoryData } from '../../hooks/useDirectoryData';
+import RefreshIcon from '@mui/icons-material/Refresh';
+import LinearProgress from '@mui/material/LinearProgress';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Alert from '@mui/material/Alert';
 import Avatar from '@mui/material/Avatar';
 import Box from '@mui/material/Box';
@@ -25,9 +29,8 @@ import IconButton from '@mui/material/IconButton';
 import CloseIcon from '@mui/icons-material/Close';
 import UserTable from '../../components/UserTable';
 import useAuth from '../../context/user/UserContext';
-import { GetUserInputType, GetUserOutputType } from '@upperroom/contracts/getUser';
+import { useAdminDebug } from '../../context/user/AdminDebugContext';
 import {
-  CreateInviteInputType,
   CreateInviteResultData,
   INVITE_ROLES,
   InviteLifecycleStatusType,
@@ -35,30 +38,24 @@ import {
   InviteSummary,
   ListInvitesInputType,
   ListInvitesResultData,
-  ResendInviteInputType,
-  ResendInviteResultData,
   RevokeInviteInputType,
   RevokeInviteResultData,
 } from '@upperroom/contracts/invites/inviteTypes';
 import { ListUsersInputType, ListUsersOutputType } from '@upperroom/contracts/listUsers';
 import {
-  AcceptRoleRequestInputType,
-  AcceptRoleRequestOutputType,
-  DenyRoleRequestInputType,
-  DenyRoleRequestOutputType,
   ListRoleRequestsInputType,
   ListRoleRequestsOutputType,
   RoleRequestSummary,
 } from '@upperroom/contracts/roleRequests/roleRequestTypes';
-import { SetUserRoleInputType, SetUserRoleOutputType } from '@upperroom/contracts/setUserRole';
 import AppLayout from '../../layout/AppLayout';
-import { DirectoryUserWithLoading } from '../../types/User';
+import { User, DirectoryUserWithLoading } from '../../types/User';
 import { createFunctionV2 } from '../../utils/createFunction';
+import { submitDurableIntent } from '../../utils/durableJobs';
+import { useVisibleJobs } from '../../hooks/useDurableJobs';
+import JobStatusPanel from '../../components/jobs/JobStatusPanel';
 
-type CreateInviteOutputType = { status: 'success'; data: CreateInviteResultData } | { status: 'error'; error: string };
 type ListInvitesOutputType = { status: 'success'; data: ListInvitesResultData } | { status: 'error'; error: string };
 type RevokeInviteOutputType = { status: 'success'; data: RevokeInviteResultData } | { status: 'error'; error: string };
-type ResendInviteOutputType = { status: 'success'; data: ResendInviteResultData } | { status: 'error'; error: string };
 type NoticeSeverity = 'success' | 'error' | 'warning' | 'info';
 
 const formatInviteStatus = (status: InviteLifecycleStatusType): string =>
@@ -74,33 +71,59 @@ const formatRequestStatus = (value: string): string =>
     .join(' ');
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-let listUsersInFlight: Promise<DirectoryUserWithLoading[]> | null = null;
 
-const fetchUsersWithDedupe = async (): Promise<DirectoryUserWithLoading[]> => {
-  if (listUsersInFlight) {
-    return listUsersInFlight;
-  }
+const usersSource = directorySource<DirectoryUserWithLoading>(async () => {
+  const result = await createFunctionV2<ListUsersInputType, ListUsersOutputType>('listusers')({});
+  if (result.status === 'error') throw new Error(result.error);
+  return result.data.map((item) => ({ ...item, loading: false }));
+});
+const invitesSource = directorySource<InviteSummary>(async () => {
+  const result = await createFunctionV2<ListInvitesInputType, ListInvitesOutputType>('listinvites')({ limit: 100 });
+  if (result.status === 'error') throw new Error(result.error);
+  return result.data.invites;
+});
+const requestsSource = directorySource<RoleRequestSummary>(async () => {
+  const result = await createFunctionV2<ListRoleRequestsInputType, ListRoleRequestsOutputType>('listrolerequests')({
+    limit: 100,
+  });
+  if (result.status === 'error') throw new Error(result.error);
+  return result.data.roleRequests.filter((item) => item.status === 'pending');
+});
 
-  const listUsers = createFunctionV2<ListUsersInputType, ListUsersOutputType>('listusers');
-  listUsersInFlight = listUsers({})
-    .then((listUsersOutput) => {
-      if (listUsersOutput.status === 'error') {
-        throw new Error(listUsersOutput.error);
-      }
-      return listUsersOutput.data.map((listUserOutput) => ({ ...listUserOutput, loading: false }));
-    })
-    .finally(() => {
-      listUsersInFlight = null;
-    });
-
-  return listUsersInFlight;
-};
-
-const AdminUsers = () => {
-  const isMountedRef = useRef(true);
-  const [usersWithLoading, setUsersWithLoading] = useState<DirectoryUserWithLoading[]>([]);
-  const [loadingUsers, setLoadingUsers] = useState(false);
-  const [pageNotice, setPageNotice] = useState<{ severity: NoticeSeverity; text: string } | null>(null);
+const AdminUsers = ({ user }: { user: User }) => {
+  const { enabled: debugMode } = useAdminDebug();
+  const [section, setSection] = useState<'Users' | 'Requests' | 'Invites' | 'Activity'>('Users');
+  const { jobs, stale: jobsStale } = useVisibleJobs();
+  const accountJobs = useMemo(
+    () =>
+      jobs.filter((job) =>
+        ['invite.create', 'invite.resend', 'invite.claim', 'role.resolve', 'role.assign'].includes(job.kind)
+      ),
+    [jobs]
+  );
+  const activeJobs = accountJobs.filter((job) => !isDurableJobTerminal(job.state));
+  const users = useDirectoryData(usersSource, user, section === 'Users');
+  const { data: usersWithLoading, loading: loadingUsers, refresh: fetchUsers } = users;
+  const history = useDirectoryData(invitesSource, user, section === 'Invites');
+  const { data: invites, loading: loadingInvites, refresh: fetchInvites } = history;
+  const requests = useDirectoryData(requestsSource, user, section === 'Requests');
+  const { data: roleRequests, loading: loadingRoleRequests, refresh: fetchRoleRequests } = requests;
+  const current =
+    section === 'Users' ? users : section === 'Requests' ? requests : section === 'Invites' ? history : undefined;
+  const [pendingRoles, setPendingRoles] = useState<Record<string, boolean>>({});
+  const directory = useMemo(() => {
+    const busy = new Set(
+      accountJobs
+        .filter((job) => job.kind.startsWith('role.') && !isDurableJobTerminal(job.state))
+        .map((job) => job.entity.id)
+    );
+    return usersWithLoading.map((item) =>
+      pendingRoles[item.uid] || busy.has(item.uid) ? { ...item, loading: true } : item
+    );
+  }, [usersWithLoading, accountJobs, pendingRoles]);
+  const [pageNotice, setPageNotice] = useState<{ severity: NoticeSeverity; text: string; detail?: string } | null>(
+    null
+  );
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<InviteRoleType>('uploader');
@@ -110,85 +133,12 @@ const AdminUsers = () => {
   const [inviteDeliveryStatus, setInviteDeliveryStatus] = useState<CreateInviteResultData['emailStatus'] | null>(null);
   const [generatedInviteUrl, setGeneratedInviteUrl] = useState('');
   const [inviteExpiresAtMs, setInviteExpiresAtMs] = useState<number | null>(null);
-  const [invites, setInvites] = useState<InviteSummary[]>([]);
-  const [loadingInvites, setLoadingInvites] = useState(false);
   const [inviteActionLoadingById, setInviteActionLoadingById] = useState<Record<string, boolean>>({});
-  const [roleRequests, setRoleRequests] = useState<RoleRequestSummary[]>([]);
-  const [loadingRoleRequests, setLoadingRoleRequests] = useState(false);
   const [roleRequestFilter, setRoleRequestFilter] = useState('');
   const [selectedRoleRequest, setSelectedRoleRequest] = useState<RoleRequestSummary | null>(null);
-  const [resolveRoleRequestLoadingAction, setResolveRoleRequestLoadingAction] = useState<'accept' | 'deny' | null>(null);
-
-  const fetchUsers = async () => {
-    if (isMountedRef.current) {
-      setLoadingUsers(true);
-    }
-    try {
-      const users = await fetchUsersWithDedupe();
-      if (isMountedRef.current) {
-        setUsersWithLoading(users);
-      }
-    } catch (error) {
-      const text = error instanceof Error ? error.message : 'Failed to load users';
-      if (isMountedRef.current) {
-        setPageNotice({ severity: 'error', text });
-      }
-    } finally {
-      if (isMountedRef.current) {
-        setLoadingUsers(false);
-      }
-    }
-  };
-
-  const fetchInvites = async () => {
-    if (isMountedRef.current) {
-      setLoadingInvites(true);
-    }
-    try {
-      const listInvites = createFunctionV2<ListInvitesInputType, ListInvitesOutputType>('listinvites');
-      const response = await listInvites({ limit: 100 });
-      if (response.status === 'error') {
-        throw new Error(response.error);
-      }
-      if (isMountedRef.current) {
-        setInvites(response.data.invites);
-      }
-    } catch (error) {
-      const text = error instanceof Error ? error.message : 'Failed to load invites';
-      if (isMountedRef.current) {
-        setPageNotice({ severity: 'error', text });
-      }
-    } finally {
-      if (isMountedRef.current) {
-        setLoadingInvites(false);
-      }
-    }
-  };
-
-  const fetchRoleRequests = async () => {
-    if (isMountedRef.current) {
-      setLoadingRoleRequests(true);
-    }
-    try {
-      const listRoleRequests = createFunctionV2<ListRoleRequestsInputType, ListRoleRequestsOutputType>('listrolerequests');
-      const response = await listRoleRequests({ limit: 100 });
-      if (response.status === 'error') {
-        throw new Error(response.error);
-      }
-      if (isMountedRef.current) {
-        setRoleRequests(response.data.roleRequests.filter((roleRequest) => roleRequest.status === 'pending'));
-      }
-    } catch (error) {
-      const text = error instanceof Error ? error.message : 'Failed to load role requests';
-      if (isMountedRef.current) {
-        setPageNotice({ severity: 'error', text });
-      }
-    } finally {
-      if (isMountedRef.current) {
-        setLoadingRoleRequests(false);
-      }
-    }
-  };
+  const [resolveRoleRequestLoadingAction, setResolveRoleRequestLoadingAction] = useState<'accept' | 'deny' | null>(
+    null
+  );
 
   const setInviteActionLoading = (inviteId: string, loading: boolean) => {
     setInviteActionLoadingById((previous) => ({ ...previous, [inviteId]: loading }));
@@ -198,18 +148,6 @@ const AdminUsers = () => {
     setGeneratedInviteUrl('');
     setInviteExpiresAtMs(null);
     setInviteDeliveryStatus(null);
-  };
-
-  const setUserLoading = (uid: string, loading: boolean) => {
-    setUsersWithLoading((usersWithLoading) =>
-      usersWithLoading.map((userWithLoading) => {
-        if (userWithLoading.uid === uid) {
-          return { ...userWithLoading, loading };
-        } else {
-          return userWithLoading;
-        }
-      })
-    );
   };
 
   const openInviteDialog = () => {
@@ -244,30 +182,28 @@ const AdminUsers = () => {
     setInviteEmailError(null);
     setInviteNotice({
       severity: 'info',
-      text: 'Creating invite and queueing email...',
+      text: 'Submitting invite request...',
     });
 
     try {
-      const createInvite = createFunctionV2<CreateInviteInputType, CreateInviteOutputType>('createinvite');
-      const response = await createInvite({ email: normalizedEmail, role: inviteRole });
-
-      if (response.status === 'error') {
-        if (response.error.toLowerCase().includes('invalid invite email')) {
-          setInviteEmailError('Enter a valid email address.');
-        }
-        throw new Error(response.error);
-      }
-
-      setGeneratedInviteUrl(response.data.inviteUrl);
-      setInviteExpiresAtMs(response.data.expiresAtMs);
-      setInviteDeliveryStatus(response.data.emailStatus);
-      setInviteNotice(null);
-      await fetchInvites();
+      const receipt = await submitDurableIntent({
+        kind: 'invite.create',
+        entity: { type: 'user', id: 'new-invite' },
+        payload: { email: normalizedEmail, role: inviteRole },
+      });
+      const result = (receipt as typeof receipt & { clientResult?: Record<string, unknown> }).clientResult;
+      if (typeof result?.inviteUrl === 'string') setGeneratedInviteUrl(result.inviteUrl);
+      if (typeof result?.expiresAtMs === 'number') setInviteExpiresAtMs(result.expiresAtMs);
+      setInviteNotice({
+        severity: 'info',
+        text: 'Invite created. You can close this dialog while the email is being sent.',
+      });
+      fetchInvites();
     } catch (error) {
       const text = error instanceof Error ? error.message : 'Failed to create invite.';
       setInviteNotice({
         severity: 'error',
-        text: `Invite not sent. ${text}`,
+        text,
       });
     } finally {
       setInviteLoading(false);
@@ -307,7 +243,7 @@ const AdminUsers = () => {
         throw new Error(response.error);
       }
       setPageNotice({ severity: 'success', text: `Invite ${inviteId} revoked.` });
-      await fetchInvites();
+      fetchInvites();
     } catch (error) {
       setPageNotice({
         severity: 'error',
@@ -321,22 +257,22 @@ const AdminUsers = () => {
   const handleResendInvite = async (inviteId: string) => {
     setInviteActionLoading(inviteId, true);
     try {
-      const resendInvite = createFunctionV2<ResendInviteInputType, ResendInviteOutputType>('resendinvite');
-      const response = await resendInvite({ inviteId });
-      if (response.status === 'error') {
-        throw new Error(response.error);
-      }
-
+      const receipt = await submitDurableIntent({
+        kind: 'invite.resend',
+        entity: { type: 'user', id: inviteId },
+        payload: { inviteId },
+      });
+      const result = (receipt as typeof receipt & { clientResult?: Record<string, unknown> }).clientResult;
       setInviteDialogOpen(true);
-      setGeneratedInviteUrl(response.data.inviteUrl);
-      setInviteExpiresAtMs(response.data.expiresAtMs);
-      setInviteEmail(response.data.invitedEmail);
-      setInviteRole(response.data.invitedRole);
-      setInviteDeliveryStatus(response.data.emailStatus);
+      if (typeof result?.inviteUrl === 'string') setGeneratedInviteUrl(result.inviteUrl);
+      if (typeof result?.expiresAtMs === 'number') setInviteExpiresAtMs(result.expiresAtMs);
+      if (typeof result?.invitedEmail === 'string') setInviteEmail(result.invitedEmail);
+      if (INVITE_ROLES.includes(result?.invitedRole as InviteRoleType))
+        setInviteRole(result!.invitedRole as InviteRoleType);
+      setInviteDeliveryStatus(null);
       setInviteEmailError(null);
-      setInviteNotice(null);
-
-      await fetchInvites();
+      setInviteNotice({ severity: 'info', text: 'Replacement invite created. Email delivery is pending.' });
+      fetchInvites();
     } catch (error) {
       setPageNotice({
         severity: 'error',
@@ -348,31 +284,13 @@ const AdminUsers = () => {
   };
 
   const handleRoleChange = async (uid: string, role: string) => {
-    setUserLoading(uid, true);
+    setPendingRoles((previous) => ({ ...previous, [uid]: true }));
     try {
-      const setUserRole = createFunctionV2<SetUserRoleInputType, SetUserRoleOutputType>('setuserrole');
-      const setUserRoleResult = await setUserRole({ uid, role });
-      if (setUserRoleResult.status === 'error') {
-        throw new Error(setUserRoleResult.error);
-      }
-
-      const getUser = createFunctionV2<GetUserInputType, GetUserOutputType>('getuser');
-      const getUserResponse = await getUser({ uid });
-      if (getUserResponse.status === 'error') {
-        throw new Error(getUserResponse.error);
-      }
-      setUsersWithLoading((previousUsersWithLoading) => {
-        const updatedUsers = previousUsersWithLoading.map((previousUserWithLoading) => {
-          if (previousUserWithLoading.uid === uid) {
-            return { ...getUserResponse.data, loading: false };
-          }
-          return previousUserWithLoading;
-        });
-        return updatedUsers;
-      });
+      await submitDurableIntent({ kind: 'role.assign', entity: { type: 'user', id: uid }, payload: { uid, role } });
+      usersSource.invalidate(user);
       setPageNotice({
-        severity: 'success',
-        text: `Role updated for user ${uid}.`,
+        severity: 'info',
+        text: 'Role update accepted. Access changes may take a moment.',
       });
     } catch (error) {
       let message = '';
@@ -388,7 +306,7 @@ const AdminUsers = () => {
         text: message,
       });
     } finally {
-      setUserLoading(uid, false);
+      setPendingRoles((previous) => ({ ...previous, [uid]: false }));
     }
   };
 
@@ -410,35 +328,16 @@ const AdminUsers = () => {
 
     setResolveRoleRequestLoadingAction(action);
     try {
-      const response =
-        action === 'accept'
-          ? await createFunctionV2<AcceptRoleRequestInputType, AcceptRoleRequestOutputType>('acceptrolerequest')({
-            roleRequestId: selectedRoleRequest.roleRequestId,
-          })
-          : await createFunctionV2<DenyRoleRequestInputType, DenyRoleRequestOutputType>('denyrolerequest')({
-            roleRequestId: selectedRoleRequest.roleRequestId,
-          });
-      if (response.status === 'error') {
-        throw new Error(response.error);
-      }
-
-      if (action === 'accept') {
-        await fetchUsers();
-      }
-
-      setRoleRequests((previousRoleRequests) =>
-        previousRoleRequests.filter((roleRequest) => roleRequest.roleRequestId !== selectedRoleRequest.roleRequestId)
-      );
+      await submitDurableIntent({
+        kind: 'role.resolve',
+        entity: { type: 'user', id: selectedRoleRequest.requesterUid },
+        payload: { requestId: selectedRoleRequest.roleRequestId, decision: action },
+      });
+      usersSource.invalidate(user);
+      requestsSource.invalidate(user);
       setPageNotice({
-        severity: response.data.warning ? 'warning' : 'success',
-        text:
-          action === 'accept'
-            ? response.data.warning
-              ? `Accepted ${selectedRoleRequest.requesterEmail} request, but outcome email did not queue. ${response.data.warning.message}`
-              : `Accepted ${selectedRoleRequest.requesterEmail} request and queued approval email.`
-            : response.data.warning
-              ? `Denied ${selectedRoleRequest.requesterEmail} request, but outcome email did not queue. ${response.data.warning.message}`
-              : `Denied ${selectedRoleRequest.requesterEmail} request and queued denial email.`,
+        severity: 'info',
+        text: 'Request received. Role changes and email delivery may take a moment.',
       });
       setSelectedRoleRequest(null);
     } catch (error) {
@@ -448,37 +347,40 @@ const AdminUsers = () => {
           error instanceof Error
             ? error.message
             : action === 'accept'
-              ? 'Failed to accept role request.'
-              : 'Failed to deny role request.',
+            ? 'Failed to accept role request.'
+            : 'Failed to deny role request.',
       });
     } finally {
       setResolveRoleRequestLoadingAction(null);
     }
   };
 
+  const seenJobs = useRef(new Map<string, string>());
+  const [openedAt] = useState(Date.now);
   useEffect(() => {
-    isMountedRef.current = true;
-
-    const g = async () => {
-      await Promise.all([fetchUsers(), fetchInvites(), fetchRoleRequests()]);
-    };
-    g();
-
-    return () => {
-      isMountedRef.current = false;
-    };
-  }, []);
-
+    const changed = new Set<string>();
+    for (const job of accountJobs) {
+      const previous = seenJobs.current.get(job.jobId);
+      seenJobs.current.set(job.jobId, job.state);
+      if (job.state !== 'succeeded' || previous === 'succeeded') continue;
+      // Historical completions on initial subscription must not replay all reads.
+      if (!previous && (job.finishedAt ?? job.updatedAt) < openedAt) continue;
+      changed.add(job.kind);
+    }
+    if (changed.has('role.assign') || changed.has('role.resolve') || changed.has('invite.claim')) fetchUsers();
+    if (changed.has('role.resolve')) fetchRoleRequests();
+    if ([...changed].some((kind) => kind.startsWith('invite.'))) fetchInvites();
+  }, [accountJobs, openedAt, fetchUsers, fetchInvites, fetchRoleRequests]);
   const normalizedRoleRequestFilter = roleRequestFilter.trim().toLowerCase();
   const filteredRoleRequests =
     normalizedRoleRequestFilter.length === 0
       ? roleRequests
       : roleRequests.filter((roleRequest) =>
-        [roleRequest.requesterEmail, roleRequest.requesterUid, roleRequest.requesterDisplayName ?? '']
-          .join(' ')
-          .toLowerCase()
-          .includes(normalizedRoleRequestFilter)
-      );
+          [roleRequest.requesterEmail, roleRequest.requesterUid, roleRequest.requesterDisplayName ?? '']
+            .join(' ')
+            .toLowerCase()
+            .includes(normalizedRoleRequestFilter)
+        );
   const selectedRequesterUser = selectedRoleRequest
     ? usersWithLoading.find((userWithLoading) => userWithLoading.uid === selectedRoleRequest.requesterUid)
     : null;
@@ -489,159 +391,267 @@ const AdminUsers = () => {
   const selectedRequesterInitial = selectedRequesterName.trim().charAt(0).toUpperCase() || '?';
 
   return (
-    <Box sx={{ width: '100%', maxWidth: 'none', px: { xs: 1, md: 2 }, boxSizing: 'border-box' }}>
+    <Box sx={{ width: '100%', maxWidth: 'none', overflowWrap: 'anywhere', boxSizing: 'border-box' }}>
       {pageNotice && (
         <Alert sx={{ mb: 2 }} severity={pageNotice.severity} onClose={() => setPageNotice(null)}>
           {pageNotice.text}
+          {debugMode && pageNotice.detail && <div>{pageNotice.detail}</div>}
         </Alert>
       )}
-      <UserTable
-        usersWithLoading={usersWithLoading}
-        handleRoleChange={handleRoleChange}
-        loading={loadingUsers}
-        toolbarActions={
-          <Button variant="contained" onClick={openInviteDialog}>
-            Issue Invite
+
+      <Box
+        role="group"
+        aria-label="Manage accounts"
+        sx={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(4,minmax(0,1fr))',
+          maxWidth: 480,
+          mb: 2,
+          borderBottom: 1,
+          borderColor: 'divider',
+        }}
+      >
+        {(['Users', 'Requests', 'Invites', 'Activity'] as const).map((name) => (
+          <Button
+            key={name}
+            data-guide={name === 'Requests' ? 'requests-tab' : undefined}
+            aria-pressed={name === section}
+            onClick={() => setSection(name)}
+            sx={{
+              minWidth: 0,
+              px: 0,
+              minHeight: 44,
+              textTransform: 'none',
+              fontSize: { xs: '0.8125rem', sm: '0.9rem' },
+              color: section === name ? 'text.primary' : 'text.secondary',
+              fontWeight: section === name ? 700 : 500,
+              borderRadius: 0,
+              borderBottom: 2,
+              borderColor: section === name ? 'primary.main' : 'transparent',
+            }}
+          >
+            {name}
+            {name === 'Activity' && activeJobs.length > 0 && (
+              <Box
+                component="span"
+                aria-label="In progress"
+                sx={{ ml: 0.5, width: 7, height: 7, borderRadius: '50%', bgcolor: 'primary.main' }}
+              />
+            )}
           </Button>
-        }
-      />
-      <Box sx={{ mt: 3, p: 2, border: '1px solid', borderColor: 'divider', borderRadius: 1 }}>
-        <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 2 }}>
-          <Typography variant="h6">Invite History</Typography>
-          <Button size="small" onClick={fetchInvites} disabled={loadingInvites}>
-            Refresh
-          </Button>
-        </Stack>
-        {loadingInvites ? (
-          <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}>
-            <CircularProgress size={24} />
-          </Box>
-        ) : invites.length === 0 ? (
-          <Typography color="text.secondary">No invites yet.</Typography>
-        ) : (
-          <Stack spacing={1}>
-            {invites.map((invite) => {
-              const busy = inviteActionLoadingById[invite.inviteId] === true;
-              return (
-                <Box
-                  key={invite.inviteId}
-                  sx={{
-                    border: '1px solid',
-                    borderColor: 'divider',
-                    borderRadius: 1,
-                    p: 1.5,
-                    display: 'grid',
-                    gridTemplateColumns: { xs: '1fr', md: '2fr 1fr 1fr auto' },
-                    gap: 1.5,
-                    alignItems: 'center',
-                  }}
-                >
-                  <Box>
-                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
-                      {invite.invitedEmail}
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      Created {new Date(invite.createdAtMs).toLocaleString()} • Expires {new Date(invite.expiresAtMs).toLocaleString()}
-                    </Typography>
-                  </Box>
-                  <Typography variant="body2">Role: {invite.invitedRole}</Typography>
-                  <Typography variant="body2">Status: {formatInviteStatus(invite.lifecycleStatus)}</Typography>
-                  <Stack direction="row" spacing={1} justifyContent={{ xs: 'flex-start', md: 'flex-end' }}>
-                    <Button
-                      size="small"
-                      variant="outlined"
-                      disabled={busy || !invite.canRevoke}
-                      onClick={() => handleRevokeInvite(invite.inviteId)}
-                    >
-                      Revoke
-                    </Button>
-                    <Button
-                      size="small"
-                      variant="contained"
-                      disabled={busy || !invite.canResend}
-                      onClick={() => handleResendInvite(invite.inviteId)}
-                    >
-                      Resend
-                    </Button>
-                  </Stack>
-                </Box>
-              );
-            })}
-          </Stack>
-        )}
+        ))}
       </Box>
-      <Box sx={{ mt: 3, p: 2, border: '1px solid', borderColor: 'divider', borderRadius: 1 }}>
-        <Stack direction={{ xs: 'column', sm: 'row' }} alignItems={{ sm: 'center' }} justifyContent="space-between" sx={{ mb: 2 }} gap={1.5}>
-          <Typography variant="h6">Open Role Requests</Typography>
-          <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
-            <TextField
-              size="small"
-              placeholder="Filter by user"
-              value={roleRequestFilter}
-              onChange={(event) => setRoleRequestFilter(event.target.value)}
-            />
-            <Button size="small" onClick={fetchRoleRequests} disabled={loadingRoleRequests}>
+      {current?.error && (
+        <Alert severity="error" action={<Button onClick={current.refresh}>Retry</Button>}>
+          Could not load {section.toLowerCase()}. {debugMode && current.error.message}
+        </Alert>
+      )}
+      {section === 'Activity' && (
+        <Stack spacing={1} component="section" aria-label="Account activity">
+          <Typography variant="h6">Account activity</Typography>
+          {accountJobs.length === 0 && <Typography color="text.secondary">No recent account activity.</Typography>}
+          {accountJobs.map((job) => (
+            <JobStatusPanel key={job.jobId} job={job} compact stale={jobsStale} />
+          ))}
+        </Stack>
+      )}
+      <Box hidden={section !== 'Users'}>
+        <UserTable
+          usersWithLoading={directory}
+          handleRoleChange={handleRoleChange}
+          loading={loadingUsers}
+          toolbarActions={
+            <Stack direction="row" alignItems="center" gap={0.5}>
+              <IconButton aria-label="Refresh users" onClick={fetchUsers} disabled={loadingUsers}>
+                <RefreshIcon fontSize="small" />
+              </IconButton>
+              <Button variant="contained" onClick={openInviteDialog}>
+                Issue Invite
+              </Button>
+            </Stack>
+          }
+        />
+      </Box>
+      {section === 'Invites' && (
+        <Box sx={{ p: { xs: 1.25, sm: 2 }, border: '1px solid', borderColor: 'divider', borderRadius: 1 }}>
+          <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 2 }}>
+            <Typography variant="h6">Invite History</Typography>
+            <Button size="small" onClick={fetchInvites} disabled={loadingInvites}>
               Refresh
             </Button>
           </Stack>
-        </Stack>
-        {loadingRoleRequests ? (
-          <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}>
-            <CircularProgress size={24} />
-          </Box>
-        ) : filteredRoleRequests.length === 0 ? (
-          <Typography color="text.secondary">No role requests found.</Typography>
-        ) : (
-          <TableContainer sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 1 }}>
-            <Table size="small" aria-label="open role requests">
-              <TableHead>
-                <TableRow>
-                  <TableCell>Requester</TableCell>
-                  <TableCell>Requested Role</TableCell>
-                  <TableCell>Status</TableCell>
-                  <TableCell>Submitted</TableCell>
-                  <TableCell>Reason</TableCell>
-                  <TableCell align="right">Actions</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {filteredRoleRequests.map((roleRequest) => (
-                  <TableRow key={roleRequest.roleRequestId} hover>
-                    <TableCell>
+          {loadingInvites && invites.length > 0 && <LinearProgress />}
+          {loadingInvites && !invites.length ? (
+            <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}>
+              <CircularProgress size={24} />
+            </Box>
+          ) : invites.length === 0 ? (
+            <Typography color="text.secondary">No invites yet.</Typography>
+          ) : (
+            <Stack spacing={1}>
+              {invites.map((invite) => {
+                const busy =
+                  inviteActionLoadingById[invite.inviteId] === true ||
+                  accountJobs.some(
+                    (job) =>
+                      job.entity.id === invite.inviteId &&
+                      !['succeeded', 'failed', 'cancelled', 'superseded'].includes(job.state)
+                  );
+                return (
+                  <Box
+                    key={invite.inviteId}
+                    sx={{
+                      border: '1px solid',
+                      borderColor: 'divider',
+                      borderRadius: 1,
+                      p: 1.5,
+                      display: 'grid',
+                      gridTemplateColumns: { xs: 'minmax(0,1fr)', lg: 'minmax(0,2fr) 1fr 1fr auto' },
+                      gap: 1.5,
+                      alignItems: 'center',
+                    }}
+                  >
+                    <Box>
                       <Typography variant="body2" sx={{ fontWeight: 600 }}>
-                        {roleRequest.requesterDisplayName || roleRequest.requesterEmail}
+                        {invite.invitedEmail}
                       </Typography>
                       <Typography variant="caption" color="text.secondary">
-                        {roleRequest.requesterEmail}
+                        Created {new Date(invite.createdAtMs).toLocaleString()} • Expires{' '}
+                        {new Date(invite.expiresAtMs).toLocaleString()}
                       </Typography>
-                    </TableCell>
-                    <TableCell>{roleRequest.requestedRole}</TableCell>
-                    <TableCell>{formatRequestStatus(roleRequest.status)}</TableCell>
-                    <TableCell>{new Date(roleRequest.createdAtMs).toLocaleString()}</TableCell>
-                    <TableCell sx={{ whiteSpace: 'pre-wrap', minWidth: 240 }}>{roleRequest.reason}</TableCell>
-                    <TableCell align="right">
+                    </Box>
+                    <Typography variant="body2">Role: {invite.invitedRole}</Typography>
+                    <Typography variant="body2">Status: {formatInviteStatus(invite.lifecycleStatus)}</Typography>
+                    <Stack direction="row" spacing={1} justifyContent={{ xs: 'flex-start', md: 'flex-end' }}>
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        disabled={busy || !invite.canRevoke}
+                        onClick={() => handleRevokeInvite(invite.inviteId)}
+                      >
+                        Revoke
+                      </Button>
                       <Button
                         size="small"
                         variant="contained"
-                        onClick={() => openResolveRoleRequestDialog(roleRequest)}
-                        disabled={resolveRoleRequestLoadingAction !== null}
+                        disabled={busy || !invite.canResend}
+                        onClick={() => handleResendInvite(invite.inviteId)}
                       >
-                        Review
+                        Resend
                       </Button>
-                    </TableCell>
+                    </Stack>
+                  </Box>
+                );
+              })}
+            </Stack>
+          )}
+        </Box>
+      )}
+      {section === 'Requests' && (
+        <Box sx={{ p: { xs: 1.25, sm: 2 }, border: '1px solid', borderColor: 'divider', borderRadius: 1 }}>
+          <Stack
+            direction={{ xs: 'column', sm: 'row' }}
+            alignItems={{ sm: 'center' }}
+            justifyContent="space-between"
+            sx={{ mb: 2 }}
+            gap={1.5}
+          >
+            <Typography variant="h6">Open Role Requests</Typography>
+            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
+              <TextField
+                size="small"
+                placeholder="Filter by user"
+                value={roleRequestFilter}
+                onChange={(event) => setRoleRequestFilter(event.target.value)}
+              />
+              <Button size="small" onClick={fetchRoleRequests} disabled={loadingRoleRequests}>
+                Refresh
+              </Button>
+            </Stack>
+          </Stack>
+          {loadingRoleRequests && roleRequests.length > 0 && <LinearProgress />}
+          {loadingRoleRequests && !roleRequests.length ? (
+            <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}>
+              <CircularProgress size={24} />
+            </Box>
+          ) : filteredRoleRequests.length === 0 ? (
+            <Typography color="text.secondary">No role requests found.</Typography>
+          ) : (
+            <TableContainer sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 1 }}>
+              <Table
+                size="small"
+                aria-label="open role requests"
+                sx={{
+                  tableLayout: 'fixed',
+                  '& th:first-of-type': { width: '23%' },
+                  '@media (max-width:1199px)': {
+                    '&, & tbody, & tr, & td': { display: 'block', width: '100%' },
+                    '& thead': { display: 'none' },
+                    '& tr': { borderBottom: 1, borderColor: 'divider', py: 1 },
+                    '& td': { px: 1.5, py: 0.5, border: 0 },
+                    '& td[data-label]::before': {
+                      content: 'attr(data-label)',
+                      display: 'block',
+                      typography: 'caption',
+                      color: 'text.secondary',
+                    },
+                  },
+                }}
+              >
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Requester</TableCell>
+                    <TableCell>Requested Role</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell>Submitted</TableCell>
+                    <TableCell>Reason</TableCell>
+                    <TableCell align="right">Actions</TableCell>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </TableContainer>
-        )}
-      </Box>
-      <Dialog
-        open={Boolean(selectedRoleRequest)}
-        onClose={closeResolveRoleRequestDialog}
-        fullWidth
-        maxWidth="sm"
-      >
+                </TableHead>
+                <TableBody>
+                  {filteredRoleRequests.map((roleRequest) => (
+                    <TableRow key={roleRequest.roleRequestId} hover>
+                      <TableCell>
+                        <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                          {roleRequest.requesterDisplayName || roleRequest.requesterEmail}
+                        </Typography>
+                        <Typography variant="caption" color="text.secondary">
+                          {roleRequest.requesterEmail}
+                        </Typography>
+                      </TableCell>
+                      <TableCell data-label="Requested role">{roleRequest.requestedRole}</TableCell>
+                      <TableCell data-label="Status">{formatRequestStatus(roleRequest.status)}</TableCell>
+                      <TableCell data-label="Submitted">{new Date(roleRequest.createdAtMs).toLocaleString()}</TableCell>
+                      <TableCell data-label="Reason" sx={{ whiteSpace: 'pre-wrap' }}>
+                        {roleRequest.reason}
+                      </TableCell>
+                      <TableCell align="right">
+                        <Button
+                          size="small"
+                          variant="contained"
+                          onClick={() => openResolveRoleRequestDialog(roleRequest)}
+                          disabled={
+                            resolveRoleRequestLoadingAction !== null ||
+                            accountJobs.some(
+                              (job) =>
+                                job.entity.id === roleRequest.requesterUid &&
+                                job.kind === 'role.resolve' &&
+                                !['succeeded', 'failed', 'cancelled', 'superseded'].includes(job.state)
+                            )
+                          }
+                        >
+                          Review
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
+        </Box>
+      )}
+      <Dialog open={Boolean(selectedRoleRequest)} onClose={closeResolveRoleRequestDialog} fullWidth maxWidth="sm">
         <DialogTitle sx={{ pr: 6 }}>
           Review Request
           <IconButton
@@ -662,7 +672,7 @@ const AdminUsers = () => {
               <Avatar src={selectedRequesterPhoto ?? undefined} sx={{ width: 56, height: 56 }}>
                 {selectedRequesterPhoto ? undefined : selectedRequesterInitial}
               </Avatar>
-              <Stack spacing={0.5}>
+              <Stack spacing={0.5} sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                 <Typography variant="body1" sx={{ fontWeight: 600 }}>
                   {selectedRequesterName}
                 </Typography>
@@ -679,7 +689,7 @@ const AdminUsers = () => {
             </Typography>
           </Stack>
         </DialogContent>
-        <DialogActions>
+        <DialogActions sx={{ flexWrap: 'wrap', rowGap: 1 }}>
           <Button onClick={closeResolveRoleRequestDialog} disabled={resolveRoleRequestLoadingAction !== null}>
             Cancel
           </Button>
@@ -749,10 +759,10 @@ const AdminUsers = () => {
           </FormControl>
           {generatedInviteUrl && (
             <Stack spacing={1} sx={{ mt: 2 }}>
-              <Alert severity={inviteDeliveryStatus === 'QUEUED' ? 'success' : 'warning'}>
+              <Alert severity={inviteDeliveryStatus === 'QUEUED' ? 'success' : 'info'}>
                 {inviteDeliveryStatus === 'QUEUED'
                   ? 'Email queued for delivery.'
-                  : 'Email was not queued. Share this link manually.'}
+                  : 'Invite link is available. Email delivery has not been confirmed.'}
                 {inviteExpiresAtMs ? ` Expires ${new Date(inviteExpiresAtMs).toLocaleString()}.` : ''}
               </Alert>
               <TextField fullWidth value={generatedInviteUrl} InputProps={{ readOnly: true }} />
@@ -764,13 +774,17 @@ const AdminUsers = () => {
             </Stack>
           )}
         </DialogContent>
-        <DialogActions>
+        <DialogActions sx={{ flexWrap: 'wrap', rowGap: 1 }}>
           <Button onClick={closeInviteDialog} disabled={inviteLoading}>
             Close
           </Button>
           {!generatedInviteUrl && (
-            <Button onClick={handleCreateInvite} disabled={inviteLoading || inviteEmail.trim().length === 0} variant="contained">
-              {inviteLoading ? 'Sending...' : 'Generate Invite'}
+            <Button
+              onClick={handleCreateInvite}
+              disabled={inviteLoading || inviteEmail.trim().length === 0}
+              variant="contained"
+            >
+              {inviteLoading ? 'Submitting...' : 'Generate Invite'}
             </Button>
           )}
         </DialogActions>
@@ -784,7 +798,7 @@ const ProtectedAdminUsers = () => {
   if (!user?.isAdmin()) {
     return null;
   } else {
-    return <AdminUsers />;
+    return <AdminUsers key={user.uid} user={user} />;
   }
 };
 

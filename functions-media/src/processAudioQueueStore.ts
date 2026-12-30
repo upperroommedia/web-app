@@ -1,8 +1,11 @@
+import { getFirestore } from 'firebase-admin/firestore';
+import { getApp } from 'firebase-admin/app';
+import {
+  prepareLegacyMediaAdmission,
+  withLegacyMediaExecution,
+  type LegacyOriginalStorageSource,
+} from '@upperroom/orchestration/legacy-media-execution';
 import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
-import { MOSES_BACKLOG_FENCES_PATH, type MosesBacklogReceipt } from '@upperroom/contracts/mosesDeferredRecovery';
-import { getProcessAudioTargetUri } from './processAudioService';
-import { MOSES_PILOT_INTENTS_PATH, PilotTaskNotCreated, prepareLegacyMosesPilotTransport, type PilotSendIntent, type PilotTransport } from './legacyMosesGuestPilot';
 import type { Database } from 'firebase-admin/database';
 import { getFunctions, type TaskQueue } from 'firebase-admin/functions';
 import type { AddIntroOutroInputType } from '@upperroom/contracts/addIntroOutro/types';
@@ -19,11 +22,9 @@ import {
   PROCESS_AUDIO_QUEUE_CLAIMS_PATH,
   PROCESS_AUDIO_REQUESTS_PATH,
   PROCESS_AUDIO_QUEUE_CLAIM_TTL_MS,
-  MOSES_PENDING_PATH,
   PROCESS_AUDIO_DEFERRED_DISPOSITIONS,
   sanitizeProcessAudioPayload,
   type ProcessAudioSourceType,
-  type MosesGuestPilotMarker,
   type LegacyStoredDeferredYouTubeRequest,
   type StoredDeferredYouTubeRequest,
   type StoredProcessAudioRequestState,
@@ -199,12 +200,11 @@ async function deleteExistingTask(
   }
 }
 
-export async function withProcessAudioQueueClaim<T>(
+async function withProcessAudioQueueClaim<T>(
   database: Database,
   sermonId: string,
   ownerId: string,
-  run: () => Promise<T>,
-  mayRecoverExpiredOwner?: (requestId: string) => boolean
+  run: () => Promise<T>
 ): Promise<T> {
   const claimRef = database.ref(`${PROCESS_AUDIO_QUEUE_CLAIMS_PATH}/${sermonId}`);
 
@@ -216,8 +216,7 @@ export async function withProcessAudioQueueClaim<T>(
       const requestId = typeof record?.requestId === 'string' ? record.requestId : null;
       const expired = !acquiredAt || now - acquiredAt > PROCESS_AUDIO_QUEUE_CLAIM_TTL_MS;
 
-      if (mayRecoverExpiredOwner && current !== null && (!requestId || !Number.isFinite(acquiredAt) || acquiredAt <= 0)) return undefined;
-      if (requestId && requestId !== ownerId && (!expired || (mayRecoverExpiredOwner && !mayRecoverExpiredOwner(requestId)))) {
+      if (requestId && requestId !== ownerId && !expired) {
         return;
       }
 
@@ -232,7 +231,10 @@ export async function withProcessAudioQueueClaim<T>(
       try {
         return await run();
       } finally {
-        await claimRef.transaction(current => current === null || current?.requestId === ownerId ? null : undefined, undefined, false);
+        const snapshot = await claimRef.get();
+        if (snapshot.val()?.requestId === ownerId) {
+          await claimRef.remove();
+        }
       }
     }
 
@@ -309,7 +311,6 @@ export async function recoverStaleYouTubeQueueProbe(
     async () => {
       const { queueState, deferredCount } = await getQueueStateAndDeferredCount(database);
       if (
-        (await database.ref(`${MOSES_BACKLOG_FENCES_PATH}/${probeSermonId}`).get()).exists() ||
         queueState.probeStatus !== 'probing' ||
         queueState.probeTaskSermonId !== probeSermonId ||
         !queueState.probeStartedAt
@@ -516,393 +517,155 @@ async function writeDeferredYouTubeRequest(
   await database.ref(`${YOUTUBE_QUEUE_DEFERRED_PATH}/${sanitizedPayload.id}`).set(deferredRequest);
 }
 
-type PilotReceiptPhase = 'prepared' | 'sending' | 'acknowledged' | 'rejected' | 'legacy_sending';
-type PilotReceipt = PilotSendIntent & { phase: PilotReceiptPhase; reason?: string };
-
-// Serial replacements are the only allowed differences from the original reserved row.
-function matchesPendingPilot(value: unknown, pending: Record<string, unknown>): boolean {
-  const row = asRecord(value);
-  if (!row) return false;
-  const { nextPayload, nextRequestVersion, nextUpdatedAt, ...original } = row;
-  if (!isDeepStrictEqual(original, pending)) return false;
-  if (nextPayload === undefined && nextRequestVersion === undefined && nextUpdatedAt === undefined) return true;
-  const next = asRecord(nextPayload);
-  if (!next || next.id !== original.sermonId || typeof next.startTime !== 'number' || typeof next.duration !== 'number' ||
-      (typeof next.youtubeUrl !== 'string' && typeof next.storageFilePath !== 'string') ||
-      typeof nextUpdatedAt !== 'string' || !Number.isFinite(Date.parse(nextUpdatedAt)) ||
-      new Date(nextUpdatedAt).toISOString() !== nextUpdatedAt) return false;
-  const data = next as AddIntroOutroInputType;
-  return isDeepStrictEqual(data, sanitizeProcessAudioPayload(data)) && nextRequestVersion !== original.currentRequestVersion &&
-    computeProcessAudioRequestVersion(data) === nextRequestVersion;
-}
-
-// The permanent receipt survives ordinary request cleanup. Only prepared -> sending
-// grants the right to POST, and only an authenticated provider ACK can publish a marker.
-export async function queueInitialMosesGuestPilot(args: {
-  database: Database;
-  payload: AddIntroOutroInputType;
-  eventId: string;
-  isCurrentCreate: () => Promise<boolean>;
-  isValidLegacySource: (successor?: AddIntroOutroInputType) => Promise<boolean>;
-  targetUri: string;
-}, prepare: () => Promise<PilotTransport> = prepareLegacyMosesPilotTransport): Promise<QueueMutationResult> {
-  const { database, eventId } = args;
-  const payload = sanitizeProcessAudioPayload(args.payload);
-  const requestVersion = computeProcessAudioRequestVersion(payload);
-  const sermonId = payload.id;
-  const sourceType = getProcessAudioSourceType(payload);
-  const unchanged = { action: 'unchanged' as const, requestVersion, sourceType };
-  if (sourceType !== 'youtube') return unchanged;
-
-  // CloudEvent redelivery has the same event ID. Each invocation needs its own exclusion owner.
-  const result = await withProcessAudioQueueClaim(database, sermonId, `moses-pilot:${randomUUID()}`, async () => {
-    if ((await database.ref(`${MOSES_BACKLOG_FENCES_PATH}/${sermonId}`).get()).exists()) return unchanged;
-    const requestRef = database.ref(`${PROCESS_AUDIO_REQUESTS_PATH}/${sermonId}`);
-    const receiptRef = database.ref(`${MOSES_PILOT_INTENTS_PATH}/${sermonId}`);
-    const [request, receipt, lock, deferred, probe, currentCreate] = await Promise.all([
-      requestRef.get(), receiptRef.get(), database.ref(`${PROCESS_AUDIO_LOCKS_PATH}/${sermonId}`).get(),
-      database.ref(`${YOUTUBE_QUEUE_DEFERRED_PATH}/${sermonId}`).get(),
-      database.ref(`${YOUTUBE_QUEUE_STATE_PATH}/probeTaskSermonId`).get(), args.isCurrentCreate(),
-    ]);
-    if (lock.exists() || deferred.exists() || (probe.exists() &&
-        (typeof probe.val() !== 'string' || probe.val() === sermonId))) return unchanged;
-
-    let record: PilotReceipt;
-    if (!receipt.exists()) {
-      if (request.exists()) return unchanged;
-      const queuedAt = getNowIsoString();
-      record = {
-        eventId, requestVersion, queuedAt, nonce: randomUUID(), phase: 'prepared',
-        taskId: computeProcessAudioTaskId(sermonId, requestVersion, `sermon-create:${eventId}:${queuedAt}`),
-      };
-      const reserved = await receiptRef.transaction(current => current === null ? record : undefined, undefined, false);
-      if (!reserved.committed) return unchanged;
-    } else {
-      record = receipt.val();
-      if (record?.eventId !== eventId || record.requestVersion !== requestVersion ||
-          typeof record.queuedAt !== 'string' || !Number.isFinite(Date.parse(record.queuedAt)) ||
-          new Date(record.queuedAt).toISOString() !== record.queuedAt ||
-          typeof record.nonce !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(record.nonce) ||
-          record.taskId !== computeProcessAudioTaskId(sermonId, requestVersion, `sermon-create:${eventId}:${record.queuedAt}`)) return unchanged;
-    }
-    const transition = async (phase: PilotReceiptPhase, reason?: string) => {
-      const next: PilotReceipt = { ...record, phase, ...(reason && { reason }) };
-      const result = await receiptRef.transaction(current => current === null ? null :
-        isDeepStrictEqual(current, record) ? next : undefined, undefined, false);
-      const moved = result.committed && isDeepStrictEqual(result.snapshot.val(), next);
-      if (moved) record = next;
-      return moved;
-    };
-    const { taskId, queuedAt, nonce } = record;
-    const marker: MosesGuestPilotMarker = { eventId, taskId, queuedAt, requestVersion };
-    const intent = { ...marker, nonce };
-    const pending = Object.fromEntries(Object.entries({
-      ...buildProcessAudioRequestState(payload, requestVersion, queuedAt), mosesGuestPilotIntent: marker,
-    }).filter(([, value]) => value !== null)); // RTDB omits null children.
-
-    if (record.phase === 'prepared' && !currentCreate) {
-      if (!await transition('rejected', 'source_changed')) return unchanged;
-    }
-    if (record.phase === 'rejected') return 'legacy';
-    // The original POST may already have reached Cloud Tasks when a newer edit arrives.
-    // Exact readback can settle that incumbent while the edit waits in the normal next slot.
-    if (!currentCreate && !request.child('nextPayload').exists()) return unchanged;
-    if (request.exists() && !matchesPendingPilot(request.val(), pending)) return unchanged;
-    if (!request.exists()) {
-      if (record.phase !== 'prepared') return unchanged;
-      const reserved = await requestRef.transaction(current => current === null ? pending : undefined, undefined, false);
-      if (!reserved.committed) return unchanged;
-    }
-
-    let provider: PilotTransport;
-    try {
-      provider = await prepare();
-    } catch {
-      if (record.phase !== 'prepared') throw new Error('Could not authenticate inspection of the original pilot task.');
-      return await transition('rejected', 'authorization_unavailable') ? 'legacy' : unchanged;
-    }
-    if (record.phase === 'prepared') {
-      // A restart may resume a prepared record long after its original dispatch window.
-      if (Date.now() >= Date.parse(queuedAt) + 25_000) {
-        return await transition('rejected', 'schedule_elapsed') ? 'legacy' : unchanged;
-      }
-      if (!await transition('sending')) return unchanged;
-      try {
-        await provider('create', payload, intent);
-      } catch (error) {
-        if (!(error instanceof PilotTaskNotCreated)) throw error;
-        return await transition('rejected', 'create_rejected') ? 'legacy' : unchanged;
-      }
-    } else if (record.phase === 'sending' || record.phase === 'acknowledged') {
-      await provider('inspect', payload, intent);
-    } else {
-      return unchanged;
-    }
-    if (record.phase !== 'acknowledged' && !await transition('acknowledged')) return unchanged;
-    const confirmed = await requestRef.transaction(current => {
-      if (current === null) return null;
-      if (!matchesPendingPilot(current, pending)) return undefined;
-      return { ...current, queuedTaskId: taskId, queuedAt, mosesGuestPilotIntent: null, mosesGuestPilot: marker };
-    }, undefined, false);
-    return confirmed.committed && isDeepStrictEqual(confirmed.snapshot.child('mosesGuestPilot').val(), marker)
-      ? { action: 'queued' as const, requestVersion, taskId, sourceType } : unchanged;
-  });
-  if (result !== 'legacy') return result;
-  return queueOrReplaceProcessAudioRequest({
-    database, payload, targetUri: args.targetUri, ownerId: `sermon-create:${eventId}`, onlyIfMissing: true,
-    initialCreate: { eventId, isValidLegacySource: args.isValidLegacySource, declinedPilot: true },
-  });
-}
-
 export async function queueOrReplaceProcessAudioRequest(args: {
   database: Database;
   payload: AddIntroOutroInputType;
   targetUri: string;
   ownerId: string;
   onlyIfMissing?: boolean;
-  markPending?: () => Promise<void>;
-  authorizedBacklogEdit?: (fence: MosesBacklogReceipt, claimOwner: string) => Promise<QueueMutationResult>;
-  initialCreate?: { eventId: string; isValidLegacySource: (successor?: AddIntroOutroInputType) => Promise<boolean>; declinedPilot?: boolean };
+  actorUid?: string;
+  requestId?: string;
+  legacyAdmissionLeaseId?: string;
+  legacyOriginalStorageSource?: LegacyOriginalStorageSource;
+  legacyConfiguredSourceBucket?: string;
 }): Promise<QueueMutationResult> {
-  const { database, payload, ownerId, onlyIfMissing = false } = args;
+  const { database, payload, targetUri, ownerId, onlyIfMissing = false } = args;
+  const sanitizedPayload = sanitizeProcessAudioPayload(payload);
+  const requestVersion = computeProcessAudioRequestVersion(sanitizedPayload);
+  const sourceType = getProcessAudioSourceType(sanitizedPayload);
+  // Only the explicit cutover flag changes orchestration ownership. Never fallback after admission fails.
+  if (process.env.TASK_ORCHESTRATOR_MEDIA === 'temporal') {
+    const { admitMedia } = await import('../../functions/src/temporal/bridge');
+    const result = await admitMedia(
+      sanitizedPayload,
+      args.actorUid ?? 'system:firebase-event',
+      args.requestId ?? ownerId,
+      undefined,
+      undefined,
+      onlyIfMissing
+    );
+    return result.action === 'queued'
+      ? { action: 'queued', requestVersion: result.ref.requestVersion, taskId: result.ref.jobId, sourceType }
+      : { action: 'unchanged', requestVersion: result.ref.requestVersion, sourceType };
+  }
+  const projectId = getApp().options.projectId!;
+  await prepareLegacyMediaAdmission({
+    firestore: getFirestore(),
+    projectId,
+    payload: sanitizedPayload,
+    sourceLeaseId: args.legacyAdmissionLeaseId,
+    originalStorageSource: args.legacyOriginalStorageSource,
+    configuredSourceBucket: args.legacyConfiguredSourceBucket,
+  });
+  const queue = getFunctions().taskQueue<AddIntroOutroInputType>(getProcessAudioTaskQueueNameForSource(sourceType));
 
-  const claimOwner = args.initialCreate || args.markPending ? `${ownerId}:${randomUUID()}` : ownerId;
-  return await withProcessAudioQueueClaim(database, payload.id, claimOwner, async () => {
-    const backlogFence = await database.ref(`${MOSES_BACKLOG_FENCES_PATH}/${payload.id}`).get();
-    if (backlogFence.exists()) {
-      if (onlyIfMissing && args.initialCreate) {
-        return { action: 'unchanged', requestVersion: computeProcessAudioRequestVersion(payload), sourceType: getProcessAudioSourceType(payload) };
-      }
-      if (!args.initialCreate && args.authorizedBacklogEdit) return args.authorizedBacklogEdit(backlogFence.val(), claimOwner);
-      throw new Error('Recovery owns this original upload. Its existing request has been preserved.');
-    }
-    let sanitizedPayload = sanitizeProcessAudioPayload(payload);
-    let requestVersion = computeProcessAudioRequestVersion(sanitizedPayload);
-    let sourceType = getProcessAudioSourceType(sanitizedPayload);
-    let targetUri = args.targetUri;
-    const requestRef = database.ref(`${PROCESS_AUDIO_REQUESTS_PATH}/${sanitizedPayload.id}`);
-    const lockRef = database.ref(`${PROCESS_AUDIO_LOCKS_PATH}/${sanitizedPayload.id}`);
-    const receiptRef = database.ref(`${MOSES_PILOT_INTENTS_PATH}/${sanitizedPayload.id}`);
-    let declinedReceipt: PilotReceipt | null = null;
-    let declinedPending: Record<string, unknown> | null = null;
-    const [requestSnapshot, lockSnapshot] = await Promise.all([requestRef.get(), lockRef.get()]);
-    // A browser from before the cutover can race the retryable Firestore create.
-    // Never replace its identical active delivery or regress an in-progress document.
-    const live = requestSnapshot.val() as StoredProcessAudioRequestState | null;
-    if (sourceType === 'youtube' && !args.initialCreate && live?.currentRequestVersion === requestVersion &&
-        (live.runningRequestId || live.nextRequestVersion === requestVersion || live.deferredAt ||
-         (live.queuedTaskId && (await database.ref(`${MOSES_PENDING_PATH}/${payload.id}`).get()).val() === live.queuedTaskId))) {
-      return { action: 'unchanged', requestVersion, sourceType };
-    }
-    await args.markPending?.();
-    if (requestSnapshot.child('deferredAt').exists()) {
-      const reservation = await database.ref(`${YOUTUBE_QUEUE_DEFERRED_PATH}/${sanitizedPayload.id}/mosesRecoveryReservation`).get();
-      if (reservation.exists()) {
-        if (requestSnapshot.child('currentRequestVersion').val() === requestVersion) return { action: 'unchanged', requestVersion, sourceType };
-        throw new Error('An audio recovery currently owns this deferred request. Retry the edit after it settles.');
-      }
-    }
-    // An old Eventarc redelivery must still honor the permanent receipt after rollback.
-    // Only the native create path reads this extra row; ordinary callable requests do not.
-    if (args.initialCreate) {
-      const { eventId, isValidLegacySource, declinedPilot } = args.initialCreate;
-      let receipt = (await receiptRef.get()).val() as PilotReceipt | null;
-      if (receipt || declinedPilot) {
-        const unchanged = { action: 'unchanged' as const, requestVersion, sourceType };
-        if (!receipt || receipt.eventId !== eventId || receipt.requestVersion !== requestVersion) return unchanged;
-        if (receipt.phase === 'prepared' && !declinedPilot) {
-          const rejected = { ...receipt, phase: 'rejected' as const, reason: 'pilot_disarmed' };
-          const declined = await receiptRef.transaction(current => current === null ? null :
-            isDeepStrictEqual(current, receipt) ? rejected : undefined, undefined, false);
-          if (!declined.committed || !isDeepStrictEqual(declined.snapshot.val(), rejected)) return unchanged;
-          receipt = rejected;
-        }
-        if (receipt.phase !== 'rejected') return unchanged;
-        declinedReceipt = receipt;
-        const [deferred, probe] = await Promise.all([
-          database.ref(`${YOUTUBE_QUEUE_DEFERRED_PATH}/${sanitizedPayload.id}`).get(),
-          database.ref(`${YOUTUBE_QUEUE_STATE_PATH}/probeTaskSermonId`).get(),
-        ]);
-        if (lockSnapshot.exists() || deferred.exists() || (probe.exists() &&
-            (typeof probe.val() !== 'string' || probe.val() === sanitizedPayload.id))) return unchanged;
-        if (requestSnapshot.exists()) {
-          const { taskId, queuedAt } = receipt;
-          const marker = { eventId, taskId, queuedAt, requestVersion };
-          const pending = Object.fromEntries(Object.entries({
-            ...buildProcessAudioRequestState(sanitizedPayload, requestVersion, queuedAt), mosesGuestPilotIntent: marker,
-          }).filter(([, value]) => value !== null));
-          if (!matchesPendingPilot(requestSnapshot.val(), pending)) return unchanged;
-          declinedPending = pending;
-          // No pilot task was created. Dispatch the latest accepted callable edit directly.
-          const successor = requestSnapshot.child('nextPayload').val() as AddIntroOutroInputType | null;
-          if (successor && await isValidLegacySource(successor)) {
-            sanitizedPayload = successor;
-            sourceType = getProcessAudioSourceType(successor);
-            targetUri = getProcessAudioTargetUri(sourceType);
-            requestVersion = computeProcessAudioRequestVersion(successor);
-          } else {
-            if (!await isValidLegacySource()) return unchanged;
-          }
-        } else if (!await isValidLegacySource()) return unchanged;
-      }
-    }
-    if (!declinedReceipt && (requestSnapshot.child('mosesGuestPilotIntent').exists() || requestSnapshot.child('mosesGuestPilot').exists())) {
-      if (requestSnapshot.child('currentRequestVersion').val() === requestVersion ||
-          requestSnapshot.child('nextRequestVersion').val() === requestVersion || args.initialCreate) {
+  return await withLegacyMediaExecution({ firestore: getFirestore(), projectId, payload: sanitizedPayload }, () =>
+    withProcessAudioQueueClaim(database, sanitizedPayload.id, ownerId, async () => {
+      const requestRef = database.ref(`${PROCESS_AUDIO_REQUESTS_PATH}/${sanitizedPayload.id}`);
+      const lockRef = database.ref(`${PROCESS_AUDIO_LOCKS_PATH}/${sanitizedPayload.id}`);
+      const [requestSnapshot, lockSnapshot] = await Promise.all([requestRef.get(), lockRef.get()]);
+      const now = getNowIsoString();
+      const taskId = computeProcessAudioTaskId(sanitizedPayload.id, requestVersion, `${ownerId}:${now}`);
+      const currentState = requestSnapshot.exists()
+        ? (requestSnapshot.val() as StoredProcessAudioRequestState)
+        : buildProcessAudioRequestState(sanitizedPayload, requestVersion, now);
+      const lockActive = isProcessAudioLockActive(lockSnapshot.val());
+
+      const requestVersionAlreadyHandled =
+        requestSnapshot.exists() &&
+        (currentState.currentRequestVersion === requestVersion ||
+          currentState.nextRequestVersion === requestVersion ||
+          currentState.lastCompletedRequestVersion === requestVersion);
+      if (onlyIfMissing && requestVersionAlreadyHandled) {
         return { action: 'unchanged', requestVersion, sourceType };
       }
-      const observed = requestSnapshot.val();
-      const nextUpdatedAt = getNowIsoString();
-      const staged = await requestRef.transaction(current => current === null ? null :
-        isDeepStrictEqual(current, observed) ? { ...current, nextPayload: sanitizedPayload, nextRequestVersion: requestVersion, nextUpdatedAt } : undefined,
-        undefined, false);
-      if (!staged.committed || staged.snapshot.child('nextRequestVersion').val() !== requestVersion) {
-        throw new Error('Audio request ownership changed before the replacement could be saved.');
+
+      if (lockActive) {
+        const nextPayload =
+          currentState.currentRequestVersion === requestVersion && !currentState.nextPayload
+            ? null
+            : currentState.nextRequestVersion === requestVersion && currentState.nextPayload
+            ? currentState.nextPayload
+            : sanitizedPayload;
+        await requestRef.set({
+          ...currentState,
+          sermonId: sanitizedPayload.id,
+          sourceType,
+          currentPayload: sanitizedPayload,
+          currentRequestVersion: requestVersion,
+          nextPayload,
+          nextRequestVersion: nextPayload ? requestVersion : null,
+          nextUpdatedAt: nextPayload ? now : null,
+          transientRetryReason: null,
+          transientRetryCount: 0,
+          transientRetryNextRunAt: null,
+          transientRetryLastFailureMessage: null,
+          updatedAt: now,
+        } satisfies StoredProcessAudioRequestState);
+        return { action: 'running_replaced', requestVersion, sourceType };
       }
-      return { action: 'running_replaced', requestVersion, sourceType };
-    }
-    const queue = getFunctions().taskQueue<AddIntroOutroInputType>(getProcessAudioTaskQueueNameForSource(sourceType));
-    const now = getNowIsoString();
-    const taskId = computeProcessAudioTaskId(sanitizedPayload.id, requestVersion, `${ownerId}:${now}`);
-    const currentState = requestSnapshot.exists()
-      ? (requestSnapshot.val() as StoredProcessAudioRequestState)
-      : buildProcessAudioRequestState(sanitizedPayload, requestVersion, now);
-    const lockActive = isProcessAudioLockActive(lockSnapshot.val());
 
-    const requestVersionAlreadyHandled =
-      requestSnapshot.exists() &&
-      (currentState.currentRequestVersion === requestVersion ||
-        currentState.nextRequestVersion === requestVersion ||
-        currentState.lastCompletedRequestVersion === requestVersion);
-    if (!declinedReceipt && onlyIfMissing && requestVersionAlreadyHandled) {
-      return { action: 'unchanged', requestVersion, sourceType };
-    }
-
-    if (lockActive) {
-      const nextPayload =
-        currentState.currentRequestVersion === requestVersion && !currentState.nextPayload
-          ? null
-          : currentState.nextRequestVersion === requestVersion && currentState.nextPayload
-          ? currentState.nextPayload
-          : sanitizedPayload;
-      await requestRef.set({
+      const { queueState, deferredCount } = await getQueueStateAndDeferredCount(database);
+      const deferredRef = database.ref(`${YOUTUBE_QUEUE_DEFERRED_PATH}/${sanitizedPayload.id}`);
+      const deferredSnapshot = await deferredRef.get();
+      const alreadyDeferred = deferredSnapshot.exists();
+      const nextState: StoredProcessAudioRequestState = {
         ...currentState,
         sermonId: sanitizedPayload.id,
         sourceType,
         currentPayload: sanitizedPayload,
         currentRequestVersion: requestVersion,
-        nextPayload,
-        nextRequestVersion: nextPayload ? requestVersion : null,
-        nextUpdatedAt: nextPayload ? now : null,
+        nextPayload: null,
+        nextRequestVersion: null,
+        nextUpdatedAt: null,
+        runningRequestId: null,
+        runningTaskId: null,
+        runningRequestVersion: null,
+        runningAt: null,
         transientRetryReason: null,
         transientRetryCount: 0,
         transientRetryNextRunAt: null,
         transientRetryLastFailureMessage: null,
         updatedAt: now,
-      } satisfies StoredProcessAudioRequestState);
-      return { action: 'running_replaced', requestVersion, sourceType };
-    }
+      };
 
-    const { queueState, deferredCount } = await getQueueStateAndDeferredCount(database);
-    const deferredRef = database.ref(`${YOUTUBE_QUEUE_DEFERRED_PATH}/${sanitizedPayload.id}`);
-    const deferredSnapshot = await deferredRef.get();
-    const alreadyDeferred = deferredSnapshot.exists();
-    const nextState: StoredProcessAudioRequestState = {
-      ...currentState,
-      sermonId: sanitizedPayload.id,
-      sourceType,
-      currentPayload: sanitizedPayload,
-      currentRequestVersion: requestVersion,
-      nextPayload: null,
-      nextRequestVersion: null,
-      nextUpdatedAt: null,
-      runningRequestId: null,
-      runningTaskId: null,
-      runningRequestVersion: null,
-      runningAt: null,
-      transientRetryReason: null,
-      transientRetryCount: 0,
-      transientRetryNextRunAt: null,
-      transientRetryLastFailureMessage: null,
-      updatedAt: now,
-    };
+      if (sourceType === 'youtube' && isYouTubeQueuePaused(queueState)) {
+        await writeDeferredYouTubeRequest(
+          database,
+          sanitizedPayload,
+          requestVersion,
+          queueState.blockerReason || queueState.probeStatus,
+          queueState.probeMode ?? 'cookie_provider'
+        );
+        nextState.queuedTaskId = null;
+        nextState.queuedAt = null;
+        nextState.deferredAt = now;
+        await requestRef.set(nextState);
+        await database
+          .ref(YOUTUBE_QUEUE_STATE_PATH)
+          .update({ deferredYouTubeTaskCount: deferredCount + (alreadyDeferred ? 0 : 1) });
+        return { action: 'deferred', requestVersion, sourceType };
+      }
 
-    if (sourceType === 'youtube' && isYouTubeQueuePaused(queueState)) {
-      await writeDeferredYouTubeRequest(
-        database,
-        sanitizedPayload,
-        requestVersion,
-        queueState.blockerReason || queueState.probeStatus,
-        queueState.probeMode ?? 'cookie_provider'
+      await deleteExistingTask(queue, currentState.queuedTaskId);
+      await withLegacyMediaExecution({ firestore: getFirestore(), projectId, payload: sanitizedPayload, taskId }, () =>
+        queue.enqueue(sanitizedPayload, {
+          id: taskId,
+          dispatchDeadlineSeconds: 1800,
+          uri: targetUri,
+        })
       );
-      nextState.queuedTaskId = null;
-      nextState.queuedAt = null;
-      nextState.deferredAt = now;
-      await requestRef.set(nextState);
-      await database
-        .ref(YOUTUBE_QUEUE_STATE_PATH)
-        .update({ deferredYouTubeTaskCount: deferredCount + (alreadyDeferred ? 0 : 1) });
-      return { action: 'deferred', requestVersion, sourceType };
-    }
 
-    if (declinedReceipt) {
-      delete nextState.mosesGuestPilotIntent;
-      delete nextState.mosesGuestPilot;
-      // From here the ordinary Admin enqueue may have reached the provider. A replay,
-      // including one after request cleanup, cannot create another legacy task.
-      const sending = { ...declinedReceipt, phase: 'legacy_sending', legacyTaskId: taskId };
-      const spend = await receiptRef.transaction(current => current === null ? null :
-        isDeepStrictEqual(current, declinedReceipt) ? sending : undefined, undefined, false);
-      if (!spend.committed || !isDeepStrictEqual(spend.snapshot.val(), sending)) {
-        return { action: 'unchanged', requestVersion, sourceType };
-      }
-    }
-    if ((await database.ref(`${MOSES_BACKLOG_FENCES_PATH}/${payload.id}`).get()).exists()) {
-      throw new Error('Recovery has acquired this original upload.');
-    }
-    if (sourceType === 'youtube' && !declinedReceipt && new URL(targetUri).hostname.endsWith('.run.app')) {
-      // Persist intent before contacting Cloud Tasks. The scheduled reconciler covers a
-      // crash here, an ambiguous enqueue response, task expiry, and a powered-off host.
-      await database.ref().update({
-        [`${PROCESS_AUDIO_REQUESTS_PATH}/${payload.id}`]: { ...nextState, queuedTaskId: taskId, queuedAt: now, deferredAt: null },
-        [`${MOSES_PENDING_PATH}/${payload.id}`]: taskId,
-      });
-      try {
-        await queue.enqueue(sanitizedPayload, { id: taskId, dispatchDeadlineSeconds: 1800, uri: targetUri });
-      } catch {
-        console.warn('Moses dispatch unconfirmed, retained for reconciliation', { sermonId: payload.id, taskId });
-      }
+      await requestRef.set({
+        ...nextState,
+        queuedTaskId: taskId,
+        queuedAt: now,
+        deferredAt: null,
+      } satisfies StoredProcessAudioRequestState);
+
       return { action: 'queued', requestVersion, taskId, sourceType };
-    }
-    await deleteExistingTask(queue, currentState.queuedTaskId);
-    await queue.enqueue(sanitizedPayload, {
-      id: taskId,
-      dispatchDeadlineSeconds: 1800,
-      uri: targetUri,
-    });
-
-    const queued = { ...nextState, queuedTaskId: taskId, queuedAt: now, deferredAt: null };
-    if (declinedReceipt) {
-      // A late ordinary ACK must not overwrite a cancellation, early consumption, or a
-      // more recent serial edit accepted after this invocation's claim expired.
-      const published = await requestRef.transaction(current => {
-        if (!declinedPending) return current === null ? queued : undefined;
-        if (current === null) return null;
-        if (!matchesPendingPilot(current, declinedPending)) return undefined;
-        if (current.nextRequestVersion && current.nextRequestVersion !== requestVersion) {
-          return { ...queued, nextPayload: current.nextPayload, nextRequestVersion: current.nextRequestVersion, nextUpdatedAt: current.nextUpdatedAt };
-        }
-        return queued;
-      }, undefined, false);
-      if (!published.committed || published.snapshot.child('queuedTaskId').val() !== taskId) {
-        return { action: 'unchanged', requestVersion, sourceType };
-      }
-    } else {
-      await requestRef.set(queued);
-    }
-
-    return { action: 'queued', requestVersion, taskId, sourceType };
-  });
+    })
+  );
 }
 
 export async function beginYouTubeQueueProbe(args: {
@@ -911,8 +674,7 @@ export async function beginYouTubeQueueProbe(args: {
   ownerId: string;
   probeMode: YouTubeQueueProbeMode;
 }): Promise<void> {
-  const { database, targetUri, ownerId } = args;
-  const queue = getYouTubeTaskQueue();
+  const { database } = args;
   const deferredSnapshot = await database.ref(YOUTUBE_QUEUE_DEFERRED_PATH).get();
   const deferredEntries = Object.values(
     (deferredSnapshot.val() as Record<string, LegacyStoredDeferredYouTubeRequest> | null) ?? {}
@@ -923,54 +685,27 @@ export async function beginYouTubeQueueProbe(args: {
       dependencyScope: entry.dependencyScope ?? 'authenticated_session',
     })
   );
-  const available = deferredEntries.filter(entry => !('mosesRecoveryReservation' in entry));
-  if (deferredEntries.length && !available.length) return;
-  const probeCandidate = available.sort(
+  const probeCandidate = deferredEntries.sort(
     (left, right) => Date.parse(left.deferredAt) - Date.parse(right.deferredAt)
   )[0];
-  const deferredCount = deferredEntries.length;
-
   if (!probeCandidate) {
-    const currentState = parseYouTubeQueueState((await database.ref(YOUTUBE_QUEUE_STATE_PATH).get()).val());
-    if (currentState.deferredYouTubeTaskCount !== deferredCount) {
-      return;
-    }
-    await runGuardedYouTubeQueueStateTransaction(database, (currentQueueState) => {
-      if (
-        !matchesObservedYouTubeProbe(currentQueueState, currentState) ||
-        currentQueueState.deferredYouTubeTaskCount !== deferredCount ||
-        currentQueueState.probeStatus === 'probing' ||
-        !!currentQueueState.probeDispatchReservationId
-      ) {
-        return undefined;
-      }
-      const deferredYouTubeTaskCount = reconcileDeferredYouTubeTaskCount(
-        currentQueueState.deferredYouTubeTaskCount,
-        currentState.deferredYouTubeTaskCount,
-        deferredCount
-      );
-      const hasDeferredRequests = deferredYouTubeTaskCount > 0;
-      return {
-        ...currentQueueState,
-        blocked: false,
-        blockerReason: null,
-        blockedAt: null,
-        blockerEpisodeId: hasDeferredRequests ? currentQueueState.blockerEpisodeId : null,
-        alertSentAt: hasDeferredRequests ? currentQueueState.alertSentAt : null,
-        alertReservationId: hasDeferredRequests ? currentQueueState.alertReservationId ?? null : null,
-        probeStatus: hasDeferredRequests ? 'waiting_for_auth_required_request' : 'idle',
-        probeMode: null,
-        deferredYouTubeTaskCount,
-        probeTaskSermonId: null,
-        probeRequestVersion: null,
-        probeStartedAt: null,
-        probeDispatchReservationId: null,
-        probeLastFailureClass: null,
-        probeLastFailureMessage: null,
-      } satisfies StoredYouTubeQueueState;
-    });
+    await database.ref(YOUTUBE_QUEUE_STATE_PATH).get();
     return;
   }
+  if (probeCandidate)
+    return withLegacyMediaExecution(
+      { firestore: getFirestore(), projectId: getApp().options.projectId!, payload: probeCandidate.payload },
+      () => beginYouTubeQueueProbeUnderAdmission(args, probeCandidate)
+    );
+  return;
+}
+
+async function beginYouTubeQueueProbeUnderAdmission(
+  args: { database: Database; targetUri: string; ownerId: string; probeMode: YouTubeQueueProbeMode },
+  probeCandidate: StoredDeferredYouTubeRequest
+): Promise<void> {
+  const { database, targetUri, ownerId } = args;
+  const queue = getYouTubeTaskQueue();
 
   const selectedProbeMode = probeCandidate.probeMode;
 
@@ -980,7 +715,6 @@ export async function beginYouTubeQueueProbe(args: {
   }
 
   await withProcessAudioQueueClaim(database, probeCandidate.sermonId, ownerId, async () => {
-    if ((await database.ref(`${MOSES_BACKLOG_FENCES_PATH}/${probeCandidate.sermonId}`).get()).exists()) return;
     const requestRef = database.ref(`${PROCESS_AUDIO_REQUESTS_PATH}/${probeCandidate.sermonId}`);
     const queueStateRef = database.ref(YOUTUBE_QUEUE_STATE_PATH);
     const [requestSnapshot, queueStateSnapshot, liveDeferredSnapshot] = await Promise.all([
@@ -999,7 +733,7 @@ export async function beginYouTubeQueueProbe(args: {
         })
       )
       .sort((left, right) => Date.parse(left.deferredAt) - Date.parse(right.deferredAt));
-    const liveProbeCandidate = liveDeferredEntries.find(entry => !('mosesRecoveryReservation' in entry));
+    const liveProbeCandidate = liveDeferredEntries[0];
     if (
       liveProbeCandidate?.sermonId !== probeCandidate.sermonId ||
       liveProbeCandidate.requestVersion !== probeCandidate.requestVersion
@@ -1053,11 +787,15 @@ export async function beginYouTubeQueueProbe(args: {
     try {
       await deleteExistingTask(queue, existingState.queuedTaskId);
       try {
-        await queue.enqueue(sanitizedPayload, {
-          id: taskId,
-          dispatchDeadlineSeconds: 1800,
-          uri: targetUri,
-        });
+        await withLegacyMediaExecution(
+          { firestore: getFirestore(), projectId: getApp().options.projectId!, payload: sanitizedPayload, taskId },
+          () =>
+            queue.enqueue(sanitizedPayload, {
+              id: taskId,
+              dispatchDeadlineSeconds: 1800,
+              uri: targetUri,
+            })
+        );
       } catch (error) {
         if (!isTaskAlreadyExistsError(error)) {
           throw error;

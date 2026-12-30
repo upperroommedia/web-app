@@ -6,6 +6,7 @@ import PopUp from './PopUp';
 
 interface DeleteEntityPopupProps {
   entityBeingDeleted: string;
+  itemName?: string;
   deleteConfirmationPopup: boolean;
   setDeleteConfirmationPopup: Dispatch<SetStateAction<boolean>>;
   handleDelete: () => Promise<void>;
@@ -35,6 +36,11 @@ const DeleteEntityPopup = (props: DeleteEntityPopupProps) => {
       }
     >
       <div>
+        {props.itemName && (
+          <p style={{ overflowWrap: 'anywhere' }}>
+            <strong>{props.itemName}</strong>
+          </p>
+        )}
         <div style={{ display: 'flex' }} onClick={() => setDeleteChecked((previousValue) => !previousValue)}>
           <Checkbox checked={deleteChecked} />
           <p style={{ cursor: 'pointer' }}>I understand that deleting is permanent and cannot be undone</p>

@@ -1,7 +1,11 @@
 const YOUTUBE_VIDEO_ID_PATTERN = /^[\w-]{11}$/;
 const EMBEDDED_URL_PATTERN = /https?:\/\/[^\s"'<>]+/gi;
 
-const trimTrailingPunctuation = (value: string): string => value.replace(/[),.;]+$/u, '');
+const trimTrailingPunctuation = (value: string): string => {
+  let end = value.length;
+  while (end > 0 && '),.;'.includes(value.charAt(end - 1))) end--;
+  return value.slice(0, end);
+};
 
 const extractYouTubeVideoIdFromUrl = (value: string): string | null => {
   try {
@@ -12,6 +16,7 @@ const extractYouTubeVideoIdFromUrl = (value: string): string | null => {
 
     switch (host) {
       case 'youtube.com':
+      case 'm.youtube.com':
       case 'youtube-nocookie.com':
         if (url.pathname === '/watch') {
           videoId = url.searchParams.get('v');

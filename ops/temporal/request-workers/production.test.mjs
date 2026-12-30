@@ -1,0 +1,139 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { prepare } from './production.mjs';
+const accounts = createRequire(import.meta.url)('./production-identities.json');
+const input = {
+  accounts,
+  buildId: 'a'.repeat(40),
+  image: 'us-central1-docker.pkg.dev/urm-app/urm-temporal/worker@sha256:' + '1'.repeat(64),
+  releaseId: '00000000-0000-4000-a000-000000000001',
+  versions: Object.fromEntries(
+    'SUBSPLASH_EMAIL SUBSPLASH_PASSWORD SOUNDCLOUD_CLIENT_ID SOUNDCLOUD_CLIENT_SECRET ADMIN_BASE_URL RUNTIME_ALERT_RECIPIENTS TEMPORAL_SEARCH_CONFIG DEFAULT_FROM SMTP_CONNECTION_URI firestore-send-email-SMTP_PASSWORD TEMPORAL_WORKER_API_KEY TEMPORAL_EMAIL_EGRESS_DESCRIPTOR'
+      .split(' ')
+      .map((k) => [k, '1'])
+  ),
+};
+test('production candidates cannot wake, cross projects or reserve instances', () => {
+  const { workers, queue, router } = prepare(input);
+  assert.equal(workers.length, 6);
+  assert.match(queue.name, /^projects\/urm-app\//);
+  const urls = Object.fromEntries(
+    workers.map((x) => [x.body.labels['urm-role'], 'https://' + x.id + '-example-uc.a.run.app'])
+  );
+  const routes = router(urls);
+  for (const { body } of [...workers, routes]) {
+    assert.equal(body.scaling.minInstanceCount, 0);
+    assert.equal(body.template.scaling.minInstanceCount, 0);
+    const c = body.template.containers[0];
+    assert.equal(c.resources.cpuIdle, true);
+    assert.equal(c.env.find((v) => v.name === 'REQUEST_ENABLED').value, 'false');
+    assert(!JSON.stringify(c.env).includes('urm-app-staging'));
+    assert(!c.env.some((v) => v.name === 'STAGING_PROVIDER_MODE'));
+    assert(!body.invokerIamDisabled);
+  }
+  assert.throws(() => prepare({ ...input, image: input.image.replace('urm-app', 'urm-app-staging') }));
+  assert.throws(() => prepare({ ...input, accounts: { ...accounts, media: accounts.email } }));
+  assert.throws(() => prepare({ ...input, versions: { ...input.versions, TEMPORAL_WORKER_API_KEY: 'latest' } }));
+});
+test('prepared dispatcher cannot poll or dispatch and has no provider secrets', () => {
+  const {
+    dispatcher: { body, id },
+  } = prepare(input);
+  assert.equal(id, 'urm-dispatch-' + 'a'.repeat(20));
+  const t = body.template,
+    c = t.containers[0],
+    env = Object.fromEntries(c.env.map((e) => [e.name, e.value]));
+  assert.equal(env.TEMPORAL_DISPATCH_ADMISSION, 'disabled');
+  assert.equal(env.TEMPORAL_DISPATCHER_ENABLED, 'false');
+  assert.equal(env.TEMPORAL_NAMESPACE, 'urm-app.qwejt');
+  assert.equal(env.TEMPORAL_WORKER_HOSTING, 'traditional');
+  assert.equal(t.serviceAccount, accounts.router.email);
+  assert.deepEqual(
+    t.volumes.map((v) => v.secret.secret),
+    ['TEMPORAL_WORKER_API_KEY']
+  );
+  assert(!c.env.some((e) => e.valueSource));
+  assert.equal(t.scaling.minInstanceCount, 0);
+  assert.equal(body.scaling.minInstanceCount, 0);
+  assert(c.resources.cpuIdle);
+});
+
+test('only provider roles mount pinned production credentials', () => {
+  const { workers, dispatcher } = prepare(input);
+  const shared = ['SUBSPLASH_EMAIL', 'SUBSPLASH_PASSWORD'];
+  const sound = ['SOUNDCLOUD_CLIENT_ID', 'SOUNDCLOUD_CLIENT_SECRET'];
+  for (const { body } of [...workers, dispatcher]) {
+    const role = body.labels['urm-role'];
+    const provider = body.template.containers[0].env.filter((e) => /^(SUBSPLASH|SOUNDCLOUD)_/.test(e.name));
+    assert.deepEqual(
+      provider.map((e) => e.name),
+      role === 'orchestration' ? [...shared, ...sound] : role === 'images' ? shared : []
+    );
+    for (const e of provider) assert.deepEqual(e.valueSource.secretKeyRef, { secret: e.name, version: '1' });
+  }
+  for (const name of [...shared, ...sound])
+    assert.throws(() => prepare({ ...input, versions: { ...input.versions, [name]: undefined } }));
+});
+
+test('production deadlines use the bound dispatcher, only live collections and isolated queues', () => {
+  const req = createRequire(import.meta.url);
+  const old = process.env.REQUEST_PROJECT;
+  process.env.REQUEST_PROJECT = 'urm-app';
+  const path = req.resolve('./router.cjs');
+  const cached = req.cache[path];
+  delete req.cache[path];
+  try {
+    const { dispatchJob, dueQueries, dispatchDeadline, routedWakeTask, checkTask } = req(path);
+    const { workers, router, roleQueues, dispatcher } = prepare(input);
+    const urls = Object.fromEntries(
+      workers.map((x) => [x.body.labels['urm-role'], 'https://' + x.id + '-example-uc.a.run.app'])
+    );
+    const routes = router(urls);
+    const job = dispatcher.body.template.containers[0].env.find(
+      (x) => x.name === 'TEMPORAL_DISPATCH_RECONCILE_JOB'
+    ).value;
+    assert.equal(dispatchJob(accounts.router.email, input.buildId), job);
+    assert.throws(() => dispatchJob(accounts.scheduler.email, input.buildId));
+    assert.throws(() => dispatchJob(accounts.router.email, '../bad'));
+    assert.equal(routes.recovery('https://' + routes.id + '-example-uc.a.run.app').schedule, '*/30 * * * *');
+    assert.deepEqual(
+      routes.dispatchTriggers.map((t) => t.eventFilters[0].value),
+      ['durableJobOutbox/*', 'durableJobCommands/*']
+    );
+    assert.deepEqual(
+      dueQueries(1000).map((q) => q.from[0].collectionId),
+      ['durableJobOutbox', 'durableJobOutbox', 'durableJobCommands', 'durableJobCommands']
+    );
+    assert.throws(() => dispatchDeadline('temporalSandboxListCommitReviewRequests', {}, 1000));
+    assert.equal(
+      dispatchDeadline(
+        'durableJobCommands',
+        { state: { stringValue: 'dispatching' }, leaseExpiresAt: { integerValue: '70000' } },
+        1000
+      ),
+      71000
+    );
+    assert.equal(roleQueues.length, 7);
+    const parents = new Set();
+    for (const [role, url] of Object.entries({
+      ...urls,
+      moses: 'https://moses-guest.upperroommedia.org/internal/production-youtube',
+    })) {
+      const { parent, task } = routedWakeTask(role, url, input.buildId, accounts.router.email, 1000);
+      assert(roleQueues.some((q) => q.name + '/tasks' === parent && q.rateLimits.maxConcurrentDispatches < 16));
+      assert.equal(task.httpRequest.oidcToken.audience, url);
+      assert.match(parent, /^projects\/urm-app\//);
+      parents.add(parent);
+    }
+    assert.equal(parents.size, 7);
+    const check = checkTask(urls, input.buildId, accounts.router.email, 11000);
+    assert.match(check.parent, /^projects\/urm-app\/locations\/us-central1\/queues\/urm-follow-/);
+    assert.match(check.task.httpRequest.url, /\/reconcile$/);
+  } finally {
+    delete req.cache[path];
+    if (cached) req.cache[path] = cached;
+    if (old === undefined) delete process.env.REQUEST_PROJECT;
+    else process.env.REQUEST_PROJECT = old;
+  }
+});

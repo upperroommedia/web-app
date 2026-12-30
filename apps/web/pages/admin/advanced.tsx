@@ -1,5 +1,8 @@
+import AdminDebugSettings from '../../components/AdminDebugSettings';
+import { useAdminDebug } from '../../context/user/AdminDebugContext';
+import { SANDBOX_SOUNDCLOUD_ORIGIN, SOUNDCLOUD_ADVANCED_PATH } from '@upperroom/shared/shared/soundcloudAuth';
+import { useProviderEnvironment } from '../../context/provider/ProviderEnvironmentContext';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { NextPage } from 'next';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -11,7 +14,7 @@ import Divider from '@mui/material/Divider';
 import LaunchIcon from '@mui/icons-material/Launch';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
-import { useRouter } from 'next/router';
+import { useRouter } from '../../routing/useRouter';
 import AppLayout from '../../layout/AppLayout';
 import useAuth from '../../context/user/UserContext';
 import { createFunctionV2 } from '../../utils/createFunction';
@@ -101,7 +104,7 @@ const formatTimestamp = (value?: number): string => {
   }).format(new Date(value));
 };
 
-const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
+const AdvancedAdminPage: React.FC & { PageLayout?: React.ComponentType<{ children: React.ReactNode }> } = () => {
   const router = useRouter();
   const { user } = useAuth();
   const [status, setStatus] = useState<GetSoundCloudAuthStatusReturnType | null>(null);
@@ -117,7 +120,12 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
   const [notice, setNotice] = useState<NoticeState>(null);
 
   const isAdmin = user?.isAdmin() ?? false;
-  const canRunScripts = isAdmin && user?.email?.trim().toLowerCase() === SCRIPT_RUNNER_EMAIL;
+  const { enabled: debugMode } = useAdminDebug();
+  const environment = useProviderEnvironment();
+  const simulation = environment.status?.mode === 'sandbox';
+  const modeReady = !environment.loading && !environment.error && environment.status?.ready === true;
+  const showConnection = isAdmin && (debugMode || environment.status?.mode === 'live');
+  const canRunScripts = debugMode && isAdmin && user?.email?.trim().toLowerCase() === SCRIPT_RUNNER_EMAIL;
   const redirectUri = useMemo(() => {
     if (typeof window === 'undefined') {
       return '';
@@ -127,8 +135,11 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
     return `${window.location.origin}${callbackPath}`;
   }, [status?.callbackPath]);
 
+  const useCanonicalSandboxSite =
+    simulation && Boolean(redirectUri) && !redirectUri.startsWith(SANDBOX_SOUNDCLOUD_ORIGIN + '/');
+
   const loadStatus = useCallback(async () => {
-    if (!isAdmin) {
+    if (!showConnection || !modeReady) {
       setIsLoadingStatus(false);
       return;
     }
@@ -146,7 +157,7 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
     } finally {
       setIsLoadingStatus(false);
     }
-  }, [isAdmin]);
+  }, [showConnection, modeReady]);
 
   useEffect(() => {
     loadStatus();
@@ -160,7 +171,7 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
     const soundCloudStatus = typeof router.query.soundcloud === 'string' ? router.query.soundcloud : null;
     if (soundCloudStatus === 'connected') {
       setNotice({ severity: 'success', text: 'SoundCloud was connected successfully.' });
-      router.replace('/admin/advanced', undefined, { shallow: true });
+      router.replace('/admin/advanced');
       loadStatus();
       return;
     }
@@ -169,12 +180,13 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
       const message =
         typeof router.query.message === 'string' ? router.query.message : 'SoundCloud authorization did not complete.';
       setNotice({ severity: 'error', text: message });
-      router.replace('/admin/advanced', undefined, { shallow: true });
+      router.replace('/admin/advanced');
     }
   }, [loadStatus, router, router.isReady, router.query.message, router.query.soundcloud]);
 
   const startSoundCloudConnect = useCallback(async () => {
-    if (!status?.clientId || !redirectUri) {
+    if (useCanonicalSandboxSite) return;
+    if (!modeReady || !status?.clientId || !redirectUri) {
       setNotice({
         severity: 'error',
         text: 'SoundCloud client configuration is missing. Set SOUNDCLOUD_CLIENT_ID and SOUNDCLOUD_CLIENT_SECRET first.',
@@ -192,13 +204,17 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
       >('createSoundCloudAuthSession');
 
       const { authorizeUrl } = await createAuthSession({ redirectUri });
-      window.location.assign(authorizeUrl);
+      const target = new URL(authorizeUrl);
+      if (simulation && (target.origin !== window.location.origin || target.pathname !== '/auth/soundcloud/sandbox')) {
+        throw new Error('The server did not return a staging simulation authorization page.');
+      }
+      window.location.assign(target.href);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to start the SoundCloud authorization flow.';
       setNotice({ severity: 'error', text: message });
       setIsConnecting(false);
     }
-  }, [redirectUri, status?.clientId]);
+  }, [redirectUri, status?.clientId, modeReady, simulation, useCanonicalSandboxSite]);
 
   const runUpdateAllSpeakerTags = useCallback(async () => {
     if (!canRunScripts) {
@@ -317,7 +333,7 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
             Advanced
           </Typography>
           <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75 }}>
-            Manage operational integrations that need one-time administrative authorization.
+            Manage your preferences and publishing connections.
           </Typography>
         </Box>
 
@@ -325,7 +341,9 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
 
         {notice ? <Alert severity={notice.severity}>{notice.text}</Alert> : null}
 
-        {isAdmin ? (
+        {isAdmin && <AdminDebugSettings />}
+
+        {debugMode && isAdmin ? (
           <Card variant="outlined">
             <CardContent>
               <Stack spacing={1.5}>
@@ -345,94 +363,145 @@ const AdvancedAdminPage: NextPage & { PageLayout?: React.ComponentType<{ childre
           </Card>
         ) : null}
 
-        <Card variant="outlined">
-          <CardContent>
-            <Stack spacing={2.5}>
-              <Stack
-                direction={{ xs: 'column', sm: 'row' }}
-                justifyContent="space-between"
-                alignItems={{ xs: 'flex-start', sm: 'center' }}
-                spacing={1.5}
-              >
-                <Box>
-                  <Typography variant="h6" fontWeight={700}>
-                    SoundCloud
-                  </Typography>
-                  <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-                    Uses SoundCloud&apos;s OAuth 2.1 authorization-code flow with PKCE. One admin login grants a refresh
-                    token that the server can use to rotate access tokens automatically for future publishes.
-                  </Typography>
-                </Box>
-                {isLoadingStatus ? (
-                  <CircularProgress size={24} />
-                ) : (
-                  <Chip
-                    color={status?.connected ? 'success' : 'default'}
-                    label={status?.connected ? 'Connected' : 'Not connected'}
-                    variant={status?.connected ? 'filled' : 'outlined'}
-                  />
+        {showConnection && (
+          <Card variant="outlined">
+            <CardContent>
+              <Stack spacing={2.5}>
+                <Stack
+                  direction={{ xs: 'column', sm: 'row' }}
+                  justifyContent="space-between"
+                  alignItems={{ xs: 'flex-start', sm: 'center' }}
+                  spacing={1.5}
+                >
+                  <Box>
+                    <Typography variant="h6" fontWeight={700}>
+                      {simulation ? 'SoundCloud simulation' : 'SoundCloud'}
+                    </Typography>
+                    <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+                      {simulation
+                        ? 'Connect the simulated staging account to test authorization, token renewal and publishing. This does not connect a real SoundCloud account.'
+                        : 'Connect the account used to publish sermons to SoundCloud.'}
+                    </Typography>
+                  </Box>
+                  {isLoadingStatus ? (
+                    <CircularProgress size={24} />
+                  ) : (
+                    <Chip
+                      color={status?.connected ? 'success' : 'default'}
+                      label={status?.connected ? 'Connected' : 'Not connected'}
+                      variant={status?.connected ? 'filled' : 'outlined'}
+                    />
+                  )}
+                </Stack>
+
+                {debugMode && (
+                  <>
+                    <Divider />
+
+                    <Stack spacing={1.25}>
+                      <Typography variant="subtitle2">Callback URL</Typography>
+                      <Typography variant="body2" sx={{ wordBreak: 'break-all' }}>
+                        {redirectUri || 'Loading...'}
+                      </Typography>
+                      <Typography variant="caption" color="text.secondary">
+                        {simulation
+                          ? 'The simulation returns to this staging callback. No external account is used.'
+                          : 'This exact URL must be registered in the SoundCloud app configuration.'}
+                      </Typography>
+                    </Stack>
+
+                    <Stack spacing={1.25}>
+                      <Typography variant="subtitle2">Connection details</Typography>
+                      <Typography variant="body2" color="text.secondary">
+                        Last connected: {formatTimestamp(status?.connectedAtMillis)}
+                      </Typography>
+                      <Typography variant="body2" color="text.secondary">
+                        Access token expires: {formatTimestamp(status?.accessTokenExpiresAtMillis)} (automatically
+                        renewed)
+                      </Typography>
+                      <Typography variant="body2" color="text.secondary">
+                        Connected by: {status?.connectedByEmail ?? 'Not recorded'}
+                      </Typography>
+                      <Typography variant="body2" color="text.secondary">
+                        Token source: {status?.tokenSource ?? 'unknown'}
+                      </Typography>
+                    </Stack>
+                  </>
                 )}
-              </Stack>
 
-              <Divider />
-
-              <Stack spacing={1.25}>
-                <Typography variant="subtitle2">Callback URL</Typography>
-                <Typography variant="body2" sx={{ wordBreak: 'break-all' }}>
-                  {redirectUri || 'Loading...'}
-                </Typography>
-                <Typography variant="caption" color="text.secondary">
-                  This exact URL must be registered in the SoundCloud app configuration.
-                </Typography>
-              </Stack>
-
-              <Stack spacing={1.25}>
-                <Typography variant="subtitle2">Connection details</Typography>
-                <Typography variant="body2" color="text.secondary">
-                  Last connected: {formatTimestamp(status?.connectedAtMillis)}
-                </Typography>
-                <Typography variant="body2" color="text.secondary">
-                  Access token expires: {formatTimestamp(status?.accessTokenExpiresAtMillis)} (automatically renewed)
-                </Typography>
-                <Typography variant="body2" color="text.secondary">
-                  Connected by: {status?.connectedByEmail ?? 'Not recorded'}
-                </Typography>
-                <Typography variant="body2" color="text.secondary">
-                  Token source: {status?.tokenSource ?? 'unknown'}
-                </Typography>
-              </Stack>
-
-              <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} alignItems={{ xs: 'stretch', sm: 'center' }}>
-                <Button
-                  variant="contained"
-                  onClick={startSoundCloudConnect}
-                  disabled={!isAdmin || isLoadingStatus || isConnecting || !status?.configured || !status?.clientId}
+                <Stack
+                  direction={{ xs: 'column', sm: 'row' }}
+                  spacing={1.5}
+                  alignItems={{ xs: 'stretch', sm: 'center' }}
                 >
-                  {isConnecting ? 'Redirecting...' : status?.connected ? 'Reconnect SoundCloud' : 'Connect SoundCloud'}
-                </Button>
-                <Button variant="outlined" onClick={loadStatus} disabled={!isAdmin || isLoadingStatus || isConnecting}>
-                  Refresh Status
-                </Button>
-                <Button
-                  variant="text"
-                  endIcon={<LaunchIcon />}
-                  href="https://developers.soundcloud.com/docs/api/guide#authentication"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  SoundCloud auth docs
-                </Button>
-              </Stack>
+                  {useCanonicalSandboxSite ? (
+                    <Button variant="contained" href={SANDBOX_SOUNDCLOUD_ORIGIN + SOUNDCLOUD_ADVANCED_PATH}>
+                      Open SoundCloud settings on staging
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="contained"
+                      onClick={startSoundCloudConnect}
+                      disabled={
+                        !isAdmin ||
+                        !modeReady ||
+                        isLoadingStatus ||
+                        isConnecting ||
+                        !status?.configured ||
+                        !status?.clientId
+                      }
+                    >
+                      {isConnecting
+                        ? 'Redirecting...'
+                        : simulation
+                        ? status?.connected
+                          ? 'Reconnect simulated account'
+                          : 'Connect simulated account'
+                        : status?.connected
+                        ? 'Reconnect SoundCloud'
+                        : 'Connect SoundCloud'}
+                    </Button>
+                  )}
+                  <Button
+                    variant="outlined"
+                    onClick={loadStatus}
+                    disabled={!isAdmin || isLoadingStatus || isConnecting}
+                  >
+                    Refresh Status
+                  </Button>
+                  {debugMode && (
+                    <Button
+                      variant="text"
+                      endIcon={<LaunchIcon />}
+                      href="https://developers.soundcloud.com/docs/api/guide#authentication"
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      SoundCloud auth docs
+                    </Button>
+                  )}
+                </Stack>
 
-              {!status?.configured ? (
-                <Alert severity="warning">
-                  Functions still need <code>SOUNDCLOUD_CLIENT_ID</code> and <code>SOUNDCLOUD_CLIENT_SECRET</code>{' '}
-                  configured before this flow can run.
-                </Alert>
-              ) : null}
-            </Stack>
-          </CardContent>
-        </Card>
+                {!modeReady ? (
+                  <Alert severity="warning">Publishing mode must be verified before connecting an account.</Alert>
+                ) : !status?.configured ? (
+                  <Alert severity="warning">
+                    {!debugMode ? (
+                      'SoundCloud is not configured for publishing yet.'
+                    ) : simulation ? (
+                      'The staging simulation is not configured yet.'
+                    ) : (
+                      <>
+                        Functions still need <code>SOUNDCLOUD_CLIENT_ID</code> and <code>SOUNDCLOUD_CLIENT_SECRET</code>{' '}
+                        configured before this flow can run.
+                      </>
+                    )}
+                  </Alert>
+                ) : null}
+              </Stack>
+            </CardContent>
+          </Card>
+        )}
 
         {canRunScripts ? (
           <Card variant="outlined">

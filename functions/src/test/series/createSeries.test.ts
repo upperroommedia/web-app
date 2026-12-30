@@ -1,3 +1,4 @@
+import { testCallableAuth } from '../helpers/callableAuth';
 /**
  * Tests for createSeries Firebase function
  * TDD approach: Tests written first
@@ -7,7 +8,17 @@ import { subsplashSeriesMock, networkFailureInjector, TestRequest } from './mock
 import { clearFirestore, createSeriesDocument, getSeriesBySubsplashId, getAllSeries } from './firestoreHelpers';
 import createSeries, { CreateSeriesInputType, CreateSeriesOutputType } from '../../createSeries';
 import * as seriesHelpers from '../../helpers/seriesHelpers';
-import { claimOperation } from '../../locks/withIdempotency';
+import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
+import {
+  DEFAULT_LOCK_WAIT_TIMEOUT_MS,
+  DEFAULT_LOCK_WAIT_POLL_INTERVAL_MS,
+  SUBSPLASH_LOCK_BUSY_CODE,
+} from '../../locks/lockTypes';
+import {
+  PROVIDER_RECEIPTS_COLLECTION,
+  providerReceiptId,
+  providerPayloadFingerprint,
+} from '../../temporal/publishing/providerReceipts';
 
 // Type for the handler function
 type CreateSeriesHandler = (request: TestRequest<CreateSeriesInputType>) => Promise<CreateSeriesOutputType>;
@@ -24,7 +35,7 @@ describe('createSeries - Basic Functionality', () => {
 
   it('should create a new series with title', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'My Test Series',
         ownerId: TEST_USER_ID,
@@ -47,7 +58,7 @@ describe('createSeries - Basic Functionality', () => {
 
   it('should create a series with derived subtitle and summary', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Complete Series',
         summary: '<p>This is the summary</p>',
@@ -67,7 +78,7 @@ describe('createSeries - Basic Functionality', () => {
 
   it('should return subsplash metadata in the response', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Metadata Test Series',
         ownerId: TEST_USER_ID,
@@ -83,7 +94,7 @@ describe('createSeries - Basic Functionality', () => {
 
   it('should initialize series with zero item counts', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Empty Series',
         ownerId: TEST_USER_ID,
@@ -102,7 +113,7 @@ describe('createSeries - Basic Functionality', () => {
 
   it('should publish the remote series immediately after creation', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Draft Series',
         ownerId: TEST_USER_ID,
@@ -119,7 +130,7 @@ describe('createSeries - Basic Functionality', () => {
 
   it('should persist provided images when syncing to Subsplash', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Series With Synced Images',
         ownerId: TEST_USER_ID,
@@ -146,7 +157,7 @@ describe('createSeries - Basic Functionality', () => {
     subsplashSeriesMock.createImage('banner', { id: 'subsplash-banner', title: 'Banner' });
 
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Series With Remote Image Refs',
         ownerId: TEST_USER_ID,
@@ -193,7 +204,7 @@ describe('createSeries - Basic Functionality', () => {
     subsplashSeriesMock.createImage('square', { id: 'subsplash-banner', title: 'Banner But Wrong Type' });
 
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Series With Repaired Image Refs',
         ownerId: TEST_USER_ID,
@@ -250,7 +261,7 @@ describe('createSeries - Basic Functionality', () => {
     });
 
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         firestoreId: existingSeriesId,
         title: 'Local Draft Series',
@@ -293,7 +304,7 @@ describe('createSeries - Authentication', () => {
 
   it('should reject requests from users without publish role when syncing to Subsplash', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'viewer' } },
+      auth: testCallableAuth('viewer'),
       data: {
         title: 'Viewer Series',
         ownerId: TEST_USER_ID,
@@ -305,7 +316,7 @@ describe('createSeries - Authentication', () => {
 
   it('should allow admin role to create series', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Admin Series',
         ownerId: TEST_USER_ID,
@@ -318,7 +329,7 @@ describe('createSeries - Authentication', () => {
 
   it('should allow publisher role to create series', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'publisher' } },
+      auth: testCallableAuth('publisher'),
       data: {
         title: 'Publisher Series',
         ownerId: TEST_USER_ID,
@@ -331,7 +342,7 @@ describe('createSeries - Authentication', () => {
 
   it('should allow uploader role to create local-only series with skipSubsplash', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'uploader' } },
+      auth: testCallableAuth('uploader'),
       data: {
         title: 'Uploader Series',
         ownerId: TEST_USER_ID,
@@ -354,7 +365,7 @@ describe('createSeries - Validation', () => {
 
   it('should reject requests without title', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: '',
         ownerId: TEST_USER_ID,
@@ -366,7 +377,7 @@ describe('createSeries - Validation', () => {
 
   it('should handle whitespace-only title as invalid', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: '   ',
         ownerId: TEST_USER_ID,
@@ -378,7 +389,7 @@ describe('createSeries - Validation', () => {
 
   it('should reject requests without ownerId', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Missing Owner Series',
         ownerId: '',
@@ -401,7 +412,7 @@ describe('createSeries - Error Handling', () => {
     networkFailureInjector.registerFailure('createSeries', () => true);
 
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Failing Series',
         ownerId: TEST_USER_ID,
@@ -425,7 +436,7 @@ describe('createSeries - Local Only (skipSubsplash)', () => {
 
   it('should create a local-only series without calling Subsplash', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Local Only Series',
         ownerId: TEST_USER_ID,
@@ -449,7 +460,7 @@ describe('createSeries - Local Only (skipSubsplash)', () => {
 
   it('should create local-only series with derived subtitle and summary', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'uploader' } },
+      auth: testCallableAuth('uploader'),
       data: {
         title: 'Full Local Series',
         summary: 'A local summary',
@@ -474,7 +485,7 @@ describe('createSeries - Local Only (skipSubsplash)', () => {
     ];
 
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'uploader' } },
+      auth: testCallableAuth('uploader'),
       data: {
         title: 'Series With Images',
         ownerId: TEST_USER_ID,
@@ -496,7 +507,7 @@ describe('createSeries - Local Only (skipSubsplash)', () => {
 
   it('should create local-only series with empty images array when not provided', async () => {
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'uploader' } },
+      auth: testCallableAuth('uploader'),
       data: {
         title: 'Series Without Images',
         ownerId: TEST_USER_ID,
@@ -524,7 +535,7 @@ describe('createSeries - Locking and Idempotency', () => {
   it('should replay prior terminal result for duplicate operation key', async () => {
     const createSpy = jest.spyOn(seriesHelpers, 'createSubsplashSeries');
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Replay Create Series',
         ownerId: TEST_USER_ID,
@@ -539,41 +550,144 @@ describe('createSeries - Locking and Idempotency', () => {
     expect(createSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('should create one remote series when concurrent callers use the same Firestore series', async () => {
-    const originalCreateSubsplashSeries = seriesHelpers.createSubsplashSeries;
-    const createSpy = jest.spyOn(seriesHelpers, 'createSubsplashSeries').mockImplementation(async (...args) => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      return originalCreateSubsplashSeries(...args);
+  it('rejects changed content for a confirmed creation operation key', async () => {
+    const createSpy = jest.spyOn(seriesHelpers, 'createSubsplashSeries');
+    const request: TestRequest<CreateSeriesInputType> = {
+      auth: testCallableAuth('admin'),
+      data: { title: 'Immutable series', ownerId: TEST_USER_ID, operationKey: 'immutable-create-1' },
+    };
+    await createSeriesHandler(request);
+    await expect(
+      createSeriesHandler({ ...request, data: { ...request.data, title: 'Different series' } })
+    ).rejects.toMatchObject({
+      code: 'failed-precondition',
+      details: { reason: 'PROVIDER_PAYLOAD_CHANGED' },
     });
+    expect(createSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('creates one remote series and reuses it after bounded concurrent contention', async () => {
+    const createSpy = jest.spyOn(seriesHelpers, 'createSubsplashSeries');
     const firestoreId = await createSeriesDocument({
       name: 'Concurrent Create Series',
       subsplashId: '',
       status: 'draft',
     });
 
-    const results = await Promise.all(
-      ['concurrent-create-1', 'concurrent-create-2', 'concurrent-create-3'].map((operationKey) =>
-        createSeriesHandler({
-          auth: { token: { role: 'admin' } },
-          data: {
-            title: 'Concurrent Create Series',
-            ownerId: TEST_USER_ID,
-            firestoreId,
-            operationKey,
+    const requests = ['concurrent-create-1', 'concurrent-create-2', 'concurrent-create-3'].map((operationKey) => ({
+      auth: testCallableAuth('admin'),
+      data: {
+        title: 'Concurrent Create Series',
+        ownerId: TEST_USER_ID,
+        firestoreId,
+        operationKey,
+      },
+    }));
+    // The real lock has a bounded wait. A slow emulator/provider may correctly
+    // reject a contender; arbitrary failures must never count as safe retries.
+    const attempts = await Promise.allSettled(requests.map((request) => createSeriesHandler(request)));
+    const initialSuccesses = attempts.flatMap((attempt) => (attempt.status === 'fulfilled' ? [attempt.value] : []));
+    expect(initialSuccesses.length).toBeGreaterThanOrEqual(1);
+    for (const attempt of attempts) {
+      if (attempt.status === 'rejected') {
+        expect(attempt.reason).toMatchObject({
+          code: 'aborted',
+          details: {
+            code: SUBSPLASH_LOCK_BUSY_CODE,
+            locked_keys: [`series:${firestoreId}`],
+            wait_ms: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
+            retry_after_ms: DEFAULT_LOCK_WAIT_POLL_INTERVAL_MS,
           },
-        })
-      )
-    );
-
+        });
+      }
+    }
+    // Retry unchanged operation keys only after every initial caller has
+    // settled, including the owner releasing its actual provider lock.
+    const results = [...initialSuccesses];
+    for (const request of requests) results.push(await createSeriesHandler(request));
+    expect(results.every((result) => result.status === 'success' && result.firestoreId === firestoreId)).toBe(true);
+    expect(results[0].subsplashId).toBeTruthy();
     expect(new Set(results.map((result) => result.subsplashId)).size).toBe(1);
+    const stored = await firebaseAdmin.firestore().collection('series').doc(firestoreId).get();
+    expect(stored.get('subsplashId')).toBe(results[0].subsplashId);
     expect(createSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('should return busy payload details when operation key is already in progress', async () => {
+  it('returns a bounded busy response while the provider is held and safely retries the same operation', async () => {
+    let markProviderEntered!: () => void;
+    let releaseProvider!: () => void;
+    const providerEntered = new Promise<void>((resolve) => {
+      markProviderEntered = resolve;
+    });
+    const providerMayComplete = new Promise<void>((resolve) => {
+      releaseProvider = resolve;
+    });
+    const originalCreate = seriesHelpers.createSubsplashSeries;
+    const createSpy = jest.spyOn(seriesHelpers, 'createSubsplashSeries').mockImplementation(async (...args) => {
+      markProviderEntered();
+      await providerMayComplete;
+      return originalCreate(...args);
+    });
+    const firestoreId = await createSeriesDocument({ name: 'Held Create Series', subsplashId: '', status: 'draft' });
+    const request = (operationKey: string): TestRequest<CreateSeriesInputType> => ({
+      auth: testCallableAuth('admin'),
+      data: { title: 'Held Create Series', ownerId: TEST_USER_ID, firestoreId, operationKey },
+    });
+    const ownerRequest = request('held-create-owner');
+    const waiterRequest = request('held-create-waiter');
+    let watchdogTimer!: ReturnType<typeof setTimeout>;
+    const watchdog = new Promise<never>((_resolve, reject) => {
+      // Bound this fixture's artificial barrier below Jest's timeout while
+      // retaining the real application's complete ten-second lock wait.
+      watchdogTimer = setTimeout(
+        () => reject(new Error('Held-provider test phase exceeded its watchdog')),
+        DEFAULT_LOCK_WAIT_TIMEOUT_MS + 30_000
+      );
+    });
+    const owner = createSeriesHandler(ownerRequest);
+    let waiter: Promise<CreateSeriesOutputType> | undefined;
+    let waiterAssertion: Promise<unknown> | undefined;
+    try {
+      await Promise.race([
+        providerEntered,
+        owner.then(() => {
+          throw new Error('Owner completed without reaching the held provider boundary');
+        }),
+        watchdog,
+      ]);
+      waiter = createSeriesHandler(waiterRequest);
+      waiterAssertion = expect(waiter).rejects.toMatchObject({
+        code: 'aborted',
+        details: {
+          code: SUBSPLASH_LOCK_BUSY_CODE,
+          locked_keys: [`series:${firestoreId}`],
+          wait_ms: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
+          retry_after_ms: DEFAULT_LOCK_WAIT_POLL_INTERVAL_MS,
+        },
+      });
+      await Promise.race([waiterAssertion, watchdog]);
+      expect(createSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      clearTimeout(watchdogTimer);
+      releaseProvider();
+      // Release the artificial barrier before draining every started caller
+      // and assertion, including a waiter that unexpectedly entered it. The
+      // owner's original outcome remains checked below after successful setup.
+      await Promise.allSettled([owner, ...(waiter ? [waiter] : []), ...(waiterAssertion ? [waiterAssertion] : [])]);
+    }
+    const first = await owner;
+    const retried = await createSeriesHandler(waiterRequest);
+    expect(first.status).toBe('success');
+    expect(retried).toEqual(first);
+    const stored = await firebaseAdmin.firestore().collection('series').doc(firestoreId).get();
+    expect(stored.get('subsplashId')).toBe(first.subsplashId);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires provider review when a crashed creation receipt is still executing', async () => {
     const createSpy = jest.spyOn(seriesHelpers, 'createSubsplashSeries');
-    await claimOperation('create-op-busy-1');
     const request: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Busy Create Series',
         ownerId: TEST_USER_ID,
@@ -581,14 +695,24 @@ describe('createSeries - Locking and Idempotency', () => {
       } as CreateSeriesInputType,
     };
 
+    const operationKey = 'create-op-busy-1';
+    const payload = { ...request.data, firestoreId: providerReceiptId(operationKey, 'local-series') };
+    await firebaseAdmin
+      .firestore()
+      .collection(PROVIDER_RECEIPTS_COLLECTION)
+      .doc(providerReceiptId(operationKey, 'subsplash-series'))
+      .set({
+        operationKey,
+        step: 'subsplash-series',
+        fingerprint: providerPayloadFingerprint(payload),
+        intentPayload: payload,
+        state: 'executing',
+        owner: 'crashed-process',
+        updatedAtMillis: 0,
+      });
     await expect(createSeriesHandler(request)).rejects.toMatchObject({
-      code: 'aborted',
-      details: {
-        code: 'SUBSPLASH_LOCK_BUSY',
-        locked_keys: ['operation:create-op-busy-1'],
-        wait_ms: 10000,
-        retry_after_ms: 1000,
-      },
+      code: 'failed-precondition',
+      details: { reason: 'PROVIDER_RESULT_AMBIGUOUS' },
     });
     expect(createSpy).not.toHaveBeenCalled();
   });
@@ -601,7 +725,7 @@ describe('createSeries - Locking and Idempotency', () => {
     });
 
     const firstRequest: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Create Lock Release',
         ownerId: TEST_USER_ID,
@@ -610,11 +734,12 @@ describe('createSeries - Locking and Idempotency', () => {
     };
 
     await expect(createSeriesHandler(firstRequest)).rejects.toMatchObject({
-      code: 'internal',
+      code: 'failed-precondition',
+      details: { reason: 'PROVIDER_RESULT_AMBIGUOUS' },
     });
 
     const secondRequest: TestRequest<CreateSeriesInputType> = {
-      auth: { token: { role: 'admin' } },
+      auth: testCallableAuth('admin'),
       data: {
         title: 'Create Lock Release',
         ownerId: TEST_USER_ID,

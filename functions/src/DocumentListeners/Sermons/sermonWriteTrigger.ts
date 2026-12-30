@@ -1,5 +1,11 @@
-import { DocumentData, QuerySnapshot } from 'firebase-admin/firestore';
-import { firestore, logger } from 'firebase-functions/v2';
+import { FieldValue } from 'firebase-admin/firestore';
+import type { DocumentSnapshot } from 'firebase-admin/firestore';
+import {
+  canonicalMirrorPatch,
+  reconcileCurrentCanonicalMirrors,
+  sermonDeletionInProgress,
+} from '../currentCanonicalMirrors';
+import { firestore } from 'firebase-functions/v2';
 import { isEqual } from 'lodash';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { Sermon } from '@upperroom/shared/types/SermonTypes';
@@ -34,118 +40,124 @@ const stripNonPropagatedFields = (sermon: SermonWithSearchSync) => {
   return rest;
 };
 
-async function acknowledgeAlgoliaSync({
-  sermonId,
-  sermonAfter,
-}: {
-  sermonId: string;
-  sermonAfter: SermonWithSearchSync;
-}) {
-  if (!sermonAfter.searchPending) {
-    return;
-  }
+const INDEX_TIMEOUT = 'Timed out waiting for Algolia to index the latest sermon version.';
+const LATE_ACK_WINDOW_MS = 15 * 60_000;
 
-  const targetEditedAtMillis = sermonAfter.editedAtMillis;
+// Only the transition into a timeout starts a retry stream. Use the original
+// creation timestamp to prevent delayed events from following a reused ID.
+async function acknowledgeAlgoliaSync(sermonId: string, timeoutSource?: DocumentSnapshot): Promise<boolean> {
+  const sermonRef = firestoreAdmin.doc(`sermons/${sermonId}`);
+  const source = await sermonRef.get();
+  const sermon = source.data() as SermonWithSearchSync | undefined;
+  if (!sermon?.searchPending) return false;
+  if (
+    timeoutSource &&
+    (sermon.searchSyncError !== INDEX_TIMEOUT ||
+      !timeoutSource.createTime ||
+      !source.createTime?.isEqual(timeoutSource.createTime))
+  )
+    return false;
+
   const indexed = await waitForSermonToReachAlgolia({
     sermonId,
-    editedAtMillis: targetEditedAtMillis,
+    editedAtMillis: sermon.editedAtMillis,
+    ...(timeoutSource ? { singleAttempt: true } : {}),
   });
-  const sermonRef = firestoreAdmin.doc(`sermons/${sermonId}`);
-  const latestSnapshot = await sermonRef.get();
-
-  if (!latestSnapshot.exists) {
-    return;
-  }
-
-  const latestData = latestSnapshot.data() as SermonWithSearchSync;
-  if (latestData.editedAtMillis !== targetEditedAtMillis) {
-    logger.info('Skipping Algolia sync acknowledgement because a newer sermon version exists.', {
-      sermonId,
-      targetEditedAtMillis,
-      latestEditedAtMillis: latestData.editedAtMillis,
-    });
-    return;
-  }
-
-  if (indexed) {
-    await sermonRef.update({
-      searchPending: false,
-      searchIndexedAtMillis: Date.now(),
-      searchSyncError: firebaseAdmin.firestore.FieldValue.delete(),
-    });
-    return;
-  }
-
-  await sermonRef.update({
-    searchSyncError: 'Timed out waiting for Algolia to index the latest sermon version.',
+  // Redelivery must never write another timeout or enqueue another search job.
+  if (!indexed && timeoutSource) return true;
+  return firestoreAdmin.runTransaction(async (tx) => {
+    const current = await tx.get(sermonRef);
+    if (!current.exists || !current.get('searchPending')) return false;
+    // Timestamp equality also fences same-millisecond edits and delete/recreate cycles.
+    if (!sameSourceRevision(source, current)) return Boolean(timeoutSource);
+    if (await sermonDeletionInProgress(tx, firestoreAdmin, sermonId)) return false;
+    if (indexed) {
+      tx.update(sermonRef, {
+        searchPending: false,
+        searchIndexedAtMillis: Date.now(),
+        searchSyncError: FieldValue.delete(),
+      });
+    } else if (sermon.searchSyncError !== INDEX_TIMEOUT) {
+      tx.update(sermonRef, { searchSyncError: INDEX_TIMEOUT });
+    }
+    return false;
   });
 }
 
-async function handleDelete(
-  seriesSermonSnapshot: QuerySnapshot<DocumentData>,
-
-  sermonId: string
-) {
-  // Delete
-  logger.info(`Sermon ${sermonId} deleted`);
-
-  // remove sermon from any series
-  const batch = firestoreAdmin.batch();
-  seriesSermonSnapshot.docs.forEach((doc) => {
-    batch.delete(doc.ref);
-  });
-  await batch.commit();
-
-  // remove all nested collections
-  await firestoreAdmin.recursiveDelete(firestoreAdmin.doc(`sermons/${sermonId}`));
+function sameSourceRevision(source: DocumentSnapshot, current: DocumentSnapshot): boolean {
+  return (
+    current.exists && Boolean(source.updateTime && current.updateTime && source.updateTime.isEqual(current.updateTime))
+  );
 }
 
 const sermonWriteTrigger = firestore.onDocumentWritten(
-  { document: 'sermons/{sermonId}', secrets: algoliaSecretsWithRuntimeAlerts },
+  { document: 'sermons/{sermonId}', retry: true, secrets: algoliaSecretsWithRuntimeAlerts },
   async (event) => {
-  const { sermonId } = event.params;
+    const { sermonId } = event.params;
 
-  const sermonBefore = event.data?.before.data() as SermonWithSearchSync | undefined;
-  const sermonAfter = event.data?.after.data() as SermonWithSearchSync | undefined;
-  let sermonBeforeNoCounts: Sermon | undefined = undefined;
-  let sermonAfterNoCounts: Sermon | undefined = undefined;
-  if (sermonBefore) {
-    sermonBeforeNoCounts = stripNonPropagatedFields(sermonBefore);
-  }
-  if (sermonAfter) {
-    sermonAfterNoCounts = stripNonPropagatedFields(sermonAfter);
-  }
-  try {
-    const seriesSermonSnapshot = await firestoreAdmin.collectionGroup('listItems').where('id', '==', sermonId).get();
-    if (sermonBefore && sermonAfter) {
-      if (isEqual(sermonBeforeNoCounts, sermonAfterNoCounts)) {
-        logger.info(
-          'Sermon numberOfLists or numberOfListsUploadedTo was the only updated which does not need to propogate. Not updating list items to save on function calls'
-        );
-        return;
-      }
-      // Update
-      logger.info(`Sermon ${sermonId} updated`);
-      // get all sermons in Sermon
-      const batch = firestoreAdmin.batch();
-      seriesSermonSnapshot.docs.forEach((doc) => {
-        batch.update(doc.ref, { ...sermonAfterNoCounts });
-      });
-      await batch.commit();
-      await acknowledgeAlgoliaSync({ sermonId, sermonAfter });
-      return;
-    } else if (sermonAfter) {
-      // Create
-      logger.info(`Sermon ${sermonId} created`);
-      await acknowledgeAlgoliaSync({ sermonId, sermonAfter });
-      return;
-    } else if (sermonBefore) {
-      logger.info(`Sermon ${sermonId} deleted`);
-      return handleDelete(seriesSermonSnapshot, sermonId);
+    const sermonBefore = event.data?.before.data() as SermonWithSearchSync | undefined;
+    const sermonAfter = event.data?.after.data() as SermonWithSearchSync | undefined;
+    let sermonBeforeNoCounts: Sermon | undefined = undefined;
+    let sermonAfterNoCounts: Sermon | undefined = undefined;
+    if (sermonBefore) {
+      sermonBeforeNoCounts = stripNonPropagatedFields(sermonBefore);
     }
-  } catch (error) {
-    throw handleError(error);
+    if (sermonAfter) {
+      sermonAfterNoCounts = stripNonPropagatedFields(sermonAfter);
+    }
+    // Canonical deletion and its frozen mirror inventory belong to the durable deletion operation.
+    // Delayed delete events must never remove a recreated root or its descendants.
+    if (!sermonAfter) return;
+    if (sermonBefore && isEqual(sermonBeforeNoCounts, sermonAfterNoCounts)) {
+      if (
+        event.data &&
+        sermonAfter.searchPending &&
+        sermonAfter.searchSyncError === INDEX_TIMEOUT &&
+        sermonBefore.searchSyncError !== INDEX_TIMEOUT
+      ) {
+        // Slow worker startup can exceed the synchronous poll. Let the existing
+        // retry-enabled trigger back off between single reads, without sleeping
+        // in a function or replaying mirror reconciliation.
+        const pending = await acknowledgeAlgoliaSync(sermonId, event.data.after);
+        const age = Date.now() - Date.parse(event.time);
+        if (pending && age >= 0 && age < LATE_ACK_WINDOW_MS) throw new Error('Search acknowledgement pending');
+      }
+      return;
+    }
+    try {
+      await reconcileCurrentCanonicalMirrors(firestoreAdmin, {
+        sourcePath: `sermons/${sermonId}`,
+        collectionGroup: 'listItems',
+        id: sermonId,
+        parentCollection: 'lists',
+        project: (canonical, mirror) => {
+          const current = stripNonPropagatedFields(canonical as SermonWithSearchSync);
+          // New list item documents embed the sermon; retain placement/publication fields.
+          if (mirror.type === 'sermon' && mirror.mediaItem) {
+            return { mediaItem: current, name: current.title, images: current.images };
+          }
+          return canonicalMirrorPatch(current, mirror, [
+            'dateString',
+            'trimDurationSeconds',
+            'subsplashId',
+            'audioSource',
+            'audioArtifacts',
+            'subsplashAudioUrl',
+            'soundCloudTrackId',
+            'soundCloudTrackUrl',
+            'soundCloudPublication',
+            'uploaderId',
+            'approverId',
+            'youtubeUrl',
+            'seriesId',
+          ]);
+        },
+      });
+      await acknowledgeAlgoliaSync(sermonId);
+    } catch (error) {
+      throw handleError(error);
+    }
   }
-});
+);
 
 export default sermonWriteTrigger;

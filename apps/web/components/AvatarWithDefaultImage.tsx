@@ -1,8 +1,9 @@
+import { useCardCover } from './SermonCover';
 import { ImageType } from '../types/Image';
-import Image from 'next/image';
+import Image from './Image';
 import Box from '@mui/material/Box';
 import { BoxProps } from '@mui/system';
-import { memo } from 'react';
+import { memo, useState } from 'react';
 
 interface AvatarWithDefaultImageProps extends BoxProps {
   altName: string;
@@ -25,6 +26,8 @@ function AvatarWithDefaultImage({
   ...props
 }: AvatarWithDefaultImageProps) {
   const { sx, ...rest } = props;
+  const cover = useCardCover(image?.downloadLink, image?.cardPreview ? image.id : undefined);
+  const [broken, setBroken] = useState<string>();
   return (
     <Box
       sx={{
@@ -46,9 +49,11 @@ function AvatarWithDefaultImage({
       }}
       {...rest}
     >
-      {image && (
+      {image && cover && (
         <Image
-          src={image.downloadLink}
+          src={broken === cover ? image.downloadLink : cover}
+          unoptimized={cover !== image.downloadLink && broken !== cover}
+          onError={() => setBroken(cover)}
           alt={`Image of ${altName}`}
           fill
           sizes={sizes ?? `${width}px`}

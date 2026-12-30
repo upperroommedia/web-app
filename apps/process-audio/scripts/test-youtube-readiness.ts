@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { downloadMosesGuestFile, mosesFilePolicy } from '../src/temporal/moses-download';
 
 import {
   buildYouTubeReadinessSnapshot,
@@ -767,6 +768,24 @@ for (const invalidRunRequest of [
 }
 
 void (async () => {
+  const signal = new AbortController().signal;
+  const reports: unknown[] = [];
+  const rejection = new Error('yt-dlp file download exited with code 1. stderr: HTTP Error 403: sensitive query');
+  assert.equal(mosesFilePolicy.selector, 'bestaudio[protocol=https]/bestaudio[protocol=http_dash_segments]');
+  assert.equal(mosesFilePolicy.concurrency, '24');
+  assert.equal(mosesFilePolicy.abortOnUnavailableFragments, true);
+  const result = await downloadMosesGuestFile(async attempt => {
+    if (attempt === 1) throw rejection;
+    return 'new-file';
+  }, signal, entry => reports.push(entry));
+  assert.equal(result, 'new-file');
+  assert.deepEqual(reports, [{ attempt: 1, upstreamStatus: 403, retry: true }]);
+  let attempts = 0;
+  await assert.rejects(downloadMosesGuestFile(async () => {
+    attempts++;
+    throw new Error('Failed to upload: HTTP Error 503');
+  }, signal, () => assert.fail()), /Failed to upload/);
+  assert.equal(attempts, 1);
   let taskCallCount = 0;
   let releaseFirstRun: (() => void) | undefined;
   const firstRunBlocked = new Promise<void>((resolve) => {

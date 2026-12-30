@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import imageLoader from '../loader.js';
+import imageLoader, { isGoogleProfileImage } from '../loader.ts';
 
 const previousNodeEnv = process.env.NODE_ENV;
 process.env.NODE_ENV = 'production';
@@ -41,3 +41,11 @@ for (const project of ['urm-app', 'urm-app-staging', 'unknown', 'urm-app.example
     ]);
   });
 }
+
+test('only Google profile thumbnails bypass the avatar processor', () => {
+  assert.equal(isGoogleProfileImage('https://lh3.googleusercontent.com/a/abc=s96-c'), true);
+  assert.equal(isGoogleProfileImage('https://lh3.googleusercontent.com/a-/abc=s96-c'), true);
+  assert.equal(isGoogleProfileImage('https://lh3.googleusercontent.com.evil.test/a/abc'), false);
+  assert.equal(isGoogleProfileImage('https://lh3.googleusercontent.com/other/abc'), false);
+  assert.equal(isGoogleProfileImage('https://example.com/a/abc'), false);
+});

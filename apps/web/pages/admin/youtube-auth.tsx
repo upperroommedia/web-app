@@ -1,14 +1,20 @@
-import Head from 'next/head';
 import { useCallback, useEffect, useState } from 'react';
 import Alert from '@mui/material/Alert';
 import Button from '@mui/material/Button';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
-import AppLayout from '../../layout/AppLayout';
+import AdminActivityLayout from '../../layout/AdminActivityLayout';
 import useAuth from '../../context/user/UserContext';
 import { getYouTubeAdminToken } from '../../utils/youtubeAdminToken';
 
-type Status = { ready: boolean; busy: boolean; checkedAt: string | null; outstanding: number };
+type Status = {
+  ready: boolean;
+  busy: boolean;
+  checkedAt: string | null;
+  outstanding: number | null;
+  source?: 'temporal';
+  paused?: boolean;
+};
 
 const YouTubeAuthPage = () => {
   const { user } = useAuth();
@@ -41,22 +47,50 @@ const YouTubeAuthPage = () => {
   if (!isAdmin) return <Alert severity="warning">Sign in as an administrator to check audio processing.</Alert>;
   return (
     <Stack spacing={3} sx={{ maxWidth: 680, mx: 'auto', p: 3 }}>
-      <Head><title>YouTube processing</title></Head>
-      <Typography variant="h4" component="h1">YouTube processing</Typography>
-      {error ? <Alert severity="error">Could not load the current status.</Alert> : status && (
-        <>
-          <Alert severity={status.ready ? 'success' : 'warning'}>
-            {status.busy ? 'MosesTheStrong is downloading audio.' : status.ready
-              ? 'MosesTheStrong is ready.' : 'MosesTheStrong is unavailable or its download check has failed.'}
-          </Alert>
-          <Typography>Outstanding YouTube requests: {status.outstanding}</Typography>
-          {status.checkedAt && <Typography>Last download check: {new Date(status.checkedAt).toLocaleString()}</Typography>}
-        </>
+      <>
+        <title>YouTube processing</title>
+      </>
+      <Typography variant="h4" component="h1">
+        YouTube processing
+      </Typography>
+      {error ? (
+        <Alert severity="error">Could not load the current status.</Alert>
+      ) : (
+        status && (
+          <>
+            <Alert severity={status.ready ? 'success' : 'warning'}>
+              {status.paused
+                ? 'Staging media admission is paused or the Moses release is not active.'
+                : status.busy
+                ? 'MosesTheStrong is downloading audio.'
+                : status.ready
+                ? 'MosesTheStrong is ready.'
+                : 'MosesTheStrong is unavailable or its download check has failed.'}
+            </Alert>
+            {status.source === 'temporal' ? (
+              <Button href="/admin/activity">View Temporal jobs in Activity</Button>
+            ) : (
+              <Typography>Outstanding YouTube requests: {status.outstanding}</Typography>
+            )}
+            {status.checkedAt && (
+              <Typography>
+                {status.source === 'temporal' ? 'Last renderer check' : 'Last download check'}{' '}
+                {new Date(status.checkedAt).toLocaleString()}
+              </Typography>
+            )}
+          </>
+        )
       )}
-      <Typography>Uploads stay queued while MosesTheStrong is offline. Recovery checks run every five minutes.</Typography>
-      <Button variant="outlined" disabled={checking} onClick={refresh}>{checking ? 'Checking…' : 'Refresh status'}</Button>
+      {status && !status.paused && (
+        <Typography>
+          Queued uploads wait for MosesTheStrong to come online. Recovery checks run every five minutes.
+        </Typography>
+      )}
+      <Button variant="outlined" disabled={checking} onClick={refresh}>
+        {checking ? 'Checking…' : 'Refresh status'}
+      </Button>
     </Stack>
   );
 };
-YouTubeAuthPage.PageLayout = AppLayout;
+YouTubeAuthPage.PageLayout = AdminActivityLayout;
 export default YouTubeAuthPage;

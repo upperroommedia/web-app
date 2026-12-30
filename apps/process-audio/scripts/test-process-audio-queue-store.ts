@@ -1,4 +1,20 @@
 import assert from 'node:assert/strict';
+// This suite isolates the queue state machine and HTTP transport. Real Firestore
+// admission, ownership, journal and server-clock fences run in the dedicated
+// emulator integration suite, without a permissive production environment flag.
+import { getApps, initializeApp } from 'firebase-admin/app';
+if (!getApps().length) initializeApp({ projectId: 'urm-app' });
+process.env.PROCESS_AUDIO_TASK_SERVICE_ACCOUNT_EMAIL = 'queue-test@urm-app.iam.gserviceaccount.com';
+const moduleLoader = require('node:module') as { _load: (request: string, ...rest: unknown[]) => unknown };
+const originalModuleLoad = moduleLoader._load;
+moduleLoader._load = function (request, ...rest) {
+  if (request === '@upperroom/orchestration/legacy-media-execution')
+    return {
+      withLegacyMediaExecution: async (_input: unknown, callback: () => Promise<unknown>) => callback(),
+      prepareLegacyMediaAdmission: async () => undefined,
+    };
+  return originalModuleLoad.call(this, request, ...rest);
+};
 import { createYouTubeAuthRecovery, recoverDeferredYouTubeAfterCanary } from '../src/youtubeAuthRecovery';
 import {
   buildCloudTasksCreateTaskRequest,
@@ -10,7 +26,6 @@ import {
   enqueueTaskViaCloudTasksApi,
   getPostLiveArchiveRetryDelaySeconds,
   getYouTubeQueueScopeDiagnostics,
-  markProcessAudioRequestRunning,
   normalizeCloudTasksAccessToken,
   releaseYouTubeAuthAlertReservation,
   resumeDeferredYouTubeQueueOnStartup,
@@ -20,7 +35,6 @@ import {
 import {
   PROCESS_AUDIO_DEFERRED_DISPOSITIONS,
   computeProcessAudioRequestVersion,
-  computeProcessAudioTaskId,
   getYouTubeFailureDisposition,
 } from '../../../packages/contracts/processAudioQueue';
 import {
@@ -30,6 +44,8 @@ import {
   setYouTubeTaskQueueFactoryForTesting,
 } from '../../../functions-media/src/processAudioQueueStore';
 
+moduleLoader._load = originalModuleLoad;
+
 class MockSnapshot {
   constructor(private readonly value: unknown) {}
 
@@ -38,7 +54,7 @@ class MockSnapshot {
   }
 
   val(): unknown {
-    return this.value ?? null;
+    return this.value;
   }
 }
 
@@ -102,8 +118,7 @@ class MockRef {
         return { committed: false, snapshot: new MockSnapshot(serverCurrent) };
       }
       if (serverCurrent === null || typeof serverCurrent === 'undefined') {
-        if (coldNext === null) delete this.store[this.key];
-        else this.store[this.key] = coldNext;
+        this.store[this.key] = coldNext;
         return { committed: true, snapshot: new MockSnapshot(coldNext) };
       }
     }
@@ -112,8 +127,7 @@ class MockRef {
     if (typeof next === 'undefined') {
       return { committed: false, snapshot: new MockSnapshot(this.store[this.key]) };
     }
-    if (next === null) delete this.store[this.key];
-    else this.store[this.key] = next;
+    this.store[this.key] = next;
     return { committed: true, snapshot: new MockSnapshot(next) };
   }
 }
@@ -145,217 +159,7 @@ function createMockDatabase(
   };
 }
 
-async function testMosesPilotAdmission(): Promise<void> {
-  const payload = { id: 'pilot', startTime: 0, duration: 10, youtubeUrl: 'https://www.youtube.com/watch?v=dKaZ89SkVYY' };
-  const queuedAt = '2020-01-01T00:00:00.000Z';
-  const eventId = 'synthetic-create-event';
-  const version = computeProcessAudioRequestVersion(payload);
-  const originalTask = computeProcessAudioTaskId(payload.id, version, `sermon-create:${eventId}:${queuedAt}`);
-  const requestPath = 'processAudioRequests/pilot';
-  const marker = { eventId, taskId: originalTask, queuedAt, requestVersion: version };
-  const nonce = '11111111-1111-4111-8111-111111111111';
-  const receiptPath = 'processAudioMosesGuestPilotIntents/pilot';
-  const receipt = { ...marker, nonce, phase: 'acknowledged' };
-  const original = {
-    sermonId: payload.id, sourceType: 'youtube', currentPayload: payload, currentRequestVersion: version,
-    queuedAt, updatedAt: queuedAt, queuedTaskId: originalTask, transientRetryCount: 0, mosesGuestPilot: marker,
-  };
-  const pilotEnv: NodeJS.ProcessEnv = {
-    NODE_ENV: 'production', PROCESS_AUDIO_RUNTIME_ENV: 'production', PROCESS_AUDIO_RUNTIME_HOST: 'hetzner',
-    PROCESS_AUDIO_RUNTIME_PROFILE: 'hetzner', FIREBASE_PROJECT_ID: 'urm-app', GOOGLE_CLOUD_PROJECT: 'urm-app',
-    GCLOUD_PROJECT: 'urm-app', PROCESS_AUDIO_MOSES_GUEST_PILOT_SERMON_ID: payload.id,
-    PROCESS_AUDIO_MOSES_GUEST_PILOT_NOT_BEFORE: queuedAt, MOSES_GUEST_AUDIO_VIDEO_IDS: 'dKaZ89SkVYY',
-    MOSES_GUEST_AUDIO_ENABLED: 'true', MOSES_GUEST_AUDIO_PRIMARY: undefined, MOSES_GUEST_AUDIO_ONLY: undefined,
-    MOSES_GUEST_AUDIO_ORIGIN: 'https://moses-guest.upperroommedia.org',
-    FIRESTORE_EMULATOR_HOST: undefined,
-    FIREBASE_DATABASE_EMULATOR_HOST: undefined, FUNCTIONS_EMULATOR: undefined,
-  };
-  const originalEnv = Object.fromEntries(Object.keys(pilotEnv).map((key) => [key, process.env[key]]));
-  function setEnv(env: NodeJS.ProcessEnv): void {
-    for (const [key, value] of Object.entries(env)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  }
-  try {
-    setEnv(pilotEnv);
-    const mark = (database: ReturnType<typeof createMockDatabase>, deliveredNonce: string | null = nonce, taskId = originalTask) =>
-      markProcessAudioRequestRunning({ database: database as any, payload, requestId: 'request', taskId,
-        verifiedMosesPilotIntentNonce: deliveredNonce ?? undefined });
-    const fixture = (overrides: Record<string, unknown> = {}) =>
-      createMockDatabase({ [requestPath]: original, [receiptPath]: receipt, ...overrides });
-    const fresh = () => fixture();
-    setEnv({ MOSES_GUEST_AUDIO_PRIMARY: 'true', MOSES_GUEST_AUDIO_VIDEO_IDS: undefined });
-    const queued = () => fixture({ [requestPath]: { ...original, mosesGuestPilot: null } });
-    assert.equal(await mark(queued(), null), true);
-    assert.equal(await mark(queued(), null, 'wrong-task'), false);
-    setEnv({ MOSES_GUEST_AUDIO_ONLY: 'true', PROCESS_AUDIO_RUNTIME_PROFILE: 'cloudrun', MOSES_GUEST_AUDIO_PRIMARY: undefined });
-    assert.equal(await mark(queued(), null), true);
-    assert.equal(await mark(queued(), null, 'superseded'), 'stale');
-    const coldMoses = createMockDatabase({ [requestPath]: { ...original, mosesGuestPilot: null } }, [], {}, {}, [requestPath]);
-    assert.equal(await mark(coldMoses, null), true, 'a cold RTDB transaction must read the server before rejecting the task');
-    assert.equal(await mark(fixture({ [requestPath]: null }), null), 'stale');
-    setEnv(pilotEnv);
-    setEnv({ GCLOUD_PROJECT: 'urm-app-staging' });
-    assert.equal(await mark(queued(), null), false);
-    setEnv(pilotEnv);
-    const admitted = fresh();
-    assert.equal(await mark(admitted), true);
-    assert.deepEqual(Object.keys(admitted.store), [requestPath, receiptPath], 'admission must not add queue state');
-    assert.deepEqual(admitted.store[receiptPath], receipt, 'consumer preserves the producer receipt');
-    assert.equal(Object.hasOwn(admitted.store[requestPath] as object, 'mosesGuestPilot'), false, 'first mark consumes pilot');
-    assert.equal(await mark(admitted), 'stale', 'a second admission must not adopt running state');
-    const replacement = { id: payload.id, startTime: 0, duration: 11, storageFilePath: 'sermons/pilot', deleteOriginal: false, skipTranscode: false };
-    const replacementVersion = computeProcessAudioRequestVersion(replacement);
-    const staged = { ...original, nextPayload: replacement, nextRequestVersion: replacementVersion, nextUpdatedAt: queuedAt };
-    assert.equal(await mark(fixture({ [requestPath]: staged })), false, 'pre-staged successor follows the legacy route');
-    const cold = createMockDatabase({ [requestPath]: original, [receiptPath]: receipt }, [], {}, {}, [requestPath]);
-    assert.equal(await mark(cold), true, 'an empty local RTDB cache must recheck the original server record');
-    const raced = createMockDatabase({ [requestPath]: original, [receiptPath]: receipt }, [], {
-      [requestPath]: [(store) => {
-        store[requestPath] = staged;
-      }],
-    });
-    assert.equal(await mark(raced), false, 'replacement before the running transaction keeps acquisition on Hetzner');
-    assert.equal((raced.store[requestPath] as typeof original & { nextRequestVersion: string }).nextRequestVersion, replacementVersion);
-    const dispatched: Array<{ queue: string; payload: unknown; headers: Record<string, string> }> = [];
-    setProcessAudioTaskQueueFactoryForTesting(() => ({ async delete(): Promise<void> {} }));
-    setCloudTasksApiDepsForTesting({
-      authFactory: async () => ({ getAccessToken: async () => 'synthetic-token' }),
-      fetchImpl: async (url, init) => {
-        const { task } = JSON.parse(String(init?.body));
-        const request = task.httpRequest;
-        dispatched.push({ queue: String(url), payload: JSON.parse(Buffer.from(request.body, 'base64').toString()).data, headers: request.headers });
-        return new Response('{}', { status: 200 });
-      },
-    });
-    try {
-      const alreadyProcessed = (database: ReturnType<typeof createMockDatabase>) =>
-        completeProcessAudioSuccess({ database: database as any, payload, requestId: 'processed-delivery',
-          taskId: originalTask, alreadyProcessed: true, verifiedMosesPilotIntentNonce: nonce });
-      const matching = fresh();
-      assert.equal(await alreadyProcessed(matching), undefined);
-      assert.equal((matching.store[requestPath] as { lastCompletedRequestVersion: string }).lastCompletedRequestVersion, version);
-      assert.equal((matching.store[requestPath] as { queuedTaskId: unknown }).queuedTaskId, null);
-      assert.equal(await alreadyProcessed(matching), 'stale', 'a repeated shortcut cannot complete a second time');
-      for (const row of [null, { ...original, currentRequestVersion: 'foreign' }, { ...original, queuedTaskId: 'another-task' }]) {
-        const stale = fixture({ [requestPath]: row });
-        assert.equal(await alreadyProcessed(stale), 'stale');
-        assert.deepEqual((await stale.ref(requestPath).get()).val(), row, 'processed shortcut must not complete missing or foreign work');
-      }
-      const lostAtCompletion = createMockDatabase({ [requestPath]: original, [receiptPath]: receipt }, [], {
-        [requestPath]: [(store) => { delete store[requestPath]; }],
-      });
-      assert.equal(await alreadyProcessed(lostAtCompletion), 'stale');
-      assert.equal(lostAtCompletion.store[requestPath], undefined);
-      assert.equal(dispatched.length, 0);
-      const processedWithSuccessor = fixture({ [requestPath]: staged });
-      assert.equal(await alreadyProcessed(processedWithSuccessor), undefined);
-      assert.equal(await alreadyProcessed(processedWithSuccessor), 'stale');
-      assert.equal(dispatched.length, 1);
-      assert.deepEqual(dispatched[0].payload, replacement);
-      assert.equal((processedWithSuccessor.store[requestPath] as { sourceType: string }).sourceType, 'storage');
-      dispatched.length = 0;
-      process.env.MOSES_GUEST_AUDIO_ENABLED = 'false';
-      await completeProcessAudioSuccess({ database: raced as any, payload, requestId: 'request', taskId: originalTask });
-      assert.equal(dispatched.length, 1);
-      assert.match(dispatched[0].queue, /\/queues\/processaudiofiletask\/tasks$/u);
-      assert.deepEqual(dispatched[0].payload, replacement);
-      assert.ok(!('x-urm-moses-pilot-intent' in dispatched[0].headers));
-      assert.equal((raced.store[requestPath] as { sourceType: string }).sourceType, 'storage');
-      assert.equal((raced.store[requestPath] as { nextPayload: unknown }).nextPayload, null);
-    } finally {
-      setCloudTasksApiDepsForTesting(null);
-      setProcessAudioTaskQueueFactoryForTesting(null);
-      setEnv(pilotEnv);
-    }
-    const foreignRows = [
-      undefined,
-      { ...original, currentRequestVersion: 'foreign-version' },
-      { ...original, runningRequestId: 'another-worker' },
-      { ...original, queuedTaskId: 'another-task' },
-      { ...original, nextPayload: replacement, nextRequestVersion: 'incorrect', nextUpdatedAt: queuedAt },
-    ];
-    for (const foreign of foreignRows) {
-      const conflicted = createMockDatabase({ [requestPath]: original, [receiptPath]: receipt }, [], {
-        [requestPath]: [(store) => { if (foreign) store[requestPath] = foreign; else delete store[requestPath]; }],
-      });
-      assert.equal(await mark(conflicted), 'stale');
-      assert.deepEqual(conflicted.store[requestPath], foreign, 'stale task must leave the newly observed row untouched');
-    }
-    const unverified = fresh();
-    assert.equal(await mark(unverified, null), false, 'unverified delivery');
-    assert.equal(Object.hasOwn(unverified.store[requestPath] as object, 'mosesGuestPilot'), false);
-    assert.equal(await mark(fresh(), '22222222-2222-4222-8222-222222222222'), false, 'nonce belongs to another task');
-    assert.equal(await mark(fresh(), 'invalid'), false, 'malformed nonce');
-    const removedBeforeAdmission = fixture({ [requestPath]: null });
-    assert.equal(await mark(removedBeforeAdmission), 'stale', 'an acknowledged pilot cannot recreate a removed task');
-    assert.equal(removedBeforeAdmission.store[requestPath], null);
-    assert.equal(await mark(fixture({ [receiptPath]: null })), false, 'older record without producer receipt');
-    for (const patch of [
-      { phase: 'prepared' }, { phase: 'sending' }, { phase: 'rejected' }, { nonce: null },
-      { eventId: 'wrong' }, { taskId: 'wrong' }, { requestVersion: 'wrong' }, { queuedAt: 'wrong' }, { extra: true },
-    ]) {
-      assert.equal(await mark(fixture({ [receiptPath]: { ...receipt, ...patch } })), false);
-    }
-    const pending = fixture({ [requestPath]: { ...original, queuedTaskId: null, mosesGuestPilot: null, mosesGuestPilotIntent: marker } });
-    assert.equal(await mark(pending), false, 'an unacknowledged create intent cannot authorize guest acquisition');
-    assert.equal(Object.hasOwn(pending.store[requestPath] as object, 'mosesGuestPilotIntent'), false);
-    for (const patch of [
-      { queuedTaskId: 'another-task' }, { currentRequestVersion: 'another-version' },
-      { currentPayload: { ...payload, duration: 11 } }, { runningRequestId: 'incumbent' },
-    ]) {
-      const changed = { ...original, ...patch };
-      const otherOwner = fixture({ [requestPath]: changed });
-      assert.equal(await mark(otherOwner), 'stale');
-      assert.deepEqual(otherOwner.store[requestPath], changed);
-    }
-    for (const patch of [
-      { updatedAt: 'later' },
-      { transientRetryCount: 1 }, { authenticatedDeferralAttemptCount: 1 }, { deferredAt: queuedAt },
-      { nextPayload: payload }, { lastCompletedRequestVersion: version },
-      { mosesGuestPilot: null }, { mosesGuestPilot: 'damaged' }, { mosesGuestPilot: { ...marker, extra: true } },
-      { mosesGuestPilot: { ...marker, eventId: 'other-create-event' } }, { mosesGuestPilot: { ...marker, eventId: '' } },
-      { mosesGuestPilot: { ...marker, queuedAt: '2020-01-01T00:00:01.000Z' } },
-      { mosesGuestPilot: { ...marker, requestVersion: 'wrong' } }, { mosesGuestPilot: { ...marker, taskId: 'wrong' } },
-      { mosesGuestPilotIntent: marker },
-    ]) {
-      assert.equal(await mark(fixture({ [requestPath]: { ...original, ...patch } })), false, JSON.stringify(patch));
-    }
-    for (const [path, value] of [
-      ['processAudioQueues/youtube/state/probeTaskSermonId', payload.id],
-      ['processAudioQueues/youtube/deferred/pilot', { requestVersion: version }],
-    ] as const) {
-      assert.equal(await mark(fixture({ [path]: value })), false, path);
-    }
-    const deferredTask = computeProcessAudioTaskId(payload.id, version, 'deferred-dispatch:0');
-    const deferred = { ...original, queuedTaskId: deferredTask, mosesGuestPilot: { ...marker, taskId: deferredTask } };
-    assert.equal(await mark(fixture({ [requestPath]: deferred, [receiptPath]: { ...receipt, taskId: deferredTask } }), nonce, deferredTask), false,
-      'a deferred task cannot be turned into a first delivery by changing the marker task ID');
-    const future = new Date(Date.now() + 86_400_000).toISOString();
-    const futureTask = computeProcessAudioTaskId(payload.id, version, `sermon-create:${eventId}:${future}`);
-    const futureRecord = { ...original, queuedTaskId: futureTask, queuedAt: future, updatedAt: future,
-      mosesGuestPilot: { ...marker, queuedAt: future, taskId: futureTask } };
-    assert.equal(await mark(fixture({ [requestPath]: futureRecord, [receiptPath]: { ...receipt, taskId: futureTask, queuedAt: future } }), nonce, futureTask), false);
-    for (const env of [
-      { PROCESS_AUDIO_MOSES_GUEST_PILOT_NOT_BEFORE: '2020-01-01' },
-      { PROCESS_AUDIO_MOSES_GUEST_PILOT_NOT_BEFORE: '2020-01-01T00:00:00.001Z' },
-      { PROCESS_AUDIO_MOSES_GUEST_PILOT_SERMON_ID: 'another-sermon' },
-      { MOSES_GUEST_AUDIO_VIDEO_IDS: 'aaaaaaaaaaa' },
-    ]) {
-      setEnv({ ...pilotEnv, ...env });
-      assert.equal(await mark(fresh()), false, JSON.stringify(env));
-    }
-    setEnv(pilotEnv);
-    process.env.PROCESS_AUDIO_RUNTIME_ENV = 'staging';
-    assert.equal(await mark(fresh()), false);
-  } finally {
-    setEnv(originalEnv);
-  }
-}
-
 async function main(): Promise<void> {
-  await testMosesPilotAdmission();
   const youtubePayload = {
     id: 'sermon-123',
     startTime: 12,
@@ -2159,7 +1963,7 @@ async function main(): Promise<void> {
   );
   assert.equal(parsedBody.task.dispatchDeadline, '1800s');
   assert.equal(parsedBody.task.httpRequest.httpMethod, 'POST');
-  assert.equal(parsedBody.task.httpRequest.url, 'https://process-audio-yshbijirxq-uc.a.run.app/process-audio');
+  assert.equal(parsedBody.task.httpRequest.url, 'https://yt-worker.upperroommedia.org/process-audio');
   assert.deepEqual(parsedBody.task.httpRequest.headers, {
     'Content-Type': 'application/json',
   });
@@ -2605,6 +2409,65 @@ async function main(): Promise<void> {
   assert.equal(postLiveNoNextRaceState.probeDispatchReservationId, 'post-live-replacement-reservation');
   setCloudTasksApiDepsForTesting(null);
   setProcessAudioTaskQueueFactoryForTesting(null);
+
+  // A trim replacement admitted while the original is running must survive
+  // native completion and retain the explicit OIDC identity on its real REST request.
+  const originalFile = {
+    id: 'native-trim-replacement',
+    storageFilePath: 'sermons/native-trim-replacement',
+    startTime: 0,
+    duration: 20,
+    deleteOriginal: false,
+  };
+  const replacementFile = { ...originalFile, startTime: 2, duration: 15 };
+  const replacementStore = createMockDatabase({
+    'processAudioRequests/native-trim-replacement': {
+      sermonId: originalFile.id,
+      sourceType: 'storage',
+      currentPayload: originalFile,
+      currentRequestVersion: computeProcessAudioRequestVersion(originalFile),
+      queuedTaskId: 'original-task',
+      runningRequestId: 'original-running',
+      runningTaskId: 'original-task',
+      runningRequestVersion: computeProcessAudioRequestVersion(originalFile),
+      nextPayload: replacementFile,
+      nextRequestVersion: computeProcessAudioRequestVersion(replacementFile),
+      updatedAt: new Date().toISOString(),
+    },
+  });
+  const replacementDispatches: Array<Record<string, any>> = [];
+  setProcessAudioTaskQueueFactoryForTesting(() => ({ async delete() {} }));
+  setCloudTasksApiDepsForTesting({
+    authFactory: async () => ({ getAccessToken: async () => 'owned-native-token' }),
+    fetchImpl: async (_url, init) => {
+      replacementDispatches.push(JSON.parse(String(init?.body)));
+      return new Response('{}', { status: 200 });
+    },
+  });
+  await completeProcessAudioSuccess({
+    database: replacementStore as any,
+    payload: originalFile,
+    requestId: 'original-running',
+    taskId: 'original-task',
+  });
+  assert.equal(replacementDispatches.length, 1);
+  const dispatchedReplacement = replacementDispatches[0].task.httpRequest;
+  assert.deepEqual(dispatchedReplacement.oidcToken, {
+    serviceAccountEmail: 'queue-test@urm-app.iam.gserviceaccount.com',
+    audience: dispatchedReplacement.url,
+  });
+  assert.deepEqual(JSON.parse(Buffer.from(dispatchedReplacement.body, 'base64').toString()).data, {
+    ...replacementFile,
+    skipTranscode: false,
+  });
+  assert.equal(
+    (replacementStore.store['processAudioRequests/native-trim-replacement'] as Record<string, unknown>)
+      .currentRequestVersion,
+    computeProcessAudioRequestVersion(replacementFile)
+  );
+  setCloudTasksApiDepsForTesting(null);
+  setProcessAudioTaskQueueFactoryForTesting(null);
+  console.log('Native queue state machine passed, including authenticated queued trim replacement.');
 }
 
 void main().catch((error) => {

@@ -1,3 +1,4 @@
+import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import generateSecuredApiKey from '../generateAlgoliaSecureApiKey';
 import * as alerts from '../notifications/emitOperationalAlert';
 import * as sentry from '../sentry';
@@ -6,7 +7,7 @@ const requestFor = (role?: string) =>
   ({
     data: { userId: 'claimed-user' },
     ...(role && { auth: { uid: 'verified-user', token: { role } } }),
-  } as Parameters<typeof generateSecuredApiKey.run>[0]);
+  } as unknown as Parameters<typeof generateSecuredApiKey.run>[0]);
 
 afterEach(() => jest.restoreAllMocks());
 
@@ -23,6 +24,10 @@ it('returns a recoverable 401 for a missing session without sending an operation
 });
 
 it('still denies a valid session without an uploader role', async () => {
+  jest.spyOn(firebaseAdmin.auth(), 'getUser').mockResolvedValue({
+    disabled: false,
+    customClaims: { role: 'user' },
+  } as unknown as import('firebase-admin/auth').UserRecord);
   jest.spyOn(sentry, 'captureFunctionsExceptionAndFlush').mockResolvedValue(undefined);
   jest.spyOn(alerts, 'emitOperationalAlert').mockResolvedValue(undefined);
 

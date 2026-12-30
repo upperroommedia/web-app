@@ -1,10 +1,20 @@
-import { ChangeEvent, ReactNode, memo, useState } from 'react';
-import Image from 'next/image';
+import { useResultsStart } from '../hooks/useResultsStart';
+import {
+  DirectoryRows,
+  DirectoryRow,
+  DirectorySort,
+  DirectoryToolbar,
+  paginationStyles,
+  useCompactDirectory,
+} from './Directory';
+import { ChangeEvent, ReactNode, useMemo, useState } from 'react';
+import Image from './Image';
+import LinearProgress from '@mui/material/LinearProgress';
+import { useAdminDebug } from '../context/user/AdminDebugContext';
 import Box from '@mui/material/Box';
 import Card from '@mui/material/Card';
 import CircularProgress from '@mui/material/CircularProgress';
 import FormControl from '@mui/material/FormControl';
-import InputAdornment from '@mui/material/InputAdornment';
 import MenuItem from '@mui/material/MenuItem';
 import Select from '@mui/material/Select';
 import Table from '@mui/material/Table';
@@ -15,10 +25,7 @@ import TableHead from '@mui/material/TableHead';
 import TablePagination from '@mui/material/TablePagination';
 import TableRow from '@mui/material/TableRow';
 import TableSortLabel from '@mui/material/TableSortLabel';
-import TextField from '@mui/material/TextField';
-import Toolbar from '@mui/material/Toolbar';
 import Typography from '@mui/material/Typography';
-import SearchIcon from '@mui/icons-material/Search';
 import { visuallyHidden } from '@mui/utils';
 import { Order, ROLES } from '../context/types';
 import useAuth from '../context/user/UserContext';
@@ -165,42 +172,6 @@ const UserTableHead = ({ order, orderBy, onRequestSort }: UserTableHeadProps) =>
   );
 };
 
-interface UserTableToolbarProps {
-  searchValue: string;
-  onSearchChange: (value: string) => void;
-  actions?: ReactNode;
-}
-
-const UserTableToolbar = ({ searchValue, onSearchChange, actions }: UserTableToolbarProps) => (
-  <Toolbar
-    sx={{
-      pl: { sm: 2 },
-      pr: { xs: 1, sm: 2 },
-      gap: 2,
-      flexWrap: 'wrap',
-    }}
-  >
-    <Typography variant="h6" id="tableTitle" component="div" sx={{ flexShrink: 0 }}>
-      Users
-    </Typography>
-    <TextField
-      placeholder="Search by name, username, or email..."
-      value={searchValue}
-      onChange={(event) => onSearchChange(event.target.value)}
-      size="small"
-      sx={{ flex: 1, minWidth: 220, maxWidth: 400 }}
-      InputProps={{
-        startAdornment: (
-          <InputAdornment position="start">
-            <SearchIcon color="action" />
-          </InputAdornment>
-        ),
-      }}
-    />
-    {actions && <Box sx={{ flexShrink: 0 }}>{actions}</Box>}
-  </Toolbar>
-);
-
 const COLUMN_COUNT = headCells.length + 1;
 
 const UserTable = (props: {
@@ -216,32 +187,36 @@ const UserTable = (props: {
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(25);
 
+  const { enabled: debug } = useAdminDebug();
+  const { anchor, returnToStart } = useResultsStart();
+  const compact = useCompactDirectory(true);
   const normalizedSearch = searchQuery.trim().toLowerCase();
-  const filteredUsers = props.usersWithLoading.filter((user) => {
-    if (normalizedSearch.length === 0) {
-      return true;
-    }
+  const sortedUsers = useMemo(() => {
+    const matches = normalizedSearch
+      ? props.usersWithLoading.filter((user) =>
+          [
+            getDisplayName(user),
+            user.email ?? '',
+            formatProviderLabel(getPrimaryProviderId(user)),
+            ...(debug ? [user.uid] : []),
+          ].some((field) => field.toLowerCase().includes(normalizedSearch))
+        )
+      : props.usersWithLoading;
+    return stableSort(matches, order, orderBy);
+  }, [debug, normalizedSearch, order, orderBy, props.usersWithLoading]);
 
-    const searchFields = [
-      getDisplayName(user),
-      getUsername(user),
-      user.email ?? '',
-      formatProviderLabel(getPrimaryProviderId(user)),
-      user.uid,
-    ];
-    return searchFields.some((field) => field.toLowerCase().includes(normalizedSearch));
-  });
-
-  const sortedUsers = stableSort(filteredUsers, order, orderBy);
-
+  const sort = (key: SortKey, direction: Order) => {
+    setPage(0);
+    setOrderBy(key);
+    setOrder(direction);
+  };
   const handleRequestSort = (_: React.MouseEvent<unknown>, property: SortKey) => {
-    const isAsc = orderBy === property && order === 'asc';
-    setOrder(isAsc ? 'desc' : 'asc');
-    setOrderBy(property);
+    sort(property, orderBy === property && order === 'asc' ? 'desc' : 'asc');
   };
 
   const handleChangePage = (_event: unknown, newPage: number) => {
     setPage(newPage);
+    returnToStart();
   };
 
   const handleChangeRowsPerPage = (event: ChangeEvent<HTMLInputElement>) => {
@@ -249,160 +224,150 @@ const UserTable = (props: {
     setPage(0);
   };
 
-  const paginatedUsers = sortedUsers.slice(page * rowsPerPage, page * rowsPerPage + rowsPerPage);
-  const emptyRows = page > 0 ? Math.max(0, (1 + page) * rowsPerPage - filteredUsers.length) : 0;
+  const currentPage = Math.min(page, Math.max(0, Math.ceil(sortedUsers.length / rowsPerPage) - 1));
+  const paginatedUsers = sortedUsers.slice(currentPage * rowsPerPage, (currentPage + 1) * rowsPerPage);
+  const initialLoading = props.loading && !props.usersWithLoading.length;
+  const empty = searchQuery ? 'No users found matching “' + searchQuery + '”' : 'No users found';
+  const avatar = (user: DirectoryUserWithLoading) => (
+    <Image
+      src={user.photoURL || '/user.png'}
+      alt=""
+      width={40}
+      height={40}
+      unoptimized={!user.photoURL || /^https:\/\/lh[0-9]+\.googleusercontent\.com\//.test(user.photoURL)}
+      style={{ borderRadius: '50%', objectFit: 'cover', flexShrink: 0 }}
+    />
+  );
+  const roleControl = (user: DirectoryUserWithLoading) => {
+    if (currentUser?.uid === user.uid)
+      return <Typography variant="body2">{user.role ?? 'unassigned'} (you)</Typography>;
+    return (
+      <FormControl disabled={user.loading} size="small" sx={{ minWidth: 128, maxWidth: '100%' }}>
+        <Select
+          value={user.role ?? ''}
+          displayEmpty
+          inputProps={{ 'aria-label': 'Role for ' + (user.email || getDisplayName(user)) }}
+          onChange={(event) => {
+            const role = event.target.value;
+            if (role) void props.handleRoleChange(user.uid, role);
+          }}
+          startAdornment={user.loading ? <CircularProgress size={14} sx={{ mr: 1 }} /> : null}
+        >
+          <MenuItem value="" disabled>
+            unassigned
+          </MenuItem>
+          {ROLES.map((role) => (
+            <MenuItem key={role} value={role}>
+              {role}
+            </MenuItem>
+          ))}
+        </Select>
+      </FormControl>
+    );
+  };
 
   return (
-    <Box width={1} display="flex" justifyContent="center">
-      <Card sx={{ width: 1 }}>
-        <UserTableToolbar searchValue={searchQuery} onSearchChange={setSearchQuery} actions={props.toolbarActions} />
-        <TableContainer sx={{ overflowX: 'auto', overflowY: 'hidden' }}>
-          <Table aria-labelledby="tableTitle" size="medium" sx={{ width: '100%', tableLayout: 'fixed' }}>
+    <Card {...anchor} aria-labelledby="tableTitle" aria-busy={props.loading} sx={{ width: 1 }}>
+      <DirectoryToolbar
+        title="Users"
+        search={searchQuery}
+        onSearch={(value) => {
+          setSearchQuery(value);
+          setPage(0);
+        }}
+        actions={props.toolbarActions}
+      />
+      {props.loading && !initialLoading && <LinearProgress aria-label="Refreshing users" />}
+      {compact ? (
+        <>
+          <DirectorySort options={headCells} field={orderBy} order={order} onChange={sort} />
+          <DirectoryRows loading={initialLoading} empty={empty}>
+            {paginatedUsers.map((user) => (
+              <DirectoryRow
+                key={user.uid}
+                title={getDisplayName(user) === '--' ? getUsername(user) : getDisplayName(user)}
+                subtitle={user.email ?? 'No email'}
+                avatar={avatar(user)}
+                actions={roleControl(user)}
+                details={
+                  <>
+                    <div>Username · {getUsername(user)}</div>
+                    <div>Provider · {formatProviderLabel(getPrimaryProviderId(user))}</div>
+                    <div>Joined · {formatMetadataDate(user.metadata?.creationTime)}</div>
+                    <div>Last sign in · {formatMetadataDate(user.metadata?.lastSignInTime)}</div>
+                    {debug && <div>UID · {user.uid}</div>}
+                  </>
+                }
+              />
+            ))}
+          </DirectoryRows>
+        </>
+      ) : (
+        <TableContainer>
+          <Table
+            aria-labelledby="tableTitle"
+            size="small"
+            sx={{
+              width: '100%',
+              tableLayout: 'fixed',
+              overflowWrap: 'anywhere',
+              '& th, & td': { px: 1, py: 1.25 },
+              '& tr > :first-of-type': { width: 68 },
+              '& tr > :nth-of-type(4)': { width: '20%' },
+              '& tr > :last-child': { width: 162 },
+            }}
+          >
             <UserTableHead order={order} orderBy={orderBy} onRequestSort={handleRequestSort} />
             <TableBody>
-              {props.loading ? (
-                <TableRow>
-                  <TableCell rowSpan={3} colSpan={COLUMN_COUNT}>
-                    <Box display="flex" justifyContent="center" alignContent="center" py={4}>
-                      <CircularProgress />
-                    </Box>
-                  </TableCell>
-                </TableRow>
-              ) : filteredUsers.length === 0 ? (
+              {initialLoading || sortedUsers.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={COLUMN_COUNT} align="center">
-                    <Typography color="text.secondary" py={4}>
-                      {searchQuery ? `No users found matching "${searchQuery}"` : 'No users found'}
-                    </Typography>
+                    <Box py={4}>{initialLoading ? <CircularProgress size={28} /> : empty}</Box>
                   </TableCell>
                 </TableRow>
               ) : (
-                paginatedUsers.map((user) => {
-                  const displayName = getDisplayName(user);
-                  const username = getUsername(user);
-                  const providerLabel = formatProviderLabel(getPrimaryProviderId(user));
-
-                  return (
-                    <TableRow hover tabIndex={-1} key={user.uid}>
-                      <TableCell align="center">
-                        <Box
-                          sx={{
-                            mx: 'auto',
-                            borderRadius: 1,
-                            overflow: 'hidden',
-                            position: 'relative',
-                            width: 44,
-                            height: 44,
-                            bgcolor: 'background.default',
-                            border: '1px solid',
-                            borderColor: 'divider',
-                          }}
-                        >
-                          <Image
-                            src={user.photoURL || '/user.png'}
-                            alt={`Image of ${displayName}`}
-                            fill
-                            sizes="44px"
-                            style={{ objectFit: 'cover' }}
-                          />
-                        </Box>
-                      </TableCell>
-                      <TableCell align="center">
-                        <Typography sx={{ fontWeight: 600 }}>{displayName}</Typography>
-                        <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>
-                          UID: {user.uid}
+                paginatedUsers.map((user) => (
+                  <TableRow hover key={user.uid}>
+                    <TableCell align="center">{avatar(user)}</TableCell>
+                    <TableCell align="center">
+                      <Typography variant="body2" fontWeight={600}>
+                        {getDisplayName(user)}
+                      </Typography>
+                      {debug && (
+                        <Typography variant="caption" color="text.secondary">
+                          UID · {user.uid}
                         </Typography>
-                      </TableCell>
-                      <TableCell align="center" sx={{ overflowWrap: 'anywhere' }}>
-                        {username}
-                      </TableCell>
-                      <TableCell align="center" sx={{ overflowWrap: 'anywhere' }}>
-                        {user.email ?? '--'}
-                      </TableCell>
-                      <TableCell align="center">{providerLabel}</TableCell>
-                      <TableCell align="center">{formatMetadataDate(user.metadata?.creationTime)}</TableCell>
-                      <TableCell align="center">{formatMetadataDate(user.metadata?.lastSignInTime)}</TableCell>
-                      <TableCell align="center">
-                        {currentUser?.uid === user.uid ? (
-                          <Typography>{user.role ?? 'unassigned'}</Typography>
-                        ) : (
-                          <FormControl disabled={user.loading} size="small" sx={{ minWidth: 140 }}>
-                            <Select
-                              value={user.role ?? ''}
-                              displayEmpty
-                              onChange={async (event) => {
-                                const role = event.target.value;
-                                if (typeof role === 'string' && role.length > 0) {
-                                  await props.handleRoleChange(user.uid, role);
-                                }
-                              }}
-                            >
-                              <MenuItem value="" disabled>
-                                unassigned
-                              </MenuItem>
-                              {ROLES.map((role) => (
-                                <MenuItem key={role} value={role}>
-                                  <Box
-                                    sx={{
-                                      display: 'flex',
-                                      justifyContent: 'center',
-                                      alignItems: 'center',
-                                      gap: 2,
-                                      minWidth: 75,
-                                    }}
-                                  >
-                                    {user.loading ? <CircularProgress size={20} color="inherit" /> : role}
-                                  </Box>
-                                </MenuItem>
-                              ))}
-                            </Select>
-                          </FormControl>
-                        )}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })
-              )}
-              {emptyRows > 0 && (
-                <TableRow style={{ height: 53 * emptyRows }}>
-                  <TableCell colSpan={COLUMN_COUNT} />
-                </TableRow>
+                      )}
+                    </TableCell>
+                    <TableCell align="center">{getUsername(user)}</TableCell>
+                    <TableCell align="center">{user.email ?? '--'}</TableCell>
+                    <TableCell align="center">{formatProviderLabel(getPrimaryProviderId(user))}</TableCell>
+                    <TableCell align="center">{formatMetadataDate(user.metadata?.creationTime)}</TableCell>
+                    <TableCell align="center">{formatMetadataDate(user.metadata?.lastSignInTime)}</TableCell>
+                    <TableCell align="center">{roleControl(user)}</TableCell>
+                  </TableRow>
+                ))
               )}
             </TableBody>
           </Table>
         </TableContainer>
-        <TablePagination
-          rowsPerPageOptions={[25, 50, 100]}
-          component="div"
-          count={filteredUsers.length}
-          rowsPerPage={rowsPerPage}
-          page={page}
-          onPageChange={handleChangePage}
-          onRowsPerPageChange={handleChangeRowsPerPage}
-        />
-      </Card>
-    </Box>
+      )}
+      <TablePagination
+        labelRowsPerPage="Rows"
+        sx={paginationStyles}
+        rowsPerPageOptions={[25, 50, 100]}
+        component="div"
+        count={sortedUsers.length}
+        rowsPerPage={rowsPerPage}
+        page={currentPage}
+        onPageChange={handleChangePage}
+        onRowsPerPageChange={(event: ChangeEvent<HTMLInputElement>) => {
+          void handleChangeRowsPerPage(event);
+          returnToStart();
+        }}
+      />
+    </Card>
   );
 };
 
-function userTablesAreEqual(
-  prevProps: {
-    usersWithLoading: DirectoryUserWithLoading[];
-    loading: boolean;
-    toolbarActions?: ReactNode;
-    handleRoleChange: (uid: string, role: string) => Promise<void>;
-  },
-  nextProps: {
-    usersWithLoading: DirectoryUserWithLoading[];
-    loading: boolean;
-    toolbarActions?: ReactNode;
-    handleRoleChange: (uid: string, role: string) => Promise<void>;
-  }
-) {
-  return (
-    prevProps.loading === nextProps.loading &&
-    prevProps.usersWithLoading === nextProps.usersWithLoading
-  );
-}
-
-export default memo(UserTable, userTablesAreEqual);
+export default UserTable;

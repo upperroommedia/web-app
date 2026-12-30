@@ -1,11 +1,14 @@
+import { getPublishingMutationOperation, runDurableTransaction } from '../temporal/publishing/durableOperationContext';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { OverflowBehavior } from '@upperroom/shared/types/List';
 import type { QueryDocumentSnapshot } from 'firebase-admin/firestore';
 import { HttpsError } from 'firebase-functions/v2/https';
 import type { SubsplashListRow } from '../types/Subsplash';
-import { getListDetails } from './addToListHelpers';
+import { withSubsplashLocks } from '../locks/withSubsplashLocks';
+import { getConfiguredMaxListSize } from './listCapacity';
+import { getFullListRows, getListDetails } from './addToListHelpers';
 import { buildOverflowListMetadata, buildOverflowListSubtitle, buildOverflowListTitle } from './listOverflowChain';
-import { PUBLISHED_LIST_DRIFT_BLOCKED_CODE } from './publishedListDrift';
+import { ensureCanPerformStrictPublishedMutation, PUBLISHED_LIST_DRIFT_BLOCKED_CODE } from './publishedListDrift';
 import { getRemoteRowResourceId, getRemoteRowSubtitle, getRemoteRowTitle } from './remoteChainItems';
 
 const db = firebaseAdmin.firestore();
@@ -120,8 +123,11 @@ export async function resolvePublishContinuation(
   )
     return fail('multiple rows could identify the continuation.');
 
+  // A running provider plan only owns the original chain. Never expand it mid-flight.
+  if (getPublishingMutationOperation()) return fail('the chain changed after its mutation plan was sealed.');
+
   // Recheck both directions inside the transaction. Never overwrite a concurrent repair.
-  await db.runTransaction(async (tx) => {
+  await runDurableTransaction(db, async (tx) => {
     const [live, children, links, siblings] = await Promise.all([
       tx.get(parent.ref),
       tx.get(targets),
@@ -167,4 +173,35 @@ export async function resolvePublishContinuation(
     });
   });
   return target;
+}
+
+/** A lost link must be repaired before the worker chooses the physical lists to lease. */
+export async function preparePublishingContinuation(
+  remoteId: string,
+  rootId: string,
+  token: string,
+  authorize: () => Promise<unknown>
+): Promise<void> {
+  const snapshot = await getFullListRows(remoteId, token);
+  const last = snapshot[snapshot.length - 1];
+  const target = last?.type === 'list' ? getRemoteRowResourceId(last) : undefined;
+  if (!target) return;
+  await withSubsplashLocks(
+    [`list:${remoteId}`, `list:${target}`],
+    async () => {
+      await authorize();
+      const matches = await db.collection('lists').where('subsplashId', '==', remoteId).limit(2).get();
+      const parent = matches.docs[0];
+      if (matches.size !== 1 || (text(parent.get('rootListId')) ?? parent.id) !== rootId)
+        continuationConflict(rootId, 'The physical list changed while acquiring its lease.');
+      if (text(parent.get('moreSermonsRef'))) return;
+      const rows = await getFullListRows(remoteId, token);
+      const terminal = rows[rows.length - 1];
+      if (terminal?.type !== 'list' || getRemoteRowResourceId(terminal) !== target)
+        continuationConflict(rootId, 'The terminal list changed while acquiring its lease.');
+      await ensureCanPerformStrictPublishedMutation(rootId, token, 'publish');
+      await resolvePublishContinuation(parent, rows, token, getConfiguredMaxListSize());
+    },
+    { waitTimeoutMs: 0 }
+  );
 }

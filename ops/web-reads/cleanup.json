@@ -1,0 +1,8 @@
+[
+  {
+    "name": "retire-old-images",
+    "action": { "type": "Delete" },
+    "condition": { "tagState": "any", "olderThan": "7d" }
+  },
+  { "name": "keep-recent-releases", "action": { "type": "Keep" }, "mostRecentVersions": { "keepCount": 3 } }
+]

@@ -1,33 +1,42 @@
+import { phase, milestone, catalogSource } from '../../utils/pageTiming';
+import { useProviderEnvironment } from '../../context/provider/ProviderEnvironmentContext';
+import { useAdminDebug } from '../../context/user/AdminDebugContext';
 /**
  * Page for uploaders to use to upload, trim, and add intro/outro to audio file
  */
-import editSermon from '../../pages/api/editSermon';
 import { getSubsplashTagValidationError } from '@upperroom/shared/shared/subsplashTagValidation';
 import { isSermonProcessingConflict } from '../../utils/sermonEditing';
-import { ChangeEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { ChangeEvent, useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import TextField from '@mui/material/TextField';
 import Box from '@mui/material/Box';
 
-import firestore, { collection, getDocs, query, where, doc, getDoc } from '../../firebase/firestore';
+import {
+  loadUploaderCatalog,
+  readCompleteUploaderCatalog,
+  applyLatestUploaderDefault,
+  catalogBlocksNewAdmission,
+} from '../../utils/uploaderCatalog';
+import type { Dispatch, SetStateAction } from 'react';
+import type { QueryDocumentSnapshot } from 'firebase/firestore';
+import firestore, { collection, getDocs, query, where, doc, getDoc, limit, startAfter } from '../../firebase/firestore';
 import { createEmptySermon } from '../../types/Sermon';
 import { Sermon } from '../../types/SermonTypes';
+import Radio from '@mui/material/Radio';
+import RadioGroup from '@mui/material/RadioGroup';
+import FormLabel from '@mui/material/FormLabel';
 
 import Button from '@mui/material/Button';
 // import ImageUploader from '../components/ImageUploader';
 
 import ImageViewer from '../ImageViewer';
 import { ImageSizeType, ImageType, isImageType } from '../../types/Image';
-import ListSelector from '../ListSelector';
-import SeriesSelector from '../SeriesSelector';
 import FormControl from '@mui/material/FormControl';
 import Switch from '@mui/material/Switch';
 import FormControlLabel from '@mui/material/FormControlLabel';
 import IconButton from '@mui/material/IconButton';
 import Tooltip from '@mui/material/Tooltip';
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
-import YouTubeTrimmer from '../YouTubeTrimmer';
 import Typography from '@mui/material/Typography';
-import Head from 'next/head';
 import {
   type HolyWeekDayList,
   type HolyWeekYearList,
@@ -42,35 +51,39 @@ import SubtitleSelector from '../SubtitleSelector';
 import Stack from '@mui/material/Stack';
 import CircularProgress from '@mui/material/CircularProgress';
 import Alert from '@mui/material/Alert';
-import { createFunctionV2 } from '../../utils/createFunction';
-import { AddIntroOutroInputType } from '@upperroom/contracts/addIntroOutro/types';
-import { getIntroAndOutro } from '../../utils/uploadUtils';
+import type { DurableJob } from '@upperroom/contracts/temporal';
 import { User } from '../../types/User';
 import { VerifiedUserUploaderProps } from './VerifiedUserUploaderComponent';
 import { createFormErrorMessage, getErrorMessage, showError } from './utils';
 import UploaderDatePicker from './UploaderDatePicker';
-import { UploaderFieldError, UploadProgress } from '../../context/types';
+import { UploaderFieldError } from '../../context/types';
 import SpeakerSelector from './SpeakerSelector';
-import SpeakerRequestPopup from './SpeakerRequestPopup';
-import SundayHomilyMonthSelector from './SundayHomilyMonthSelector';
 import { BIBLE_STUDIES_STRING, MAX_DURATION_SECONDS, PASCHA_WEEK_STRING, SUNDAY_HOMILIES_STRING } from './consts';
-import BibleChapterSelector from './BibleChapterSelector';
-import HolyWeekSelector from './HolyWeekSelector';
 import UploadButton from './UploadButton';
-import UploadProgressComponent from './UploadProgressComponent';
-import dynamic from 'next/dynamic';
-import { useRouter } from 'next/router';
-import { AudioSource } from '../../utils/uploadFile';
-import DropZone, { revokeUploadableFilePreview } from '../DropZone';
+import deferred from '../deferred';
+import { useBlocker } from 'react-router';
+import { useRouter } from '../../routing/useRouter';
+import uploadFile, {
+  AudioAdmissionReceipt,
+  AudioTransferProgress,
+  readAudioJob,
+  sourceUploadSession,
+  transferAudioSource,
+} from '../../utils/uploadFile';
+import { useDurableJob } from '../../hooks/useDurableJobs';
+import PlainJobStatus from '../jobs/PlainJobStatus';
+import LinearProgress from '@mui/material/LinearProgress';
+import DropZone from '../DropZone';
+import { useOwnedAudioSource } from '../../hooks/useOwnedAudioSource';
 import BundleListSelector from '../BundleListSelector';
 import { getLatestListFromBundle, getSubtitlesFromBundle } from '../../utils/bundleHelpers';
 import { isDiscoverableRootList } from '../../utils/algolia/searchRecords';
 import { useAlgoliaSearch } from '../../context/search/AlgoliaSearchContext';
 import {
   canEditSermonAudio,
+  requiresSoundCloudAudioPolicy,
   canEditSermonRecord,
   isSermonProcessingLocked,
-  isSermonPublishedAnywhere,
 } from '../../utils/sermonEditing';
 import {
   clearIntentionalNavigation,
@@ -79,7 +92,16 @@ import {
 } from '../../utils/intentionalNavigation';
 import { removeCategoryScopedLists } from '../../utils/categoryScopedLists';
 
-const AudioTrimmerComponent = dynamic(() => import('../audioTrimmerComponents/AudioTrimmerComponent'));
+const YouTubeTrimmer = deferred(() => import('../YouTubeTrimmer'));
+const BibleChapterSelector = deferred(() => import('./BibleChapterSelector'));
+const HolyWeekSelector = deferred(() => import('./HolyWeekSelector'));
+const SundayHomilyMonthSelector = deferred(() => import('./SundayHomilyMonthSelector'));
+const ListSelector = deferred(() => import('../ListSelector'));
+const SeriesSelector = deferred(() => import('../SeriesSelector'));
+const SpeakerRequestPopup = deferred(() => import('./SpeakerRequestPopup'));
+const UploadProgressComponent = deferred(() => import('./UploadProgressComponent'));
+
+const AudioTrimmerComponent = deferred(() => import('../audioTrimmerComponents/AudioTrimmerComponent'));
 
 interface UploaderProps extends VerifiedUserUploaderProps {
   user: User;
@@ -107,6 +129,7 @@ type FormErrors = {
 const emptySermon = createEmptySermon();
 
 const Uploader = (props: UploaderProps) => {
+  const { enabled: debugMode } = useAdminDebug();
   const getFormErrorInitialState = useCallback(
     (): FormErrors =>
       !props.existingSermon
@@ -128,24 +151,52 @@ const Uploader = (props: UploaderProps) => {
   );
   // ======================== START OF STATE ========================
   const router = useRouter();
-  const { invalidateSermonSearch } = useAlgoliaSearch();
+  const resumeJobId = typeof router.query.resumeJob === 'string' ? router.query.resumeJob : undefined;
+  const { job: resumeJob, loading: resumeLoading, error: resumeError, stale: resumeStale } = useDurableJob(resumeJobId);
+  const [resumeFile, setResumeFile] = useState<File>();
+  const { invalidateSermonSearch } = useAlgoliaSearch(false);
   const [sermon, setSermon] = useState<Sermon>(() => {
     if (props.existingSermon) {
       return props.existingSermon;
     }
     return createEmptySermon(props.user.uid);
   });
-  const [sermonList, setSermonList] = useState<List[]>(props.existingList || []);
-  const [audioSource, setAudioSource] = useState<AudioSource | undefined>();
-  const [uploadProgress, setUploadProgress] = useState<UploadProgress>({ error: false, percent: 0, message: '' });
+  const destinationEdited = useRef(false);
+  const latestDefaultApplied = useRef(false);
+  const [sermonList, setSermonListState] = useState<List[]>(props.existingList || []);
+  const editDestinations = useCallback<Dispatch<SetStateAction<List[]>>>((next) => {
+    // Explicit clearing is a choice too; neither a late default nor Retry may undo it.
+    destinationEdited.current = true;
+    setSermonListState(next);
+  }, []);
+  const [audioSource, setAudioSource, selectAudioFile] = useOwnedAudioSource();
+  useEffect(() => {
+    if (audioSource?.type === 'File') void import('../../firebase/storage').catch(() => undefined);
+  }, [audioSource?.type]);
+  const [uploadProgress, setUploadProgress] = useState<AudioTransferProgress>({
+    error: false,
+    percent: 0,
+    message: '',
+  });
   const [invalidFormMessage, setInvalidFormMessage] = useState<string>();
   const [isUploading, setIsUploading] = useState(false);
+  const sourceRetryInFlight = useRef(false);
+  const environment = useProviderEnvironment();
+  const [publishFor, setPublishFor] = useState<string>();
+  const canOfferPublishing = !props.existingSermon && props.user.canPublish();
+  const publishAfterProcessing = canOfferPublishing && Boolean(publishFor) && publishFor === props.user.uid;
+  const publishingReady = !environment.loading && !environment.error && environment.status?.ready === true;
+  const [uploadReceipt, setUploadReceipt] = useState<AudioAdmissionReceipt>();
   const [isEditing, setIsEditing] = useState(false);
+  const [soundcloudPolicy, setSoundcloudPolicy] = useState<'recreate_track' | 'keep_existing_audio'>('recreate_track');
   const [useYouTubeUrl, setUseYouTubeUrl] = useState(false);
   const [uploadedSermon, setUploadedSermon] = useState<Sermon | null>(null);
   const [isNavigatingToSermon, setIsNavigatingToSermon] = useState(false);
   const [subtitles, setSubtitles] = useState<List[]>([]);
   const [subtitlesLoading, setSubtitlesLoading] = useState(true);
+  const [latestListLoading, setLatestListLoading] = useState(!props.existingSermon);
+  const [catalogErrors, setCatalogErrors] = useState<{ subtitles?: boolean; latest?: boolean }>({});
+  const [catalogAttempt, setCatalogAttempt] = useState(0);
   const [formErrors, setFormErrors] = useState<FormErrors>(getFormErrorInitialState());
   const [showAdvancedListConfig, setShowAdvancedListConfig] = useState(false);
   const [speakerRequestPopupOpen, setSpeakerRequestPopupOpen] = useState(false);
@@ -257,94 +308,124 @@ const Uploader = (props: UploaderProps) => {
     !sermonsEqual(sermon, props.existingSermon || emptySermon) ||
     !listEqual(sermonList, props.existingList || emptyListWithLatest);
 
-  const addList = useCallback(
-    (list: List) => {
-      setSermonList((previousList) => {
-        if (previousList.find((prevList) => prevList.id === list.id)) {
-          return previousList;
-        }
-        return [...previousList, list];
-      });
-    },
-    [setSermonList]
-  );
-
   useEffect(() => {
-    const fetchData = async () => {
-      // fetch subtitles using bundle system
-      try {
-        setSubtitlesLoading(true);
-        const subtitlesFromBundle = await getSubtitlesFromBundle();
-        setSubtitles(subtitlesFromBundle.filter(isDiscoverableRootList));
-      } catch (error) {
-        console.warn('Error loading subtitles from bundle, falling back to Firestore:', error);
-        // Fallback to manual fetch
-        // Note: We can't use != filter here because Firestore requires inequality fields to be first in orderBy
-        // Instead, we filter client-side after fetching
-        const listQuery = query(
-          collection(firestore, 'lists'),
-          where('type', '==', ListType.CATEGORY_LIST)
-        ).withConverter(listConverter);
-        const listQuerySnapshot = await getDocs(listQuery);
-        setSubtitles(
-          listQuerySnapshot.docs
-            .map((doc) => {
-              const list = doc.data();
-              return list;
-            })
-            .filter(isDiscoverableRootList)
+    let cancelled = false;
+    setSubtitlesLoading(true);
+    setLatestListLoading(!props.existingSermon);
+    setCatalogErrors({});
+    // Observe these independently: default lookup must not wait on a category fallback.
+    void loadUploaderCatalog(
+      async () => (await getSubtitlesFromBundle()).filter(isDiscoverableRootList),
+      async () => {
+        catalogSource('subtitles', 4);
+        const items = await readCompleteUploaderCatalog<List, QueryDocumentSnapshot<List>>(
+          async (cursor, count) => {
+            const listQuery = query(
+              collection(firestore, 'lists'),
+              where('type', '==', ListType.CATEGORY_LIST),
+              ...(cursor ? [startAfter(cursor)] : []),
+              limit(count)
+            ).withConverter(listConverter);
+            const snapshot = await getDocs(listQuery);
+            return { items: snapshot.docs.map((item) => item.data()), cursor: snapshot.docs.at(-1) };
+          },
+          () => !cancelled
         );
-      } finally {
-        setSubtitlesLoading(false);
-      }
-
-      // fetch latest list
-      if (!props.existingSermon) {
-        const latestListFromBundle = await getLatestListFromBundle();
-        if (latestListFromBundle.length > 0) {
-          const latestList = latestListFromBundle[0];
-          setEmptyListWithLatest([latestList]);
-          addList(latestList);
+        return items.filter(isDiscoverableRootList);
+      },
+      () => !cancelled
+    ).then((result) => {
+      if (cancelled) return;
+      phase('categories');
+      if (result.ok) setSubtitles(result.items);
+      setCatalogErrors((previous) => ({ ...previous, subtitles: !result.ok }));
+      setSubtitlesLoading(false);
+    });
+    if (!props.existingSermon) {
+      void loadUploaderCatalog(
+        getLatestListFromBundle,
+        async () => {
+          catalogSource('latest-list', 4);
+          const snapshot = await getDocs(
+            query(collection(firestore, 'lists'), where('type', '==', ListType.LATEST), limit(1)).withConverter(
+              listConverter
+            )
+          );
+          return snapshot.docs.map((item) => item.data());
+        },
+        () => !cancelled
+      ).then((result) => {
+        if (cancelled) return;
+        phase('destination');
+        if (result.ok) {
+          const defaults = result.items.slice(0, 1);
+          setEmptyListWithLatest(defaults);
+          const firstResolvedLoad = !latestDefaultApplied.current;
+          latestDefaultApplied.current = true;
+          const manuallyEdited = destinationEdited.current;
+          setSermonListState((previous) =>
+            applyLatestUploaderDefault(previous, defaults, firstResolvedLoad, manuallyEdited)
+          );
         }
-      }
+        setCatalogErrors((previous) => ({ ...previous, latest: !result.ok }));
+        setLatestListLoading(false);
+      });
+    }
+    return () => {
+      cancelled = true;
     };
-    fetchData();
-  }, [addList, props.existingSermon]);
+  }, [catalogAttempt, props.existingSermon]);
 
   useEffect(() => {
-    if (props.existingList) {
-      setSermonList(props.existingList);
+    if (props.existingSermon && props.existingList) {
+      setSermonListState(props.existingList);
     }
-  }, [props.existingList]);
+  }, [props.existingList, props.existingSermon]);
 
   useEffect(() => {
     clearIntentionalNavigation();
   }, []);
 
   useEffect(() => {
-    const warningText = 'You have unsaved changes - are you sure you wish to leave this page?';
-    const handleWindowClose = (e: BeforeUnloadEvent) => {
-      if (!sermonEdited && !isUploading) return;
+    if (props.existingSermon || resumeJobId || uploadReceipt) return;
+    milestone('upload', 'form');
+    if (!subtitlesLoading && !latestListLoading) {
+      const failed = catalogErrors.subtitles || catalogErrors.latest;
+      milestone('upload', failed ? 'error' : 'catalog', failed ? 'error' : 'content');
+    }
+    if (!environment.loading) {
+      phase('provider');
+      milestone('upload', 'publishing', publishingReady ? 'content' : 'error');
+    }
+  }, [
+    props.existingSermon,
+    resumeJobId,
+    uploadReceipt,
+    subtitlesLoading,
+    latestListLoading,
+    catalogErrors,
+    environment.loading,
+    publishingReady,
+  ]);
+
+  const unsaved = Boolean(isUploading || (sermonEdited && !uploadReceipt && !resumeJobId));
+  useBlocker(
+    () =>
+      unsaved &&
+      !isIntentionalNavigation() &&
+      !window.confirm('You have unsaved changes - are you sure you wish to leave this page?')
+  );
+
+  useEffect(() => {
+    if (!unsaved) return;
+    const handleWindowClose = (event: BeforeUnloadEvent) => {
       if (isIntentionalNavigation()) return;
-      e.preventDefault();
-      return (e.returnValue = warningText);
-    };
-    const handleBrowseAway = () => {
-      // Skip warning if this is an intentional navigation (after successful save)
-      if (isIntentionalNavigation()) return;
-      if (!sermonEdited && !isUploading) return;
-      if (window.confirm(warningText)) return;
-      router.events.emit('routeChangeError');
-      const routeAbortError = Object.assign(new Error('routeChange aborted.'), { cancelled: true });
-      throw routeAbortError;
+      event.preventDefault();
+      event.returnValue = true;
     };
     window.addEventListener('beforeunload', handleWindowClose);
-    router.events.on('routeChangeStart', handleBrowseAway);
-    return () => {
-      window.removeEventListener('beforeunload', handleWindowClose);
-      router.events.off('routeChangeStart', handleBrowseAway);
-    };
-  }, [router.events, sermonEdited, isUploading]);
+    return () => window.removeEventListener('beforeunload', handleWindowClose);
+  }, [unsaved]);
 
   // ======================== START OF ERROR HANDLING ========================
 
@@ -629,7 +710,7 @@ const Uploader = (props: UploaderProps) => {
         updateSermon('subtitle', '');
         setSubtitleError(false, '');
         setSeriesError(false, '');
-        setSermonList((oldSermonList) => removeCategoryScopedLists(oldSermonList));
+        setSermonListState((oldSermonList) => removeCategoryScopedLists(oldSermonList));
       } else {
         setSelectedSeries(null);
         setSeriesError(false, '');
@@ -675,20 +756,16 @@ const Uploader = (props: UploaderProps) => {
   const clearAudioTrimmer = useCallback(() => {
     setAudioSourceError(true, 'You must select an audio source before uploading');
     setUseYouTubeUrl(false);
-    setAudioSource((currentSource) => {
-      if (currentSource?.type === 'File') {
-        revokeUploadableFilePreview(currentSource.source);
-      }
-      return undefined;
-    });
+    setAudioSource(undefined);
     setTrimStartTime(0);
   }, [setAudioSource, setTrimStartTime, setAudioSourceError]);
 
   const clearForm = useCallback(() => {
+    setPublishFor(undefined);
     const latestListIds = new Set(emptyListWithLatest.map((list) => list.id));
     const nextDefaultLists = sermonList.filter((list) => latestListIds.has(list.id));
     setSermon(createEmptySermon(props.user.uid));
-    setSermonList(nextDefaultLists);
+    setSermonListState(nextDefaultLists);
     setSelectedSeries(null);
     setUploadAsSeries(false);
     setDate(new Date());
@@ -698,10 +775,10 @@ const Uploader = (props: UploaderProps) => {
 
   // Handle successful upload - store sermon for the success modal
   const handleUploadSuccess = useCallback(
-    async (_sermonId: string) => {
+    async (sermonId: string) => {
       await invalidateSermonSearch();
       // Store the sermon data for the success modal
-      setUploadedSermon({ ...sermon });
+      setUploadedSermon({ ...sermon, id: sermonId });
       setIsNavigatingToSermon(false);
     },
     [invalidateSermonSearch, sermon]
@@ -709,46 +786,103 @@ const Uploader = (props: UploaderProps) => {
 
   useEffect(() => {
     if (!uploadedSermon) return;
-    const targetUrl = `/admin/sermons/${uploadedSermon.id}`;
-    router.prefetch(targetUrl).catch((error) => {
+    import('../../pages/admin/sermons/[sermonId]').catch((error) => {
       console.error('Failed to prefetch sermon details page:', error);
     });
-  }, [uploadedSermon, router]);
+  }, [uploadedSermon]);
 
   // Navigate to sermon details when user clicks "View Sermon"
-  const navigateToSermon = useCallback(async () => {
-    if (!uploadedSermon || isNavigatingToSermon) return;
+  const navigateToSermon = useCallback(
+    async (canonicalSermonId?: string) => {
+      const sermonId = canonicalSermonId ?? uploadedSermon?.id;
+      if (!sermonId || isNavigatingToSermon) return;
 
-    const targetUrl = `/admin/sermons/${uploadedSermon.id}`;
+      const targetUrl = `/admin/sermons/${sermonId}`;
 
-    // Mark navigation as intentional to skip unsaved changes warning
-    markIntentionalNavigation();
-    setIsNavigatingToSermon(true);
+      // Mark navigation as intentional to skip unsaved changes warning
+      markIntentionalNavigation();
+      setIsNavigatingToSermon(true);
 
-    try {
-      const didNavigate = await router.push(targetUrl);
-      if (!didNavigate) {
+      try {
+        const didNavigate = await router.push(targetUrl);
+        if (!didNavigate) {
+          clearIntentionalNavigation();
+          setIsNavigatingToSermon(false);
+        }
+      } catch (error) {
+        console.error('Failed to navigate to sermon details:', error);
         clearIntentionalNavigation();
         setIsNavigatingToSermon(false);
       }
-    } catch (error) {
-      console.error('Failed to navigate to sermon details:', error);
-      clearIntentionalNavigation();
-      setIsNavigatingToSermon(false);
-    }
-  }, [uploadedSermon, isNavigatingToSermon, router]);
+    },
+    [uploadedSermon, isNavigatingToSermon, router]
+  );
+
+  const retryRetainedSource = useCallback(
+    async (job: DurableJob) => {
+      if (
+        sourceRetryInFlight.current ||
+        !audioSource ||
+        !uploadReceipt ||
+        job.jobId !== uploadReceipt.jobId ||
+        job.kind !== 'upload.create' ||
+        job.requestedBy !== props.user.uid ||
+        job.result?.mediaJobId ||
+        job.result?.mediaJobRef ||
+        !['cancelled', 'failed', 'superseded'].includes(job.state)
+      )
+        return;
+      sourceRetryInFlight.current = true;
+      setIsUploading(true);
+      try {
+        const receipt = await uploadFile({
+          retryOfJobId: job.jobId,
+          receipt: uploadReceipt,
+          audioSource,
+          setUploadProgress,
+          trimStart: sermon.sourceStartTime,
+          sermon,
+          sermonList,
+          onAdmission: (admitted) => {
+            setUploadReceipt(admitted);
+            if (admitted.sermonId) setUploadedSermon({ ...sermon, id: admitted.sermonId });
+          },
+        });
+        if (receipt.sermonId && receipt.alreadyComplete) {
+          await navigateToSermon(receipt.sermonId);
+        } else if (receipt.sermonId) {
+          await handleUploadSuccess(receipt.sermonId);
+        }
+      } catch (error) {
+        // The original source and receipt remain available until a new admission is confirmed.
+        setUploadProgress({
+          error: true,
+          percent: 0,
+          message:
+            error instanceof Error
+              ? error.message
+              : 'The new attempt could not be confirmed. Your source has been kept. Check the sermon’s current status before trying again.',
+        });
+      } finally {
+        sourceRetryInFlight.current = false;
+        setIsUploading(false);
+      }
+    },
+    [audioSource, uploadReceipt, props.user.uid, sermon, sermonList, handleUploadSuccess, navigateToSermon]
+  );
 
   // Dismiss the upload modal and stay on page
   const dismissUploadModal = useCallback(() => {
-    const uploadSucceeded = !uploadProgress.error && uploadProgress.percent >= 100;
+    const hasDurableRequest = Boolean(uploadReceipt);
     setIsNavigatingToSermon(false);
     setIsUploading(false);
     setUploadedSermon(null);
+    setUploadReceipt(undefined);
     setUploadProgress({ error: false, percent: 0, message: '' });
-    if (uploadSucceeded) {
+    if (hasDurableRequest) {
       clearForm();
     }
-  }, [clearForm, uploadProgress.error, uploadProgress.percent]);
+  }, [clearForm, uploadReceipt]);
 
   const handleNewImage = useCallback(
     (image: ImageType | ImageSizeType) => {
@@ -784,8 +918,15 @@ const Uploader = (props: UploaderProps) => {
   );
 
   const canEditExistingAudio = useMemo(
-    () => (props.existingSermon ? canEditSermonAudio(props.existingSermon, props.existingList || []) : false),
-    [props.existingList, props.existingSermon]
+    () =>
+      props.existingSermon
+        ? canEditSermonAudio(
+            props.existingSermon,
+            props.existingList || [],
+            props.existingSermonUrl?.status === 'success'
+          )
+        : false,
+    [props.existingList, props.existingSermon, props.existingSermonUrl?.status]
   );
   const existingSermonHasSavedTrimSettings = useMemo(
     () =>
@@ -808,9 +949,6 @@ const Uploader = (props: UploaderProps) => {
     if (isSermonProcessingLocked(props.existingSermon)) {
       return 'This sermon cannot be edited while audio is queued or processing.';
     }
-    if (isSermonPublishedAnywhere(props.existingSermon, props.existingList || [])) {
-      return 'Cannot edit audio when this sermon is already published anywhere.';
-    }
     if (!existingSermonHasSavedTrimSettings) {
       return 'This sermon audio cannot be edited because it does not have saved trim-source settings.';
     }
@@ -824,7 +962,6 @@ const Uploader = (props: UploaderProps) => {
   }, [
     existingSermonHasSavedTrimSettings,
     isExistingYouTubeSermon,
-    props.existingList,
     props.existingSermon,
     props.existingSermonUrl?.status,
   ]);
@@ -863,27 +1000,146 @@ const Uploader = (props: UploaderProps) => {
     sermonsEqual,
   ]);
 
+  if (resumeJobId) {
+    return (
+      <Box sx={{ maxWidth: 720, mx: 'auto', p: 3 }}>
+        <title>Resume audio upload</title>
+        <Typography variant="h4" sx={{ mb: 2 }}>
+          Resume audio upload
+        </Typography>
+        {resumeLoading && <Typography role="status">Loading saved upload…</Typography>}
+        {(resumeError || resumeStale) && (
+          <Alert severity="info">Reconnecting. Wait for current status before sending the file.</Alert>
+        )}
+        {resumeJob && <PlainJobStatus job={resumeJob} stale={resumeStale || Boolean(resumeError)} />}
+        {resumeJob?.state === 'awaiting_source' && (
+          <Stack spacing={2} sx={{ mt: 2 }}>
+            <Typography>
+              Select the original audio file. We check its content before sending it to the saved upload session.
+            </Typography>
+            <input
+              type="file"
+              accept="audio/*"
+              aria-label="Original audio file"
+              disabled={isUploading}
+              onChange={(event) => {
+                setResumeFile(event.target.files?.[0]);
+                setUploadProgress({ error: false, percent: 0, message: '' });
+              }}
+            />
+            <Button
+              variant="contained"
+              disabled={!resumeFile || isUploading || resumeStale}
+              onClick={async () => {
+                if (!resumeFile || isUploading) return;
+                setIsUploading(true);
+                try {
+                  const currentJob = await readAudioJob(resumeJobId);
+                  sourceUploadSession(currentJob);
+                  await transferAudioSource(currentJob, resumeFile, setUploadProgress);
+                  setUploadProgress({
+                    error: false,
+                    percent: 100,
+                    message: 'File received. Follow processing on the sermon page.',
+                  });
+                } catch (error) {
+                  setUploadProgress({
+                    error: true,
+                    percent: 0,
+                    message:
+                      error instanceof Error
+                        ? error.message
+                        : 'The file transfer could not be confirmed. Your source has been retained.',
+                  });
+                } finally {
+                  setIsUploading(false);
+                }
+              }}
+            >
+              {isUploading ? 'Sending file…' : 'Send original file'}
+            </Button>
+          </Stack>
+        )}
+        {isUploading && (
+          <LinearProgress
+            aria-label="Audio file transfer"
+            variant={uploadProgress.phase === 'transferring' ? 'determinate' : 'indeterminate'}
+            value={uploadProgress.phase === 'transferring' ? uploadProgress.percent : undefined}
+            sx={{ mt: 2 }}
+          />
+        )}
+        {uploadProgress.message && (
+          <Alert severity={uploadProgress.error ? 'warning' : 'info'} sx={{ mt: 2 }}>
+            {uploadProgress.message}
+          </Alert>
+        )}
+        {resumeJob?.entity.type === 'sermon' && (
+          <Button
+            sx={{ mt: 2 }}
+            disabled={isUploading}
+            onClick={() => void router.push(`/admin/sermons/${encodeURIComponent(resumeJob.entity.id)}`)}
+          >
+            View Sermon
+          </Button>
+        )}
+        {debugMode && props.user.isAdmin() && (
+          <Button sx={{ mt: 2 }} onClick={() => void router.push('/admin/activity')}>
+            Open Activity
+          </Button>
+        )}
+      </Box>
+    );
+  }
+
   return (
     <>
-      <Head>
+      <>
         <title>Uploader</title>
         <meta property="og:title" content="Uploader" key="title" />
-        <meta name="description" content="Upload christian sermons to Upper Room Meida" key="description" />
-      </Head>
+        <meta name="description" content="Upload Christian sermons to Upper Room Media" key="description" />
+      </>
       <FormControl
         sx={{
           display: 'grid',
-          gridTemplateColumns: { xs: 'auto', md: '4fr 1fr' },
-          maxWidth: '80%',
-          gap: '1ch 100px',
-          margin: 'auto',
-          alignItems: 'center',
-          justifyContent: 'center',
+          gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'minmax(0, 4fr) minmax(200px, 1fr)' },
+          width: '100%',
+          maxWidth: { xs: '100%', lg: '80%' },
+          gap: { xs: 2, md: '12px 32px', lg: '12px 100px' },
+          mx: 'auto',
+          alignItems: 'start',
         }}
       >
-        <h1 style={{ justifySelf: 'center', gridColumn: '1/-1' }}>
+        <Typography
+          component="h1"
+          variant="h4"
+          align="center"
+          sx={{ fontWeight: 700, fontSize: 32, gridColumn: '1/-1', mt: { xs: 0, md: 3 }, mb: { xs: 1, md: 2.5 } }}
+        >
           {props.existingSermon ? 'Edit Sermon' : 'Uploader'}
-        </h1>
+        </Typography>
+        {(catalogErrors.subtitles || catalogErrors.latest) && (
+          <Alert
+            severity="warning"
+            sx={{ gridColumn: '1/-1' }}
+            action={
+              <Button color="inherit" onClick={() => setCatalogAttempt((attempt) => attempt + 1)}>
+                Retry
+              </Button>
+            }
+          >
+            {catalogErrors.subtitles ? 'Categories could not be loaded completely. ' : ''}
+            {catalogErrors.latest ? 'The default destination could not be verified. ' : ''}
+            {!props.existingSermon && !uploadReceipt
+              ? 'Uploading is paused until categories and the default destination are available. Your local audio and choices are kept.'
+              : 'Your existing destinations and local changes are kept.'}
+          </Alert>
+        )}
+        {!props.existingSermon && (subtitlesLoading || latestListLoading) && (
+          <Typography role="status" sx={{ gridColumn: '1/-1' }}>
+            Checking categories and default destination… Local audio controls remain available.
+          </Typography>
+        )}
+
         <Box
           sx={{
             display: 'flex',
@@ -903,6 +1159,7 @@ const Uploader = (props: UploaderProps) => {
                 flexGrow: 2,
               }}
               fullWidth
+              data-guide={props.existingSermon ? undefined : 'details'}
               id="title-input"
               label="Title"
               name="title"
@@ -939,7 +1196,7 @@ const Uploader = (props: UploaderProps) => {
           {/* <div style={{ width: '100%', display: 'flex', alignItems: 'center' }}>
             <ListSelector
               sermonList={sermonList}
-              setSermonList={setSermonList}
+              setSermonList={setSermonListState}
               listType={ListType.SERIES}
               subtitle={
                 sermon.subtitle !== '' ? subtitles.find((subtitle) => subtitle.name === sermon.subtitle) : undefined
@@ -983,7 +1240,7 @@ const Uploader = (props: UploaderProps) => {
               <SubtitleSelector
                 subtitle={sermon.subtitle}
                 sermonList={sermonList}
-                setSermonList={setSermonList}
+                setSermonList={setSermonListState}
                 setSermon={setSermon}
                 subtitles={subtitles}
                 subtitleError={formErrors?.subtitle}
@@ -1002,7 +1259,7 @@ const Uploader = (props: UploaderProps) => {
                   <>
                     <BibleChapterSelector
                       sermonSubtitle={sermon.subtitle}
-                      setSermonList={setSermonList}
+                      setSermonList={setSermonListState}
                       selectedChapter={selectedChapter}
                       setSelectedChapter={setSelectedChapter}
                       bibleChapterError={formErrors?.bibleChapter}
@@ -1011,7 +1268,7 @@ const Uploader = (props: UploaderProps) => {
                     <SundayHomilyMonthSelector
                       sermonSubtitle={sermon.subtitle}
                       date={date}
-                      setSermonList={setSermonList}
+                      setSermonList={setSermonListState}
                       selectedSundayHomiliesMonth={selectedSundayHomiliesMonth}
                       setSelectedSundayHomiliesMonth={setSelectedSundayHomiliesMonth}
                       sundayHomiliesYear={sundayHomiliesYear}
@@ -1024,7 +1281,7 @@ const Uploader = (props: UploaderProps) => {
                 {sermon.subtitle === PASCHA_WEEK_STRING && (
                   <HolyWeekSelector
                     sermonSubtitle={sermon.subtitle}
-                    setSermonList={setSermonList}
+                    setSermonList={setSermonListState}
                     selectedHolyWeekYear={selectedHolyWeekYear}
                     setSelectedHolyWeekYear={setSelectedHolyWeekYear}
                     selectedHolyWeekDay={selectedHolyWeekDay}
@@ -1042,17 +1299,19 @@ const Uploader = (props: UploaderProps) => {
             sermonImages={sermon.images}
             updateSermon={updateSermon}
             setSermon={setSermon}
-            setSermonList={setSermonList}
+            setSermonList={setSermonListState}
             speakerError={formErrors?.speakers}
             setSpeakerError={setSpeakerError}
             showSpeakerRequestAction={!props.user.isAdmin()}
             onOpenSpeakerRequest={() => setSpeakerRequestPopupOpen(true)}
           />
-          <SpeakerRequestPopup open={speakerRequestPopupOpen} setOpen={setSpeakerRequestPopupOpen} />
+          {speakerRequestPopupOpen && (
+            <SpeakerRequestPopup open={speakerRequestPopupOpen} setOpen={setSpeakerRequestPopupOpen} />
+          )}
           <div style={{ width: '100%', display: 'flex', alignItems: 'center' }}>
             <BundleListSelector
               sermonList={sermonList}
-              setSermonList={setSermonList}
+              setSermonList={setSermonListState}
               listType={ListType.TOPIC_LIST}
               error={formErrors?.topics}
               setError={setTopicsError}
@@ -1063,6 +1322,7 @@ const Uploader = (props: UploaderProps) => {
               size="small"
               variant="text"
               sx={{ minWidth: 'auto', px: 0.5, textTransform: 'none' }}
+              data-guide={props.existingSermon ? undefined : 'lists'}
               onClick={() => setShowAdvancedListConfig((prev) => !prev)}
             >
               {showAdvancedListConfig ? 'Hide lists' : 'Advanced list config'}
@@ -1079,11 +1339,11 @@ const Uploader = (props: UploaderProps) => {
           </Box>
           {showAdvancedListConfig && (
             <div style={{ width: '100%', display: 'flex', alignItems: 'center' }}>
-              <ListSelector sermonList={sermonList} setSermonList={setSermonList} />
+              <ListSelector sermonList={sermonList} setSermonList={editDestinations} />
             </div>
           )}
         </Box>
-        <Box sx={{ margin: 'auto' }} width={1} maxWidth={300} minWidth={200}>
+        <Box sx={{ alignSelf: 'center', mx: 'auto', minWidth: 0, width: '100%', maxWidth: 300 }}>
           <ImageViewer
             images={sermon.images}
             speaker={sermon.speakers[0]}
@@ -1142,6 +1402,34 @@ const Uploader = (props: UploaderProps) => {
               ) : (
                 <Alert severity="info">{existingAudioEditMessage || 'This sermon audio cannot be edited.'}</Alert>
               )}
+              {audioSettingsChanged && requiresSoundCloudAudioPolicy(props.existingSermon) && (
+                <FormControl sx={{ mt: 2 }}>
+                  <FormLabel id="soundcloud-audio-policy-label">SoundCloud audio update</FormLabel>
+                  <RadioGroup
+                    aria-labelledby="soundcloud-audio-policy-label"
+                    value={soundcloudPolicy}
+                    onChange={(_event, value) => {
+                      if (value === 'recreate_track' || value === 'keep_existing_audio') setSoundcloudPolicy(value);
+                    }}
+                  >
+                    <FormControlLabel
+                      value="recreate_track"
+                      control={<Radio />}
+                      label="Replace the SoundCloud track with the updated audio"
+                    />
+                    <FormControlLabel
+                      value="keep_existing_audio"
+                      control={<Radio />}
+                      label="Keep the existing SoundCloud audio"
+                    />
+                  </RadioGroup>
+                  <Alert severity="info">
+                    {soundcloudPolicy === 'recreate_track'
+                      ? 'SoundCloud requires a new track for changed audio. Saving creates a new track link. Engagement and comments do not transfer to the new track. The existing track remains available until replacement is confirmed.'
+                      : 'SoundCloud will keep its current audio. The updated audio will be used in this app and other publication destinations.'}
+                  </Alert>
+                </FormControl>
+              )}
               <div style={{ display: 'grid', margin: 'auto', paddingTop: '20px' }}>
                 <Button
                   onClick={async () => {
@@ -1161,42 +1449,28 @@ const Uploader = (props: UploaderProps) => {
                               youtubeUrl: props.existingSermon.youtubeUrl,
                             }
                           : sermon;
-                      if (audioSettingsChanged) {
-                        const generateAddIntroOutroTask =
-                          createFunctionV2<AddIntroOutroInputType>('addintrooutrotaskgenerator');
-                        const { introRef, outroRef } = await getIntroAndOutro(sermonToPersist);
-                        const data: AddIntroOutroInputType = sermonToPersist.youtubeUrl
+                      const { default: editSermon } = await import('../../utils/editSermon');
+                      await editSermon(sermonToPersist, sermonList, {
+                        originalSermon: props.existingSermon,
+                        ...(audioSettingsChanged
                           ? {
-                              id: sermonToPersist.id,
-                              youtubeUrl: sermonToPersist.youtubeUrl,
-                              startTime: sermonToPersist.sourceStartTime,
-                              duration: sermonToPersist.trimDurationSeconds ?? 0,
-                              deleteOriginal: false,
-                              introUrl: introRef,
-                              outroUrl: outroRef,
+                              processAudio: {
+                                startTime: sermonToPersist.sourceStartTime,
+                                duration: sermonToPersist.trimDurationSeconds ?? 0,
+                                ...(requiresSoundCloudAudioPolicy(props.existingSermon) ? { soundcloudPolicy } : {}),
+                              },
                             }
-                          : {
-                              id: sermonToPersist.id,
-                              storageFilePath: `sermons/${sermonToPersist.id}`,
-                              startTime: sermonToPersist.sourceStartTime,
-                              duration: sermonToPersist.trimDurationSeconds ?? 0,
-                              deleteOriginal: false,
-                              skipTranscode: false,
-                              introUrl: introRef,
-                              outroUrl: outroRef,
-                            };
-
-                        // Persist trim metadata before the callable flips the sermon into PENDING/PROCESSING.
-                        // Firestore rules intentionally reject client writes once processing has started.
-                        await editSermon(sermonToPersist, sermonList, { originalSermon: props.existingSermon });
-                        await generateAddIntroOutroTask(data);
-                      } else {
-                        await editSermon(sermonToPersist, sermonList, { originalSermon: props.existingSermon });
-                      }
+                          : {}),
+                      });
                       // Mark as intentional navigation to bypass unsaved changes warning
                       markIntentionalNavigation();
                       props.setEditFormOpen?.(false);
                     } catch (error) {
+                      setInvalidFormMessage(
+                        error instanceof Error
+                          ? error.message
+                          : 'The update could not be confirmed. Your changes have been kept.'
+                      );
                       if (!isSermonProcessingConflict(error)) {
                         console.error('Error editing sermon:', error);
                       }
@@ -1246,6 +1520,7 @@ const Uploader = (props: UploaderProps) => {
                         inputProps={{ 'aria-label': 'Upload from Youtube Url toggle' }}
                       />
                     }
+                    data-guide="audio"
                     label="Upload from Youtube Url"
                   />
                   {useYouTubeUrl ? (
@@ -1260,7 +1535,7 @@ const Uploader = (props: UploaderProps) => {
                     />
                   ) : (
                     <DropZone
-                      setAudioSource={setAudioSource}
+                      selectAudioFile={selectAudioFile}
                       audioSourceError={formErrors?.audioSource}
                       setAudioSourceError={setAudioSourceError}
                     />
@@ -1276,20 +1551,73 @@ const Uploader = (props: UploaderProps) => {
                 >
                   {getErrorMessage(formErrors.durationSeconds)}
                 </Typography>
-                <Box display="flex" gap={2}>
-                  <UploadButton
-                    user={props.user}
-                    sermon={sermon}
-                    audioSource={audioSource}
-                    trimStart={sermon.sourceStartTime}
-                    sermonList={sermonList}
-                    date={date}
-                    validateForm={validateForm}
-                    setUploadProgress={setUploadProgress}
-                    setInvalidFormMessage={setInvalidFormMessage}
-                    setIsUploading={setIsUploading}
-                    onUploadSuccess={handleUploadSuccess}
-                  />
+                {canOfferPublishing && (
+                  <Box sx={{ textAlign: 'center', mb: 1 }}>
+                    <FormControlLabel
+                      sx={{ mr: 0 }}
+                      data-guide="automatic"
+                      label="Publish automatically"
+                      control={
+                        <Switch
+                          checked={publishAfterProcessing}
+                          disabled={
+                            isUploading || Boolean(uploadReceipt) || (!publishingReady && !publishAfterProcessing)
+                          }
+                          onChange={(_, checked) => setPublishFor(checked ? props.user.uid : undefined)}
+                          slotProps={{
+                            input: { role: 'switch', 'aria-describedby': 'publish-after-processing-description' },
+                          }}
+                        />
+                      }
+                    />
+                    <Typography id="publish-after-processing-description" variant="body2" color="text.secondary">
+                      {!publishingReady
+                        ? 'Automatic publishing is unavailable until publishing mode is verified.'
+                        : environment.status?.mode === 'sandbox'
+                        ? 'After processing, simulate publishing to SoundCloud and the selected Subsplash destinations.'
+                        : 'After processing, publish to SoundCloud and the selected Subsplash lists and series.'}
+                    </Typography>
+                  </Box>
+                )}
+                <Box display="flex" justifyContent="center" flexWrap="wrap" gap={{ xs: 1, sm: 2 }}>
+                  <Box
+                    component="fieldset"
+                    data-guide="upload"
+                    disabled={catalogBlocksNewAdmission(
+                      Boolean(uploadReceipt),
+                      subtitlesLoading || latestListLoading || Boolean(catalogErrors.subtitles || catalogErrors.latest)
+                    )}
+                    sx={{ border: 0, p: 0, m: 0 }}
+                  >
+                    <UploadButton
+                      user={props.user}
+                      publishAfterProcessing={publishAfterProcessing}
+                      sermon={sermon}
+                      audioSource={audioSource}
+                      trimStart={sermon.sourceStartTime}
+                      sermonList={sermonList}
+                      date={date}
+                      validateForm={() =>
+                        (!publishAfterProcessing || publishingReady || Boolean(uploadReceipt)) &&
+                        !catalogBlocksNewAdmission(
+                          Boolean(uploadReceipt),
+                          subtitlesLoading ||
+                            latestListLoading ||
+                            Boolean(catalogErrors.subtitles || catalogErrors.latest)
+                        ) &&
+                        validateForm()
+                      }
+                      setUploadProgress={setUploadProgress}
+                      setInvalidFormMessage={setInvalidFormMessage}
+                      setIsUploading={setIsUploading}
+                      receipt={uploadReceipt}
+                      onAdmission={(receipt) => {
+                        setUploadReceipt(receipt);
+                        if (receipt.sermonId) setUploadedSermon({ ...sermon, id: receipt.sermonId });
+                      }}
+                      onUploadSuccess={handleUploadSuccess}
+                    />
+                  </Box>
                   <Button variant="outlined" color="secondary" onClick={() => clearForm()}>
                     Clear Form
                   </Button>
@@ -1297,15 +1625,21 @@ const Uploader = (props: UploaderProps) => {
                 {invalidFormMessage && (
                   <Typography sx={{ textAlign: 'center', color: 'error.main' }}>{invalidFormMessage}</Typography>
                 )}
-                <UploadProgressComponent
-                  audioSource={audioSource}
-                  isUploading={isUploading}
-                  uploadProgress={uploadProgress}
-                  sermon={uploadedSermon || undefined}
-                  isNavigatingToSermon={isNavigatingToSermon}
-                  onNavigateToSermon={navigateToSermon}
-                  onDismiss={dismissUploadModal}
-                />
+                {(isUploading || uploadReceipt || uploadProgress.error) && (
+                  <UploadProgressComponent
+                    publishAfterProcessing={publishAfterProcessing}
+                    audioSource={audioSource}
+                    isUploading={isUploading}
+                    uploadProgress={uploadProgress}
+                    receipt={uploadReceipt}
+                    sermon={uploadedSermon || undefined}
+                    isNavigatingToSermon={isNavigatingToSermon}
+                    onNavigateToSermon={navigateToSermon}
+                    onDismiss={dismissUploadModal}
+                    requesterUid={props.user.uid}
+                    onRetrySource={retryRetainedSource}
+                  />
+                )}
               </Box>
             </>
           )}

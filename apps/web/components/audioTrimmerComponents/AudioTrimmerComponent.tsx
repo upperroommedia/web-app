@@ -3,11 +3,11 @@ import CloseIcon from '@mui/icons-material/Close';
 import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
 import Tooltip from '@mui/material/Tooltip';
-import dynamic from 'next/dynamic';
+import deferred from '../deferred';
 
 // Use the same AudioTrimmer for both mobile and desktop
 // The new trimmer components are responsive and work on mobile
-const DynamicAudioTrimmer = dynamic(() => import('./AudioTrimmer'), { ssr: false });
+const DynamicAudioTrimmer = deferred(() => import('./AudioTrimmer'));
 
 type AudioTrimmerComponentProps = {
   url: string;

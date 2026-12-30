@@ -1,10 +1,12 @@
 import Button from '@mui/material/Button';
+import Alert from '@mui/material/Alert';
+import { submitDurableIntent, getPendingCreationId, forgetPendingCreationId } from '../utils/durableJobs';
+import { useDraftSave } from '../hooks/useDraftSave';
+import EntityJobHistory from './jobs/EntityJobHistory';
+import { listConverter } from '../types/List';
 import TextField from '@mui/material/TextField';
 import Select from '@mui/material/Select';
-import firestore from '../firebase/firestore';
-import { doc, updateDoc } from 'firebase/firestore';
 import { Dispatch, SetStateAction, useCallback, useEffect, useMemo, useState } from 'react';
-import addNewList from '../utils/addNewList';
 import { ImageSizeType, ImageType, isImageType } from '../types/Image';
 import ImageViewer from './ImageViewer';
 import MenuItem from '@mui/material/MenuItem';
@@ -13,8 +15,6 @@ import InputLabel from '@mui/material/InputLabel';
 import FormControl from '@mui/material/FormControl';
 import PopUp from './PopUp';
 import CircularProgress from '@mui/material/CircularProgress';
-import { EditSubsplashListInputType, EditSubsplashListOutputType } from '@upperroom/contracts/editSubsplashList';
-import { createFunctionV2 } from '../utils/createFunction';
 import { createEmptyList, emptyList, List, ListType, OverflowBehavior } from '../types/List';
 
 // Custom utility function to compare arrays of ImageType objects
@@ -59,12 +59,29 @@ export const listTypeOptions: {
 };
 
 const NewListPopup = (props: NewListPopupProps) => {
+  const { setListArray, setSermonList } = props;
   const [newList, setNewList] = useState<List>(
     props.existingList ? props.existingList : createEmptyList(props.listType || ListType.SERIES)
   );
 
   const [submitting, setSubmitting] = useState(false);
   const [submitErrorMessage, setSubmitErrorMessage] = useState('');
+  const save = useDraftSave('lists', listConverter, (confirmed) => {
+    setListArray?.((current) =>
+      current.some((list) => list.id === confirmed.id)
+        ? current.map((list) => (list.id === confirmed.id ? confirmed : list))
+        : [confirmed, ...current]
+    );
+    setSermonList?.((current) =>
+      current.some((list) => list.id === confirmed.id)
+        ? current.map((list) => (list.id === confirmed.id ? confirmed : list))
+        : [confirmed, ...current]
+    );
+    props.setNewListPopup(false);
+    setUserHasTypedInList(false);
+    setNewList(props.existingList ?? createEmptyList(props.listType || ListType.SERIES));
+  });
+
   const overFlowBehaviorOptions: {
     [key in OverflowBehavior]: string;
   } = {
@@ -135,85 +152,86 @@ const NewListPopup = (props: NewListPopupProps) => {
     <PopUp
       title={props.existingList ? `Edit ${props.existingList.name}` : `Add new ${props.listType || 'list'}`}
       open={props.newListPopup}
-      setOpen={props.setNewListPopup}
+      setOpen={(open) => {
+        if (!submitting) props.setNewListPopup(open);
+      }}
       onClose={() => {
+        if (submitting) return;
+        save.reset();
         setUserHasTypedInList(false);
         setSubmitErrorMessage('');
         setNewList(emptyList);
       }}
+      disabled={submitting}
       button={
-        <Button
-          variant="contained"
-          disabled={
-            (props.listArray.map((list) => list.name.toLowerCase()).includes(newList.name.toLowerCase()) &&
-              areImageArraysEqual(props.existingList?.images, newList.images)) ||
-            newList.name === '' ||
-            newList.images.length === 0 ||
-            submitting
-          }
-          onClick={async () => {
-            setSubmitting(true);
-            setSubmitErrorMessage('');
-            try {
-              if (props.existingList) {
-                if (newList.subsplashId) {
-                  // edit subsplash list
-                  const editSubsplashList = createFunctionV2<EditSubsplashListInputType, EditSubsplashListOutputType>(
-                    'editsubsplashlist'
-                  );
-
-                  await editSubsplashList({
-                    listId: newList.subsplashId,
-                    title: newList.name,
-                    images: newList.images,
-                  });
-                }
-                const listRef = doc(firestore, 'lists', newList.id);
-                await updateDoc(listRef, {
-                  ...newList,
-                });
-                if (props.setListArray) {
-                  props.setListArray((oldListArray) =>
-                    oldListArray.map((s) => {
-                      if (s.id === newList.id) {
-                        return { ...newList };
-                      }
-                      return s;
-                    })
-                  );
-                }
-                props.setNewListPopup(false);
-                setUserHasTypedInList(false);
-              } else {
-                const newListId = await addNewList(newList);
-                const listToAdd: List = {
-                  ...newList,
-                  id: newListId,
-                };
-
-                props.setNewListPopup(false);
-                if (props.setListArray) {
-                  props.setListArray((previouslistArray) => [listToAdd, ...previouslistArray]);
-                }
-                if (props.setSermonList) {
-                  props.setSermonList((previousList) => [listToAdd, ...previousList]);
-                }
-                setNewList(emptyList);
-                setUserHasTypedInList(false);
-              }
-            } catch (error) {
-              console.error(error);
-              setSubmitErrorMessage(JSON.stringify(error));
+        save.refreshFailed ? (
+          <Button variant="contained" onClick={save.retryRead}>
+            Retry refresh
+          </Button>
+        ) : (
+          <Button
+            variant="contained"
+            disabled={
+              (props.listArray.map((list) => list.name.toLowerCase()).includes(newList.name.toLowerCase()) &&
+                areImageArraysEqual(props.existingList?.images, newList.images)) ||
+              newList.name === '' ||
+              newList.images.length === 0 ||
+              submitting ||
+              save.busy
             }
-            setSubmitting(false);
-          }}
-        >
-          {submitting ? <CircularProgress size={24} /> : 'Submit'}
-        </Button>
+            onClick={async () => {
+              setSubmitting(true);
+              setSubmitErrorMessage('');
+              try {
+                const kind = props.existingList ? 'list.update' : 'list.create';
+                const payload = {
+                  input: {
+                    title: newList.name.trim(),
+                    images: newList.images,
+                    localList: {
+                      name: newList.name.trim(),
+                      images: newList.images,
+                      type: newList.type,
+                      overflowBehavior: newList.overflowBehavior,
+                    },
+                    ...(!props.existingList ? { skipSubsplash: true } : {}),
+                  },
+                };
+                const entityId = props.existingList?.id || (await getPendingCreationId(kind, payload));
+
+                const receipt = await submitDurableIntent({ kind, entity: { type: 'list', id: entityId }, payload });
+                if (!props.existingList) await forgetPendingCreationId(kind, payload);
+                save.record(entityId, receipt);
+              } catch (error) {
+                console.error(error);
+                setSubmitErrorMessage(error instanceof Error ? error.message : 'Unable to submit list changes.');
+              }
+              setSubmitting(false);
+            }}
+          >
+            {submitting ? (
+              <>
+                <CircularProgress size={16} sx={{ mr: 1 }} />
+                Saving list…
+              </>
+            ) : save.busy ? (
+              save.label
+            ) : (
+              'Submit'
+            )}
+          </Button>
+        )
       }
     >
       <Box display="flex" padding="10px" justifyContent="center" flexDirection="column" gap={1}>
+        {save.busy && (
+          <Alert severity={save.warning ? 'warning' : 'info'} role="status">
+            {save.message}
+          </Alert>
+        )}
+        {save.queuedId && <EntityJobHistory entity={{ type: 'list', id: save.queuedId }} />}
         <TextField
+          disabled={submitting || save.busy}
           value={newList.name}
           onChange={(e) => {
             setNewList((oldList) => {
@@ -233,6 +251,7 @@ const NewListPopup = (props: NewListPopupProps) => {
         <FormControl fullWidth>
           <InputLabel id="overflow-behavior-select-label">Overflow Behavior</InputLabel>
           <Select
+            disabled={submitting || save.busy}
             value={newList.overflowBehavior}
             label="Overflow Behavior"
             labelId="overflow-behavior-select-label"
@@ -256,6 +275,7 @@ const NewListPopup = (props: NewListPopupProps) => {
               List Type
             </InputLabel>
             <Select
+              disabled={submitting || save.busy}
               value={newList.type}
               label="List Type"
               labelId="list-type-select-label"
@@ -277,7 +297,9 @@ const NewListPopup = (props: NewListPopupProps) => {
             </Select>
           </FormControl>
         )}
-        <ImageViewer images={newList.images} newImageCallback={handleNewImage} vertical={false} />
+        <div inert={submitting || save.busy}>
+          <ImageViewer images={newList.images} newImageCallback={handleNewImage} vertical={false} />
+        </div>
       </Box>
     </PopUp>
   );

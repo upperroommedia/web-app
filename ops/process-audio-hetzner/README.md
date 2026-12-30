@@ -280,6 +280,27 @@ Cloudflare should point both at the Hetzner VM. Start with `DNS only`.
 
 ## Deploying Hetzner Workers
 
+The staging and production audio workflows run the runtime deployment inside
+`temporal-deploy-guard.mjs` using the checked-out commit and the matching Firebase
+project. An active controlled Temporal release blocks these automatic deployments;
+they cannot supply a release descriptor to join it. The existing host deployment
+lock still protects both Hetzner environments. Failed or interrupted deployments
+retain the Firestore operation lock for operator inspection.
+
+Before entering the guard, each workflow authenticates through its existing GCP
+OIDC identity, selects the pinned Node and pnpm versions, and installs the Functions
+production dependencies with the frozen workspace lockfile and lifecycle scripts
+disabled. Firebase Admin uses that ADC identity to read release control and acquire
+the operation lock; the identity must have the existing Firestore deployment-control
+permissions. Authentication or permission failures block deployment.
+
+The prepared Docker context includes the contracts, shared, and orchestration
+packages plus workspace patches required by the audio Dockerfile. Dependency
+installation and compilation remain inside the Docker build; local `dist` and
+`node_modules` directories are excluded. Changes to orchestration or patches trigger
+both audio deployment profiles. Run `node --test scripts/process-audio-deployment.test.mjs scripts/test-process-audio-hetzner-isolation.mjs`
+to verify context preparation and automatic-release exclusion without cloud access.
+
 Set:
 
 ```bash
@@ -562,6 +583,8 @@ Required GitHub secrets:
 - `HETZNER_PROCESS_AUDIO_SSH_TARGET`
 - `HETZNER_PROCESS_AUDIO_SSH_PRIVATE_KEY`
 
+The staging and production workflows verify the host’s Ed25519 fingerprint against [the reviewed pin](ssh-host-ed25519.sha256) before connecting. On a planned host-key rotation, verify the replacement fingerprint from the host console or another trusted channel, then update the pin through review before retrying deployment.
+
 Required deployment-canary variables (pass them to the deployment workflow step; deploy runs and finalizes the canaries transactionally):
 
 - `PROCESS_AUDIO_HETZNER_PUBLIC_SMOKE_YOUTUBE_URL`
@@ -679,3 +702,7 @@ failures propagate so the caller can release its reservation and retry later.
 Signing in does not immediately declare the session healthy: the existing periodic
 authenticated media download check must pass before waiting jobs resume. The
 page refreshes this status every 30 seconds. Leave Chrome open and signed in.
+
+### Read-only acquisition resource inventory
+
+`python3 ops/process-audio-hetzner/scripts/inspect-acquisition-resources.py` runs on the existing host and reads Docker resource configuration, physical root capacity and native memory observations. It emits no container environment, command or provider diagnostics. Keep its output private because it identifies native containers and host mount paths. It does not change workloads or authorize an acquisition/deployment; `activationAuthorized` is always false. Missing hard limits and unproved shared-host enforcement must be resolved through the reviewed serverless plan before the new acquisition adapter is activated. Existing full-file budgets remain unchanged.

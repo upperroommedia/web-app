@@ -1,3 +1,5 @@
+import { GuideButton, GuideContext } from '../guides/GuideContext';
+import { useAdminDebug } from '../context/user/AdminDebugContext';
 /**
  * SidebarLayout - Modern sidebar navigation
  * - Desktop: Fixed 260px sidebar on the left
@@ -5,10 +7,10 @@
  * - Role-based navigation (Publishers vs Admins)
  * - Light/Dark mode toggle
  */
-import { useState, ReactNode, useCallback, memo } from 'react';
-import { useRouter } from 'next/router';
-import Link from 'next/link';
-import Image from 'next/image';
+import { useState, useContext, ReactNode, useCallback, memo } from 'react';
+import { useRouter } from '../routing/useRouter';
+import Link from '../routing/Link';
+import Image from '../components/Image';
 import Box from '@mui/material/Box';
 import Drawer from '@mui/material/Drawer';
 import AppBar from '@mui/material/AppBar';
@@ -25,6 +27,7 @@ import Avatar from '@mui/material/Avatar';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { useTheme as useMuiTheme, alpha } from '@mui/material/styles';
 import Tooltip from '@mui/material/Tooltip';
+import Badge from '@mui/material/Badge';
 import { useTheme } from 'next-themes';
 
 // Icons
@@ -40,9 +43,12 @@ import LogoutIcon from '@mui/icons-material/Logout';
 import CloudUploadIcon from '@mui/icons-material/CloudUpload';
 import DarkModeIcon from '@mui/icons-material/DarkMode';
 import LightModeIcon from '@mui/icons-material/LightMode';
+import HistoryIcon from '@mui/icons-material/History';
 
 import useAuth from '../context/user/UserContext';
 import UserAvatar from '../components/UserAvatar';
+import { useVisibleJobs } from '../hooks/useDurableJobs';
+import { useHydratedTheme } from '../hooks/useHydratedTheme';
 
 const DRAWER_WIDTH = 260;
 
@@ -50,16 +56,30 @@ interface NavItem {
   label: string;
   path: string;
   icon: ReactNode;
+  requiresPublish?: boolean;
 }
 
 // Navigation items for publishers/uploaders
 const publisherNavItems: NavItem[] = [
   { label: 'Sermons', path: '/admin/sermons', icon: <MicIcon /> },
-  { label: 'Series', path: '/admin/series', icon: <CollectionsIcon /> },
+  { label: 'Series', path: '/admin/series', requiresPublish: true, icon: <CollectionsIcon /> },
 ];
 
 // Additional navigation items for admins only
+function ActivityBadge() {
+  const activity = useVisibleJobs(true);
+  const activeCount =
+    activity.stale || activity.error ? undefined : activity.jobs.length >= 100 ? '100+' : activity.jobs.length;
+
+  return (
+    <Badge badgeContent={activeCount} color="primary">
+      <HistoryIcon />
+    </Badge>
+  );
+}
+
 const adminOnlyNavItems: NavItem[] = [
+  { label: 'Activity', path: '/admin/activity', icon: <ActivityBadge /> },
   { label: 'Users', path: '/admin/users', icon: <PeopleIcon /> },
   { label: 'Speakers', path: '/admin/speakers', icon: <RecordVoiceOverIcon /> },
   { label: 'Lists', path: '/admin/lists', icon: <PlaylistPlayIcon /> },
@@ -71,24 +91,17 @@ interface SidebarLayoutProps {
   children: ReactNode;
 }
 
-const MainContentSlot = memo(function MainContentSlot({
-  children,
-  sidebarCollapsed,
-}: {
-  children: ReactNode;
-  sidebarCollapsed: boolean;
-}) {
+const MainContentSlot = memo(function MainContentSlot({ children }: { children: ReactNode }) {
   return (
     <Box
       component="main"
       sx={{
         flexGrow: 1,
         minWidth: 0,
-        minHeight: '100vh',
+        minHeight: 0,
         display: 'flex',
         flexDirection: 'column',
         bgcolor: 'background.default',
-        pt: sidebarCollapsed ? '64px' : 0,
       }}
     >
       {children}
@@ -99,17 +112,24 @@ const MainContentSlot = memo(function MainContentSlot({
 const SidebarLayout = ({ children }: SidebarLayoutProps) => {
   const muiTheme = useMuiTheme();
   const { theme: currentTheme, resolvedTheme, setTheme } = useTheme();
+  const displayTheme = useHydratedTheme(resolvedTheme);
   const router = useRouter();
   const { user, logoutUser } = useAuth();
   const sidebarCollapsed = useMediaQuery(muiTheme.breakpoints.down('lg'));
+  const { screen, showMenu } = useContext(GuideContext);
+  const visiblePath = screen ?? router.pathname;
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const isAdmin = user?.isAdmin() ?? false;
-
+  const { enabled } = useAdminDebug();
   const formattedRole = user?.role ? user.role.charAt(0).toUpperCase() + user.role.slice(1).toLowerCase() : 'User';
 
   const handleDrawerToggle = useCallback(() => {
     setMobileOpen((prev) => !prev);
+  }, []);
+
+  const closeDrawer = useCallback(() => {
+    setMobileOpen(false);
   }, []);
 
   const toggleTheme = useCallback(() => {
@@ -120,11 +140,11 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
 
   const isActivePath = useCallback(
     (path: string) => {
-      if (path === '/') return router.pathname === '/';
-      if (path === '/admin/sermons') return router.pathname === '/admin/sermons' || router.pathname === '/admin';
-      return router.pathname.startsWith(path);
+      if (path === '/') return visiblePath === '/';
+      if (path === '/admin/sermons' && visiblePath === '/admin') return true;
+      return visiblePath === path || visiblePath.startsWith(path + '/');
     },
-    [router.pathname]
+    [visiblePath]
   );
 
   const closeDrawerIfMobile = useCallback(() => {
@@ -134,34 +154,41 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
   const renderNavItem = useCallback(
     (item: NavItem) => (
       <ListItem key={item.path} disablePadding>
-        <Link href={item.path} passHref style={{ width: '100%', textDecoration: 'none' }}>
-          <ListItemButton
-            selected={isActivePath(item.path)}
-            onClick={closeDrawerIfMobile}
-            sx={{
-              py: 0.5,
-              minHeight: 36,
-              '&.Mui-selected': {
-                '& .MuiListItemIcon-root': {
-                  color: 'primary.main',
-                },
-                '& .MuiListItemText-primary': {
-                  color: 'text.primary',
-                  fontWeight: 600,
-                },
+        <ListItemButton
+          component={Link}
+          href={item.path}
+          data-guide={item.path === '/admin/sermons' ? 'sermons' : item.path === '/admin/users' ? 'people' : undefined}
+          aria-label={item.label}
+          selected={isActivePath(item.path)}
+          aria-current={isActivePath(item.path) ? 'page' : undefined}
+          onClick={closeDrawerIfMobile}
+          sx={{
+            width: '100%',
+            textDecoration: 'none',
+            py: 0.5,
+            minHeight: { xs: 44, lg: 36 },
+            '&.Mui-selected': {
+              '& .MuiListItemIcon-root': {
+                color: 'primary.main',
               },
+              '& .MuiListItemText-primary': {
+                color: 'text.primary',
+                fontWeight: 600,
+              },
+            },
+          }}
+        >
+          <ListItemIcon aria-hidden="true" sx={{ minWidth: 36 }}>
+            {item.icon}
+          </ListItemIcon>
+          <ListItemText
+            primary={item.label}
+            primaryTypographyProps={{
+              fontSize: '0.85rem',
+              fontWeight: 500,
             }}
-          >
-            <ListItemIcon sx={{ minWidth: 36 }}>{item.icon}</ListItemIcon>
-            <ListItemText
-              primary={item.label}
-              primaryTypographyProps={{
-                fontSize: '0.85rem',
-                fontWeight: 500,
-              }}
-            />
-          </ListItemButton>
-        </Link>
+          />
+        </ListItemButton>
       </ListItem>
     ),
     [isActivePath, closeDrawerIfMobile]
@@ -177,7 +204,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
       }}
     >
       {/* Logo Section - Clickable to navigate to sermons */}
-      <Link href="/admin/sermons" passHref style={{ textDecoration: 'none' }}>
+      <Link href="/admin/sermons" onClick={closeDrawerIfMobile} style={{ textDecoration: 'none' }}>
         <Box
           sx={{
             px: 1.5,
@@ -201,7 +228,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
               position: 'relative',
             }}
           >
-            <Image src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
+            <Image unoptimized src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
           </Avatar>
           <Box>
             <Typography
@@ -236,47 +263,60 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
 
       {/* Upload Sermon - Primary Action */}
       <Box sx={{ px: 0.5, pt: 1 }}>
-        <Link href="/" passHref style={{ width: '100%', textDecoration: 'none' }}>
-          <ListItemButton
-            selected={isActivePath('/')}
-            onClick={() => sidebarCollapsed && setMobileOpen(false)}
-            sx={{
-              background: isActivePath('/')
-                ? `linear-gradient(135deg, ${alpha(muiTheme.palette.primary.main, 0.2)} 0%, ${alpha(muiTheme.palette.primary.light, 0.15)} 100%)`
-                : `linear-gradient(135deg, ${alpha(muiTheme.palette.primary.main, 0.1)} 0%, ${alpha(muiTheme.palette.primary.light, 0.05)} 100%)`,
-              border: '1px solid',
-              borderColor: isActivePath('/') ? 'primary.main' : alpha(muiTheme.palette.primary.main, 0.2),
-              borderRadius: 1.5,
-              mx: 0.5,
-              py: 0.75,
-              '&:hover': {
-                background: `linear-gradient(135deg, ${alpha(muiTheme.palette.primary.main, 0.2)} 0%, ${alpha(muiTheme.palette.primary.light, 0.15)} 100%)`,
-                borderColor: 'primary.main',
+        <ListItemButton
+          component={Link}
+          href="/"
+          data-guide="upload-link"
+          aria-label="Upload Sermon"
+          selected={isActivePath('/')}
+          aria-current={isActivePath('/') ? 'page' : undefined}
+          onClick={closeDrawerIfMobile}
+          sx={{
+            background: isActivePath('/')
+              ? `linear-gradient(135deg, ${alpha(muiTheme.palette.primary.main, 0.2)} 0%, ${alpha(
+                  muiTheme.palette.primary.light,
+                  0.15
+                )} 100%)`
+              : `linear-gradient(135deg, ${alpha(muiTheme.palette.primary.main, 0.1)} 0%, ${alpha(
+                  muiTheme.palette.primary.light,
+                  0.05
+                )} 100%)`,
+            border: '1px solid',
+            borderColor: isActivePath('/') ? 'primary.main' : alpha(muiTheme.palette.primary.main, 0.2),
+            borderRadius: 1.5,
+            mx: 0.5,
+            py: 0.75,
+            minHeight: { xs: 44, lg: 0 },
+            '&:hover': {
+              background: `linear-gradient(135deg, ${alpha(muiTheme.palette.primary.main, 0.2)} 0%, ${alpha(
+                muiTheme.palette.primary.light,
+                0.15
+              )} 100%)`,
+              borderColor: 'primary.main',
+            },
+            '&.Mui-selected': {
+              '& .MuiListItemIcon-root': {
+                color: 'primary.main',
               },
-              '&.Mui-selected': {
-                '& .MuiListItemIcon-root': {
-                  color: 'primary.main',
-                },
-                '& .MuiListItemText-primary': {
-                  color: 'primary.main',
-                  fontWeight: 600,
-                },
-              },
-            }}
-          >
-            <ListItemIcon sx={{ color: isActivePath('/') ? 'primary.main' : 'primary.light' }}>
-              <CloudUploadIcon />
-            </ListItemIcon>
-            <ListItemText
-              primary="Upload Sermon"
-              primaryTypographyProps={{
-                fontSize: '0.9rem',
+              '& .MuiListItemText-primary': {
+                color: 'primary.main',
                 fontWeight: 600,
-                color: isActivePath('/') ? 'primary.main' : 'text.primary',
-              }}
-            />
-          </ListItemButton>
-        </Link>
+              },
+            },
+          }}
+        >
+          <ListItemIcon aria-hidden="true" sx={{ color: isActivePath('/') ? 'primary.main' : 'primary.light' }}>
+            <CloudUploadIcon />
+          </ListItemIcon>
+          <ListItemText
+            primary="Upload Sermon"
+            primaryTypographyProps={{
+              fontSize: '0.9rem',
+              fontWeight: 600,
+              color: isActivePath('/') ? 'primary.main' : 'text.primary',
+            }}
+          />
+        </ListItemButton>
       </Box>
 
       <Divider sx={{ mx: 1.5, my: 1 }} />
@@ -297,7 +337,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
 
       {/* Publisher Nav Items (Sermons, Series) */}
       <List sx={{ py: 0, px: 0.5 }} dense>
-        {publisherNavItems.map(renderNavItem)}
+        {publisherNavItems.filter((item) => !item.requiresPublish || user?.canPublish()).map(renderNavItem)}
       </List>
 
       {/* Admin Only Section */}
@@ -319,13 +359,16 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
           </Typography>
 
           <List sx={{ py: 0, px: 0.5 }} dense>
-            {adminOnlyNavItems.map(renderNavItem)}
+            {adminOnlyNavItems
+              .filter((item) => item.path !== '/admin/activity' || enabled)
+              .map((item) => renderNavItem(item))}
           </List>
         </>
       )}
 
       {/* Spacer */}
       <Box sx={{ flex: 1 }} />
+      <GuideButton onOpen={closeDrawerIfMobile} />
 
       <Divider sx={{ mx: 1.5 }} />
 
@@ -344,7 +387,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
           <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 500 }}>
             Theme
           </Typography>
-          <Tooltip title={(resolvedTheme ?? currentTheme) === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}>
+          <Tooltip title={displayTheme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}>
             <IconButton
               onClick={toggleTheme}
               size="small"
@@ -359,7 +402,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
                 },
               }}
             >
-              {(resolvedTheme ?? currentTheme) === 'dark' ? <LightModeIcon fontSize="small" /> : <DarkModeIcon fontSize="small" />}
+              {displayTheme === 'dark' ? <LightModeIcon fontSize="small" /> : <DarkModeIcon fontSize="small" />}
             </IconButton>
           </Tooltip>
         </Box>
@@ -422,12 +465,28 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
   );
 
   return (
-    <Box sx={{ display: 'flex', minHeight: '100vh', bgcolor: 'background.default' }}>
+    <Box
+      sx={{
+        display: 'flex',
+        flex: 1,
+        flexDirection: sidebarCollapsed ? 'column' : 'row',
+        ...(sidebarCollapsed && {
+          flex: 'none',
+          height: '100vh',
+          '@supports (height: 100dvh)': { height: '100dvh' },
+          overflow: 'hidden',
+        }),
+        bgcolor: 'background.default',
+      }}
+    >
       {/* Mobile App Bar */}
       {sidebarCollapsed && (
         <AppBar
-          position="fixed"
+          position="static"
           sx={{
+            flexShrink: 0,
+            zIndex: (theme) => theme.zIndex.appBar,
+            pt: 'env(safe-area-inset-top, 0px)',
             bgcolor: 'background.paper',
             borderBottom: 1,
             borderColor: 'divider',
@@ -436,24 +495,31 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
           <Toolbar sx={{ gap: 1 }}>
             <IconButton
               color="inherit"
+              data-guide="menu"
               aria-label="open drawer"
+              aria-expanded={mobileOpen || !!showMenu}
+              aria-controls="mobile-navigation"
               edge="start"
               onClick={handleDrawerToggle}
-              sx={{ color: 'text.primary' }}
+              sx={{ color: 'text.primary', minWidth: 44, minHeight: 44 }}
             >
               <MenuIcon />
             </IconButton>
-            <Link href="/admin/sermons" passHref style={{ display: 'flex', alignItems: 'center', gap: 8, textDecoration: 'none', flex: 1 }}>
+            <Link
+              href="/admin/sermons"
+              style={{ display: 'flex', alignItems: 'center', gap: 8, textDecoration: 'none', flex: 1, minWidth: 0 }}
+            >
               <Avatar
                 variant="square"
                 sx={{
                   width: 32,
                   height: 32,
+                  flexShrink: 0,
                   bgcolor: 'transparent',
                   position: 'relative',
                 }}
               >
-                <Image src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
+                <Image unoptimized src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
               </Avatar>
               <Typography
                 variant="h6"
@@ -469,9 +535,13 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
               </Typography>
             </Link>
             {/* Mobile Theme Toggle */}
-            <Tooltip title={(resolvedTheme ?? currentTheme) === 'dark' ? 'Light Mode' : 'Dark Mode'}>
-              <IconButton onClick={toggleTheme} size="small" sx={{ color: 'text.primary' }}>
-                {(resolvedTheme ?? currentTheme) === 'dark' ? <LightModeIcon /> : <DarkModeIcon />}
+            <Tooltip title={displayTheme === 'dark' ? 'Light Mode' : 'Dark Mode'}>
+              <IconButton
+                aria-label={displayTheme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                onClick={toggleTheme}
+                sx={{ color: 'text.primary', minWidth: 44, minHeight: 44 }}
+              >
+                {displayTheme === 'dark' ? <LightModeIcon /> : <DarkModeIcon />}
               </IconButton>
             </Tooltip>
             <UserAvatar user={user} sx={{ width: 32, height: 32 }} />
@@ -501,16 +571,22 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
       {/* Mobile Drawer (Temporary) */}
       {sidebarCollapsed && (
         <Drawer
-          variant="temporary"
-          open={mobileOpen}
-          onClose={handleDrawerToggle}
+          variant={showMenu ? 'persistent' : 'temporary'}
+          open={mobileOpen || !!showMenu}
+          onClose={closeDrawer}
+          slotProps={{ paper: { id: 'mobile-navigation', component: 'nav', 'aria-label': 'Main navigation' } }}
           ModalProps={{
             keepMounted: true,
           }}
           sx={{
             '& .MuiDrawer-paper': {
               width: DRAWER_WIDTH,
+              maxWidth: '100%',
               boxSizing: 'border-box',
+              pt: 'env(safe-area-inset-top, 0px)',
+              pb: 'env(safe-area-inset-bottom, 0px)',
+              pl: 'env(safe-area-inset-left, 0px)',
+              overscrollBehaviorY: 'contain',
             },
           }}
         >
@@ -519,7 +595,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
       )}
 
       {/* Main Content Area - memoized so layout state (e.g. mobileOpen) doesn't force page re-render */}
-      <MainContentSlot sidebarCollapsed={sidebarCollapsed}>{children}</MainContentSlot>
+      <MainContentSlot>{children}</MainContentSlot>
     </Box>
   );
 };

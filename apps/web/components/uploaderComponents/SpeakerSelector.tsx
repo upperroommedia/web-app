@@ -4,21 +4,25 @@ import ListItem from '@mui/material/ListItem';
 import { ISpeaker } from '../../types/Speaker';
 import Autocomplete from '@mui/material/Autocomplete';
 import { UploaderFieldError } from '../../context/types';
-import firestore, { collection, getDocs, query, where } from '../../firebase/firestore';
+import firestore, { collection, doc, getDocFromServer, getDocs, query, where } from '../../firebase/firestore';
 import TextField from '@mui/material/TextField';
 import Chip from '@mui/material/Chip';
 import { List, ListType, listConverter } from '../../types/List';
 import DOMPurify from 'dompurify';
-import { algoliasearch, SearchClient, SearchResponse } from 'algoliasearch';
+import { SearchResponse } from 'algoliasearch';
+import type { LiteClient } from 'algoliasearch/lite';
 import { Sermon } from '../../types/SermonTypes';
 import { ImageType } from '../../types/Image';
 import { getErrorMessage, showError } from './utils';
-import { isDevelopment } from '../../firebase/firebase';
-import { createMockAlgoliaSearchClient } from '../../utils/mockAlgoliaSearchClient';
 import { isDiscoverableRootList } from '../../utils/algolia/searchRecords';
 import Button from '@mui/material/Button';
 import Typography from '@mui/material/Typography';
 import Box from '@mui/material/Box';
+import { useAlgoliaSearch } from '../../context/search/AlgoliaSearchContext';
+import { browseSpeakers, type BrowsePage } from '../../utils/algolia/browseRecords';
+import { applySpeakerImageDefaults, loadSpeakerImageDefaults } from '../../utils/speakerImageDefaults';
+
+type SearchClient = Pick<LiteClient, 'search' | 'clearCache'>;
 
 interface AlgoliaSpeaker extends ISpeaker {
   nbHits?: number;
@@ -44,16 +48,12 @@ interface SpeakerSelectorProps {
   onOpenSpeakerRequest?: () => void;
 }
 
-const client: SearchClient | undefined = isDevelopment
-  ? createMockAlgoliaSearchClient({
-      userId: '',
-      canSearchAllSermons: true,
-    })
-  : process.env.NEXT_PUBLIC_ALGOLIA_APP_ID && process.env.NEXT_PUBLIC_ALGOLIA_API_KEY
-    ? algoliasearch(process.env.NEXT_PUBLIC_ALGOLIA_APP_ID, process.env.NEXT_PUBLIC_ALGOLIA_API_KEY)
-    : undefined;
-
-export const fetchSpeakerResults = async (query: string, hitsPerPage: number, page: number): Promise<AlgoliaSpeaker[]> => {
+export const fetchSpeakerResults = async (
+  query: string,
+  hitsPerPage: number,
+  page: number,
+  client: SearchClient | null
+): Promise<AlgoliaSpeaker[]> => {
   if (client) {
     try {
       const response = await client.search<AlgoliaSpeaker>({
@@ -93,18 +93,55 @@ function SpeakerSelector({
   showSpeakerRequestAction = false,
   onOpenSpeakerRequest,
 }: SpeakerSelectorProps) {
+  const [requested, setRequested] = useState(false);
+  const { sharedSearchClient: client, loading: gettingKey, error: keyError } = useAlgoliaSearch(requested);
+  const waitingForClient = !client && gettingKey && !keyError;
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestSearchRequestRef = useRef(0);
   const [speakersArray, setSpeakersArray] = useState<AlgoliaSpeaker[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchInput, setSearchInput] = useState('');
   const [hasCompletedSearch, setHasCompletedSearch] = useState(false);
+  const [browsePage, setBrowsePage] = useState<BrowsePage<ISpeaker>>();
+  const [browseError, setBrowseError] = useState<string>();
+  const browseInFlight = useRef(false);
+  const imageSelection = useRef(0);
+  const mounted = useRef(true);
+  const [defaultImageWarning, setDefaultImageWarning] = useState<string>();
+  const loadMoreSpeakers = async (reset = false) => {
+    if (!reset && browseInFlight.current) return;
+    browseInFlight.current = true;
+    const revision = ++latestSearchRequestRef.current;
+    setSearchLoading(true);
+    setBrowseError(undefined);
+    try {
+      const page = await browseSpeakers(reset ? undefined : browsePage?.cursor);
+      if (revision !== latestSearchRequestRef.current) return;
+      setBrowsePage(page);
+      setSpeakersArray((previous) => getSpeakersUnion(reset ? [] : previous, page.items));
+    } catch {
+      if (revision === latestSearchRequestRef.current) setBrowseError('Unable to load speakers. Please try again.');
+    } finally {
+      if (revision === latestSearchRequestRef.current) {
+        browseInFlight.current = false;
+        setSearchLoading(false);
+        setHasCompletedSearch(true);
+      }
+    }
+  };
 
   useEffect(() => {
+    if (!requested || waitingForClient) return;
+    setSpeakersArray([]);
+    browseInFlight.current = false;
     const fetchData = async () => {
+      if (!client) {
+        await loadMoreSpeakers(true);
+        return;
+      }
       setSearchLoading(true);
       const requestId = ++latestSearchRequestRef.current;
-      const speakerResults = await fetchSpeakerResults('', 20, 0);
+      const speakerResults = await fetchSpeakerResults(searchInput, 20, 0, client);
       if (requestId !== latestSearchRequestRef.current) {
         return;
       }
@@ -112,11 +149,21 @@ function SpeakerSelector({
       setSearchLoading(false);
       setHasCompletedSearch(true);
     };
-    fetchData();
-  }, []);
+    void fetchData();
+    return () => {
+      // This generation invalidates pending reads, rather than referencing a DOM node.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      latestSearchRequestRef.current++;
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, requested, waitingForClient]);
 
   useEffect(() => {
+    mounted.current = true;
     return () => {
+      mounted.current = false;
+      imageSelection.current++;
       if (timerRef.current) {
         clearTimeout(timerRef.current);
       }
@@ -126,6 +173,7 @@ function SpeakerSelector({
   return (
     <>
       <Autocomplete
+        onOpen={() => setRequested(true)}
         fullWidth
         value={sermonSpeakers}
         onBlur={() => {
@@ -141,6 +189,8 @@ function SpeakerSelector({
             alert('You can only add up to 3 speakers');
             return;
           }
+          const selection = ++imageSelection.current;
+          setDefaultImageWarning(undefined);
           if (reason === 'removeOption' && details?.option.listId) {
             setSermonList((previousList) => {
               return previousList.filter((prevList) => prevList.id !== details.option.listId);
@@ -153,12 +203,30 @@ function SpeakerSelector({
 
           if (newValue !== null && newValue.length <= 3) {
             if (newValue.length === 1) {
-              const currentTypes = sermonImages.map((img) => img.type);
-              const newImages = [
-                ...sermonImages,
-                ...newValue[0].images.filter((img) => !currentTypes.includes(img.type)),
-              ];
-              updateSermon('images', newImages);
+              const speaker = newValue[0];
+              const imagesAtSelection = sermonImages;
+              void loadSpeakerImageDefaults(speaker.images ?? [], imagesAtSelection, async (id) => {
+                const snapshot = await getDocFromServer(doc(firestore, 'images', id));
+                return snapshot.exists() ? { id: snapshot.id, data: snapshot.data() } : undefined;
+              })
+                .then(({ images, unavailable }) => {
+                  if (!mounted.current || selection !== imageSelection.current) return;
+                  if (unavailable)
+                    setDefaultImageWarning('Some speaker default images are unavailable. Choose an image if needed.');
+                  setSermon((current) =>
+                    applySpeakerImageDefaults(current, images, {
+                      speakerId: speaker.id,
+                      imagesAtSelection,
+                      selection,
+                      currentSelection: imageSelection.current,
+                      mounted: mounted.current,
+                    })
+                  );
+                })
+                .catch(() => {
+                  if (mounted.current && selection === imageSelection.current)
+                    setDefaultImageWarning('Speaker default images could not be checked. Choose an image if needed.');
+                });
             }
 
             updateSermon(
@@ -197,7 +265,9 @@ function SpeakerSelector({
           }
         }}
         onInputChange={(_, value) => {
+          if (value) setRequested(true);
           setSearchInput(value);
+          if (!client) return; // MUI filters the loaded browse pages locally.
           setHasCompletedSearch(false);
           if (timerRef.current) {
             clearTimeout(timerRef.current);
@@ -205,7 +275,7 @@ function SpeakerSelector({
           timerRef.current = setTimeout(async () => {
             setSearchLoading(true);
             const requestId = ++latestSearchRequestRef.current;
-            const speakerResults = await fetchSpeakerResults(value, 25, 0);
+            const speakerResults = await fetchSpeakerResults(value, 25, 0, client);
             if (requestId !== latestSearchRequestRef.current) {
               return;
             }
@@ -216,7 +286,7 @@ function SpeakerSelector({
         }}
         id="speaker-input"
         options={getSpeakersUnion(sermonSpeakers, speakersArray)}
-        loading={searchLoading}
+        loading={searchLoading || (requested && waitingForClient)}
         loadingText="Searching speakers..."
         noOptionsText={
           showSpeakerRequestAction && hasCompletedSearch && searchInput.trim().length > 0 ? (
@@ -252,6 +322,8 @@ function SpeakerSelector({
               <Chip
                 {...tagProps}
                 onDelete={() => {
+                  imageSelection.current++;
+                  setDefaultImageWarning(undefined);
                   setSpeakerError(false, '');
                   setSermon((previousSermon) => {
                     const newImages = previousSermon.images.filter((img) => {
@@ -288,20 +360,20 @@ function SpeakerSelector({
           const { key: _key, ...optionProps } = props;
           return (
             <ListItem key={option.id} {...optionProps}>
-            <AvatarWithDefaultImage
-              defaultImageURL="/user.png"
-              altName={option.name}
-              width={30}
-              height={30}
-              image={option.images?.find((image) => image.type === 'square')}
-              borderRadius={5}
-              sx={{ marginRight: '15px' }}
-            />
-            {option._highlightResult && sermonSpeakers?.find((s) => s.id === option?.id) === undefined ? (
-              <div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(option._highlightResult.name.value) }}></div>
-            ) : (
-              <div>{option.name}</div>
-            )}
+              <AvatarWithDefaultImage
+                defaultImageURL="/user.png"
+                altName={option.name}
+                width={30}
+                height={30}
+                image={option.images?.find((image) => image.type === 'square')}
+                borderRadius={5}
+                sx={{ marginRight: '15px' }}
+              />
+              {option._highlightResult && sermonSpeakers?.find((s) => s.id === option?.id) === undefined ? (
+                <div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(option._highlightResult.name.value) }}></div>
+              ) : (
+                <div>{option.name}</div>
+              )}
             </ListItem>
           );
         }}
@@ -319,6 +391,22 @@ function SpeakerSelector({
           );
         }}
       />
+      {defaultImageWarning && (
+        <Typography role="status" color="warning.main">
+          {defaultImageWarning}
+        </Typography>
+      )}
+      {requested && !waitingForClient && !client && (
+        <Typography variant="caption">
+          Search is unavailable. Filter the speakers loaded below, or load more.
+        </Typography>
+      )}
+      {browseError && <Typography color="error">{browseError}</Typography>}
+      {!client && (browsePage?.hasMore || browseError) && (
+        <Button disabled={searchLoading} onClick={() => void loadMoreSpeakers()}>
+          {browseError ? 'Retry loading speakers' : 'Load more speakers'}
+        </Button>
+      )}
     </>
   );
 }

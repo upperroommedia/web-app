@@ -2,51 +2,59 @@
  * AppLayout - Main wrapper for authenticated pages
  * Handles auth checks and uses the sidebar navigation layout
  */
+import ProviderSimulationBanner from '../components/ProviderSimulationBanner';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Card from '@mui/material/Card';
-import { useRouter } from 'next/router';
-import Head from 'next/head';
+import { useRouter } from '../routing/useRouter';
 import useAuth from '../context/user/UserContext';
 import Stack from '@mui/material/Stack';
-import CircularProgress from '@mui/material/CircularProgress';
+import AppLoading from '../components/AppLoading';
 import Typography from '@mui/material/Typography';
 import LogoutIcon from '@mui/icons-material/Logout';
 import RequestRoleChange from '../components/RequestUploadPrivalige';
 import UserAvatar from '../components/UserAvatar';
 import SidebarLayout from './SidebarLayout';
+import { useEffect } from 'react';
+import GuideStage from '../guides/GuideStage';
+import GuideProvider from '../guides/GuideProvider';
+import { GuideButton, GuideInvitation } from '../guides/GuideContext';
 
-const MAIN_SCROLL_BOTTOM_INSET =
-  'calc(var(--floating-player-offset, 0px) + env(safe-area-inset-bottom, 0px))';
+const MAIN_SCROLL_BOTTOM_INSET = 'calc(var(--floating-player-offset, 0px) + env(safe-area-inset-bottom, 0px))';
 
 const AppLayout = ({ children }: { children: React.ReactNode }) => {
-  const { user, logoutUser } = useAuth();
+  const { user, logoutUser, loading } = useAuth();
   const router = useRouter();
 
-  if (!user) {
-    router.push(`/login?callbackurl=${encodeURIComponent(router.asPath)}`);
-    return (
-      <Stack
-        sx={{
-          justifyContent: 'center',
-          alignItems: 'center',
-          minHeight: '100vh',
-          bgcolor: 'background.default',
-        }}
-      >
-        <CircularProgress color="primary" />
-      </Stack>
-    );
-  } else if (!user.canUpload()) {
-    return (
+  useEffect(() => {
+    if (!loading && !user) void router.replace(`/login?callbackurl=${encodeURIComponent(router.asPath)}`);
+  }, [loading, user, router]);
+
+  if (loading || !user) return <AppLoading />;
+
+  const role = user.canUpload() && user.role ? user.role : 'user';
+  const withGuides = (content: React.ReactNode) => (
+    <GuideProvider
+      key={JSON.stringify([user.uid, role])}
+      uid={user.uid}
+      role={role}
+      createdAt={user.metadata?.creationTime}
+      path={router.asPath}
+    >
+      {content}
+    </GuideProvider>
+  );
+  if (!user.canUpload()) {
+    return withGuides(
       <Stack
         sx={{
           justifyContent: 'flex-start',
           alignItems: 'stretch',
-          minHeight: '100vh',
+          flex: 1,
           bgcolor: 'background.default',
           px: { xs: 2, sm: 3, md: 4 },
-          py: { xs: 3, sm: 4, md: 6 },
+          pt: { xs: 'max(24px, env(safe-area-inset-top, 0px))', sm: 4, md: 6 },
+          pb: { xs: 'max(24px, env(safe-area-inset-bottom, 0px))', sm: 4, md: 6 },
         }}
       >
         <Stack
@@ -101,25 +109,29 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
                 )}
               </Box>
             </Stack>
-            <Button
-              variant="outlined"
-              color="inherit"
-              startIcon={<LogoutIcon fontSize="small" />}
-              onClick={async () => {
-                await logoutUser();
-                await router.push('/login');
-              }}
-            >
-              Log Out
-            </Button>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+              <GuideButton />
+              <Button
+                variant="outlined"
+                color="inherit"
+                startIcon={<LogoutIcon fontSize="small" />}
+                onClick={async () => {
+                  await logoutUser();
+                  await router.push('/login');
+                }}
+              >
+                Log Out
+              </Button>
+            </Box>
           </Card>
+          <GuideInvitation />
           <Stack alignItems="center" textAlign="center" spacing={1}>
             <Typography variant="h4" color="text.primary">
-              Access Restricted
+              Get access to the uploader
             </Typography>
             <Typography color="text.secondary" sx={{ maxWidth: 680 }}>
-              You don&apos;t have permission to access the admin area.
-              If you think you should have admin privileges, please request permission below.
+              Choose Uploader to prepare sermons or Publisher to publish them too. Tell the team how you’ll help, then
+              submit your request.
             </Typography>
           </Stack>
           <Box sx={{ mt: 2, width: '100%' }}>
@@ -130,12 +142,12 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
     );
   }
 
-  return (
+  return withGuides(
     <>
-      <Head>
+      <>
         <title>Upper Room Media</title>
         <meta property="og:title" content="Upper Room Media" key="title" />
-      </Head>
+      </>
       <SidebarLayout>
         <Box
           data-testid="main-content-scroll"
@@ -143,8 +155,10 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
             flex: 1,
             maxWidth: '100%',
             overflow: 'auto',
-            scrollbarGutter: 'stable',
-            // Keep all trailing content reachable above the fixed floating player.
+            scrollbarGutter: { lg: 'stable' },
+            minHeight: 0,
+            // The visible controls occupy space even while paused or waiting for their source.
+            pb: MAIN_SCROLL_BOTTOM_INSET,
             scrollPaddingBottom: MAIN_SCROLL_BOTTOM_INSET,
           }}
         >
@@ -152,15 +166,15 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
             sx={{
               px: { xs: 2, sm: 3, md: 4 },
               pt: { xs: 2, sm: 3, md: 4 },
-              pb: {
-                xs: `calc(16px + ${MAIN_SCROLL_BOTTOM_INSET})`,
-                sm: `calc(24px + ${MAIN_SCROLL_BOTTOM_INSET})`,
-                md: `calc(32px + ${MAIN_SCROLL_BOTTOM_INSET})`,
-              },
+              pb: { xs: 2, sm: 3, md: 4 },
               maxWidth: '100%',
             }}
           >
-            {children}
+            <ProviderSimulationBanner />
+            <GuideStage>
+              {(router.pathname === '/' || router.pathname === '/admin/sermons') && <GuideInvitation />}
+              {children}
+            </GuideStage>
           </Box>
         </Box>
       </SidebarLayout>

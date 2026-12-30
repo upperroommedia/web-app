@@ -1,3 +1,20 @@
+@font-face {
+  font-family: 'Inter';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('./fonts/InterVariable.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Inter';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('./fonts/InterLatin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0300-036F,
+    U+2000-206F, U+20AC, U+2122, U+2190-2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+:root { --font-inter: 'Inter', Arial, sans-serif; }
+.firebase-emulator-warning { display: none; }
+
 /* CSS Variables for theming */
 :root {
   /* Dark mode colors (default) */
@@ -30,8 +47,8 @@ body {
   padding: 0;
   margin: 0;
   overscroll-behavior-y: none;
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, 'Fira Sans',
-    'Droid Sans', 'Helvetica Neue', sans-serif;
+  font-family: var(--font-inter, 'Inter'), -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu,
+    Cantarell, 'Fira Sans', 'Droid Sans', 'Helvetica Neue', sans-serif;
   background-color: var(--background-default);
   color: var(--text-primary);
 }
@@ -50,23 +67,25 @@ mark {
   color: inherit;
 }
 
-/* Custom scrollbar for webkit browsers */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
+/* Preserve native overlay scrollbars and full viewport width on phones. */
+@media (hover: hover) and (pointer: fine) {
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
 
-::-webkit-scrollbar-track {
-  background: transparent;
-}
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
 
-::-webkit-scrollbar-thumb {
-  background-color: var(--border-color);
-  border-radius: 8px;
-}
+  ::-webkit-scrollbar-thumb {
+    background-color: var(--border-color);
+    border-radius: 8px;
+  }
 
-::-webkit-scrollbar-thumb:hover {
-  background-color: var(--accent-primary);
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--accent-primary);
+  }
 }
 
 /* Focus visible styles for accessibility */
@@ -83,147 +102,21 @@ mark {
 
 /* Transition for theme changes */
 html {
+  scroll-padding-bottom: calc(var(--floating-player-offset, 0px) + env(safe-area-inset-bottom, 0px));
   transition: background-color 0.2s ease-in-out, color 0.2s ease-in-out;
 }
 
-/*************************************************************************************************
- * Floating Audio Player - Vidstack Overrides
- *************************************************************************************************/
-
-/* Time display styling */
+/* Floating player controls use MUI keyboard/focus semantics and Video.js state. */
 .floating-player-time {
   display: flex;
   align-items: center;
   gap: 4px;
   font-size: 0.8125rem;
-  color: rgba(255, 255, 255, 0.85);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-
-.floating-player-time .vds-time {
+.floating-time-current,
+.floating-time-duration {
   min-width: 36px;
   text-align: center;
-}
-
-.floating-player-time .vds-time-divider {
-  opacity: 0.6;
-}
-
-/* Volume slider specific styling */
-.floating-player-volume {
-  --media-slider-width: 80px;
-}
-
-/* Slider styling for floating player */
-.vds-time-slider.vds-slider {
-  --media-slider-height: 20px;
-  --media-slider-track-height: 4px;
-  --media-slider-thumb-size: 14px;
-  display: flex;
-  align-items: center;
-  width: 100%;
-}
-
-.vds-time-slider .vds-slider-track {
-  border-radius: 2px;
-  position: relative;
-  top: 0;
-}
-
-.vds-time-slider .vds-slider-track-fill {
-  border-radius: 2px;
-}
-
-.vds-time-slider .vds-slider-thumb {
-  border-radius: 50%;
-  opacity: 0;
-  transition: opacity 0.15s ease;
-  transform: translateY(0);
-}
-
-.vds-time-slider:hover .vds-slider-thumb,
-.vds-time-slider[data-dragging] .vds-slider-thumb {
-  opacity: 1;
-}
-
-/* Ensure slider chapters are centered */
-.vds-slider-chapters {
-  display: flex;
-  align-items: center;
-  width: 100%;
-}
-
-.vds-slider-chapter {
-  display: flex;
-  align-items: center;
-  flex: 1;
-}
-
-/* Tooltip styling */
-.vds-tooltip-content {
-  background: rgba(0, 0, 0, 0.9);
-  color: white;
-  padding: 6px 10px;
-  border-radius: 6px;
-  font-size: 0.75rem;
-  font-weight: 500;
-  backdrop-filter: blur(8px);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-}
-
-/* Preview styling */
-.vds-slider-preview {
-  background: rgba(0, 0, 0, 0.85);
-  padding: 6px 10px;
-  border-radius: 6px;
-  font-size: 0.75rem;
-  backdrop-filter: blur(8px);
-}
-
-.vds-slider-value {
-  font-variant-numeric: tabular-nums;
-}
-
-/* Button base styling */
-.vds-button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  border: none;
-  background: transparent;
-  outline: none;
-  transition: all 0.15s ease;
-}
-
-.vds-button:focus-visible {
-  outline: 2px solid var(--accent-primary);
-  outline-offset: 2px;
-  border-radius: 8px;
-}
-
-/* Volume slider */
-.vds-volume-slider.vds-slider {
-  --media-slider-track-height: 4px;
-  --media-slider-thumb-size: 10px;
-}
-
-.vds-volume-slider .vds-slider-track {
-  border-radius: 2px;
-}
-
-.vds-volume-slider .vds-slider-track-fill {
-  border-radius: 2px;
-}
-
-.vds-volume-slider .vds-slider-thumb {
-  border-radius: 50%;
-  opacity: 0;
-  transition: opacity 0.15s ease;
-}
-
-.vds-volume-slider:hover .vds-slider-thumb,
-.vds-volume-slider[data-dragging] .vds-slider-thumb {
-  opacity: 1;
 }

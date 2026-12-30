@@ -8,6 +8,7 @@ setGlobalOptions({
   secrets: [runtimeAlertRecipientsSecret, functionsSentryDsnSecret, providerEgressRelayTokenSecret],
 });
 
+import { youtubeauthstatus } from '../../functions/src/youtubeAuthStatus';
 import setuserrole from '../../functions/src/setUserRole';
 import listusers from '../../functions/src/listUsers';
 import getuser from '../../functions/src/getUser';
@@ -16,16 +17,12 @@ import setUserRoleOnCreate, { setUserRoleOnSignIn } from '../../functions/src/se
 import addtolist from '../../functions/src/addToList';
 import removefromlist from '../../functions/src/removeFromList';
 import sermonWriteTrigger from '../../functions/src/DocumentListeners/Sermons/sermonWriteTrigger';
-import sermonOnDelete from '../../functions/src/DocumentListeners/Sermons/sermonOnDelete';
-import listOnDelete from '../../functions/src/DocumentListeners/Lists/listOnDelete';
 import listOnUpdate from '../../functions/src/DocumentListeners/Lists/listOnUpdate';
 import listItemOnDelete from '../../functions/src/DocumentListeners/Lists/listItemOnDelete';
 import listItemOnCreate from '../../functions/src/DocumentListeners/Lists/listItemOnCreate';
 import sermonListOnCreate from '../../functions/src/DocumentListeners/SermonLists/sermonListOnCreate';
 import sermonListOnDelete from '../../functions/src/DocumentListeners/SermonLists/sermonListOnDelete';
 import sermonListOnUpdate from '../../functions/src/DocumentListeners/SermonLists/sermonListOnUpdate';
-import updatecreatedandeditedatmillis from '../../functions/src/updateCreatedAndEditedAtMillis';
-import fixsermonCounts from '../../functions/src/fixSermonCounts';
 import { createTopicBundle } from '../../functions/src/createTopicBundle';
 import topicOnWrite from '../../functions/src/DocumentListeners/Topics/topicOnWrite';
 import { createSubtitleBundle } from '../../functions/src/createSubtitleBundle';
@@ -72,6 +69,7 @@ import updateseriesmetadata from '../../functions/src/updateSeriesMetadata';
 import reorderlistitems from '../../functions/src/reorderListItems';
 import resolvelistpublisheddrift from '../../functions/src/resolveListPublishedDrift';
 
+exports.youtubeauthstatus = youtubeauthstatus;
 exports.setuserrole = setuserrole;
 exports.listusers = listusers;
 exports.getuser = getuser;
@@ -81,16 +79,12 @@ exports.setuserroleonsignin = setUserRoleOnSignIn;
 exports.addtolist = addtolist;
 exports.removefromlist = removefromlist;
 exports.sermonwritetrigger = sermonWriteTrigger;
-exports.sermonOnDelete = sermonOnDelete;
-exports.listondelete = listOnDelete;
 exports.listonupdate = listOnUpdate;
 exports.listitemondelete = listItemOnDelete;
 exports.listitemoncreate = listItemOnCreate;
 exports.sermonlistoncreate = sermonListOnCreate;
 exports.sermonlistondelete = sermonListOnDelete;
 exports.sermonlistonupdate = sermonListOnUpdate;
-exports.updatecreatedandeditedatmillis = updatecreatedandeditedatmillis;
-exports.fixsermoncounts = fixsermonCounts;
 exports.createtopicbundle = createTopicBundle;
 exports.topiconwrite = topicOnWrite;
 exports.createsubtitlebundle = createSubtitleBundle;
@@ -134,3 +128,14 @@ exports.getseriesremotestate = getseriesremotestate;
 exports.updateseriesmetadata = updateseriesmetadata;
 exports.reorderlistitems = reorderlistitems;
 exports.resolvelistpublisheddrift = resolvelistpublisheddrift;
+
+// Trusted durable admission is the only browser-to-Temporal boundary.
+export {
+  submitDurableJob,
+  commandDurableJob,
+  getDurableJobReceipt,
+  getSandboxListCommitReviewStatus,
+} from '../../functions/src/temporal/admission';
+export { imageAcknowledgementCreated } from '../../functions/src/temporal/images/acknowledgementTrigger';
+export { publishProcessedUpload } from '../../functions/src/temporal/publishProcessedUpload';
+export { providerAcknowledgementCreated } from '../../functions/src/temporal/publishing/orphanReviewTrigger';
