@@ -107,6 +107,15 @@ test('classic rollout verifies the live pinned HTML on both hosts and detects a 
   };
   assert.equal((await verifyClassicHosting(op)).uiBuild, version);
   assert.equal(count, 8);
+  const operationId = randomUUID();
+  live.type = 'ROLLBACK';
+  live.message = 'Controlled release ' + operationId;
+  const restore = { ...op, operationId, expectedRelease: live.name };
+  await assert.rejects(verifyClassicHosting(op));
+  await assert.rejects(verifyClassicHosting({ ...restore, operationId: randomUUID() }));
+  await assert.rejects(verifyClassicHosting({ ...restore, expectedRelease: 'sites/urm-app/releases/2' }));
+  assert.equal((await verifyClassicHosting(restore)).uiBuild, version);
+  live.type = 'DEPLOY';
   await assert.rejects(verifyClassicHosting({ ...op, request: async () => new Response('old') }));
   await assert.rejects(
     verifyClassicHosting({

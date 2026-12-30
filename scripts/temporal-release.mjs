@@ -899,7 +899,7 @@ await runWithCleanup(
         }
         async function verifyUiCommit(checkpoint, { requireFrozen = false } = {}) {
           if(requestHosting){
-            const live=await requestController.verifyClassicHosting({api,config,receipt:requestSetup.classic,requireDomain:requireFrozen});
+            const live=await requestController.verifyClassicHosting({api,config,receipt:requestSetup.classic,requireDomain:requireFrozen,expectedRelease:checkpoint.uiRollout,operationId:checkpoint.hostingOperationId});
             const traffic=await appApi(parent+'/traffic');
             if(live.uiBuild!==checkpoint.uiBuild||live.uiRollout!==checkpoint.uiRollout||traffic.rolloutPolicy?.disabled!==true||
               proofDigest(traffic.current)!==proofDigest(checkpoint.savedUiTraffic)) throw new Error('REQUEST_HOSTING_DRIFT');
@@ -2758,7 +2758,7 @@ await runWithCleanup(
             await verifyYouTubeActivation(control, state);
             if(requestHosting){
               const classic=await publishRequestUi(requestSetup.classic.previousVersion,requestSetup.classic);
-              await transition(control.revision,'ui-ready',{...classic,uiVerifiedAt:Date.now()});
+              await transition(control.revision,'ui-ready',{...classic,hostingOperationId:operationId,uiVerifiedAt:Date.now()});
               cloudIdentityPending=false;
               return;
             }
@@ -2921,7 +2921,7 @@ await runWithCleanup(
             if(requestHosting){
               if(state.rollbackUiBuild!==requestSetup.classic.maintenance.version)throw new Error('REQUEST_ROLLBACK_REQUIRED');
               const live=await publishRequestUi(state.rollbackUiBuild,requestSetup.classic);
-              await transition(control.revision,'ui-ready',{...live,reviewedUiRestoredAt:Date.now(),rollbackUiBuild:null});
+              await transition(control.revision,'ui-ready',{...live,hostingOperationId:operationId,reviewedUiRestoredAt:Date.now(),rollbackUiBuild:null});
               cloudIdentityPending=false;
               return;
             }

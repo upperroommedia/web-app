@@ -268,7 +268,7 @@ async function connectProduction(namespace) {
 
 // A live Hosting release is adopted only after the pinned version was published
 // by the controlled Hosting deploy. Keep App Hosting frozen for DNS rollback.
-export async function verifyClassicHosting({ api, config, receipt, request = fetch, requireDomain = false }) {
+export async function verifyClassicHosting({ api, config, receipt, expectedRelease, operationId, request = fetch, requireDomain = false }) {
   assert.equal(config.projectId, 'urm-app');
   assert.equal(receipt.commit, config.uiCommit);
   assert.match(receipt.version, /^sites\/urm-app\/versions\/[a-zA-Z0-9_-]+$/);
@@ -278,7 +278,13 @@ export async function verifyClassicHosting({ api, config, receipt, request = fet
     const live = (await api(hosting + 'sites/urm-app/releases?pageSize=1')).releases[0];
     assert.equal(live.version?.name, receipt.version);
     assert.equal(live.version.status, 'FINALIZED');
-    assert.equal(live.type, 'DEPLOY');
+    // Hosting labels republishing an existing version ROLLBACK. Bind it to
+    // our journaled operation and exact release, including the second read.
+    if (live.type === 'ROLLBACK') {
+      assert.match(operationId ?? '', /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+      assert.equal(live.name, expectedRelease);
+      assert.equal(live.message, 'Controlled release ' + operationId);
+    } else assert.equal(live.type, 'DEPLOY');
     assert.match(live.name, /^sites\/urm-app\/releases\/[a-zA-Z0-9_-]+$/);
     return live.name;
   };
@@ -378,7 +384,7 @@ export async function publishClassic({ api, guard, save, read, operationId, from
     assert.equal(current.version.name, to.version);
     assert.equal(current.message, message);
     try {
-      const verified = await verifyClassicHosting({ api, config, receipt: to, request });
+      const verified = await verifyClassicHosting({ api, config, receipt: to, request, expectedRelease: current.name, operationId });
       assert.equal(verified.uiRollout, current.name);
       return verified;
     } catch (e) {
