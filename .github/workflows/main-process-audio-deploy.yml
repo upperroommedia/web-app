@@ -40,6 +40,8 @@ env:
 
 jobs:
   detect-changes:
+    # Initial ownership migration is serialized by production-cutover. Never race it on push.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.PRODUCTION_LEGACY_DEPLOY == 'enabled'
     runs-on: ubuntu-latest
     outputs:
       deploy_process_audio: ${{ steps.detect.outputs.deploy_process_audio }}

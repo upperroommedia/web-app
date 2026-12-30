@@ -1,0 +1,38 @@
+name: Production identity check
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  verify:
+    if: github.event.before == '8eeb35c90d6fb7214307a103c2529660fbc9adb5' && github.actor_id == '21961090'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: temporal-production
+    steps:
+      - uses: google-github-actions/auth@v3.0.0
+        with:
+          project_id: urm-app
+          workload_identity_provider: projects/747878690617/locations/global/workloadIdentityPools/urm-production-release/providers/github
+          service_account: urm-controlled-release@urm-app.iam.gserviceaccount.com
+          create_credentials_file: false
+          export_environment_variables: false
+          token_format: access_token
+          access_token_lifetime: 300s
+        id: auth
+      - name: Verify frozen traffic and candidate visibility without invoking services
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          read_resource() {
+            curl -fsS --max-time 30 -H "Authorization: Bearer $TOKEN" "$1"
+          }
+          read_resource 'https://firebaseapphosting.googleapis.com/v1/projects/747878690617/locations/us-central1/backends/web-prod/traffic' |
+            jq -e '.rolloutPolicy.disabled == true and .rolloutPolicy.codebaseBranch == "main" and (.current.splits | length) == 1 and .current.splits[0].percent == 100 and (.current.splits[0].build | endswith("/build-2026-12-27-001"))'
+          read_resource 'https://run.googleapis.com/v2/projects/urm-app/locations/us-central1/services/urm-http-router-9c97d6ad3c51' |
+            jq -e '(.invokerIamDisabled != true) and ([.template.containers[0].env[] | select(.name=="REQUEST_ENABLED").value] == ["false"])'
+          read_resource 'https://cloudtasks.googleapis.com/v2/projects/urm-app/locations/us-central1/queues/urm-follow-9c97d6ad3c51' |
+            jq -e '.state=="PAUSED"'
