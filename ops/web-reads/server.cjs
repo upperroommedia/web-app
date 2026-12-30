@@ -44,26 +44,26 @@ app.use((req, res, next) => {
   res.set('Cache-Control', 'private, no-store');
   next();
 });
-app.post('/api/reads/:name', express.json({ limit: '128kb', inflate: false }), (req, res, next) => {
-  const name = req.params.name;
-  const handler = routes.get(name);
-  if (!handler) return res.sendStatus(404);
-  const start = performance.now();
-  res.on('finish', () =>
-    console.info(
-      JSON.stringify({
-        event: 'read_finished',
-        name,
-        status: res.statusCode,
-        ms: Math.round(performance.now() - start),
-      })
-    )
-  );
-  if (!req.header('Authorization')) {
-    return res.status(401).json({ error: { status: 'UNAUTHENTICATED', message: 'Sign in first.' } });
-  }
-  return Promise.resolve(handler(req, res)).catch(next);
-});
+// Bind each trusted SDK handler at startup. Request data never selects a method.
+for (const [name, handler] of routes) {
+  app.post('/api/reads/' + name, express.json({ limit: '128kb', inflate: false }), (req, res, next) => {
+    const start = performance.now();
+    res.on('finish', () =>
+      console.info(
+        JSON.stringify({
+          event: 'read_finished',
+          name,
+          status: res.statusCode,
+          ms: Math.round(performance.now() - start),
+        })
+      )
+    );
+    if (!req.header('Authorization')) {
+      return res.status(401).json({ error: { status: 'UNAUTHENTICATED', message: 'Sign in first.' } });
+    }
+    return Promise.resolve(handler(req, res)).catch(next);
+  });
+}
 app.use((_req, res) => res.sendStatus(404));
 app.use((error, _req, res, next) => {
   if (res.headersSent) return next(error);

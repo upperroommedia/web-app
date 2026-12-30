@@ -67,7 +67,14 @@ test('isolated callable service preserves the Firebase and application authoriza
     await read(route, null, {}, 401);
   }
   await read('listusers', 'invalid', {}, 401);
-  for (const route of ['inspectProviderSandboxJob', 'createinvite', '__proto__', 'LISTUSERS'])
+  for (const route of [
+    'constructor',
+    'toString',
+    'inspectProviderSandboxJob',
+    'createinvite',
+    '__proto__',
+    'LISTUSERS',
+  ])
     await read(route, admin.token, {}, 404);
   for (const caller of [uploader, publisher]) {
     for (const route of ['listusers', 'listinvites']) {
