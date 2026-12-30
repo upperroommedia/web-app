@@ -421,7 +421,7 @@ await runWithCleanup(
           throw new Error('STAGING_MEDIA_SUCCESSOR_ARGUMENT_REQUIRED ' + flag);
         return value;
       }
-      const api = createReleaseApi({ getAccessToken: () => resources.credential.getAccessToken()
+      const api = createReleaseApi({ hostingProject: config.projectId, getAccessToken: () => resources.credential.getAccessToken()
         .then(({ access_token }) => access_token) });
       await verifyReleaseResourceIdentity(resourceBinding, api);
       if (action === 'observe-staging-media-supersession') {
@@ -566,7 +566,7 @@ await runWithCleanup(
               !verified.subject || verified.email !== operatorPrincipal.email)
             throw new Error('EXACT_STAGING_MEDIA_OPERATOR_TOKEN_REQUIRED');
         }
-        const api = createReleaseApi({ getAccessToken: stagingDiagnosticToken ? () => stagingDiagnosticToken : token });
+        const api = createReleaseApi({ hostingProject: config.projectId, getAccessToken: stagingDiagnosticToken ? () => stagingDiagnosticToken : token });
         const appApi = (path, method, body, beforeSend) =>
           api(`https://firebaseapphosting.googleapis.com/v1beta/${path}`, method, body, beforeSend);
         async function settleOperation(operation) {
