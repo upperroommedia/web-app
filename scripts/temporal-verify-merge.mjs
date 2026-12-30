@@ -14,7 +14,7 @@ const [match, ...others] = api('commits/' + head + '/pulls').filter(
 );
 assert(match && !others.length, 'Expected exactly one merged PR');
 const pr = api('pulls/' + match.number);
-const expectedBase = '8eeb35c90d6fb7214307a103c2529660fbc9adb5';
+const expectedBase = '6d0336a7efb3cfefdc75b471b09738ece432bfdb';
 const tree = (sha) => api('git/commits/' + sha).tree.sha;
 assert.match(pr.head.sha, /^[0-9a-f]{40}$/);
 verifyMerge({ event, head, base: expectedBase, tree: tree(head), sourceTree: tree(pr.head.sha), pr, actor: 21961090 });
