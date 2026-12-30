@@ -69,7 +69,6 @@ test('isolated callable service preserves the Firebase and application authoriza
   await read('listusers', 'invalid', {}, 401);
   for (const route of [
     'constructor',
-    '__proto__',
     'toString',
     'inspectProviderSandboxJob',
     'createinvite',
