@@ -131,3 +131,49 @@ bindings before changing traffic. The router build owns these queues through
 worker rollovers. Search confirmations can hold requests for minutes, so
 search backoff must never delay media, publishing, or control work. Leave
 the shared queue available for in-flight tasks and rollback. Keep the observer queue separate. Production preparation leaves all queues paused and empty. Verify private OIDC invocation, deadline delivery and scheduler authentication before opening admission. Never install simulator review or settlement triggers in production.
+
+### Initial production handoff
+
+Use the release controller from the same reviewed checkout as the runtime.
+Run `node scripts/rehearse-request-bootstrap.mjs` and both routing drills first.
+The bootstrap drill runs the real bundle workflow on a temporary local Temporal
+server with synthetic activities. It neither touches production nor proves that
+provider credentials work.
+
+The release descriptor binds `requestSnapshot` and `requestSnapshotSHA256`.
+The file contains the existing disabled preflight object under `snapshot`,
+numeric secret versions as strings under `versions`, and `classic`. Pin the
+production site’s previous live version in `classic.previousVersion`. Pin the
+Vite preview and a read-only maintenance page under `classic` and
+`classic.maintenance` respectively. Each has a commit, a full version resource
+name and the SHA-256 of its uncompressed index.html under `indexSHA256`.
+Keep both versions available through recovery. Check the preview responses on
+all four paths. Include the snapshot digest in the human-reviewed promotion
+report. Any changed worker build or preview needs fresh evidence.
+
+Before freeze verify the IAM bindings, all disabled revisions and queues, and
+the fallback website. Preserve the existing legacy grace and drain. During
+workers-ready, the controller holds the operation lock, registers empty queues,
+journals each service revision before sending, then sets all six native routes
+with conflict tokens. Resume an interrupted operation using its original ID.
+An ambiguous attempt with no matching live target needs operator investigation.
+Do not remove the journal or create a second operation to retry a write.
+
+After ownership and backend verification, bootstrap-bundles sends two bounded
+authenticated POST requests. Only the pinned controls and orchestration
+services can accept /bootstrap. The request contains no job selection. Each
+activity checks the operation and matches the release-derived job and workflow.
+The normal dispatcher and normal wake paths stay closed. A paused bootstrap
+has a 15-minute authority window and never installs a polling schedule.
+
+After verifying the new Hosting version on web.app, migrate the custom domain.
+Check the production wake triggers, nine running queues, dispatcher recovery,
+Moses wake, offline recovery, search and zero minimums before the read-only
+smoke. Record these checks against the current control revision and exact
+snapshot digest. The open action atomically binds the Moses route and completes
+the request release. Keep App Hosting automatic rollouts disabled.
+
+For an incident after promotion use pause, rollback-ui, restore-reviewed-ui
+and a new read-only smoke before open. Rollback publishes the reviewed
+maintenance page while preserving Temporal ownership and existing workflow
+histories. Do not direct old mutations to the legacy backend after migration.
