@@ -1,11 +1,17 @@
-# Staging page performance
+# Page performance
+
+## Production
+
+[Firebase Performance](https://console.firebase.google.com/project/urm-app/performance) receives custom browser traces after deployment of the instrumented web build. [Page dependencies and cold starts](https://console.cloud.google.com/monitoring/dashboards/builder/eac4d3b0-39b5-48b0-b370-9fd9b90b2da0?project=urm-app) covers the current web backend, web reads and catalog functions. [Worker health and publishing](https://console.cloud.google.com/monitoring/dashboards/builder/b328ba1d-d63c-496d-be99-8e508615106f?project=urm-app) includes worker requests, startup, instance counts and logs. Publishing panels require live Temporal activity. An empty chart alone cannot confirm success or zero instances.
+
+## Staging
 
 [Firebase Performance](https://console.firebase.google.com/project/urm-app-staging/performance) shows browser traces.
 [Cloud Monitoring](https://console.cloud.google.com/monitoring/dashboards/builder/55e8a92e-7ad3-48e4-a146-a143e23ca057?project=urm-app-staging) shows the backend services used by these pages. The charts use built-in Cloud Run metrics in five-minute windows. No synthetic probes or minimum instances are needed. A missing startup sample means no startup was observed in the window. HTTP preflights count as requests.
 
 ## Browser
 
-Use the Firebase custom traces tab. Compare the same navigation type and outcome. For an individual reproduction, filter the browser console at verbose level for `[urm-perf]` or inspect marks prefixed with `urm_` in the Performance panel. Local marks work when telemetry is blocked. Automatic Firebase network logging is disabled. The staging build loads Firebase Performance asynchronously after a milestone and records that elapsed time. The site does not send custom labels containing user details, content, form values, IDs or URLs. Firebase's SDK uses installation identifiers and browser metadata. Avoid using real account details in diagnostic reports.
+Use the Firebase custom traces tab. Compare the same navigation type and outcome. For an individual reproduction, on staging filter the browser console at verbose level for `[urm-perf]` or inspect marks prefixed with `urm_` in the Performance panel. Local marks work when telemetry is blocked. Automatic Firebase network logging is disabled. Both builds load Firebase Performance asynchronously after a milestone and record that elapsed time. The site does not send custom labels containing user details, content, form values, IDs or URLs. Firebase's SDK uses installation identifiers and browser metadata. Avoid using real account details in diagnostic reports.
 
 | Trace | Meaning |
 |---|---|
