@@ -82,7 +82,11 @@ export const throwErrorOnSpecificStderr = (stderrLine: string) => {
   }
 };
 
-const trimTrailingPunctuation = (value: string): string => value.replace(/[),.;]+$/u, '');
+const trimTrailingPunctuation = (value: string): string => {
+  let end = value.length;
+  while (end > 0 && '),.;'.includes(value.charAt(end - 1))) end--;
+  return value.slice(0, end);
+};
 
 const extractYouTubeVideoIdFromUrl = (value: string): string | null => {
   try {

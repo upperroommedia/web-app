@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { getAudioSource, validateAddIntroOutroData } from '../src/utils';
+import { normalizeYouTubeUrl, getAudioSource, validateAddIntroOutroData } from '../src/utils';
 import type { ProcessAudioInputType } from '../src/types';
 
 const payload: ProcessAudioInputType = {
@@ -23,3 +23,7 @@ assert.equal(
   }).source,
   'https://www.youtube.com/watch?v=nWY8KnvYlLQ'
 );
+
+const url = 'https://youtu.be/axvWJfDgsi4';
+assert.equal(normalizeYouTubeUrl(url + '),.;'.repeat(25000)), 'https://www.youtube.com/watch?v=axvWJfDgsi4');
+assert.equal(normalizeYouTubeUrl(url + ')'.repeat(100000) + 'x'), null);
