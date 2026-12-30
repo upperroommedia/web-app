@@ -128,12 +128,28 @@ class Graph {
     const docs = (await this.reader.collection(path)).sort((a, b) => a.path.localeCompare(b.path));
     for (const doc of docs) {
       if (doc.path !== `${path}/${doc.id}` || !identifier(doc.id)) invalid('PROVIDER_MUTATION_CANONICAL_SCOPE_INVALID');
-      // Sermon mirroring may refresh the copied edit clock after another
-      // publisher releases a list. A timestamp alone changes no list edge.
-      // Keep every other field, query membership and the full canonical list.
+      // A sermon listener may mirror the edit clock and aggregate publication
+      // result after a different writer releases this list. The physical row
+      // receipt (uploadStatus), placement, media identity and order stay sealed.
       if (destinationMirror) {
         const evidence = { ...doc.data };
         delete evidence.editedAtMillis;
+        const receipt = object(evidence.uploadStatus);
+        const status = object(evidence.status);
+        if (
+          evidence.id === doc.id &&
+          evidence.type === undefined &&
+          typeof evidence.subsplashId === 'string' &&
+          evidence.subsplashId.length > 0 &&
+          receipt.status === 'UPLOADED' &&
+          typeof receipt.listItemId === 'string' &&
+          receipt.listItemId.length > 0 &&
+          (status.subsplash === 'NOT_UPLOADED' || status.subsplash === 'UPLOADED')
+        ) {
+          const copy = { ...status };
+          copy.subsplash = 'UPLOADED';
+          evidence.status = copy;
+        }
         this.evidence.set(doc.path, evidence);
       } else this.evidence.set(doc.path, doc.data);
     }

@@ -28,6 +28,7 @@
   "compileOnSave": true,
   "include": [
     "src/index.ts",
+    "src/handlers.ts",
     "../functions/src/**/*.ts",
     "../packages/shared/**/*.ts",
     "../packages/contracts/**/*.ts"

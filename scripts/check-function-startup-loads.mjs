@@ -8,9 +8,20 @@ const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '..');
 const require = createRequire(import.meta.url);
 
+const identityTargets = ['setuserroleoncreate', 'setuserroleonsignin'];
 const targets = [
+  ...identityTargets.map((name) => ({
+    name,
+    entry: 'functions-core/lib/functions-core/src/index.js',
+    requiredExports: [name],
+    disallow: ['@sentry/node', '@temporalio/client', 'sharp', 'algoliasearch', '@google-cloud/firestore'],
+  })),
   {
     name: 'core',
+    requiredExports: [
+      ...identityTargets, 'getlistoverflowchain', 'getlistpublisheddrift', 'backfillsermonsubsplashstatus',
+      'createholyweekbundle', 'holyweeklistonwrite', 'marklistoverflowlink', 'reorderlistitems', 'resolvelistpublisheddrift',
+    ],
     entry: 'functions-core/lib/functions-core/src/index.js',
     disallow: [
       'firebase',
@@ -77,6 +88,8 @@ for (const target of targets) {
     continue;
   }
   if (target.name !== selectedTarget) continue;
+  if (identityTargets.includes(target.name)) process.env.FUNCTION_TARGET = target.name;
+  else delete process.env.FUNCTION_TARGET;
   const entryPath = path.join(repoRoot, target.entry);
   let entry;
   try {
