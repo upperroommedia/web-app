@@ -10,6 +10,10 @@ export interface JobSnapshot {
 }
 /** Seconds of running, visible time before a known status is shown as unconfirmed. */
 export const RECHECK_SECONDS = 10;
+/** Seconds of visible silence before the server is asked whether it can still be reached. */
+export const QUIET_SECONDS = 20;
+/** The same after returning or a network change: a connection that just came back can go again. */
+const SETTLING_SECONDS = 5;
 type Freshness = Pick<JobSnapshot, 'stale' | 'rechecking' | 'error'>;
 /** A combined view is only rechecking if every stale part of it is. */
 export function combineFreshness(...parts: Freshness[]): Freshness {
@@ -34,11 +38,84 @@ export class JobRegistry {
       snapshot: JobSnapshot;
       listeners: Set<() => void>;
       stop?: () => void;
+      /** Whether the source's latest answer came from the server. */
+      confirmed?: boolean;
       release?: ReturnType<typeof setTimeout>;
       recheck?: ReturnType<typeof setInterval>;
       selections: Map<string, JobSnapshot>;
     }
   >();
+  /** Set while anything is shown. */
+  private stopWatching?: () => void;
+
+  /** Resolves once the server has answered over the same connection as the sources. */
+  ask?: () => Promise<unknown>;
+
+  /**
+   * A source that has nothing new to report is silent, and so is one whose connection died:
+   * Firestore may take minutes to notice, and the browser does not always say so. Ask the server
+   * after a silence, on returning to the page and when the network changes. Without an answer,
+   * no status is shown as current for longer than RECHECK_SECONDS.
+   */
+  private watch(ask: () => Promise<unknown>): () => void {
+    let quiet = 0;
+    let unanswered = 0;
+    let checking = false;
+    let asked = false;
+    let settling = false;
+    const answered = () => {
+      quiet = settling ? QUIET_SECONDS - SETTLING_SECONDS : 0;
+      settling = false;
+      unanswered = 0;
+      checking = false;
+      this.entries.forEach((entry) => {
+        if (!entry.confirmed || !entry.snapshot.stale || entry.snapshot.error) return;
+        entry.snapshot = { ...entry.snapshot, stale: false };
+        entry.listeners.forEach((notify) => notify());
+      });
+    };
+    const check = () => {
+      checking = true;
+      if (asked) return;
+      asked = true;
+      ask()
+        .then(answered, () => undefined) // Asked again on the next tick.
+        .finally(() => (asked = false));
+    };
+    const timer = setInterval(() => {
+      // Ticks, not clock time, for the same reason as below.
+      if (globalThis.document?.visibilityState === 'hidden') return;
+      if (!checking) {
+        if (++quiet >= QUIET_SECONDS) check();
+        return;
+      }
+      check();
+      if (++unanswered !== RECHECK_SECONDS) return;
+      this.entries.forEach((entry) => {
+        clearInterval(entry.recheck);
+        entry.recheck = undefined;
+        if (entry.snapshot.loading || (entry.snapshot.stale && !entry.snapshot.rechecking)) return;
+        entry.snapshot = { ...entry.snapshot, stale: true, rechecking: false };
+        entry.listeners.forEach((notify) => notify());
+      });
+    }, 1000);
+    const onChange = () => {
+      settling = true;
+      check();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') onChange();
+    };
+    globalThis.window?.addEventListener('online', onChange);
+    globalThis.window?.addEventListener('offline', onChange);
+    globalThis.document?.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      globalThis.window?.removeEventListener('online', onChange);
+      globalThis.window?.removeEventListener('offline', onChange);
+      globalThis.document?.removeEventListener('visibilitychange', onVisible);
+    };
+  }
 
   snapshot(key: string): JobSnapshot {
     return this.entries.get(key)?.snapshot ?? INITIAL;
@@ -86,6 +163,7 @@ export class JobRegistry {
       entry = { snapshot: INITIAL, listeners: new Set(), selections: new Map() };
       this.entries.set(key, entry);
     }
+    if (this.ask) this.stopWatching ??= this.watch(this.ask);
     if (entry.release) clearTimeout(entry.release);
     entry.listeners.add(listener);
     if (!entry.stop) {
@@ -106,6 +184,7 @@ export class JobRegistry {
             const next = preserveWindow ? match : job;
             return prior.revision >= next.revision ? prior : next;
           });
+          current.confirmed = !fromCache;
           if (!fromCache) {
             confirmed = true;
             clearInterval(current.recheck);
@@ -148,13 +227,20 @@ export class JobRegistry {
             entry!.stop?.();
             clearInterval(entry!.recheck);
             this.entries.delete(key);
+            if (!this.entries.size) this.unwatch();
           }
         }, 0);
       }
     };
   }
 
+  private unwatch(): void {
+    this.stopWatching?.();
+    this.stopWatching = undefined;
+  }
+
   clear(): void {
+    this.unwatch();
     this.entries.forEach((entry) => {
       if (entry.release) clearTimeout(entry.release);
       clearInterval(entry.recheck);

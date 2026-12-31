@@ -1,4 +1,10 @@
-import { combineFreshness, JobRegistry, RECHECK_SECONDS, type JobObserver } from '../../context/jobs/jobRegistry';
+import {
+  combineFreshness,
+  JobRegistry,
+  QUIET_SECONDS,
+  RECHECK_SECONDS,
+  type JobObserver,
+} from '../../context/jobs/jobRegistry';
 import type { DurableJob } from '@upperroom/contracts/temporal';
 import { sermonStatusType } from '../../types/SermonTypes';
 import { getSermonProcessing } from '../../utils/sermonProcessing';
@@ -190,6 +196,98 @@ describe('shared durable job observations', () => {
       expect(combineFreshness(rechecking, unknown)).toEqual(unknown);
       expect(combineFreshness(rechecking, { ...unknown, error: 'denied' })).toEqual({ ...unknown, error: 'denied' });
       expect(combineFreshness(confirmed, confirmed)).toEqual(confirmed);
+    });
+  });
+
+  describe('a connection that dies without a word', () => {
+    const watched = async (ask: () => Promise<unknown>) => {
+      const registry = new JobRegistry();
+      registry.ask = ask;
+      let next!: JobObserver;
+      const release = registry.subscribe(
+        'uid:scope',
+        (observer) => {
+          next = observer;
+          return () => undefined;
+        },
+        jest.fn()
+      );
+      next([job(1)], false);
+      return { registry, release, next, state: () => registry.snapshot('uid:scope') };
+    };
+    const network = new EventTarget();
+    const page = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    beforeEach(() => {
+      page.visibilityState = 'visible';
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: network });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: page });
+    });
+    afterEach(() => {
+      delete (globalThis as { window?: unknown }).window;
+      delete (globalThis as { document?: unknown }).document;
+    });
+    const seconds = (count: number) => jest.advanceTimersByTimeAsync(count * 1000);
+
+    it('stops an old status being shown as current, and recovers with it', async () => {
+      let answer = () => undefined as void;
+      const ask = jest.fn(() => new Promise<void>((resolve) => (answer = resolve)));
+      const { state, release } = await watched(ask);
+      await seconds(QUIET_SECONDS + RECHECK_SECONDS - 1);
+      expect(ask).toHaveBeenCalledTimes(1);
+      expect(state().stale).toBe(false);
+      await seconds(1);
+      expect(state()).toMatchObject({ stale: true, rechecking: false });
+      expect(state().jobs).toHaveLength(1);
+      answer();
+      await seconds(0);
+      expect(state().stale).toBe(false);
+      release();
+      await seconds(QUIET_SECONDS * 2);
+      expect(ask).toHaveBeenCalledTimes(1);
+    });
+    it('asks at once when the network changes, and again after each refusal', async () => {
+      const ask = jest.fn().mockRejectedValue(new Error('unavailable'));
+      const { state, next } = await watched(ask);
+      network.dispatchEvent(new Event('offline'));
+      // Firestore noticing later does not start another wait.
+      await seconds(RECHECK_SECONDS - 2);
+      next([], true);
+      expect(state()).toMatchObject({ stale: true, rechecking: true });
+      await seconds(2);
+      expect(state()).toMatchObject({ stale: true, rechecking: false });
+      ask.mockResolvedValue(undefined);
+      await seconds(1);
+      // The connection is back, but this source has not confirmed anything over it yet.
+      expect(state().stale).toBe(true);
+      next([job(2)], false);
+      expect(state().stale).toBe(false);
+    });
+    it('asks again soon after the connection came back', async () => {
+      const ask = jest.fn().mockResolvedValueOnce(undefined).mockRejectedValue(new Error('unavailable'));
+      const { state } = await watched(ask);
+      network.dispatchEvent(new Event('online'));
+      await seconds(14);
+      expect(state().stale).toBe(false);
+      await seconds(1);
+      expect(state()).toMatchObject({ stale: true, rechecking: false });
+    });
+    it('changes nothing while the server answers', async () => {
+      const ask = jest.fn().mockResolvedValue(undefined);
+      const { state } = await watched(ask);
+      const before = state();
+      await seconds(QUIET_SECONDS * 4);
+      expect(ask.mock.calls.length).toBeGreaterThan(2);
+      expect(state()).toBe(before);
+    });
+    it('does not ask from a page nobody sees', async () => {
+      page.visibilityState = 'hidden';
+      const ask = jest.fn().mockResolvedValue(undefined);
+      await watched(ask);
+      await seconds(600);
+      expect(ask).not.toHaveBeenCalled();
+      page.visibilityState = 'visible';
+      page.dispatchEvent(new Event('visibilitychange'));
+      expect(ask).toHaveBeenCalledTimes(1);
     });
   });
 });

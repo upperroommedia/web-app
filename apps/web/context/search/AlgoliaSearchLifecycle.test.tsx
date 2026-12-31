@@ -371,3 +371,26 @@ test('reports refused access, but not a network failure, so only a refusal hides
   await settle();
   expect(render().accessDenied).toBe(false);
 });
+
+test('a failed request waits, unless a person retries or the connection returns', async () => {
+  mockGenerate.mockRejectedValue(Object.assign(new Error('offline'), { code: 'functions/unavailable' }));
+  await settle();
+  const before = mockGenerate.mock.calls.length;
+  render().resume();
+  await settle();
+  expect(mockGenerate).toHaveBeenCalledTimes(before);
+  render().resume(true);
+  await settle();
+  expect(mockGenerate).toHaveBeenCalledTimes(before + 1);
+  window.dispatchEvent(new Event('online'));
+  await settle();
+  expect(mockGenerate).toHaveBeenCalledTimes(before + 2);
+  // A working key is not renewed early by either.
+  mockGenerate.mockResolvedValue(credentials());
+  render().resume(true);
+  await settle();
+  window.dispatchEvent(new Event('online'));
+  render().resume(true);
+  await settle();
+  expect(mockGenerate).toHaveBeenCalledTimes(before + 3);
+});

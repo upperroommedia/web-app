@@ -22,7 +22,6 @@ import CustomRefinementList from './algoliaComponents/CustomRefinementList';
 import useAuth from '../context/user/UserContext';
 import Typography from '@mui/material/Typography';
 import List from '@mui/material/List';
-import Alert from '@mui/material/Alert';
 import IconButton from '@mui/material/IconButton';
 import FilterIcon from '@mui/icons-material/FilterAlt';
 import AnimateHeight from 'react-animate-height';
@@ -176,11 +175,6 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
     <>
       {!closed ? (
         <>
-          {searchClientError && !searchClient && (
-            <Alert severity="warning" sx={{ mb: 1 }}>
-              Search could not reconnect. The sermons below still update. {searchClientError}
-            </Alert>
-          )}
           {!started && <StartingList hiddenSermonIds={hiddenSermonIds} />}
           <InstantSearch
             key={scope}
@@ -220,7 +214,14 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
                 minWidth={0}
                 columnGap={{ lg: 1 }}
               >
-                <SearchResultSermonList gridArea="results" hiddenSermonIds={hiddenSermonIds} refreshKey={refreshKey} />
+                <SearchResultSermonList
+                  gridArea="results"
+                  hiddenSermonIds={hiddenSermonIds}
+                  refreshKey={refreshKey}
+                  authorized={Boolean(searchClient)}
+                  searchError={searchClient ? null : searchClientError}
+                  onRetry={resume}
+                />
                 {useMobileFilters ? <MobileFilterDrawer show={showFilters} /> : <AdminSermonFilters />}
               </Box>
               <CustomPagination onNavigate={returnToStart} />
@@ -242,7 +243,7 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
           {searchClientError ? (
             <Typography color="error">{searchClientError}</Typography>
           ) : (
-            <Button onClick={resume}>Resume search</Button>
+            <Button onClick={() => resume(true)}>Resume search</Button>
           )}
         </Stack>
       )}

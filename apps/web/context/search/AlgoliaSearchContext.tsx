@@ -19,7 +19,8 @@ type SearchClient = Pick<LiteClient, 'search' | 'clearCache'>;
 
 type AlgoliaSearchContextValue = {
   subscribe: () => () => void;
-  resume: () => void;
+  /** `now` skips the pause after a failed request. Only for a person's own retry. */
+  resume: (now?: boolean) => void;
   appId: string | null;
   searchClient: SearchClient | null;
   sharedSearchClient: SearchClient | null;
@@ -93,8 +94,8 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
   const [sermonSearchRevision, setSermonSearchRevision] = useState(0);
   const [consumers, setConsumers] = useState(0);
   const requested = consumers > 0;
-  const resumeRequest = useRef<(() => void) | undefined>(undefined);
-  const resume = useCallback(() => resumeRequest.current?.(), []);
+  const resumeRequest = useRef<((now?: boolean) => void) | undefined>(undefined);
+  const resume = useCallback((now?: boolean) => resumeRequest.current?.(now), []);
   const ownerUid = user?.uid;
   const ownerRole = user?.role;
   const allowed = Boolean(user?.canUpload());
@@ -133,6 +134,7 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
     let firstRequest = true;
     let due = true;
     let pending = false;
+    let failed = false;
     let lastInput = -Infinity;
     const schedule = (delay: number) => {
       clearTimeout(refreshTimer);
@@ -188,6 +190,7 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
             if (authorization.current === result) authorization.current = null;
           }, result.expiresAt - Date.now());
         }
+        failed = false;
         setAccessDenied(false);
         phase('search_key');
         const module = await vendor;
@@ -218,6 +221,7 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
         schedule(Math.max(1000, result.expiresAt - Date.now() - 60_000));
       } catch (error) {
         if (!cancelled) {
+          failed = true;
           clearTimeout(expiryTimer.current);
           authorization.current = null;
           setCredentials(null);
@@ -236,17 +240,23 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
       lastInput = Date.now();
       if (due) void init();
     };
+    const retry = () => {
+      if (failed) due = true;
+      onActivity();
+    };
     // A screen reader can activate the resume button without a pointer or key event.
-    resumeRequest.current = onActivity;
+    resumeRequest.current = (now) => (now ? retry() : onActivity());
     const events = ['focus', 'pointerdown', 'keydown', 'wheel'] as const;
     for (const event of events) window.addEventListener(event, onActivity, { passive: true });
     document.addEventListener('visibilitychange', onActivity);
+    window.addEventListener('online', retry);
     return () => {
       cancelled = true;
       resumeRequest.current = undefined;
       clearTimeout(refreshTimer);
       for (const event of events) window.removeEventListener(event, onActivity);
       document.removeEventListener('visibilitychange', onActivity);
+      window.removeEventListener('online', retry);
     };
   }, [appId, ownerUid, ownerRole, allowed, requested]);
 

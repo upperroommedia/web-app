@@ -9,6 +9,7 @@ import firestore, {
   collection,
   doc,
   documentId,
+  getDocFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -17,12 +18,22 @@ import firestore, {
   startAfter,
 } from '../firebase/firestore';
 import firebase from '../firebase/firebase';
+import auth from '../firebase/auth';
 import useAuth from '../context/user/UserContext';
 import { ACTIVITY_PAGE_SIZE, buildJobPage, compareJobCreationDescending, type JobPageCursor } from '../utils/jobPaging';
 import { combineFreshness, jobRegistry, type JobSnapshot, type JobSource } from '../context/jobs/jobRegistry';
 
 const EMPTY: JobSnapshot = { jobs: [], loading: false, stale: true, rechecking: false, error: null };
 const JOB_COLLECTION = 'durableJobs';
+// The viewer's own record: always readable, and nothing here listens to it, so the answer
+// cannot come from an open listener. A refusal is an answer too; listeners report their own.
+jobRegistry.ask = async () => {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  await getDocFromServer(doc(firestore, 'users', uid)).catch((error: { code?: string }) => {
+    if (error.code !== 'permission-denied') throw error;
+  });
+};
 const ACTIVE_STATES = [
   'awaiting_source',
   'queued',
