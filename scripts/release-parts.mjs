@@ -13,8 +13,7 @@ const environments = {
     hostingSite: 'urm-app-staging',
     bucket: 'urm-app-staging.firebasestorage.app',
     webTarget: 'staging',
-    // Search is released on staging only inside a controlled release.
-    held: ['workers', 'search'],
+    held: ['workers'],
   },
   production: {
     project: 'urm-app',
@@ -50,13 +49,15 @@ export const parts = [
   { id: 'storage', name: 'Storage rules and CORS', paths: [/^storage\.rules$/, /^config\/storage-cors\//, backendTooling], rollback: false },
   {
     // Released by scripts/temporal-worker-succession.mjs. The image is built from this source.
+    // A test compares these paths with the files that the compiler reads.
     id: 'workers',
     name: 'Temporal workers',
     paths: [
       /^apps\/(temporal-worker|process-audio)\//,
       /^functions\/(src\/|package\.json$|tsconfig)/,
+      /^functions-media\/src\/temporal\//,
       /^function-kits\/(firestore-send-email|firestore-algolia-search)\/(src\/|package(-lock)?\.json$|tsconfig)/,
-      /^ops\/temporal\/request-workers\/(service|router)\.cjs$/,
+      /^ops\/temporal\/request-workers\/((service|router|resources)\.cjs|production\.mjs)$/,
       /^scripts\/(build-temporal-workflows|check-temporal-history-runtime)\.mjs$/,
       packages,
       workspace,
@@ -165,6 +166,8 @@ export function repository(cwd = process.cwd()) {
         throw error;
       }
     },
+    /** The files that one merge into main changed. */
+    merged: (commit) => git('diff', '--name-only', '--no-renames', '-z', commit + '^1', commit, '--').split('\0').filter(Boolean),
     commits(from, to) {
       return git('log', '--first-parent', '--format=%H%x09%s', from + '..' + to).split('\n').filter(Boolean).map((line) => {
         const [commit, ...subject] = line.split('\t');
@@ -178,29 +181,118 @@ export function repository(cwd = process.cwd()) {
 export const liveCommits = (live) =>
   Object.fromEntries(parts.map((p) => [p.id, live[p.id] && !live[p.id].problem && COMMIT.test(live[p.id].commit ?? '') ? live[p.id].commit : null]));
 
-/** Compare what runs in each part with one commit. `live` maps a part to { commit, problem }.
- * `attempted` is the last commit released there, for parts that cannot name their own. */
-export function planParts({ environment, target, live, repo, attempted, force = false, search = false }) {
+/** The merges between two commits, in either direction, that changed a part. */
+const mergesOf = (environment, definition, repo, from, to) =>
+  [...repo.commits(from, to), ...repo.commits(to, from)].filter((c) => relevant(environment, definition, repo.merged(c.commit)).length);
+const named = (merges) => merges.map((m) => `"${m.subject}" (${m.commit.slice(0, 8)})`).join(', ');
+const searchCode = /search|algolia/i;
+const indexContent = /(^|\/)(staging-search\.json|records\.ts|config-[^/]+\/\.env\.[^/]+)$/;
+
+/** Search sends work that the search worker must understand, so it never goes first. */
+function searchWaits({ environment, target, repo, search, workers }) {
+  if (!workers.live || !workers.known) return 'the live worker build is not known';
+  if (workers.files.some((f) => searchCode.test(f))) return 'it needs a worker build that is not live yet';
+  if (!search.known) return workers.files.length ? 'it may need a worker build that is not live yet' : undefined;
+  const pending = new Set(mergesOf(environment, part('workers'), repo, workers.live, target).map((m) => m.commit));
+  const shared = workers.files.length ? mergesOf(environment, part('search'), repo, search.live, target).filter((m) => pending.has(m.commit)) : [];
+  return shared.length ? `it needs the worker change in ${named(shared)}` : undefined;
+}
+
+/** Compare what runs in each part with one commit. `live` maps a part to { commit, problem }, and
+ * for search also `blocked`. `attempted` is the last commit released there, for parts that cannot
+ * name their own. Actions: none, deploy, held (released elsewhere) and waiting. */
+export function planParts({ environment, target, live, repo, attempted, force = false }) {
   if (!COMMIT.test(target)) throw new Error('A release needs one full commit');
-  return parts.map((definition) => {
+  const plan = parts.map((definition) => {
     const { commit = null, problem } = live[definition.id] ?? {};
-    const entry = { id: definition.id, name: definition.name, live: commit, action: 'none', reason: 'unchanged', files: [] };
+    const entry = { id: definition.id, name: definition.name, live: commit, action: 'none', reason: 'unchanged', files: [], known: true };
     const files = commit && !problem ? repo.changed(commit, target) : undefined;
+    const held = environment.held.includes(definition.id);
     if (!files) {
+      entry.known = false;
       entry.reason = problem ?? (commit ? 'the live commit cannot be read' : 'no live commit is recorded');
       entry.backwards = Boolean(attempted) && !(repo.available(attempted) && repo.isAncestor(attempted, target));
     } else {
       entry.files = relevant(environment, definition, files);
-      entry.reason = entry.files.length ? 'changed since the live commit' : force ? 'redeployed on request' : 'unchanged';
-      if (!entry.files.length && !force) return entry;
+      // Asking for a full redeployment does not make a separately released part out of date.
+      if (!entry.files.length && (!force || held)) return entry;
+      entry.reason = entry.files.length ? 'changed since the live commit' : 'redeployed on request';
       entry.backwards = entry.files.length > 0 && !repo.isAncestor(commit, target);
     }
-    const held = environment.held.includes(definition.id) || (definition.id === 'search' && !search);
-    // Asking for a full redeployment does not make a separately released part out of date.
-    if (held && files && !entry.files.length) return { ...entry, reason: 'unchanged' };
     entry.action = held ? 'held' : 'deploy';
     return entry;
   });
+  const search = plan.find((p) => p.id === 'search');
+  if (search.action === 'deploy') {
+    const waits = live.search?.blocked ?? searchWaits({ environment, target, repo, search, workers: plan.find((p) => p.id === 'workers') });
+    if (waits) Object.assign(search, { action: 'waiting', reason: waits });
+    else if (search.files.some((f) => indexContent.test(f))) search.reason += '. Index contents may differ, so an operator should compare and rebuild it';
+  }
+  return plan;
+}
+
+/** What production would get, and every reason it may not. Production may only run a combination
+ * of versions that staging ran together. `staging` is what staging ran with `target`. A part that
+ * staging had not brought to `target` is left out: production must already run it the way staging
+ * did, and no merge that is released may also have changed it. */
+export function planRelease({ target, live, staging, repo, attempted, allowRollback = false }) {
+  const environment = releaseEnvironment('production');
+  const staged = releaseEnvironment('staging');
+  const plan = planParts({ environment, target, live, repo, attempted });
+  const refusals = [];
+  for (const p of plan) {
+    const definition = part(p.id);
+    const ran = staging[p.id];
+    const behind = COMMIT.test(ran ?? '') ? repo.changed(ran, target) : undefined;
+    if (!behind) {
+      refusals.push(`${p.name}: it is not known which version staging ran.`);
+      continue;
+    }
+    if (relevant(staged, definition, behind).length && !repo.isAncestor(ran, target)) {
+      refusals.push(`${p.name}: staging ran ${ran.slice(0, 8)}, which is not part of this commit.`);
+      continue;
+    }
+    // Compared by content: another commit with the same files for this part is the same version.
+    const apart = p.known ? repo.changed(p.live, ran) : undefined;
+    const same = Boolean(apart) && !relevant(environment, definition, apart).length;
+    // Production's own search settings never reach staging, so they can wait there without being behind.
+    if (!relevant(staged, definition, behind).length && !(same && p.action === 'waiting')) {
+      if (p.action === 'held' && p.backwards) refusals.push(`${p.name}: production runs a newer build than staging ran this commit with.`);
+      else if (p.action === 'held')
+        refusals.push(
+          `${p.name}: ${p.reason}. Staging ran this commit with a newer build than production has. ` +
+            'Release them first with scripts/temporal-worker-succession.mjs. If that is done, update the record: ' +
+            'node scripts/release-deploy.mjs status --environment production --record'
+        );
+      if (p.action === 'waiting') refusals.push(`${p.name}: ${p.reason}.`);
+      continue;
+    }
+    if (!apart) refusals.push(`${p.name}: ${p.reason}, and staging ran an older version than this commit.`);
+    else if (!same)
+      refusals.push(`${p.name}: production runs ${p.live.slice(0, 8)}, but staging ran this commit with ${ran.slice(0, 8)}. Staging never ran this combination.`);
+    else if (p.action !== 'none') {
+      const merges = mergesOf(environment, definition, repo, ran, target);
+      Object.assign(p, { action: 'left', left: merges, reason: 'staging does not run the newer version yet' });
+    }
+  }
+  const left = plan.filter((p) => p.action === 'left');
+  for (const p of plan.filter((q) => q.action === 'deploy')) {
+    if (left.length && !p.known) {
+      refusals.push(`${p.name}: ${p.reason}, so it cannot be shown to be independent of ${left.map((l) => l.name).join(' and ')}.`);
+      continue;
+    }
+    for (const l of left) {
+      const both = mergesOf(environment, part(p.id), repo, p.live, target).filter((m) => l.left.some((n) => n.commit === m.commit));
+      if (both.length) refusals.push(`${p.name}: ${named(both)} also changed ${l.name}, which staging does not run yet.`);
+    }
+  }
+  for (const p of plan) {
+    if (p.action !== 'deploy' || !p.backwards) continue;
+    if (!part(p.id).rollback)
+      refusals.push(`${p.name}: going back is not safe. Revert the change on main and release that commit.`);
+    else if (!allowRollback) refusals.push(`${p.name}: production runs a commit that is not part of this one. Allow a rollback to continue.`);
+  }
+  return { plan, refusals };
 }
 
 /** Newer code calls older rules when going back, so the browser moves first. */
@@ -209,24 +301,6 @@ export const deploymentOrder = (plan) => {
   return deploy.some((p) => p.backwards) ? deploy.reverse() : deploy;
 };
 
-/** Every reason a production release may not start. An empty list means it may. */
-export function productionRefusals(plan, { allowRollback = false } = {}) {
-  const refusals = [];
-  for (const p of plan) {
-    if (p.action === 'held')
-      refusals.push(
-        p.id === 'workers'
-          ? `Temporal workers: ${p.reason}. Release them first with scripts/temporal-worker-succession.mjs. ` +
-              'If that is done, update the record: node scripts/release-deploy.mjs status --environment production --record'
-          : `${p.name}: ${p.reason}. Start again with "include search" once the workers support it.`
-      );
-    if (p.action !== 'deploy' || !p.backwards) continue;
-    if (!part(p.id).rollback)
-      refusals.push(`${p.name}: going back is not safe. Revert the change on main and release that commit.`);
-    else if (!allowRollback) refusals.push(`${p.name}: production runs a commit that is not part of this one. Allow a rollback to continue.`);
-  }
-  return refusals;
-}
 export function unmanagedChanges(files) {
   return unmanaged.map((u) => ({ ...u, changed: files.filter((f) => !inert.test(f) && u.paths.test(f)) }));
 }

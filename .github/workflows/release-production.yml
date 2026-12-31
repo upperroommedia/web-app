@@ -15,11 +15,6 @@ on:
         required: false
         default: false
         type: boolean
-      include_search:
-        description: Also release the search function kit, if it changed
-        required: false
-        default: false
-        type: boolean
 
 permissions: {}
 
@@ -56,7 +51,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ inputs.commit }}
           ALLOW_ROLLBACK: ${{ inputs.allow_rollback }}
-          INCLUDE_SEARCH: ${{ inputs.include_search }}
         run: node scripts/release-promote.mjs plan
 
   production:
@@ -74,6 +68,5 @@ jobs:
       commit: ${{ needs.plan.outputs.commit }}
       expected: ${{ needs.plan.outputs.expected }}
       allow_rollback: ${{ inputs.allow_rollback }}
-      include_search: ${{ inputs.include_search }}
     secrets:
       SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}

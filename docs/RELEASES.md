@@ -11,7 +11,7 @@
 
 Both call `deploy.yml`, so every staging deployment rehearses the production path.
 
-Every merge reaches staging and may reach production with the next release. Put unfinished work behind a flag that is off by default.
+Every merge reaches staging, except for its worker changes (see below), and may reach production with the next release. Put unfinished work behind a flag that is off by default.
 
 ## What a deployment does
 
@@ -21,10 +21,18 @@ Parts go in this order: rules and indexes, Functions, kits, search, web app. The
 
 Because rules go first, a rule that takes access away can break the web app that is still live. Release the code that no longer needs the access first, and the stricter rule afterwards.
 
+### Search
+
+The search kit goes out with the rest, on staging and on production, when all of this is true. Otherwise the run leaves it, says why, and continues with the other parts:
+
+- no controlled release is in progress, admission is open and Temporal owns search;
+- the live workers have every change that search may need: no search code in the workers is newer than the live build, and no merge changed both search and the workers.
+
+A deployment never rebuilds an index. If its fields or settings changed, the plan says so. An operator then compares the index and rebuilds it with `scripts/temporal-rebuild-search.mjs`.
+
 ### Released separately
 
-- **Temporal workers**: [`scripts/temporal-worker-succession.mjs`](../ops/temporal/request-workers/README.md). The pipeline reads which build is live. It never replaces workers.
-- **Staging search**: start `deploy-staging` with `search_release` inside a controlled release.
+- **Temporal workers**: [`scripts/temporal-worker-succession.mjs`](../ops/temporal/request-workers/README.md). The pipeline reads which build is live from the worker router. It never replaces workers. A worker change therefore stays off staging until an operator releases it.
 - **Cloud Run process-audio, the audio hosts and the browser fallback**: they have their own manual procedures. Each production plan says whether their files changed.
 
 ## Release to production
@@ -33,14 +41,21 @@ Because rules go first, a rule that takes access away can break the web app that
 2. Read the plan in the run summary. It lists each part, the commits since production and what is not included. Nothing has changed yet.
 3. Approve the `temporal-production` environment, or reject it.
 
-A commit qualifies when all of this is true:
+A commit qualifies when it is on `main`, the staging workflow finished a deployment of it, and `temporal-application-validation` passed for it on `main`.
 
-- it is on `main`;
-- the staging workflow finished a deployment of it;
-- every staging part, workers and search included, ran that commit or one with the same files for that part;
-- `temporal-application-validation` passed for it on `main`.
+### Which versions may go out
 
-The release is refused, with the reason, when the production workers are older than the commit needs. Release the workers first. Search needs **include search**.
+**Production may only get a combination of versions that staging ran together.** Two versions of a part are the same if the files it is built from are the same, whatever the commit.
+
+- Parts that staging ran at this commit are deployed.
+- A part that was behind on staging, usually the workers, is left out. That is allowed only if production runs the same version of it that staging ran, and if none of the merges to be released also changed it.
+- Anything else is refused, with the reason. So is a part whose live version is missing, unreadable or contradictory, unless it can simply be deployed again and nothing is left out.
+
+So a change to the web app alone can go out while newer workers wait. A merge that changed both cannot.
+
+**What the check cannot see:** a web change that relies on an *earlier* merge that changed only the workers. The plan lists the worker changes that are left out. Read that list before approving, and reject the release if something in it is needed. It is better to put both sides of such a change in one pull request.
+
+If staging already runs newer workers than production, release the workers to production first.
 
 If production changes between the plan and the approval, the deployment stops before changing anything. Start a new release.
 
@@ -51,7 +66,7 @@ Each deployment writes a GitHub deployment with the task `release-record` on the
 After a release made outside this pipeline, such as a worker succession, update the record:
 
 - Production: an operator runs `node scripts/release-deploy.mjs status --environment production --record`. This needs `gcloud` access to `urm-app` and a `gh` sign-in. It is also how the first record is written.
-- Staging: start `deploy-staging`. It deploys what is missing and writes a new record.
+- Staging: start `deploy-staging`. It deploys what is missing, search included, and writes a new record. Without it, production cannot get the new combination.
 
 `node scripts/release-deploy.mjs status --environment staging` only shows the live state.
 
@@ -65,7 +80,7 @@ To undo a change on staging, revert it on `main`.
 
 ## Urgent fix
 
-Merge the fix to `main` and release. The release also contains everything that was merged before it. If some of that must not go out yet, revert it on `main` first, release, and merge it again afterwards. Workers and search must be current on staging for the fix to qualify.
+Merge the fix to `main` and release. The release also contains everything that was merged before it. If some of that must not go out yet, revert it on `main` first, release, and merge it again afterwards. The fix can go out while staging's workers are behind, if it does not touch them.
 
 ## When a deployment fails
 
@@ -78,3 +93,16 @@ Merge the fix to `main` and release. The release also contains everything that w
 `durable-application` is the required check. It runs for every pull request, whatever it changes, and fails unless every planned job passed. The same workflow runs once for each commit on `main`, and a release needs that result.
 
 The rules above are tested in [`scripts/tests/release.test.mjs`](../scripts/tests/release.test.mjs) and [`scripts/test-automation-policy.py`](../scripts/test-automation-policy.py).
+
+## Not automatic yet
+
+**Staging workers.** An operator releases them. The pipeline can do it after the succession tool has been rehearsed in full and an operator has completed one real staging succession, including the retirement of the old build. The job must then accept only one Google sign-in. `prepareLocalReleaseADC` refuses every federated sign-in on staging today; it would accept a credential file only if all of this matches exactly:
+
+- audience: the staging provider `projects/251680231116/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider`;
+- token endpoint `https://sts.googleapis.com/v1/token`, subject token type `urn:ietf:params:oauth:token-type:jwt`, read from this run's own GitHub token address;
+- impersonated account `github-staging-deployer@urm-app-staging.iam.gserviceaccount.com`, which must also be the account that `gcloud` uses;
+- the GitHub token's own claims: repository ID `457572675`, owner ID `99371882`, ref `refs/heads/main`, event `push` or `workflow_dispatch`, workflow `deploy-staging.yml@refs/heads/main`.
+
+`productionFederation` in `scripts/temporal-request-production.mjs` is the pattern. The same step should add an hourly run that retries a staging deployment that stopped, and a pull request check that compares the worker contract with the live build. That check needs two built trees and the succession tool, so it is too slow to run for every pull request.
+
+**Production workers.** Releasing them from the release workflow is a separate decision for the owner. It would give that workflow control over running work, and production's sign-in rules would have to name `release-production.yml`. Until then an operator releases them, and the pipeline refuses whatever needs newer ones.

@@ -5,13 +5,13 @@
 //   release-deploy.mjs status --environment production [--record]
 //   release-deploy.mjs deploy --environment staging --commit SHA
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { appendFileSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { github } from './release-github.mjs';
 import { google, readLive, settleLock } from './release-live.mjs';
-import { deploymentOrder, liveCommits, planParts, productionRefusals, releaseEnvironment, repository } from './release-parts.mjs';
-import { planTable, writeRecord } from './release-promote.mjs';
+import { deploymentOrder, liveCommits, planParts, planRelease, releaseEnvironment, repository } from './release-parts.mjs';
+import { planTable, stateDigest, writeRecord } from './release-promote.mjs';
 
 const guard = (environment, ...rest) => ['node', 'scripts/temporal-deploy-guard.mjs', '--project', environment.project, ...rest];
 const firebase = (environment, config, only, ...flags) => [
@@ -33,7 +33,12 @@ export function commandsFor(id, environment, commit) {
   ];
   const kits = (selection) => [
     ['node', 'scripts/create-kit-deploy-config.mjs', '--install', selection],
-    functions('firebase.kits.json', 'functions', '--force'),
+    guard(
+      environment,
+      // Staging keeps search out of broad deployments unless the command asks for it.
+      ...(selection === '--only-search' && environment.name === 'staging' ? ['--include-staging-search'] : []),
+      '--materialize-function-env', '--', ...firebase(environment, 'firebase.kits.json', 'functions', '--force')
+    ),
   ];
   const commands = {
     firestore: () => [recorded(...firebase(environment, null, 'firestore:rules,firestore:indexes'))],
@@ -50,10 +55,7 @@ export function commandsFor(id, environment, commit) {
     'functions-image': () => codebase('image'),
     'functions-integrations': () => codebase('integrations'),
     kits: () => kits('--without-search'),
-    search: () => {
-      if (environment.name !== 'production') throw new Error('Staging search is released only inside a controlled release');
-      return kits('--only-search');
-    },
+    search: () => kits('--only-search'),
     web: () => [['bash', 'scripts/deploy-static-web.sh', environment.webTarget]],
   };
   if (!Object.hasOwn(commands, id)) throw new Error(`This pipeline does not release ${id}`);
@@ -67,9 +69,18 @@ export function assertExpected(expected, live) {
       throw new Error(`Production changed after this plan was made (${id}). Start a new release to see the current difference.`);
 }
 
+/** Each part starts from the reviewed files, whatever the previous one generated. Other ignored
+ * files stay: installed packages, build output and the Google sign-in file. */
+export function cleanCheckout(repo, cwd, commit) {
+  repo.git('reset', '--hard', '--quiet', commit);
+  repo.git('clean', '-fd', '--quiet');
+  // The guard refuses a leftover selection that includes staging search.
+  for (const file of ['firebase.kits.json', 'firebase.legacy.json']) rmSync(join(cwd, file), { force: true });
+}
+
 export async function deploy({
   environment, commit, repo, read, settle = async () => {}, run, clean, expected, force = false,
-  allowRollback = false, search = false, log = console.log, onPlan = () => {},
+  allowRollback = false, log = console.log, onPlan = () => {},
 }) {
   const production = environment.name === 'production';
   if (repo.git('rev-parse', 'HEAD').trim() !== commit) throw new Error('The checkout is not the commit to release');
@@ -78,17 +89,16 @@ export async function deploy({
   await settle();
   const before = await read();
   if (production) assertExpected(expected, before);
-  const plan = planParts({ environment, target: commit, live: before, repo, force, search, attempted: expected?.commit });
+  // The same decision as in the approved plan, now with what production reports itself.
+  const { plan, refusals } = production
+    ? planRelease({ target: commit, live: before, staging: expected.staging, repo, attempted: expected.commit, allowRollback })
+    : { plan: planParts({ environment, target: commit, live: before, repo, force }), refusals: [] };
   onPlan(plan);
-  if (production) {
-    const refusals = productionRefusals(plan, { allowRollback });
-    if (refusals.length) throw new Error('Nothing was deployed.\n' + refusals.join('\n'));
-  }
+  if (refusals.length) throw new Error('Nothing was deployed.\n' + refusals.join('\n'));
   const done = [];
   let failure;
   for (const p of deploymentOrder(plan)) {
     log(`::group::${p.name}`);
-    // Each part starts from the reviewed files, whatever the previous one generated.
     clean();
     const failed = commandsFor(p.id, environment, commit).find((command) => run(command) !== 0);
     log('::endgroup::');
@@ -100,8 +110,9 @@ export async function deploy({
   }
   const after = await read();
   if (!failure) {
-    // Do not take an exit code for proof. Staging workers and search are released separately.
-    const behind = planParts({ environment, target: commit, live: after, repo, search }).filter((p) => p.action === 'deploy');
+    // Do not take an exit code for proof.
+    const planned = new Set(deploymentOrder(plan).map((p) => p.id));
+    const behind = planParts({ environment, target: commit, live: after, repo }).filter((p) => planned.has(p.id) && p.action !== 'none');
     if (behind.length) failure = 'Still not live after the deployment: ' + behind.map((p) => `${p.name} (${p.reason})`).join(', ');
   }
   return { plan, done, failure, live: liveCommits(after) };
@@ -110,7 +121,7 @@ export async function deploy({
 function parse(argv) {
   const [command, ...rest] = argv;
   const options = {};
-  const flags = { '--force': 'force', '--allow-rollback': 'allowRollback', '--search': 'search', '--record': 'record' };
+  const flags = { '--force': 'force', '--allow-rollback': 'allowRollback', '--record': 'record' };
   const values = { '--environment': 'environment', '--commit': 'commit', '--expected': 'expected' };
   for (let i = 0; i < rest.length; i++) {
     if (Object.hasOwn(flags, rest[i])) options[flags[rest[i]]] = true;
@@ -147,21 +158,16 @@ async function main() {
     environment, commit, repo, read,
     expected: expected ? JSON.parse(expected) : undefined,
     settle: () => settleLock({ environment, api, github: github() }),
-    clean: () => {
-      repo.git('reset', '--hard', '--quiet', commit);
-      // Ignored files stay: installed packages, build output and the Google sign-in file.
-      repo.git('clean', '-fd', '--quiet');
-    },
+    clean: () => cleanCheckout(repo, process.cwd(), commit),
     run: ([file, ...args]) => spawnSync(file, args, { stdio: 'inherit', env: childEnvironment }).status ?? 1,
     onPlan: (plan) => write(process.env.GITHUB_STEP_SUMMARY, `## ${environment.name}: ${commit.slice(0, 8)}\n\n${planTable(plan)}\n`),
   });
   write(
     process.env.GITHUB_OUTPUT,
-    `live=${JSON.stringify(result.live)}\nfunctions=${result.done.some((id) => id.startsWith('functions-'))}\nweb=${result.done.includes('web')}\n`
+    `live=${JSON.stringify(result.live)}\nstate=${stateDigest(result.live)}\nfunctions=${result.done.some((id) => id.startsWith('functions-'))}\nweb=${result.done.includes('web')}\n`
   );
-  const waiting = result.plan.filter((p) => p.action === 'held').map((p) => p.name);
-  if (waiting.length)
-    console.log(`::warning title=Not promotable yet::${waiting.join(' and ')} on ${environment.name} are older than this commit and are released separately.`);
+  for (const p of result.plan.filter((q) => ['held', 'waiting'].includes(q.action)))
+    console.log(`::warning title=${p.name} stay behind::${p.action === 'held' ? 'They are released separately' : 'Waiting: ' + p.reason}. Releases that need the newer version are refused.`);
   write(process.env.GITHUB_STEP_SUMMARY, `\n${result.failure ? 'Failed: ' + result.failure : 'Deployed: ' + (result.done.join(', ') || 'nothing had to change')}\n`);
   if (result.failure) throw new Error(result.failure);
 }

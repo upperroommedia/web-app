@@ -209,7 +209,7 @@ async function main() {
         commit,
         '--apply',
         ...(options.includes('--include-staging-search')
-          ? ['--include-staging-search', '--release', value('--release') ?? '']
+          ? ['--include-staging-search', ...(release ? ['--release', value('--release')] : [])]
           : []),
       ],
       { environment: commandEnvironment }

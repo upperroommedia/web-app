@@ -10,11 +10,6 @@ on:
         required: false
         default: false
         type: boolean
-      search_release:
-        description: Reviewed search release JSON path. Deploys only search, inside its controlled release
-        required: false
-        default: ''
-        type: string
 
 permissions: {}
 
@@ -27,7 +22,6 @@ concurrency:
 jobs:
   target:
     name: Find the newest commit
-    if: ${{ inputs.search_release == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -63,30 +57,3 @@ jobs:
       force: ${{ inputs.force || false }}
     secrets:
       SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-
-  search:
-    name: Reviewed search release
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.search_release != '' && !inputs.force }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    environment: staging
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup-backend-deploy
-        with:
-          gcp_project: urm-app-staging
-          workload_identity_provider: projects/251680231116/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
-          service_account: github-staging-deployer@urm-app-staging.iam.gserviceaccount.com
-          run_install_scripts: 'false'
-      - name: Install only the reviewed search kit
-        run: node scripts/create-kit-deploy-config.mjs --install --only-search
-      - name: Deploy reviewed search-only candidate
-        env:
-          SEARCH_RELEASE: ${{ inputs.search_release }}
-        run: node scripts/temporal-deploy-guard.mjs --project urm-app-staging --release "$SEARCH_RELEASE" --phase ownership-changed --include-staging-search --materialize-function-env -- ./scripts/firebase-deploy-with-quota-retry.sh deploy --project urm-app-staging --config firebase.kits.json --only functions --non-interactive --force

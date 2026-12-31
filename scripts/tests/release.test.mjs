@@ -6,10 +6,10 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { commandsFor, deploy } from '../release-deploy.mjs';
-import { functionsCommit, google, hostingCommit, recordedCommit, settleLock, workersCommit } from '../release-live.mjs';
-import { deploymentOrder, parts, planParts, productionRefusals, releaseEnvironment, repository } from '../release-parts.mjs';
-import { choose, promote, recordJob, summary, writeRecord } from '../release-promote.mjs';
+import { cleanCheckout, commandsFor, deploy } from '../release-deploy.mjs';
+import { functionsCommit, google, hostingCommit, readLive, recordedCommit, settleLock, workersCommit } from '../release-live.mjs';
+import { deploymentOrder, parts, planParts, planRelease, releaseEnvironment, repository } from '../release-parts.mjs';
+import { promote, recordJob, stateDigest, summary, writeRecord } from '../release-promote.mjs';
 import { record } from '../release-record.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -43,7 +43,7 @@ function fixture(t) {
   };
   return { cwd, git, merge, repo: repository(cwd) };
 }
-const releasable = (environment) => parts.map((p) => p.id).filter((id) => id !== 'workers' && (id !== 'search' || environment === production));
+const releasable = parts.map((p) => p.id).filter((id) => id !== 'workers');
 /** An environment whose parts change only when their deployment command succeeds. */
 function running(environment, live, { fail = () => false } = {}) {
   const log = [];
@@ -59,7 +59,7 @@ function running(environment, live, { fail = () => false } = {}) {
         run: (command) => {
           // Only the last command of a part deploys it. The ones before prepare files.
           const text = command.join('\n');
-          const id = releasable(environment).find((p) => commandsFor(p, environment, commit).at(-1).join('\n') === text);
+          const id = releasable.find((p) => commandsFor(p, environment, commit).at(-1).join('\n') === text);
           if (!id) return 0;
           log.push(id);
           if (fail(id)) return 1;
@@ -173,6 +173,7 @@ test('each path reaches exactly the parts that use it', (t) => {
     ['packages/contracts/src/a.ts', ['workers', ...allFunctions, 'web']],
     ['pnpm-lock.yaml', ['workers', ...allFunctions, 'web']],
     ['apps/temporal-worker/src/a.ts', ['workers']],
+    ['functions-media/src/temporal/a.ts', ['workers', 'functions-media']],
     ['apps/process-audio/src/a.ts', ['workers']],
     ['function-kits/firestore-send-email/src/a.ts', ['workers', 'kits']],
     ['function-kits/image-processing-api/source/a.ts', ['kits']],
@@ -195,6 +196,16 @@ test('each path reaches exactly the parts that use it', (t) => {
   assert.deepEqual(plan.filter((p) => p.action !== 'none').map((p) => p.id), ['search']);
 });
 
+test('every file that the worker compiles counts as a worker change', () => {
+  const listed = execFileSync(process.execPath, [join(root, 'node_modules/typescript/bin/tsc'), '-p', 'apps/temporal-worker/tsconfig.json', '--listFilesOnly'], { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20 });
+  const files = listed.split('\n').filter((f) => f.startsWith(root) && !/\/(node_modules|lib|dist)\//.test(f)).map((f) => f.slice(root.length).replace(/^\//, ''));
+  // Without these the list would be too short to prove anything.
+  for (const start of ['apps/temporal-worker/src/', 'functions/src/temporal/', 'functions-media/src/temporal/', 'packages/'])
+    assert(files.some((f) => f.startsWith(start)), start);
+  const { paths } = parts.find((p) => p.id === 'workers');
+  assert.deepEqual(files.filter((f) => !paths.some((p) => p.test(f))), []);
+});
+
 test('a missing or unknown environment stops everything', () => {
   for (const name of [undefined, null, '', 'prod', 'Production', 'constructor', '__proto__', ['production']])
     assert.throws(() => releaseEnvironment(name), /Name the environment exactly/);
@@ -203,7 +214,7 @@ test('a missing or unknown environment stops everything', () => {
 test('every deployment runs through the guard, and the guard can see each Firebase target', async () => {
   const commit = 'a'.repeat(40);
   for (const environment of [staging, production])
-    for (const id of releasable(environment)) {
+    for (const id of releasable) {
       const commands = commandsFor(id, environment, commit);
       const last = commands.at(-1);
       if (id === 'web') {
@@ -216,7 +227,9 @@ test('every deployment runs through the guard, and the guard can see each Fireba
       assert.doesNotMatch(last.join(' '), environment === staging ? /urm-app(?!-staging)/ : /urm-app-staging/);
     }
   assert.throws(() => commandsFor('workers', production, commit), /does not release workers/);
-  assert.throws(() => commandsFor('search', staging, commit), /controlled release/);
+  assert(commandsFor('search', staging, commit).at(-1).includes('--include-staging-search'));
+  assert(!commandsFor('kits', staging, commit).at(-1).includes('--include-staging-search'));
+  assert(!commandsFor('search', production, commit).at(-1).includes('--include-staging-search'));
   const child = (id) => { const c = commandsFor(id, production, commit).at(-1); return c.slice(c.indexOf('--') + 1); };
   const core = child('functions-core');
   assert.equal(core[core.indexOf('deploy') - 1], './scripts/firebase-deploy-with-quota-retry.sh');
@@ -230,36 +243,157 @@ test('every deployment runs through the guard, and the guard can see each Fireba
   }
 });
 
-test('production refuses worker, search and unsafe backward changes instead of skipping them', (t) => {
+/** Production and staging as commits per part, and a commit to release. */
+function release(f, target, { live, staging: ran = {}, ...options }) {
+  const { plan, refusals } = planRelease({ target, live: everywhere(live[0], live[1]), staging: { ...Object.fromEntries(parts.map((p) => [p.id, target])), ...ran }, repo: f.repo, ...options });
+  return { refusals, deploy: deploymentOrder(plan).map((p) => p.id), left: plan.filter((p) => p.action === 'left') };
+}
+
+test('gate a, g: a web-only change goes out while staging workers are behind, and the plan names what is left out', async (t) => {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  f.merge('Speed up <b>uploads</b>', 'apps/temporal-worker/src/a.ts');
+  const web = f.merge('New colours', 'apps/web/a.tsx');
+  const result = release(f, web, { live: [a], staging: { workers: a } });
+  assert.deepEqual([result.refusals, result.deploy, result.left.map((p) => p.id)], [[], ['web'], ['workers']]);
+  assert.deepEqual(result.left[0].left.map((m) => m.subject), ['Speed up <b>uploads</b>']);
+  const records = { staging: [{ commit: web, live: flat(web, { workers: a }) }], production: { commit: a, live: flat(a) } };
+  const text = summary(await promote({ api: gate(f, records), repo: f.repo }));
+  assert.match(text, /### Left out: Temporal workers\n[^#]*not included:\n\n- \w{8} Speed up [^\n]*uploads/);
+  assert.match(text, /Reject this release if a change below needs one of them/);
+  assert.match(text, /\| Temporal workers \| .* \| Left out \|/);
+});
+
+test('gate b: a merge that changed both is refused by name, also when later merges changed only the web', (t) => {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  const both = f.merge('Show upload progress', 'apps/web/a.tsx', 'apps/temporal-worker/src/a.ts');
+  const later = f.merge('New colours', 'apps/web/b.tsx');
+  const result = release(f, later, { live: [a], staging: { workers: a } });
+  assert.deepEqual(result.refusals, [`Web app: "Show upload progress" (${both.slice(0, 8)}) also changed Temporal workers, which staging does not run yet.`]);
+  // Files that belong to both parts count too.
+  const shared = f.merge('Shared types', 'packages/shared/types/a.ts');
+  assert.match(release(f, shared, { live: [later], staging: { workers: later } }).refusals.join(), /Web app: "Shared types"/);
+});
+
+test('gate c: production must run the workers that staging ran it with, compared by content', (t) => {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  const b = f.merge('docs only', 'README.md');
+  const c = f.merge('worker', 'apps/temporal-worker/src/a.ts');
+  const d = f.merge('newer worker', 'apps/temporal-worker/src/a.ts');
+  const web = f.merge('web', 'apps/web/a.tsx');
+  // Another commit with the same worker files is the same version.
+  assert.deepEqual(release(f, web, { live: [a, { workers: { commit: b } }], staging: { workers: a } }).refusals, []);
+  assert.match(release(f, web, { live: [a], staging: { workers: c } }).refusals.join(), new RegExp(`production runs ${a.slice(0, 8)}, but staging ran this commit with ${c.slice(0, 8)}`));
+  // Staging already runs the newest workers, so production needs them first.
+  assert.match(release(f, web, { live: [a] }).refusals.join(), /Temporal workers: .*newer build than production has.*temporal-worker-succession/);
+  // A worker release made outside this pipeline is simply the new live state.
+  assert.deepEqual(release(f, web, { live: [a, { workers: { commit: d } }] }).refusals, []);
+});
+
+test('gate d: a combination that staging never ran is refused, even when each part ran there', async (t) => {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  const web1 = f.merge('web one', 'apps/web/a.tsx');
+  const worker = f.merge('worker', 'apps/temporal-worker/src/a.ts');
+  const web2 = f.merge('web two', 'apps/web/a.tsx');
+  const records = [{ commit: web2, live: flat(web2) }, { commit: worker, live: flat(worker) }, { commit: web1, live: flat(web1) }];
+  const last = { commit: a, live: flat(a) };
+  // web two only ever ran with the new workers. web one ran with the old ones.
+  await assert.rejects(async () => { const r = await promote({ requested: web2, api: gate(f, { staging: records, production: last }), repo: f.repo }); if (r.refusals.length) throw new Error(r.refusals.join()); }, /newer build than production has/);
+  const chosen = await promote({ api: gate(f, { staging: records, production: last }), repo: f.repo });
+  assert.deepEqual([chosen.commit, chosen.refusals, chosen.skipped.map((s) => s.commit)], [web1, [], [web2, worker]]);
+  // The same for two parts that are both behind on staging.
+  const mixed = release(f, web2, { live: [a, { workers: { commit: worker } }], staging: { workers: a } });
+  assert.match(mixed.refusals.join(), /Staging never ran this combination/);
+});
+
+test('gate e: search never goes out ahead of the worker build it needs', (t) => {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  const code = f.merge('search code', 'function-kits/firestore-algolia-search/src/a.ts');
+  const direct = f.merge('switch an index', 'function-kits/firestore-algolia-search/config-lists-index/.env.urm-app', 'function-kits/firestore-algolia-search/config-lists-index/.env.urm-app-staging');
+  for (const environment of [staging, production]) {
+    const search = (target, live) => planParts({ environment, target, live, repo: f.repo }).find((p) => p.id === 'search');
+    assert.deepEqual([search(code, everywhere(a)).action, search(code, everywhere(a)).reason], ['waiting', 'it needs a worker build that is not live yet']);
+    // Settings alone can rely on an earlier worker change, so they wait for it as well.
+    assert.equal(search(direct, everywhere(code, { workers: { commit: a } })).action, 'waiting');
+    assert.equal(search(direct, everywhere(a, { workers: { commit: null, problem: 'unreadable' } })).action, 'waiting');
+    const ready = search(direct, everywhere(a, { workers: { commit: code } }));
+    assert.equal(ready.action, 'deploy');
+    assert.match(ready.reason, /operator should compare and rebuild/);
+    // Paused, or a controlled release in progress.
+    const blocked = search(direct, everywhere(a, { workers: { commit: code }, search: { commit: a, blocked: 'admission is paused' } }));
+    assert.deepEqual([blocked.action, blocked.reason], ['waiting', 'admission is paused']);
+  }
+  // An unrelated worker change that shares a merge with search also counts.
+  const together = f.merge('both', 'apps/temporal-worker/src/email.ts', 'function-kits/firestore-algolia-search/config-lists-index/.env.urm-app');
+  const p = planParts({ environment: production, target: together, live: everywhere(direct), repo: f.repo }).find((x) => x.id === 'search');
+  assert.match(p.reason, /worker change in "both"/);
+  // Staging has both, production's workers are older: refused, not skipped.
+  assert.match(release(f, code, { live: [a] }).refusals.join(), /Temporal workers.*Function kit: search: it needs a worker build/s);
+  // Staging itself waited with search. Production has the same older pair, so it is left out.
+  const web = f.merge('web', 'apps/web/a.tsx');
+  const result = release(f, web, { live: [direct], staging: { workers: direct, search: direct } });
+  assert.deepEqual([result.refusals, result.deploy, result.left.map((x) => x.id)], [[], ['web'], ['workers', 'search']]);
+});
+
+test('gate f: missing, unreadable or contradictory state is refused', async (t) => {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  const w = f.merge('worker', 'apps/temporal-worker/src/a.ts');
+  const web = f.merge('web', 'apps/web/a.tsx');
+  for (const unknown of [null, undefined, 'main', 'f'.repeat(40)]) {
+    assert.match(release(f, web, { live: [w], staging: { web: unknown } }).refusals.join(), /Web app: it is not known which version staging ran/);
+    assert.match(release(f, web, { live: [a], staging: { workers: unknown } }).refusals.join(), /Temporal workers: it is not known/);
+  }
+  const problem = { commit: w, problem: 'the worker router and the fleet record name different builds' };
+  assert.match(release(f, web, { live: [w, { workers: problem }] }).refusals.join(), /name different builds/);
+  assert.match(release(f, web, { live: [a, { workers: problem }], staging: { workers: a } }).refusals.join(), /name different builds, and staging ran an older version/);
+  // An unknown part may be deployed again, but not next to a part that is left out.
+  const halted = { web: { commit: null, problem: 'mixed' } };
+  assert.deepEqual(release(f, web, { live: [w, halted] }).refusals, []);
+  assert.match(release(f, web, { live: [a, halted], staging: { workers: a } }).refusals.join(), /cannot be shown to be independent of Temporal workers/);
+  // A version from a commit that is not part of the release proves nothing.
+  f.git('checkout', '-q', '-b', 'side', a);
+  const side = f.merge('side', 'apps/temporal-worker/src/a.ts');
+  f.git('checkout', '-q', 'main');
+  assert.match(release(f, web, { live: [a], staging: { workers: side } }).refusals.join(), /is not part of this commit/);
+});
+
+test('going back needs permission, and is refused for rules, search and workers', (t) => {
   const f = fixture(t);
   const a = f.merge('a', 'x');
   const b = f.merge('b', 'apps/web/a.tsx', 'functions-core/a.ts');
-  const c = f.merge('c', 'apps/temporal-worker/src/a.ts');
-  const d = f.merge('d', 'function-kits/firestore-algolia-search/src/a.ts', 'firestore.rules');
-  const plan = (target, live, options) => planParts({ environment: production, target, live, repo: f.repo, ...options });
-  assert.deepEqual(productionRefusals(plan(b, everywhere(a))), []);
-  assert.match(productionRefusals(plan(c, everywhere(b))).join(), /Temporal workers.*temporal-worker-succession/s);
-  // The first worker release happens outside this pipeline. Its result is simply the new live state.
-  assert.deepEqual(productionRefusals(plan(c, everywhere(a, { workers: { commit: c } }))), []);
-  assert.match(productionRefusals(plan(d, everywhere(c, { workers: { commit: d } }))).join(), /search/);
-  const withSearch = plan(d, everywhere(c, { workers: { commit: d } }), { search: true });
-  assert.deepEqual([productionRefusals(withSearch), actions(withSearch)], [[], ['firestore', 'search']]);
-  // Going back: allowed for code when asked, never for rules or workers.
-  assert.match(productionRefusals(plan(a, everywhere(b))).join(), /Allow a rollback/);
-  assert.deepEqual(productionRefusals(plan(a, everywhere(b)), { allowRollback: true }), []);
-  assert.deepEqual(deploymentOrder(plan(a, everywhere(b))).map((p) => p.id), ['web', 'functions-core']);
-  assert.match(productionRefusals(plan(c, everywhere(d)), { allowRollback: true }).join(), /rules and indexes: going back is not safe/);
-  assert.match(productionRefusals(plan(b, everywhere(c)), { allowRollback: true }).join(), /Temporal workers/);
+  const c = f.merge('c', 'firestore.rules');
+  const d = f.merge('d', 'apps/temporal-worker/src/a.ts');
+  assert.match(release(f, a, { live: [b] }).refusals.join(), /Allow a rollback/);
+  const back = release(f, a, { live: [b], allowRollback: true });
+  assert.deepEqual([back.refusals, back.deploy], [[], ['web', 'functions-core']]);
+  assert.match(release(f, b, { live: [c], allowRollback: true }).refusals.join(), /rules and indexes: going back is not safe/);
+  assert.match(release(f, c, { live: [d], allowRollback: true }).refusals.join(), /Temporal workers/);
   // A stopped release leaves a part without one commit. The last attempt still shows the direction.
-  const mixed = plan(a, everywhere(a, { 'functions-core': { commit: null, problem: 'mixed' } }), { attempted: b });
-  assert.match(productionRefusals(mixed).join(), /Functions: core.*Allow a rollback/);
+  const mixed = release(f, a, { live: [a, { 'functions-core': { commit: null, problem: 'mixed' } }], attempted: b });
+  assert.match(mixed.refusals.join(), /Functions: core.*Allow a rollback/);
+});
+
+test('each part starts without the generated files of the one before', (t) => {
+  const f = fixture(t);
+  writeFileSync(join(f.cwd, '.gitignore'), 'firebase.kits.json\nfirebase.legacy.json\nnode_modules\n');
+  const a = f.merge('a', 'x');
+  mkdirSync(join(f.cwd, 'node_modules'));
+  for (const file of ['firebase.kits.json', 'firebase.legacy.json', 'x', 'generated', 'node_modules/kept']) writeFileSync(join(f.cwd, file), 'changed');
+  cleanCheckout(f.repo, f.cwd, a);
+  assert.deepEqual(['firebase.kits.json', 'firebase.legacy.json', 'generated', 'node_modules/kept'].map((p) => existsSync(join(f.cwd, p))), [false, false, false, true]);
+  assert.equal(f.git('status', '--porcelain'), '');
 });
 
 test('a production release stops at the first failure and can continue or go back', async (t) => {
   const f = fixture(t);
   const a = f.merge('a', 'x');
   const b = f.merge('b', 'firestore.rules', 'functions-core/a.ts', 'functions-media/a.ts', 'apps/web/a.tsx');
-  const expect = (live, commit) => ({ expected: { commit, live: Object.fromEntries(Object.entries(live).map(([k, v]) => [k, v.commit])) } });
+  const expect = (live, commit) => ({ expected: { commit, live: Object.fromEntries(Object.entries(live).map(([k, v]) => [k, v.commit])), staging: flat(b) } });
   let broken = 'functions-media';
   const env = running(production, everywhere(a), { fail: (id) => id === broken });
   const stopped = await env.deploy(f, b, expect(env.live, a));
@@ -276,7 +410,7 @@ test('production deploys nothing when it changed after the plan, or without a pl
   const a = f.merge('a', 'x');
   const b = f.merge('b', 'apps/web/a.tsx');
   const env = running(production, everywhere(a));
-  const approved = { commit: a, live: Object.fromEntries(parts.map((p) => [p.id, a])) };
+  const approved = { commit: a, live: flat(a), staging: flat(b) };
   await assert.rejects(env.deploy(f, b), /needs the plan that was approved/);
   await assert.rejects(env.deploy(f, b, { expected: { ...approved, live: { ...approved.live, workers: b } } }), /changed after this plan was made \(workers\)/);
   await assert.rejects(env.deploy(f, b, { expected: approved, force: true }), /only what changed/);
@@ -311,13 +445,55 @@ test('live commits come from the running services', () => {
 
   const control = { releaseId: 'r', admission: 'open' }, state = { releaseId: 'r', phase: 'complete', workerBuildId: a };
   const fleet = { schemaVersion: 1, projectId: 'urm-app', releaseId: 'r', activeBuild: b, draining: [a] };
-  const workers = (changes) => workersCommit({ project: 'urm-app', control, state, ...changes });
-  assert.deepEqual(workers(), { commit: a });
+  const routes = (env) => ({ template: { containers: [{ env: Object.entries(env).map(([name, value]) => ({ name, value })) }] } });
+  const router = routes({ REQUEST_BUILD: a, REQUEST_ACTIVE_BUILD: b });
+  const workers = (changes) => workersCommit({ project: 'urm-app', control, state, router, ...changes });
+  // Staging on 2026-12-31: later builds had replaced the one in the release record.
+  assert.deepEqual(workers(), { commit: b });
+  assert.deepEqual(workers({ router: routes({ REQUEST_BUILD: a }) }), { commit: a });
+  assert.match(workers({ router: undefined }).problem, /router does not name/);
   assert.deepEqual(workers({ fleet }), { commit: b });
-  assert.deepEqual(workers({ fleet: { ...fleet, releaseId: 'older' } }), { commit: a });
+  assert.match(workers({ fleet, router: routes({ REQUEST_BUILD: a }) }).problem, /name different builds/);
+  assert.deepEqual(workers({ fleet: { ...fleet, releaseId: 'older', activeBuild: a } }), { commit: b });
   assert.match(workers({ fleet: { ...fleet, operation: { from: a, to: b } } }).problem, /in progress/);
   assert.match(workers({ fleet: { ...fleet, schemaVersion: 2 } }).problem, /shape/);
   assert.match(workers({ state: { ...state, phase: 'ui-frozen' } }).problem, /ui-frozen/);
+});
+
+test('search is held back while a controlled release is unfinished, paused or not owned by Temporal', async () => {
+  const a = 'a'.repeat(40);
+  const open = { releaseId: 'r', admission: 'open', domains: { search: { owner: 'temporal', admission: 'open' } } };
+  const done = { releaseId: 'r', phase: 'complete', workerBuildId: a };
+  const asked = [];
+  const blocked = async (control, state) => {
+    const documents = { '_control/temporalRelease': control, '_control/temporalReleaseState': state };
+    const live = await readLive(production, {
+      functions: async () => [], hostingReleases: async () => [], document: async (path) => documents[path], service: async (id) => void asked.push(id),
+    });
+    return live.search.blocked;
+  };
+  assert.equal(await blocked(open, done), undefined);
+  assert.deepEqual(asked, ['urm-http-router-' + a.slice(0, 12)]);
+  assert.match(await blocked(open, { ...done, phase: 'admission-open' }), /not complete/);
+  assert.match(await blocked(open, { ...done, releaseId: 'other' }), /not complete/);
+  assert.match(await blocked(open, undefined), /not complete/);
+  assert.match(await blocked({ ...open, admission: 'paused' }, done), /paused/);
+  assert.match(await blocked({ ...open, domains: { search: { owner: 'legacy', admission: 'open' } } }, done), /own search/);
+});
+
+test('the approved plan is decided again before anything is deployed', async (t) => {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  const both = f.merge('Show upload progress', 'apps/web/a.tsx', 'apps/temporal-worker/src/a.ts');
+  const ran = [];
+  const attempt = (staged) =>
+    deploy({
+      environment: production, commit: both, repo: f.repo, log() {}, clean() {}, run: (command) => (ran.push(command), 0), read: async () => everywhere(a),
+      expected: { commit: a, live: flat(a), staging: staged },
+    });
+  await assert.rejects(attempt(flat(both, { workers: a })), /Nothing was deployed.*also changed Temporal workers/s);
+  await assert.rejects(attempt(undefined));
+  assert.deepEqual(ran, []);
 });
 
 test('rules are marked before they change, so half a deployment is never taken for a whole one', async () => {
@@ -386,35 +562,44 @@ function gate(f, { staging: records, production: last, validated = () => true, r
     if (path.startsWith('deployments?')) return last ? [payload(last, 9, 1)] : [];
     if (path.includes('/workflows/')) { const sha = path.match(/head_sha=(\w+)/)[1]; return { workflow_runs: [{ head_sha: sha, conclusion: validated(sha) ? 'success' : 'failure' }] }; }
     const record = records[Number(path.match(/runs\/(\d+)/)[1]) - 100];
-    if (path.includes('/jobs')) return { jobs: jobs ?? [{ name: 'Staging / ' + recordJob('staging', record.commit), conclusion: 'success' }] };
+    if (path.includes('/jobs')) return { jobs: jobs ?? [{ name: 'Staging / ' + recordJob('staging', record.commit, record.signed ?? record.live), conclusion: 'success' }] };
     return { path: '.github/workflows/deploy-staging.yml', head_branch: 'main', event: 'push', head_repository: { full_name: 'upperroommedia/web-app' }, ...run };
   };
 }
 const flat = (commit, changes = {}) => Object.fromEntries(parts.map((p) => [p.id, changes[p.id] ?? commit]));
 
-test('only a commit that staging runs in every part, and that passed validation, can be promoted', async (t) => {
+test('only a commit that staging ran and that passed validation can be promoted', async (t) => {
   const f = incident(t);
-  const pick = (options, requested) => choose({ requested, api: gate(f, options), repo: f.repo }).then((r) => r.commit);
+  const production = { commit: f.c406, live: flat(f.c406, { workers: f.c410 }) };
+  const pick = (options, requested) =>
+    promote({ requested, api: gate(f, { production, ...options }), repo: f.repo }).then((r) => {
+      if (r.refusals.length) throw new Error(r.refusals.join('\n'));
+      return r.commit;
+    });
   const good = { commit: f.c410, live: flat(f.c410) };
   assert.equal(await pick({ staging: [good] }), f.c410);
   // Unchanged since its own deployed commit counts as current.
   assert.equal(await pick({ staging: [{ commit: f.c410, live: flat(f.c410, { web: f.c408, firestore: f.c406 }) }] }), f.c410);
   // The incident: everything looked finished, and web was still the version before #408.
-  await assert.rejects(pick({ staging: [{ commit: f.c410, live: flat(f.c410, { web: f.c406 }) }] }), /older version of Web app/);
-  await assert.rejects(pick({ staging: [{ commit: f.c410, live: flat(f.c410, { workers: f.c406 }) }] }), /older version of Temporal workers/);
-  await assert.rejects(pick({ staging: [{ commit: f.c410, live: { ...flat(f.c410), web: null } }] }), /did not know its live commit for Web app/);
+  await assert.rejects(pick({ staging: [{ commit: f.c410, live: flat(f.c410, { web: f.c406 }) }] }), /also changed Web app, which staging does not run yet/);
+  await assert.rejects(pick({ staging: [{ commit: f.c410, live: flat(f.c410, { workers: f.c406 }) }] }), /Temporal workers: .*never ran this combination/);
+  await assert.rejects(pick({ staging: [{ commit: f.c410, live: { ...flat(f.c410), web: null } }] }), /Web app: it is not known which version staging ran/);
   await assert.rejects(pick({ staging: [good], validated: () => false }), /validation has not passed/);
   // The newest qualifying commit is the default. An older one can be named.
   const older = { commit: f.c408, live: flat(f.c408) };
-  assert.equal(await pick({ staging: [good, older], validated: (sha) => sha !== f.c410 }), f.c408);
-  assert.equal(await pick({ staging: [good, older] }, f.c408), f.c408);
+  const production408 = { commit: f.c406, live: flat(f.c406, { workers: f.c408 }) };
+  assert.equal(await pick({ staging: [good, older], production: production408, validated: (sha) => sha !== f.c410 }), f.c408);
+  assert.equal(await pick({ staging: [good, older], production: production408 }, f.c408), f.c408);
+  await assert.rejects(pick({ staging: [good, older] }, f.c408), /production runs a newer build than staging ran/);
   await assert.rejects(pick({ staging: [good] }, f.c407), /staging has no record of it/);
   await assert.rejects(pick({ staging: [good] }, 'main'), /40-character/);
   // Look-alike records and other branches.
   for (const run of [{ path: '.github/workflows/other.yml' }, { head_branch: 'feature' }, { event: 'pull_request' }, { head_repository: { full_name: 'fork/web-app' } }])
     await assert.rejects(pick({ staging: [good], run }), /not written by the staging workflow/);
   await assert.rejects(pick({ staging: [{ ...good, creator: 7 }] }), /not written by the staging workflow/);
-  await assert.rejects(pick({ staging: [good], jobs: [{ name: 'Staging / ' + recordJob('staging', f.c408), conclusion: 'success' }] }), /did not finish it/);
+  // A record whose contents are not the ones that the workflow run signed.
+  await assert.rejects(pick({ staging: [{ ...good, signed: flat(f.c408) }] }), /did not write this record/);
+  await assert.rejects(pick({ staging: [good], jobs: [{ name: 'Staging / ' + recordJob('staging', f.c408, good.live), conclusion: 'success' }] }), /did not finish it/);
   f.git('checkout', '-q', '-b', 'feature');
   f.git('commit', '-q', '--allow-empty', '-m', 'unmerged');
   const unmerged = f.git('rev-parse', 'HEAD');
@@ -428,7 +613,7 @@ test('the plan shows what changes, what is left alone, and treats commit titles 
   const b = f.merge('b', 'scripts/deploy-process-audio.sh');
   const result = await promote({ api: gate(f, { staging: [{ commit: b, live: flat(b) }], production: { commit: a, live: flat(a) } }), repo: f.repo });
   assert.deepEqual([result.commit, result.changes, result.refusals, result.commits.length], [b, true, [], 2]);
-  assert.deepEqual(result.expected, { commit: a, live: flat(a) });
+  assert.deepEqual(result.expected, { commit: a, live: flat(a), staging: flat(b) });
   const text = summary(result);
   assert.match(text, /\| Web app \| .* \| Deploy \|/);
   assert.match(text, /Cloud Run process-audio: left as it is.*1 files changed/);

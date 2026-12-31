@@ -1,6 +1,7 @@
 // Reads which commit runs in each part of an environment, from the running services.
 // Rules have no such mark, so their deployment writes one (release-record.mjs).
 import { execFileSync } from 'node:child_process';
+import { searchDeploymentBlocker } from './temporal-staging-search-env.mjs';
 import { COMMIT, parts } from './release-parts.mjs';
 
 export const RECORDS = '_control/deployedParts';
@@ -106,18 +107,25 @@ export function hostingCommit(releases, state) {
   return problem('the live site does not name its commit');
 }
 
-/** Worker releases happen elsewhere, so this reads their own records. */
-export function workersCommit({ project, control, state, fleet }) {
+/** Named after the first build of the release and kept for later ones. */
+const routerId = (state) => 'urm-http-router-' + state.workerBuildId.slice(0, 12);
+
+/** Worker releases happen elsewhere. The release record keeps naming the first build after
+ * later ones replaced it, so without a fleet record only the router knows which one runs. */
+export function workersCommit({ project, control, state, fleet, router }) {
   if (!state || !control || state.releaseId !== control.releaseId) return problem('the worker release records disagree');
   if (state.phase !== 'complete' || control.admission !== 'open') return problem(`a controlled release is at "${state.phase}"`);
+  const value = (name) => router?.template?.containers?.[0]?.env?.find((e) => e.name === name)?.value;
+  const routed = [value('REQUEST_ACTIVE_BUILD') || value('REQUEST_BUILD')].find((c) => COMMIT.test(c ?? ''));
   // A fleet left by an earlier release no longer describes what runs.
   if (fleet && fleet.releaseId === state.releaseId) {
     if (fleet.schemaVersion !== 1 || fleet.projectId !== project || !COMMIT.test(fleet.activeBuild ?? ''))
       return problem('the worker fleet record has a shape this check does not know');
     if (fleet.operation) return problem('a worker replacement is in progress', fleet.activeBuild);
+    if (routed !== fleet.activeBuild) return problem('the worker router and the fleet record name different builds', fleet.activeBuild);
     return { commit: fleet.activeBuild };
   }
-  return COMMIT.test(state.workerBuildId ?? '') ? { commit: state.workerBuildId } : problem('no worker build is recorded');
+  return routed ? { commit: routed } : problem('the worker router does not name its build');
 }
 
 export function recordedCommit(record) {
@@ -135,11 +143,15 @@ export async function readLive(environment, api) {
     api.document('_control/requestWorkerFleet'),
     api.document(RECORDS),
   ]);
+  const router = COMMIT.test(state?.workerBuildId ?? '') ? await api.service(routerId(state)) : undefined;
+  const complete = state?.phase === 'complete' && state.releaseId === control?.releaseId;
+  const searchBlocked = complete ? searchDeploymentBlocker(control) : 'a controlled release is not complete';
   return Object.fromEntries(
     parts.map((p) => {
+      if (p.id === 'search') return [p.id, { ...functionsCommit(functions, p.codebases), blocked: searchBlocked }];
       if (p.codebases) return [p.id, functionsCommit(functions, p.codebases)];
       if (p.id === 'web') return [p.id, hostingCommit(releases, state)];
-      if (p.id === 'workers') return [p.id, workersCommit({ project: environment.project, control, state, fleet })];
+      if (p.id === 'workers') return [p.id, workersCommit({ project: environment.project, control, state, fleet, router })];
       return [p.id, recordedCommit(records?.[p.id])];
     })
   );

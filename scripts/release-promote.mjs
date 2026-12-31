@@ -2,20 +2,24 @@
 // Chooses the commit for a production release and describes what it would change.
 // Runs before the approval, so it uses GitHub only and has no Google identity.
 //
-//   release-promote.mjs plan      reads COMMIT, ALLOW_ROLLBACK and INCLUDE_SEARCH
+//   release-promote.mjs plan      reads COMMIT and ALLOW_ROLLBACK
 //   release-promote.mjs record    writes what a finished deployment left live
+import { createHash } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { REPOSITORY, github } from './release-github.mjs';
 import {
-  COMMIT, liveCommits, parts, planParts, productionRefusals, releaseEnvironment, relevant, repository, unmanagedChanges,
+  COMMIT, liveCommits, parts, planRelease, releaseEnvironment, repository, unmanagedChanges,
 } from './release-parts.mjs';
 
 const TASK = 'release-record';
 const ACTIONS_BOT = 41898282;
 const VALIDATION = 'temporal-application-validation.yml';
-export const recordJob = (environment, commit) => `Record ${environment} at ${commit}`;
+/** Identifies what a deployment left live, whatever the order of the parts. */
+export const stateDigest = (live) => createHash('sha256').update(JSON.stringify(parts.map((p) => live[p.id] ?? null))).digest('hex');
+/** The name of the job that writes a record. Only the run itself decides its job names. */
+export const recordJob = (environment, commit, live) => `Record ${environment} at ${commit} (${stateDigest(live)})`;
 
 // Commit subjects and file names are written by other people. Show them as plain text.
 const plain = (text) =>
@@ -23,7 +27,7 @@ const plain = (text) =>
 const short = (commit) => (commit ? commit.slice(0, 8) : 'unknown');
 
 export function planTable(plan) {
-  const actions = { deploy: 'Deploy', held: 'Released separately', none: 'No change' };
+  const actions = { deploy: 'Deploy', held: 'Released separately', waiting: 'Waits', left: 'Left out', none: 'No change' };
   return [
     '| Part | Live now | Action | Why |',
     '| --- | --- | --- | --- |',
@@ -45,7 +49,6 @@ const recordsOf = async (api, environment) =>
  * create a deployment, so the record counts only if the staging workflow itself wrote it. */
 export async function stagingRefusal({ record, api, repo }) {
   const { commit } = record;
-  const staging = releaseEnvironment('staging');
   if (!COMMIT.test(commit ?? '') || !/^[1-9][0-9]*$/.test(record.run)) return 'its staging record is incomplete';
   if (!repo.available(commit) || !repo.isAncestor(commit, 'origin/main')) return 'it is not on main';
   const run = await api('actions/runs/' + record.run);
@@ -58,49 +61,50 @@ export async function stagingRefusal({ record, api, repo }) {
   )
     return 'its staging record was not written by the staging workflow';
   const { jobs } = await api(`actions/runs/${record.run}/jobs?filter=all&per_page=100`);
-  const written = jobs.some((j) => j.name.split(' / ').at(-1) === recordJob('staging', commit) && j.conclusion === 'success');
-  if (!written) return 'the staging workflow did not finish it';
-  for (const definition of parts) {
-    const live = record.live[definition.id];
-    const changed = live ? repo.changed(live, commit) : undefined;
-    if (!changed) return `staging did not know its live commit for ${definition.name}`;
-    if (relevant(staging, definition, changed).length)
-      return `staging still ran an older version of ${definition.name} (${short(live)})`;
-  }
+  const written = jobs.some((j) => j.name.split(' / ').at(-1) === recordJob('staging', commit, record.live) && j.conclusion === 'success');
+  if (!written) return 'the staging workflow did not finish it, or did not write this record';
   const { workflow_runs: runs } = await api(`actions/workflows/${VALIDATION}/runs?head_sha=${commit}&branch=main&event=push&per_page=20`);
   if (!runs.some((r) => r.head_sha === commit && r.conclusion === 'success')) return 'validation has not passed on main';
   return undefined;
 }
 
-export async function choose({ requested, api, repo }) {
+/** The newest commit that staging validated and that production may get as it is. */
+export async function choose({ requested, api, repo, decide }) {
   if (requested && !COMMIT.test(requested)) throw new Error('Enter the full 40-character commit');
   const records = (await recordsOf(api, releaseEnvironment('staging'))).filter((r) => !requested || r.commit === requested);
   const skipped = new Map();
+  let refused;
   // Newest first. A commit can have several records, and an older one may still qualify it.
   for (const record of records.slice(0, 40)) {
-    const reason = await stagingRefusal({ record, api, repo });
-    if (!reason) return { commit: record.commit, skipped: [...skipped.values()] };
+    let reason = await stagingRefusal({ record, api, repo });
+    if (!reason) {
+      const decision = decide(record);
+      if (!decision.refusals.length) return { ...decision, commit: record.commit, staging: record.live, skipped: [...skipped.values()] };
+      refused ??= { ...decision, commit: record.commit, staging: record.live };
+      reason = decision.refusals.join(' ');
+    }
     skipped.set(record.commit, { commit: record.commit, reason });
   }
+  // Show the plan of the newest refused commit, because its reasons say what to do next.
+  if (refused) return { ...refused, skipped: [...skipped.values()].filter((s) => s.commit !== refused.commit) };
   const reasons = [...skipped.values()].slice(0, 10).map((s) => `- ${short(s.commit)}: ${s.reason}`);
   throw new Error(
     [requested ? `${short(requested)} cannot be released.` : 'No commit can be released yet.', ...(reasons.length ? reasons : ['- staging has no record of it'])].join('\n')
   );
 }
 
-export async function promote({ requested = '', allowRollback = false, search = false, api, repo }) {
-  const environment = releaseEnvironment('production');
-  const { commit, skipped } = await choose({ requested, api, repo });
+export async function promote({ requested = '', allowRollback = false, api, repo }) {
   // For display only. The deployment job compares this with production itself after the approval.
-  const [last] = await recordsOf(api, environment);
+  const [last] = await recordsOf(api, releaseEnvironment('production'));
   if (!last?.commit) throw new Error('Production has no release record. Write the first one as described in docs/RELEASES.md.');
   const live = Object.fromEntries(parts.map((p) => [p.id, { commit: last.live[p.id] }]));
-  const plan = planParts({ environment, target: commit, live, repo, search, attempted: last.commit });
-  const refusals = productionRefusals(plan, { allowRollback });
+  const decide = (record) =>
+    planRelease({ target: record.commit, live, staging: record.live, repo, attempted: last.commit, allowRollback });
+  const { commit, staging, skipped, plan, refusals } = await choose({ requested, api, repo, decide });
   const known = [...new Set(plan.map((p) => p.live).filter((c) => c && repo.available(c)))];
   const oldest = known.find((c) => known.every((other) => repo.isAncestor(c, other))) ?? known[0];
   return {
-    commit, skipped, plan, refusals, expected: { commit: last.commit, live: last.live },
+    commit, skipped, plan, refusals, expected: { commit: last.commit, live: last.live, staging },
     changes: plan.some((p) => p.action === 'deploy'),
     commits: oldest ? repo.commits(oldest, commit) : [],
     removed: oldest ? repo.commits(commit, oldest) : [],
@@ -110,7 +114,8 @@ export async function promote({ requested = '', allowRollback = false, search = 
 }
 
 export function summary(r) {
-  const list = (commits) => commits.slice(0, 100).map((c) => `- ${short(c.commit)} ${plain(c.subject)}`).join('\n');
+  const list = (commits) =>
+    [...commits.slice(0, 100).map((c) => `- ${short(c.commit)} ${plain(c.subject)}`), ...(commits.length > 100 ? [`- and ${commits.length - 100} more`] : [])].join('\n');
   return [
     `## Release ${short(r.commit)} to production`,
     '',
@@ -119,11 +124,19 @@ export function summary(r) {
         : 'Production already runs this version. There is nothing to approve.\n',
     planTable(r.plan),
     `Production as recorded on ${plain(r.last.at)} by ${plain(r.last.by)}. The release stops after the approval if production no longer matches.\n`,
+    ...r.plan
+      .filter((p) => p.action === 'left')
+      .map(
+        (p) =>
+          `### Left out: ${p.name}\n\nProduction keeps the version it has, which is the one staging ran this commit with. ` +
+          `These merged changes to it are not included:\n\n${list(p.left)}\n\n` +
+          '**Reject this release if a change below needs one of them.** The check finds a merge that changed both. It cannot see that one merge relies on an earlier one.\n'
+      ),
     `### Commits since production\n\n${list(r.commits) || 'None.'}\n`,
     ...(r.removed.length ? [`### Commits this takes back out\n\n${list(r.removed)}\n`] : []),
     '### Not part of this release\n',
     ...r.unmanaged.map((u) => `- ${u.name}: ${u.note}.${u.changed.length ? ` **${u.changed.length} files changed since the last release.**` : ''}`),
-    ...(r.skipped.length ? ['\n### Newer commits that do not qualify\n', ...r.skipped.slice(0, 10).map((s) => `- ${short(s.commit)}: ${plain(s.reason)}`)] : []),
+    ...(r.skipped.length ? ['\n### Other commits that cannot be released\n', ...r.skipped.slice(0, 10).map((s) => `- ${short(s.commit)}: ${plain(s.reason)}`)] : []),
     '',
   ].join('\n');
 }
@@ -154,7 +167,7 @@ async function main() {
   if (process.argv[2] !== 'plan') throw new Error('Expected plan or record');
   if (env.GITHUB_REF !== 'refs/heads/main') throw new Error('Start this workflow from main');
   const result = await promote({
-    requested: env.COMMIT.trim(), allowRollback: env.ALLOW_ROLLBACK === 'true', search: env.INCLUDE_SEARCH === 'true',
+    requested: env.COMMIT.trim(), allowRollback: env.ALLOW_ROLLBACK === 'true',
     api: github(), repo: repository(),
   });
   appendFileSync(env.GITHUB_STEP_SUMMARY, summary(result));

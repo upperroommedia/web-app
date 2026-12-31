@@ -39,8 +39,7 @@ const includeStagingSearch = args.includes('--include-staging-search');
 let searchRelease;
 if (includeStagingSearch) {
   const releasePath = args.includes('--release') ? args[args.indexOf('--release') + 1] : undefined;
-  if (!releasePath) throw new Error('Search environment opt-in requires --release PATH');
-  searchRelease = validateReleaseConfig(JSON.parse(await readFile(releasePath, 'utf8')));
+  if (releasePath !== undefined) searchRelease = validateReleaseConfig(JSON.parse(await readFile(releasePath, 'utf8')));
   assertStagingSearchEnvironmentRelease({ project, release: searchRelease, control, commit });
 }
 assertCheckoutSource(root, commit, { project, control, release: searchRelease, includeStagingSearch });

@@ -27,10 +27,6 @@ on:
         required: false
         default: false
         type: boolean
-      include_search:
-        required: false
-        default: false
-        type: boolean
     secrets:
       SENTRY_AUTH_TOKEN:
         required: false
@@ -51,6 +47,7 @@ jobs:
       id-token: write
     outputs:
       live: ${{ steps.deploy.outputs.live }}
+      state: ${{ steps.deploy.outputs.state }}
     steps:
       - name: Check the request
         env:
@@ -81,13 +78,11 @@ jobs:
           EXPECTED: ${{ inputs.expected }}
           FORCE: ${{ inputs.force }}
           ALLOW_ROLLBACK: ${{ inputs.allow_rollback }}
-          INCLUDE_SEARCH: ${{ inputs.include_search }}
         run: |
           options=()
           [[ -z "$EXPECTED" ]] || options+=(--expected "$EXPECTED")
           [[ "$FORCE" != true ]] || options+=(--force)
           [[ "$ALLOW_ROLLBACK" != true ]] || options+=(--allow-rollback)
-          [[ "$INCLUDE_SEARCH" != true ]] || options+=(--search)
           node scripts/release-deploy.mjs deploy --environment "$ENVIRONMENT" --commit "$COMMIT" "${options[@]}"
       - name: Record the Functions release in Sentry
         if: ${{ !cancelled() && steps.deploy.outputs.functions == 'true' }}
@@ -118,10 +113,10 @@ jobs:
           ignore_missing: true
           ignore_empty: true
 
-  # The job name carries the commit. The production gate checks it, because anyone who can
-  # push could create a look-alike deployment record.
+  # The job name carries the commit and a digest of the recorded state. The production gate
+  # checks both, because anyone who can push could create a look-alike deployment record.
   record:
-    name: Record ${{ inputs.environment }} at ${{ inputs.commit }}
+    name: Record ${{ inputs.environment }} at ${{ inputs.commit }} (${{ needs.deploy.outputs.state }})
     needs: deploy
     # A staging record means the whole deployment finished. Production records a partial one too.
     if: ${{ !cancelled() && needs.deploy.outputs.live != '' && (needs.deploy.result == 'success' || inputs.environment == 'production') }}
