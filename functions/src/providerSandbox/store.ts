@@ -63,7 +63,13 @@ export class SandboxTransaction {
     const ref = this.ref(provider, family, id);
     return this.writes.has(ref.path) || (await this.tx.get(ref)).exists;
   }
-  async get(provider: string, family: string, id: string, optional = false): Promise<SandboxResource | undefined> {
+  async get(
+    provider: string,
+    family: string,
+    id: string,
+    optional = false,
+    includeDeleted = false
+  ): Promise<SandboxResource | undefined> {
     const ref = this.ref(provider, family, id);
     const staged = this.writes.get(ref.path)?.data;
     const snap = staged ? undefined : await this.tx.get(ref);
@@ -73,7 +79,7 @@ export class SandboxTransaction {
       (value.schemaVersion !== 1 || value.provider !== provider || value.family !== family || value.id !== id)
     )
       throw new SandboxHttpError(409, 'Sandbox resource namespace conflict');
-    if (!value || value.deleted) {
+    if (!value || (value.deleted && !includeDeleted)) {
       if (optional) return undefined;
       throw new SandboxHttpError(404, 'Sandbox resource not found');
     }

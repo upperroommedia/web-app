@@ -638,7 +638,7 @@ test.each([
             return { status: 200, data: { total: rows.length, _embedded: { 'list-rows': rows } } } as any;
           }
           if (method === 'GET' && parsed.pathname === `/builder/v1/list-rows/${rowId}`) {
-            if (!rowPresent) throw { response: { status: 404 } };
+            // Subsplash still returns a deleted row by ID, marked with its deletion date.
             return {
               status: 200,
               data: {
@@ -646,6 +646,7 @@ test.each([
                 app_key: '9XTSHD',
                 type: 'media-item',
                 method: 'static',
+                ...(rowPresent ? {} : { deleted_at: '2026-12-31T04:58:11Z' }),
                 _embedded: { 'source-list': { id: remotePhysicalId }, 'media-item': { id: mediaId } },
               },
             } as any;

@@ -47,6 +47,7 @@ import {
   preparePublishingCriticalRepair,
   prepareCertifiedCriticalDeleteTransport,
   criticalRepairDigest,
+  readConcrete,
   validateCriticalRepairOperation,
   repairPublishingCritical,
   type CriticalRepairCertificate,
@@ -455,4 +456,63 @@ it('prefers the exclusive known-effects stop over broad journal/session repair p
   expect(jest.requireMock('./localSermonDeletionRepair').prepareLocalSermonDeletionRepair).not.toHaveBeenCalled();
   planned.commit();
   expect(commit).toHaveBeenCalledTimes(1);
+});
+
+describe('fixed Subsplash reads of a deleted object', () => {
+  const rowId = 'f3b9276b-0000-4000-8000-000000000001',
+    listId = '7b7d3fc9-0000-4000-8000-000000000002',
+    axios = jest.requireMock('axios').default as jest.Mock;
+  const read = (resourceType: 'list-row' | 'media', resourceId = rowId) =>
+    readConcrete({ ...readOp, resourceType, resourceId });
+  const row = {
+    id: rowId,
+    app_key: '9XTSHD',
+    type: 'media-item',
+    position: 180,
+    updated_at: '2026-12-31T04:58:11Z',
+    _embedded: { 'source-list': { id: listId } },
+  };
+  beforeEach(() => axios.mockReset());
+  it('takes the deletion date of a list row as proof that it is gone, without calling it a 404', async () => {
+    axios.mockResolvedValue({ status: 200, data: { ...row, deleted_at: '2026-12-31T04:58:11Z' } });
+    expect(await read('list-row')).toEqual({
+      state: 'absent',
+      providerId: rowId,
+      accountId: 'app:9XTSHD',
+      softDeletion: { deletedAt: '2026-12-31T04:58:11Z', sourceListId: listId },
+    });
+    axios.mockRejectedValue({ response: { status: 404 } });
+    expect(await read('list-row')).toEqual({
+      state: 'absent',
+      providerId: rowId,
+      accountId: 'app:9XTSHD',
+      originalHttpStatus: 404,
+    });
+  });
+  it.each([
+    ['no deletion date', row],
+    ['an empty deletion date', { ...row, deleted_at: null }],
+  ])('reads a list row with %s as live', async (_name, data) => {
+    axios.mockResolvedValue({ status: 200, data });
+    expect(await read('list-row')).toMatchObject({ state: 'present', body: { id: rowId } });
+  });
+  it.each([
+    ['another row', { ...row, id: 'other', deleted_at: '2026-12-31T04:58:11Z' }],
+    ['another app', { ...row, app_key: 'OTHER', deleted_at: '2026-12-31T04:58:11Z' }],
+    ['no source list', { ...row, _embedded: {}, deleted_at: '2026-12-31T04:58:11Z' }],
+    ['an impossible date', { ...row, deleted_at: '2026-02-30T04:58:11Z' }],
+    ['text instead of a date', { ...row, deleted_at: 'yes' }],
+    ['a flag instead of a date', { ...row, deleted_at: true }],
+    ['an empty date', { ...row, deleted_at: '' }],
+  ])('stops on a deleted list row with %s', async (_name, data) => {
+    axios.mockResolvedValue({ status: 200, data });
+    await expect(read('list-row')).rejects.toMatchObject({ code: 'PUBLISHING_CRITICAL_REPAIR_REQUIRED' });
+  });
+  it('neither trusts nor ignores a deletion date on a media item', async () => {
+    axios.mockResolvedValue({
+      status: 200,
+      data: { id: 'media', app_key: '9XTSHD', deleted_at: '2026-12-31T04:58:11Z' },
+    });
+    await expect(read('media', 'media')).rejects.toMatchObject({ code: 'PUBLISHING_CRITICAL_REPAIR_REQUIRED' });
+  });
 });
