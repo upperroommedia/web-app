@@ -9,9 +9,30 @@ jest.mock('../../subsplashUtils', () => ({
   createAxiosConfig: (url: string, _token: string, method: string, data?: unknown) => ({ url, method, data }),
 }));
 jest.mock('./providerReceipts', () => ({ executeProviderCreate: (...args: unknown[]) => mockReceipt(...args) }));
+jest.mock('@upperroom/shared/firebase/firebaseAdmin', () => {
+  const snapshot = (id: string) => ({
+    exists: mockImages.has(id),
+    ref: { id },
+    get: (field: string) => mockImages.get(id)?.[field],
+  });
+  const db = {
+    collection: () => ({ doc: (id: string) => ({ id, get: async () => snapshot(id) }) }),
+    runTransaction: async (run: (tx: unknown) => Promise<void>) => {
+      if (mockSaveFails) throw new Error('unavailable');
+      return run({
+        get: async (ref: { id: string }) => snapshot(ref.id),
+        update: (ref: { id: string }, patch: Record<string, unknown>) =>
+          mockImages.set(ref.id, { ...mockImages.get(ref.id), ...patch }),
+      });
+    },
+  };
+  return { __esModule: true, default: { firestore: () => db, app: () => ({ options: { projectId: 'urm-app' } }) } };
+});
 import axios from 'axios';
 import { repairMismatchedSubsplashImageRefs } from '../../helpers/subsplashImageRefs';
 const mockReceipt = jest.fn();
+const mockImages = new Map<string, Record<string, unknown>>();
+let mockSaveFails = false;
 const request = axios as unknown as jest.Mock;
 const image = {
   id: 'original',
@@ -43,7 +64,52 @@ const configure = (fresh: boolean) => {
     throw new Error(`Unexpected provider request ${url}`);
   });
 };
-beforeEach(() => jest.clearAllMocks());
+beforeEach(() => {
+  jest.clearAllMocks();
+  mockSaveFails = false;
+  mockImages.clear();
+  mockImages.set('original', { type: 'square', subsplashId: 'original' });
+});
+const uploads = () => request.mock.calls.filter(([config]) => config.method === 'PUT').length;
+it('saves the replacement, so later publishes with an old copy of the image upload nothing', async () => {
+  configure(true);
+  await repairMismatchedSubsplashImageRefs([image], 'token', 'durable:first');
+  expect(mockImages.get('original')).toEqual({ type: 'square', subsplashId: 'allocated' });
+  request.mockClear();
+  mockReceipt.mockClear();
+  for (const copy of [image, { ...image, subsplashId: 'original' }, { ...image, subsplashId: 'allocated' }])
+    await expect(repairMismatchedSubsplashImageRefs([copy], 'token', 'durable:later')).resolves.toEqual([
+      { ...image, subsplashId: 'allocated' },
+    ]);
+  expect(uploads()).toBe(0);
+  expect(mockReceipt).not.toHaveBeenCalled();
+});
+it.each([
+  ['was deleted', undefined],
+  ['now names a different image', { type: 'square', subsplashId: 'chosen-by-an-editor' }],
+])('leaves the image record alone when it %s', async (_name, record) => {
+  configure(true);
+  const provider = request.getMockImplementation()!;
+  request.mockImplementation(async (config) => {
+    // The record changes while the replacement is being uploaded.
+    if (config.method === 'PUT') {
+      if (record) mockImages.set('original', record);
+      else mockImages.delete('original');
+    }
+    return provider(config);
+  });
+  await expect(repairMismatchedSubsplashImageRefs([image], 'token', 'durable:key')).resolves.toEqual([
+    { ...image, subsplashId: 'allocated' },
+  ]);
+  expect(mockImages.get('original')).toEqual(record);
+});
+it('still publishes with the replacement when saving it fails', async () => {
+  configure(true);
+  mockSaveFails = true;
+  await expect(repairMismatchedSubsplashImageRefs([image], 'token', 'durable:key')).resolves.toEqual([
+    { ...image, subsplashId: 'allocated' },
+  ]);
+});
 it('renews only the known image upload capability after an expired receipt slot', async () => {
   configure(true);
   await expect(repairMismatchedSubsplashImageRefs([image], 'token', 'durable:key')).resolves.toEqual([

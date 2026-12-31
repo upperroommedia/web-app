@@ -1,4 +1,5 @@
 import axios from 'axios';
+import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { createNewSubsplashList } from '../../createNewSubsplashList';
 
 const mockImages = new Map<string, { id: string; type: string; title?: string }>();
@@ -105,5 +106,27 @@ describe('createNewSubsplashList image refs', () => {
       { id: 'square-remote', type: 'square' },
       { id: 'repaired-3', type: 'wide' },
     ]);
+  });
+
+  it('saves a replacement on the image, so another list with the old copy uploads nothing', async () => {
+    const record = firebaseAdmin.firestore().collection('images').doc('saved-wide');
+    await record.set({ id: 'saved-wide', type: 'wide', subsplashId: 'wide-remote' });
+    mockImages.set('wide-remote', { id: 'wide-remote', type: 'square' });
+    const images = [
+      { id: 'saved-wide', subsplashId: 'wide-remote', type: 'wide', downloadLink: 'https://example.com/wide.jpg', name: 'Wide' } as never,
+    ];
+    const requests = (axios as jest.MockedFunction<typeof axios>).mock.calls as unknown as Array<
+      [{ method: string; url: string; data?: { _embedded?: unknown } }]
+    >;
+
+    await createNewSubsplashList({ title: 'First', images, operationKey: 'create-list-saved-image-1' });
+    expect((await record.get()).get('subsplashId')).toBe('repaired-2');
+    await createNewSubsplashList({ title: 'Second', images, operationKey: 'create-list-saved-image-2' });
+
+    expect(requests.filter(([{ method }]) => method === 'PUT')).toHaveLength(1);
+    expect(
+      requests.filter(([{ url }]) => url.endsWith('/builder/v1/lists')).map(([{ data }]) => data?._embedded)
+    ).toEqual(Array(2).fill({ images: [{ id: 'repaired-2', type: 'wide' }] }));
+    await record.delete();
   });
 });

@@ -1,5 +1,7 @@
 import axios from '../providerSandbox/http';
 import { AxiosRequestConfig } from 'axios';
+import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
+import { runDurableTransaction } from '../temporal/publishing/durableOperationContext';
 import { executeProviderCreate } from '../temporal/publishing/providerReceipts';
 import { logger } from 'firebase-functions/v2';
 import { HttpsError } from 'firebase-functions/v2/https';
@@ -71,11 +73,6 @@ const uploadImageToSubsplash = async (
     throw new Error(`Cannot repair Subsplash image "${image.name || image.type}" without a downloadLink.`);
   }
 
-  logger.warn('repairing Subsplash image reference for type mismatch', {
-    imageName: image.name,
-    imageType: image.type,
-  });
-
   const sourceResponse = await axios<ArrayBuffer>({
     method: 'GET',
     url: image.downloadLink,
@@ -143,6 +140,37 @@ const uploadImageToSubsplash = async (
   return remoteImageId;
 };
 
+const imageRecord = (imageId: string) => firebaseAdmin.firestore().collection('images').doc(imageId);
+
+/** Sermons, lists and speakers carry copies of an image. An earlier repair may be saved only on the image itself. */
+const findSavedRepair = async (
+  image: SubsplashPublishImageRef,
+  mismatchedRemoteId: string,
+  bearerToken: string
+): Promise<string | undefined> => {
+  const saved = image.id ? (await imageRecord(image.id).get()).get('subsplashId') : undefined;
+  if (typeof saved !== 'string' || !saved || saved === mismatchedRemoteId) return undefined;
+  return (await fetchRemoteImageRecord(saved, bearerToken))?.type === image.type ? saved : undefined;
+};
+
+/** Without this, every later publish that uses the image uploads another replacement. */
+const saveRepair = async (imageId: string, mismatchedRemoteId: string, repairedRemoteId: string): Promise<void> => {
+  try {
+    await runDurableTransaction(firebaseAdmin.firestore(), async (tx) => {
+      const current = await tx.get(imageRecord(imageId));
+      // Leave the record alone if it was deleted or changed since the mismatch was read.
+      if (!current.exists || (current.get('subsplashId') || imageId) !== mismatchedRemoteId) return;
+      tx.update(current.ref, { subsplashId: repairedRemoteId });
+    });
+  } catch (error) {
+    // The replacement is already usable, so this must not stop the publish.
+    logger.warn('could not save the repaired Subsplash image reference', {
+      imageId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+};
+
 export const repairMismatchedSubsplashImageRefs = async (
   images: Array<SubsplashPublishImageRef | undefined>,
   bearerToken: string,
@@ -170,6 +198,12 @@ export const repairMismatchedSubsplashImageRefs = async (
       continue;
     }
 
+    const savedRepair = await findSavedRepair(image, expectedRemoteId, bearerToken);
+    if (savedRepair) {
+      resolvedImages.push({ ...image, subsplashId: savedRepair });
+      continue;
+    }
+
     if (!image.downloadLink) {
       logger.warn('keeping existing Subsplash image reference because no downloadLink is available for repair', {
         imageId: image.id,
@@ -184,7 +218,14 @@ export const repairMismatchedSubsplashImageRefs = async (
       continue;
     }
 
+    logger.warn('repairing Subsplash image reference for type mismatch', {
+      imageId: image.id,
+      imageName: image.name,
+      imageType: image.type,
+      remoteType: remoteImage?.type ?? null,
+    });
     const repairedSubsplashId = await uploadImageToSubsplash(image, bearerToken, operationKey ? `${operationKey}:image:${image.type}:${expectedRemoteId}` : undefined);
+    if (image.id) await saveRepair(image.id, expectedRemoteId, repairedSubsplashId);
     resolvedImages.push({
       ...image,
       subsplashId: repairedSubsplashId,
