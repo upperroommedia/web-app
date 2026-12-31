@@ -838,6 +838,40 @@ export function createSuccession({
     await moveTo(op);
   }
 
+  /** Publishing repairs that an administrator approved, or must still approve. */
+  async function repairsIn(runs) {
+    const found = [];
+    for (const run of runs) {
+      const jobs = await db.collection('durableJobs').where('workflowId', '==', run.workflowId).get();
+      for (const job of jobs.docs) {
+        if (['succeeded', 'failed', 'cancelled', 'superseded'].includes(job.get('state'))) continue;
+        const waiting = job.get('attention.resolutionKind') === 'critical_repair' && (job.get('actions') ?? []).includes('resolve');
+        const grant = await db.doc('durableJobCriticalRepairGrants/' + job.id).get();
+        if (!waiting && !grant.exists) continue;
+        const certificate = waiting ? job.get('attention.certificateId') : grant.get('certificateId');
+        const operations = certificate && (await db.doc('temporalPublishingCriticalRepairs/' + certificate).get()).get('certificate.operations');
+        const writes = { done: 0, total: 0 };
+        for (const { kind, sessionId } of operations ?? []) {
+          if (kind !== 'acknowledged_projection') continue;
+          const [plan, progress] = await Promise.all(
+            ['temporalPublishingAcknowledgedProjections/', 'temporalPublishingAcknowledgedProjectionProgress/'].map((c) => db.doc(c + sessionId).get())
+          );
+          writes.total += plan.get('programCount') ?? 0;
+          writes.done += progress.get('programIndex') ?? 0;
+        }
+        found.push({ workflowId: run.workflowId, jobId: job.id, build: run.build, state: waiting ? 'waiting for approval' : 'approved and running', writes });
+      }
+    }
+    return found;
+  }
+  const repairEffect = (repair, older) => {
+    if (repair.state === 'waiting for approval')
+      return 'It moves when it next wakes. The other build must then prepare its own proof before anyone can approve it' + (older ? ', and the old build may be unable to.' : '.');
+    return older
+      ? 'After its next change it continues on the old build. At the first change that build cannot make, it stops with its lists locked. It then needs the newer build back, and possibly a second approval by an administrator.'
+      : 'After its next change it continues on the newer build. It may need a second approval by an administrator.';
+  };
+
   /** What would wait if new work returned to `to`. Reads only. */
   async function planReturn(to) {
     const fleet = checkFleet(await readFleet());
@@ -853,16 +887,19 @@ export function createSuccession({
     const [source, target] = await Promise.all([from, to].map(async (b) => (await generationRef(b).get()).data()));
     // The comparison made at deployment covers both directions of this one pair.
     const contract = source?.contracts?.find((c) => c.from === to);
-    const forwards = target?.contracts?.some((c) => c.from === from);
+    const forwards = target?.contracts?.find((c) => c.from === from);
     need(contract || forwards, 'WORKER_CONTRACT_REQUIRED', 'these two builds were never compared');
-    const gaps = contract ? contract.backward : { workflowTypes: [], activities: [] };
+    // Forward again, the new build may lack a type that work has started on since.
+    const gaps = contract ? contract.backward : { workflowTypes: forwards.removedWorkflowTypes, activities: [] };
+    const other = contract ? 'old' : 'newer';
     const waiting = [];
     const pinned = [];
-    for (const run of await openRuns()) {
+    const runs = await openRuns();
+    for (const run of runs) {
       if (run.build !== from) continue;
       pinned.push({ workflowId: run.workflowId, type: run.type });
       if (gaps.workflowTypes.includes(run.type))
-        waiting.push({ workflowId: run.workflowId, type: run.type, reason: 'the old build does not have this workflow' });
+        waiting.push({ workflowId: run.workflowId, type: run.type, reason: 'the ' + other + ' build does not have this workflow' });
       else if (gaps.activities.length)
         waiting.push({
           workflowId: run.workflowId,
@@ -870,9 +907,23 @@ export function createSuccession({
           reason: 'waits if it reaches ' + gaps.activities.map((a) => a.name).join(', '),
         });
     }
-    // Accepted work of a type that only the newer build has must not start on the old one.
+    // Accepted work of a type that the target does not have must not start there.
     waiting.push(...(await typesInUse(gaps.workflowTypes)).filter((u) => u.reason !== 'open'));
-    return { from, to, older: Boolean(contract), pinned, waiting, digest: digest([from, to, waiting.map((w) => w.workflowId).sort()]) };
+    const repairs = (await repairsIn(runs.filter((r) => r.build === from))).map((x) => ({ ...x, effect: repairEffect(x, Boolean(contract)) }));
+    // Anything else that a run may hand over in a shape the old build does not know.
+    const differences = pinned.length ? [...(gaps.messages ?? []), ...(gaps.changes ?? [])] : [];
+    const said = [from, to, waiting.map((w) => w.workflowId).sort(), repairs.map((x) => [x.workflowId, x.state]).sort(), differences];
+    return {
+      from,
+      to,
+      older: Boolean(contract),
+      pinned,
+      waiting,
+      repairs,
+      differences,
+      acknowledge: waiting.length + repairs.length + differences.length > 0,
+      digest: digest(said),
+    };
   }
   async function settleBefore(op) {
     while (now() < (op.settleAfter ?? 0)) {
@@ -904,7 +955,11 @@ export function createSuccession({
     let op = before.operation;
     if (op?.id !== operationId) {
       const plan = await planReturn(to);
-      need(!plan.waiting.length || acknowledged === plan.digest, 'RUNS_WOULD_WAIT', plan.waiting.map((w) => w.workflowId).join(', '));
+      need(
+        !plan.acknowledge || acknowledged === plan.digest,
+        'RUNS_WOULD_WAIT',
+        [...plan.waiting.map((w) => w.workflowId), ...plan.repairs.map((x) => 'repair ' + x.state + ': ' + x.workflowId), ...plan.differences].join(', ')
+      );
       await verifyBuild(to);
       // Whatever the interrupted process sent last could still arrive.
       const settleAfter = op ? now() + IN_FLIGHT_MS : 0;
@@ -1134,6 +1189,7 @@ export function createSuccession({
       fleet: fleet ?? null,
       routes: Object.fromEntries(roles.map((r) => [r, live[r].current])),
       runs: runs.map(({ workflowId, type, build, activities }) => ({ workflowId, type, build, activities })),
+      repairs: await repairsIn(runs),
       retirement: await Promise.all(builds.filter((b) => b !== live.orchestration.current).map(assess)),
     };
   }

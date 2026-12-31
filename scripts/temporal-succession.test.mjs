@@ -747,6 +747,68 @@ test('a run that continued as new while the runs were read still keeps its build
   world.runs.push({ workflowId: 'coordinator', type: 'SermonAudioCoordinator', build: A, listedAs: 'old' });
   await assert.rejects(retire(world, A), (e) => e.code === 'BUILD_STILL_NEEDED' && /run coordinator .* is pinned/.test(e.message));
 });
+test('going back or forward during a repair says what happens to it, and needs an acknowledgement', async () => {
+  const world = await createWorld();
+  await deploy(world);
+  const put = (path, data) => world.db.doc(path).set(data);
+  const repair = async (id, build, job) => {
+    world.runs.push({ workflowId: 'run-' + id, type: 'publishingWorkflow', build });
+    await put('durableJobs/' + id, { workflowId: 'run-' + id, ...job });
+  };
+  const waiting = { state: 'cancel_requested', actions: ['resolve'], attention: { resolutionKind: 'critical_repair', certificateId: 'c1' } };
+  await repair('waiting', B, waiting);
+  // After the approval the old attention stays, but nothing can be approved.
+  await repair('running', B, { ...waiting, actions: [] });
+  await repair('finished', B, { state: 'succeeded', actions: [] });
+  await repair('plain', B, { state: 'running', actions: ['cancel'] });
+  await repair('elsewhere', A, waiting);
+  for (const id of ['running', 'finished']) await put('durableJobCriticalRepairGrants/' + id, { certificateId: 'c1' });
+  await put('temporalPublishingCriticalRepairs/c1', { certificate: { operations: [{ kind: 'provider_read' }, { kind: 'acknowledged_projection', sessionId: 's1' }] } });
+  await put('temporalPublishingAcknowledgedProjections/s1', { programCount: 363 });
+  await put('temporalPublishingAcknowledgedProjectionProgress/s1', { programIndex: 40 });
+  const plan = await world.controller().planReturn(A);
+  assert.deepEqual(plan.waiting, []);
+  assert.deepEqual(plan.repairs.map((r) => [r.jobId, r.state, r.writes]), [
+    ['waiting', 'waiting for approval', { done: 40, total: 363 }],
+    ['running', 'approved and running', { done: 40, total: 363 }],
+  ]);
+  assert.match(plan.repairs[1].effect, /lists locked.*second approval/);
+  const back = (acknowledged) => world.controller().rollback({ operationId: op2, to: A, acknowledged });
+  await assert.rejects(back(), (e) => e.code === 'RUNS_WOULD_WAIT' && /repair approved and running: run-running/.test(e.message));
+  // Its progress does not change the answer, but an approval in between does.
+  await put('temporalPublishingAcknowledgedProjectionProgress/s1', { programIndex: 41 });
+  assert.equal((await world.controller().planReturn(A)).digest, plan.digest);
+  await put('durableJobs/waiting', { workflowId: 'run-waiting', ...waiting, actions: [] });
+  await put('durableJobCriticalRepairGrants/waiting', { certificateId: 'c1' });
+  await assert.rejects(back(plan.digest), code('RUNS_WOULD_WAIT'));
+  assert.deepEqual(world.routes(), all(B));
+  await back((await world.controller().planReturn(A)).digest);
+  assert.equal((await world.controller().status()).repairs.length, 3);
+  // The same holds in the other direction.
+  const forward = await world.controller().planReturn(B);
+  assert.deepEqual(forward.repairs.map((r) => r.jobId), ['elsewhere']);
+  await assert.rejects(world.controller().rollback({ operationId: randomUUID(), to: B }), code('RUNS_WOULD_WAIT'));
+});
+test('going forward again names work of a type that the newer build no longer has', async () => {
+  const world = await createWorld();
+  await deploy(world, { contracts: world.contracts(A, B, undefined, ['SearchDocument']) });
+  await world.controller().rollback({ operationId: op2, to: A });
+  world.runs.push({ workflowId: 'search:1', type: 'SearchDocument', build: A });
+  await world.db.doc('durableJobOutbox/q').set({ state: 'pending', dispatch: { workflowType: 'SearchDocument', workflowId: 'queued' } });
+  assert.deepEqual((await world.controller().planReturn(B)).waiting.map((w) => w.workflowId), ['search:1', 'queued']);
+  await assert.rejects(world.controller().rollback({ operationId: randomUUID(), to: B }), code('RUNS_WOULD_WAIT'));
+});
+test('a rollback names every other difference that a run could carry back', async () => {
+  const world = await createWorld();
+  const changes = ['workflow:publishingWorkflow:changed:0123456789ab'];
+  await deploy(world, { contracts: world.contracts(A, B, { workflowTypes: [], activities: [], messages: [], changes }) });
+  assert.deepEqual((await world.controller().planReturn(A)).acknowledge, false, 'no run could carry it');
+  world.runs.push({ workflowId: 'p', type: 'publishingWorkflow', build: B });
+  const plan = await world.controller().planReturn(A);
+  assert.deepEqual(plan.differences, changes);
+  await assert.rejects(world.controller().rollback({ operationId: op2, to: A }), code('RUNS_WOULD_WAIT'));
+  await world.controller().rollback({ operationId: op2, to: A, acknowledged: plan.digest });
+});
 test('nothing depends on the order in which Firestore returns the fields of a map', async () => {
   const flip = (v) => (Array.isArray(v) ? v.map(flip) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().reverse().map((k) => [k, flip(v[k])])) : v);
   const db = memoryFirestore();
