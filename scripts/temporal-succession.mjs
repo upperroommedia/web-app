@@ -17,6 +17,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { handoffRequestWorkerRoutes, verifyRequestWorkers } from './temporal-release-request-services.mjs';
 import { verifyServingTemplate } from './temporal-request-activation.mjs';
+import { dispatcherLimits } from '../ops/temporal/request-workers/production.mjs';
 
 export const roles = ['controls', 'email', 'images', 'media', 'orchestration', 'search'];
 export const FLEET = '_control/requestWorkerFleet';
@@ -513,10 +514,14 @@ export function createSuccession({
     }
     return routerIdentity(s);
   }
-  function reviseDispatcher(op, options, fleet, tag, build, image) {
+  const limitsOf = ({ timeout, maxInstanceRequestConcurrency }) => ({ timeout, maxInstanceRequestConcurrency });
+  /** A new build always gets the dispatcher limits of its own source. A build that
+   * takes over again gets back exactly those that it ran with. */
+  function reviseDispatcher(op, options, fleet, tag, { build, image, limits }) {
     return revise(op.id, options, dispatcherId(fleet), tag, (s) => {
       const template = plain(s.template);
       delete template.revision;
+      Object.assign(template, limits);
       const c = template.containers[0];
       c.image = image;
       const own = build === fleet.anchors.dispatcher;
@@ -544,7 +549,7 @@ export function createSuccession({
     need(d.TEMPORAL_DISPATCH_ADMISSION === 'enabled' && BUILD.test(d.TEMPORAL_BUILD_ID), 'DISPATCHER_DRIFT');
     const draining = alsoWatched(r);
     const builds_ = Object.fromEntries(await Promise.all([activeBuild, ...draining].map(async (b) => [b, await observeBuild(b)])));
-    return { activeBuild, draining, builds: builds_, router: routerIdentity(router), dispatcherImage: dispatcher.template.containers[0].image, dispatcherBuild: d.TEMPORAL_BUILD_ID };
+    return { activeBuild, draining, builds: builds_, router: routerIdentity(router), dispatcherImage: dispatcher.template.containers[0].image, dispatcherBuild: d.TEMPORAL_BUILD_ID, dispatcherLimits: limitsOf(dispatcher.template) };
   }
   async function observeBuild(build) {
     const workers = {};
@@ -600,7 +605,7 @@ export function createSuccession({
     routed: { [seen.activeBuild]: roles },
     router: seen.router,
     // Returning to a build must also return the exact dispatcher it ran with.
-    dispatchers: { [seen.activeBuild]: { build: seen.dispatcherBuild, image: seen.dispatcherImage } },
+    dispatchers: { [seen.activeBuild]: { build: seen.dispatcherBuild, image: seen.dispatcherImage, limits: seen.dispatcherLimits } },
   });
 
   /** Record the intention to deploy. `contracts` holds one receipt for each build still running. */
@@ -799,8 +804,8 @@ export function createSuccession({
     // The router's image always comes from the newer of the two builds.
     const image = op.older ? (await generationRef(op.from).get()).get('image') : target.image;
     // A build that never finished its own switch has no recorded dispatcher yet.
-    const dispatcher = fleet.dispatchers[op.to] ?? { build: op.to, image: target.image };
-    const moveDispatcher = () => reviseDispatcher(op, anyTime, fleet, 'dispatch', dispatcher.build, dispatcher.image);
+    const dispatcher = fleet.dispatchers[op.to] ?? { build: op.to, image: target.image, limits: dispatcherLimits };
+    const moveDispatcher = () => reviseDispatcher(op, anyTime, fleet, 'dispatch', dispatcher);
     // Going back, the dispatcher returns first. This does not hold work back: every
     // dispatcher starts whatever was accepted, also a type that the old build lacks.
     // Such a run waits there, and starts when the newer build is current again.
@@ -1190,6 +1195,7 @@ export function createSuccession({
     need(
       d.TEMPORAL_BUILD_ID === expected.build &&
         dispatcher.template.containers[0].image === expected.image &&
+        digest(limitsOf(dispatcher.template)) === digest(expected.limits) &&
         d.TEMPORAL_DISPATCH_ADMISSION === 'enabled',
       'DISPATCHER_DRIFT'
     );

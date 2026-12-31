@@ -256,7 +256,10 @@ what the new one wrote. When a build changes a document, check that by hand.
 polling off. `register` turns polling on for registration, while
 no route points at them. `switch` first makes the router watch both builds, then
 moves the Temporal versions one role at a time, controls and orchestration last,
-and finally moves the dispatcher.
+and finally moves the dispatcher. For a new build it always sets the dispatcher to
+8 requests at a time and 60 seconds (`dispatcherLimits`), whatever the running one
+has, and refuses any other result. A rollback gives back the limits that the old
+build ran with.
 
 Approve a publishing repair only when `status` shows its own run on the new
 build. A run that waits for approval moves only when it next wakes. If it is

@@ -297,6 +297,42 @@ test('no command reports success while the router does not answer its recovery c
   await retire(world, A, last);
   await findsWork(world, [B]);
 });
+test('a new build gets the right dispatcher limits, and going back restores the earlier ones', async () => {
+  const id = 'urm-dispatch-' + A.slice(0, 20);
+  const former = { timeout: '30s', maxInstanceRequestConcurrency: 1 };
+  const right = { timeout: '60s', maxInstanceRequestConcurrency: 8 };
+  const setup = async (world) => {
+    for (const template of [world.services.get(id).template, world.revisions.get(world.services.get(id).latestReadyRevision)]) Object.assign(template, former);
+  };
+  const limits = (world) => {
+    const { timeout, maxInstanceRequestConcurrency } = world.services.get(id).template;
+    return { timeout, maxInstanceRequestConcurrency };
+  };
+  // Whatever the running dispatcher has, and wherever the switch stopped.
+  await everyCrash(setup, (world) => deploy(world), async (world) => {
+    await deployed(world);
+    assert.deepEqual(limits(world), right);
+  });
+  const world = await createWorld();
+  await setup(world);
+  await deploy(world);
+  await world.controller().rollback({ operationId: op2, to: A });
+  assert.deepEqual(limits(world), former);
+  await world.controller().verifyFleet();
+  await world.controller().rollback({ operationId: randomUUID(), to: B });
+  assert.deepEqual(limits(world), right);
+  world.services.get(id).template.maxInstanceRequestConcurrency = 1;
+  await assert.rejects(world.controller().verifyFleet(), code('DISPATCHER_DRIFT'));
+  // Cloud Run serves other limits than the ones that were sent.
+  const other = await createWorld();
+  await deploy(other, { stop: 'switchOver' });
+  other.beforeSend = () => {
+    const { template } = other.services.get(id);
+    if (template.containers[0].image === imageOf(B)) template.timeout = '30s';
+  };
+  await assert.rejects(deploy(other), /'30s'/);
+  assert((await other.fleet()).operation);
+});
 test('the identifier of a finished operation cannot start another one', async () => {
   const world = await createWorld();
   await deploy(world);

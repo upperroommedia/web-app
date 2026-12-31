@@ -37,6 +37,9 @@ const bindings = {
 };
 // `programs` describes an earlier release with the programs of its own commit.
 // Without it, plans use the programs of this checkout.
+/** Events that arrive during a batch can share the next one, so the dispatcher takes
+ * several requests and has time for two batches. */
+export const dispatcherLimits = { timeout: '60s', maxInstanceRequestConcurrency: 8 };
 export function prepare({ image, buildId, releaseId, versions, accounts, programs = {} }) {
   assert.deepEqual(accounts, identities, 'Production IAM identity drift');
   assert(/^[a-f0-9]{40}$/.test(buildId));
@@ -168,8 +171,7 @@ function disabledDispatcher(plan) {
         serviceAccount: identities.router.email,
         executionEnvironment: 'EXECUTION_ENVIRONMENT_GEN2',
         scaling,
-        timeout: '60s',
-        maxInstanceRequestConcurrency: 8,
+        ...dispatcherLimits,
         volumes: volumes.filter((v) => v.name === 'temporal-api'),
         containers: [
           {
