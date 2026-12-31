@@ -245,11 +245,23 @@ difference, also one that is probably harmless, and prints the old and new shape
 Decide whether a run or message from either build still works. Then add the exact
 name, including its last part, to `accepted`. A removed activity or message can
 never be accepted. `opaque` lists shapes with a field that has no type to compare;
-look at those by hand when their code changed. `begin` writes only the record. `prepare` creates the six private
-services with polling off. `register` turns polling on for registration, while
+look at those by hand when their code changed. It reads sources, so old build
+output in a checkout cannot hide a change.
+
+**`check` does not look at the format of Firestore documents.** Both builds read and
+write the same ones during a succession, and after a rollback the old build reads
+what the new one wrote. When a build changes a document, check that by hand.
+
+`begin` writes only the record. `prepare` creates the six private services with
+polling off. `register` turns polling on for registration, while
 no route points at them. `switch` first makes the router watch both builds, then
 moves the Temporal versions one role at a time, controls and orchestration last,
 and finally moves the dispatcher.
+
+Approve a publishing repair only when `status` shows its own run on the new
+build. A run that waits for approval moves only when it next wakes. If it is
+approved while it is still on the old build, that build starts the repair, and
+the move in the middle can cost a second approval.
 
 ### Go back
 
@@ -277,7 +289,14 @@ or return at their next continuation. The plan lists
 - `repairs`: publishing repairs, with what would happen to each;
 - `differences`: other values that a run could carry in a changed shape.
 
-If any of these is not empty, the rollback also needs
+A rollback does not hold back new jobs that only the newer build understands, such
+as a search rebuild (`SearchRebuild`). Whichever build is current, such a job is
+accepted and its run starts, but the old build cannot execute it. Temporal keeps
+retrying its first step. The job shows no progress and nothing is lost: the run
+starts properly once the newer build is current again. A cancellation waits just
+as long. So start no search rebuild while an older build is current.
+
+If any of the lists is not empty, the rollback also needs
 `--acknowledge-waiting <digest>` from that plan. Use `rollback` with the newer
 commit to go forward again. It makes the same plan for that direction.
 
