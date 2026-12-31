@@ -94,3 +94,20 @@ test('a pause taken in the middle of the switch stops it at once, and it can sti
   await s.switchOver();
   assert.deepEqual(world.routes(), all(B));
 });
+test('a switch that stopped before its first route is abandoned, and the router gets its program back', async () => {
+  const world = await createWorld({ db });
+  await world.controller().begin(args(world, randomUUID()));
+  world.time += 6 * 60_000;
+  const s = world.controller();
+  await s.prepare();
+  await s.register();
+  const program = () => world.services.get('urm-http-router-' + A.slice(0, 12)).template.containers[0].args[1];
+  const before = program();
+  world.routerFails = 5;
+  await assert.rejects(s.switchOver(), code('ROUTER_NOT_WORKING'));
+  assert.notEqual(program(), before);
+  await s.abandon();
+  assert.equal(program(), before);
+  assert.equal((await s.verifyFleet()).activeBuild, A);
+  assert.equal(world.has(B), 0);
+});

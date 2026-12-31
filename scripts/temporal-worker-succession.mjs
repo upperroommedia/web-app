@@ -10,7 +10,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { prepare as productionPlans } from '../ops/temporal/request-workers/production.mjs';
 import { createSuccession, roles } from './temporal-succession.mjs';
-import { checkWorkerContract, verifyTree } from './temporal-worker-contract.mjs';
+import { assertAcceptedUsed, checkWorkerContract, verifyTree } from './temporal-worker-contract.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const program = (name) => readFileSync(resolve(root, 'ops/temporal/request-workers/' + name + '.cjs'), 'utf8');
@@ -144,11 +144,14 @@ async function main() {
   const { projectId, releaseId, to } = config;
   if (commands[options.command][1]) verifyTree(root, to);
   // The YouTube computer keeps the release's first build for as long as the release lives.
-  const contracts = (from, first) =>
-    [...new Set([...from, first])].map((build) => {
+  const contracts = (from, first) => {
+    const receipts = [...new Set([...from, first])].map((build) => {
       assert(config.trees[build], 'The configuration names no source tree for the running build ' + build);
       return checkWorkerContract({ from: build, to, fromRoot: resolve(config.trees[build]), toRoot: root, accepted: config.accepted, messagesOnly: !from.includes(build) });
     });
+    assertAcceptedUsed(config.accepted ?? [], receipts);
+    return receipts;
+  };
 
   const { firebaseAdmin } = await import('./temporal-release-lib.mjs');
   const { prepareLocalReleaseADC, verifyReleaseOperator } = await import('./temporal-release-runtime.mjs');

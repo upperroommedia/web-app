@@ -580,7 +580,7 @@ export function createSuccession({
       need(fleet.draining.length < (existing ? 2 : 3), 'TOO_MANY_DRAINING_BUILDS', 'retire one of ' + fleet.draining.map(short).join(', '));
       for (const from of [fleet.activeBuild, ...fleet.draining]) {
         const c = contracts.find((x) => x.from === from && x.to === to);
-        need(c?.schemaVersion === 1 && !c.scope && /^[a-f0-9]{64}$/.test(c.digest), 'WORKER_CONTRACT_REQUIRED', from);
+        need(c?.schemaVersion === 2 && !c.scope && /^[a-f0-9]{64}$/.test(c.digest), 'WORKER_CONTRACT_REQUIRED', from);
       }
       // The YouTube computer still runs the first build, also after its services are retired.
       need(contracts.some((c) => c.from === parentBuild && c.to === to), 'WORKER_CONTRACT_REQUIRED', parentBuild + ' (YouTube computer)');

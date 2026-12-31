@@ -434,7 +434,7 @@ test('a third build works after the first is retired, and never more than three 
   await drained(world);
   await retire(world, A);
   // The YouTube computer still runs the first build and signals the others.
-  const youtube = { schemaVersion: 1, from: A, to: C, scope: 'messages', digest: 'd'.repeat(64) };
+  const youtube = { schemaVersion: 2, from: A, to: C, scope: 'messages', digest: 'd'.repeat(64) };
   await assert.rejects(deploy(world, { id: op2, from: B, to: C }), code('WORKER_CONTRACT_REQUIRED'));
   await deploy(world, { id: op2, from: B, to: C, contracts: [...world.contracts(B, C), youtube] });
   assert.deepEqual(world.routes(), all(C));

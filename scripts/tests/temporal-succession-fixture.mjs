@@ -354,7 +354,7 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
     });
   };
   world.contracts = (from, to, backward = { workflowTypes: [], activities: [] }, removedWorkflowTypes = []) => [
-    { schemaVersion: 1, from, to, digest: 'd'.repeat(64), backward, removedWorkflowTypes },
+    { schemaVersion: 2, from, to, digest: 'd'.repeat(64), backward, removedWorkflowTypes },
   ];
   world.anchors = { router: first, dispatcher: first };
   return world;

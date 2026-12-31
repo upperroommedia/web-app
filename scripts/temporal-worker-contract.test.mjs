@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
-import { checkWorkerContract, compareWorkerTrees, verifyTree } from './temporal-worker-contract.mjs';
+import { assertAcceptedUsed, checkWorkerContract, compareWorkerTrees, verifyTree } from './temporal-worker-contract.mjs';
 
 const base = mkdtempSync(join(tmpdir(), 'worker-contract-'));
 after(() => rmSync(base, { recursive: true, force: true }));
@@ -17,6 +17,9 @@ function tree({
   searchFactory,
   extra = '',
   messages = '',
+  queue = "'urm-search'",
+  rule = "test ? queue : 'urm-controls'",
+  input = 'ref: Ref',
 } = {}) {
   const root = join(base, String(count++));
   const put = (path, text) => {
@@ -30,10 +33,12 @@ function tree({
     'src/workflows/index.ts',
     `declare function proxyActivities<T>(options: object): T;
      interface Ref { jobId: string }
+     interface Continuation { cleanupOnly?: true; certificateId?: string }
+     function routineQueue(test: boolean, queue: string) { return ${rule}; }
      declare function defineSignal<T extends unknown[] = []>(name: string): T;
      ${messages}
-     const a = proxyActivities<{ ${calls} ${filler.map((n) => n + '(ref: Ref): Promise<void>;').join(' ')} }>({});
-     ${workflows.map((name) => `export async function ${name}(ref: Ref) { await a.step0(ref); }`).join('\n')}`
+     const a = proxyActivities<{ ${calls} ${filler.map((n) => n + '(ref: Ref): Promise<void>;').join(' ')} }>({ taskQueue: ${queue} });
+     ${workflows.map((name) => `export async function ${name}(${input}) { await a.step0(ref); }`).join('\n')}`
   );
   put(
     'src/runtime/activities.ts',
@@ -54,7 +59,8 @@ const original = tree();
 const forward = (options) => compareWorkerTrees(original, tree(options)).forward;
 
 test('an unchanged worker, or one that only adds work, stays compatible', () => {
-  assert.deepEqual(forward({}), { checked: 25, workflowTypes: [], activities: [], messages: [] });
+  const clean = { checked: 25, workflowTypes: [], activities: [], messages: [], changes: [], opaque: [] };
+  assert.deepEqual(forward({}), clean);
   const added = compareWorkerTrees(
     original,
     tree({
@@ -63,7 +69,7 @@ test('an unchanged worker, or one that only adds work, stays compatible', () => 
       sync: 'syncSearchDocument(ref: Ref, page?: number): Promise<{ state: "done" | "again" }> { throw 0; }, async rebuildSearch(ref: Ref) {}',
     })
   );
-  assert.deepEqual(added.forward, { checked: 25, workflowTypes: [], activities: [], messages: [] });
+  assert.deepEqual(added.forward, clean);
   // The same comparison names what a run on the new build would miss after a rollback.
   assert.deepEqual(added.backward.workflowTypes, ['SearchRebuild']);
   assert.deepEqual(added.backward.activities, [{ queue: 'urm-search', name: 'rebuildSearch', reason: 'removed' }]);
@@ -113,6 +119,50 @@ test('a signal that another build can still send, or receive, keeps its name and
   assert.throws(() => check('', true), /media.completed:removed/);
   assert.throws(() => check('', false), /message:signal:media.completed:removed/);
 });
+test('a difference that types allow is still refused until it is accepted by name', () => {
+  const [from, to] = ['a'.repeat(40), 'b'.repeat(40)];
+  const input = 'ref: Ref, continuation: Continuation = {}';
+  const before = tree({ input });
+  const check = (options, accepted) => checkWorkerContract({ from, to, accepted, fromRoot: before, toRoot: tree({ input, ...options }), verify() {} });
+  assert.deepEqual(check({}).accepted, []);
+  const gaps = (options) => {
+    try {
+      check(options);
+    } catch (e) {
+      return e.gaps ?? assert.fail(e.stack);
+    }
+    return [];
+  };
+  const names = (options) => gaps(options).map((g) => g.replace(/:[a-f0-9]{12}$/, ''));
+  const both = ['workflow:SearchBackfill:changed', 'workflow:SearchDocument:changed'];
+  // An optional field that was renamed carries nothing to the next build.
+  assert.deepEqual(names({ input: 'ref: Ref, continuation: { cleanupOnly?: true; certificate?: string } = {}' }), both);
+  assert.deepEqual(names({ input: 'ref: Ref & { tenant: string }, continuation: Continuation = {}' }), both);
+  assert.deepEqual(names({ input: 'ref: Ref' }), both);
+  assert.deepEqual(names({ queue: "'urm-serch'" }), ['queues:index.ts:changed']);
+  assert.deepEqual(names({ queue: "'urm-controls'" }), ['queues:index.ts:changed']);
+  assert.deepEqual(names({ rule: "test ? 'urm-controls' : queue" }), ['queues:index.ts:changed']);
+  assert.deepEqual(names({ sync: 'syncSearchDocument(ref: Ref, page?: number, limit?: number): Promise<{ state: "done" | "again" }> { throw 0; }' }), ['activity:urm-search/syncSearchDocument:changed']);
+  assert.deepEqual(names({ sync: 'syncSearchDocument(ref: Ref, page?: number): Promise<{ state: "done" }> { throw 0; }' }), ['activity:urm-search/syncSearchDocument:changed']);
+  // Accepting one change says nothing about another one in the same place.
+  const limit = { queue: "'urm-controls'" };
+  assert.deepEqual(check(limit, gaps(limit)).accepted, gaps(limit));
+  assert.throws(() => check({ queue: "'urm-serch'" }, gaps(limit)), /WORKER_CONTRACT_INCOMPATIBLE/);
+});
+test('updates and queries are compared with their results, and recursive types end', () => {
+  const declare = 'declare function defineUpdate<R, A extends unknown[] = []>(name: string): R; interface Node_ { next?: Node_; value: string }';
+  const at = (type) => tree({ messages: `${declare} export const u = defineUpdate<${type}>('change');` });
+  const before = at('Node_, [Node_]');
+  const gaps = (type) => compareWorkerTrees(before, at(type)).forward.changes.map((c) => c.name.replace(/:[a-f0-9]{12}$/, ''));
+  assert.deepEqual(gaps('Node_, [Node_]'), []);
+  assert.deepEqual(gaps('Node_, [Node_ & { other?: string }]'), ['message:update:change:changed']);
+  assert.deepEqual(gaps('Node_ | null, [Node_]'), ['message:update:change:changed']);
+});
+test('a field that nothing can compare is named', () => {
+  const sync = 'syncSearchDocument(ref: Ref, page?: number): Promise<{ state: "unknown"; result: unknown }> { throw 0; }';
+  assert.deepEqual(compareWorkerTrees(tree({ sync }), tree({ sync })).forward.opaque, ['activity:urm-search/syncSearchDocument']);
+  assert.deepEqual(compareWorkerTrees(original, original).forward.opaque, []);
+});
 test('an unresolved import is refused instead of being treated as compatible', () => {
   assert.throws(() => forward({ extra: "import type { Missing } from './missing';" }), /Build the workspace packages/);
 });
@@ -121,13 +171,19 @@ test('acceptance names one exact difference and can never cover a removed activi
   const check = (forward, accepted) =>
     checkWorkerContract({
       from, to, accepted, fromRoot: 'x', toRoot: 'y', verify() {},
-      compareTrees: () => ({ forward: { checked: 25, workflowTypes: [], activities: [], messages: [], ...forward }, backward: { workflowTypes: [], activities: [] } }),
+      compareTrees: () => ({ forward: { ...none, checked: 25, ...forward }, backward: none }),
     });
-  const changed = { activities: [{ queue: 'urm-search', name: 'sync', reason: 'an input was removed' }] };
-  const gap = 'activity:urm-search/sync:an input was removed';
-  assert.throws(() => check(changed), /WORKER_CONTRACT_INCOMPATIBLE/);
+  const none = { workflowTypes: [], activities: [], messages: [], changes: [], opaque: [] };
+  const gap = 'activity:urm-search/sync:changed:0123456789ab';
+  const changed = { activities: [{ queue: 'urm-search', name: 'sync', reason: 'an input was removed' }], changes: [{ name: gap, before: 'old', after: 'new' }] };
+  assert.throws(() => check(changed), /an input was removed\n    was: old\n    now: new/);
   assert.match(check(changed, [gap]).digest, /^[a-f0-9]{64}$/);
-  assert.throws(() => check({}, [gap]), /no longer exists/);
+  assert.throws(() => check(changed, [gap.replace('0123', '3210')]), /WORKER_CONTRACT_INCOMPATIBLE/);
+  // An incompatibility without a description must never be lost.
+  assert.throws(() => check({ activities: changed.activities }), /no description/);
+  // Two running builds can differ from the new one in different ways.
+  assertAcceptedUsed([gap], [check({}), check(changed, [gap])]);
+  assert.throws(() => assertAcceptedUsed([gap], [check({}, [gap])]), /no longer exists/);
   const removed = { activities: [{ queue: 'urm-search', name: 'sync', reason: 'removed' }] };
   assert.throws(() => check(removed, ['activity:urm-search/sync:removed']), /WORKER_CONTRACT_INCOMPATIBLE/);
   // The controller must still prove that nothing uses a removed workflow type.
