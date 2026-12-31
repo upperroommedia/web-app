@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { assertNoSuccession, roles } from './temporal-succession.mjs';
-import { A, B, C, createWorld, imageOf, seconds } from './tests/temporal-succession-fixture.mjs';
+import { assertNoSuccession, FLEET, generationPath, roles } from './temporal-succession.mjs';
+import { A, B, C, createWorld, imageOf, releaseId, seconds } from './tests/temporal-succession-fixture.mjs';
 
 const all = (build) => Object.fromEntries(roles.map((r) => [r, build]));
 const code = (value) => (e) => e.code === value || assert.fail('expected ' + value + ', got ' + e.stack);
@@ -452,4 +452,83 @@ test('a route change that arrives late, after a rollback was requested, is still
     return;
   }
   assert.fail('the crash point was not found');
+});
+
+test('the first record includes every build that the router already watches', async () => {
+  // As staging was left: the router is named after A, B is active, and both are served.
+  const world = await createWorld();
+  await deploy(world);
+  const { fleet, generation } = { fleet: await world.fleet(), generation: await world.generation(B) };
+  assert.deepEqual([fleet.activeBuild, fleet.draining], [B, [A]]);
+  world.db.docs.delete(FLEET);
+  world.db.docs.delete(generationPath(A));
+  const router = world.services.get('urm-http-router-' + A.slice(0, 12)).template.containers[0];
+  router.env = router.env.filter((e) => e.name !== 'REQUEST_DRAIN_BUILD');
+  const only = [world.contracts(B, C)[0]];
+  await assert.rejects(deploy(world, { id: op2, from: B, to: C, contracts: only }), code('WORKER_CONTRACT_REQUIRED'));
+  await deploy(world, { id: op2, from: B, to: C, contracts: [...only, ...world.contracts(A, C)] });
+  const next = await world.fleet();
+  assert.deepEqual([next.activeBuild, next.draining], [C, [B, A]]);
+  assert.deepEqual(await world.generation(B), generation);
+  assert.equal((await world.generation(A)).adopted, true);
+  // Both can now be retired like any other build.
+  world.time += 60 * 60_000;
+  world.drain(A);
+  await retire(world, A);
+  assert.deepEqual((await world.fleet()).draining, [B]);
+});
+
+test('the fleet record keeps the fields that the search deployment check reads', async () => {
+  // scripts/temporal-sermon-trigger-worker.mjs refuses every functions:core deploy
+  // when one of these changes. Change that file in the same release.
+  const shape = async (world, activeBuild, draining, operation) => {
+    const fleet = await world.fleet();
+    assert.strictEqual(fleet.schemaVersion, 1);
+    assert.strictEqual(fleet.projectId, 'urm-app');
+    assert.strictEqual(fleet.releaseId, releaseId);
+    assert.strictEqual(fleet.activeBuild, activeBuild);
+    assert.deepStrictEqual(fleet.draining, draining);
+    assert.deepStrictEqual(fleet.operation && [fleet.operation.kind, fleet.operation.phase, fleet.operation.from, fleet.operation.to], operation);
+    if (!operation) assert(!('operation' in fleet));
+  };
+  const world = await createWorld();
+  await deploy(world, { stop: 'prepare' });
+  await shape(world, A, [], ['deploy', 'preparing', A, B]);
+  world.time += 6 * 60_000;
+  await deploy(world, { stop: 'switchOver' });
+  await shape(world, A, [], ['deploy', 'ready', A, B]);
+  // A process that stopped in the middle leaves the record as it is.
+  const stop = async (after, run) => {
+    world.time += 6 * 60_000;
+    world.crashAt = world.count + after;
+    await assert.rejects(run(world.controller()), /CRASH/);
+    world.crashAt = undefined;
+    world.time += 6 * 60_000;
+  };
+  await stop(8, (s) => s.switchOver());
+  await shape(world, A, [], ['deploy', 'switching', A, B]);
+  await stop(6, (s) => s.rollback({ operationId: op2, to: A }));
+  await shape(world, A, [], ['return', 'returning', B, A]);
+  await world.controller().rollback({ operationId: op2, to: A });
+  await shape(world, A, [B], undefined);
+  await world.controller().rollback({ operationId: randomUUID(), to: B });
+  await shape(world, B, [A], undefined);
+  world.time += 60 * 60_000;
+  world.drain(A);
+  const id = randomUUID();
+  await stop(3, (s) => s.retire({ operationId: id, build: A }));
+  await shape(world, B, [A], ['retire', 'unwatching', A, B]);
+  await world.controller().retire({ operationId: id, build: A });
+  await shape(world, B, [], undefined);
+
+  const given = await createWorld();
+  await deploy(given, { stop: 'register' });
+  given.time += 6 * 60_000;
+  given.crashAt = given.count + 4;
+  await assert.rejects(given.controller().abandon(), /CRASH/);
+  given.crashAt = undefined;
+  await shape(given, A, [], ['deploy', 'abandoning', A, B]);
+  given.time += 6 * 60_000;
+  await given.controller().abandon();
+  await shape(given, A, [], undefined);
 });

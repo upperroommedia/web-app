@@ -452,15 +452,21 @@ export function createSuccession({
     need((r.REQUEST_ACTIVE_BUILD || r.REQUEST_BUILD) === activeBuild, 'ROUTER_AND_ROUTES_DISAGREE');
     need(d.TEMPORAL_DISPATCH_ADMISSION === 'enabled' && BUILD.test(d.TEMPORAL_BUILD_ID), 'DISPATCHER_DRIFT');
     const named = (r.REQUEST_DRAIN_BUILD ?? '').split(',').filter(Boolean);
-    const draining = named.filter((b) => b !== activeBuild);
+    // A router keeps watching the build it is named after until that one is retired.
+    if (r.REQUEST_ROUTER_BUILD_RETIRED !== 'true') named.push(anchors.router);
+    const draining = [...new Set(named)].filter((b) => b !== activeBuild);
+    const builds_ = Object.fromEntries(await Promise.all([activeBuild, ...draining].map(async (b) => [b, await observeBuild(b)])));
+    return { activeBuild, draining, builds: builds_, dispatcherImage: dispatcher.template.containers[0].image, dispatcherBuild: d.TEMPORAL_BUILD_ID };
+  }
+  async function observeBuild(build) {
     const workers = {};
     for (const role of roles) {
-      const s = await get('urm-http-' + role + '-' + short(activeBuild));
+      const s = await get('urm-http-' + role + '-' + short(build));
       need(s && ready(s), 'SERVICE_DRIFT', role);
       const live_ = await api(base + s.latestReadyRevision);
       const env = Object.fromEntries(live_.containers[0].env.map((e) => [e.name, e.value]));
-      need(env.TEMPORAL_BUILD_ID === activeBuild && env.REQUEST_ENABLED === 'true' && env.REQUEST_RELEASE_ID === releaseId, 'SERVICE_DRIFT', role);
-      need(await registered(role, activeBuild), 'VERSION_UNCONFIRMED', role);
+      need(env.TEMPORAL_BUILD_ID === build && env.REQUEST_ENABLED === 'true' && env.REQUEST_RELEASE_ID === releaseId, 'SERVICE_DRIFT', role);
+      need(await registered(role, build), 'VERSION_UNCONFIRMED', role);
       workers[role] = binding(role, { revision: last(s.latestReadyRevision), revisionUid: live_.uid, account: live_.serviceAccount });
       workers[role].image = live_.containers[0].image;
     }
@@ -468,7 +474,7 @@ export function createSuccession({
     need(images.size === 1, 'SERVICE_DRIFT', 'images differ');
     for (const role of roles) delete workers[role].image;
     const [image] = images;
-    return { activeBuild, draining, image, dispatcherImage: dispatcher.template.containers[0].image, dispatcherBuild: d.TEMPORAL_BUILD_ID, workers };
+    return { image, workers };
   }
   const binding = (role, { revision, revisionUid, account }) => ({
     revision,
@@ -476,6 +482,34 @@ export function createSuccession({
     account,
     queue: 'urm-' + role,
     deploymentName: deploymentName(role, environment),
+  });
+
+  // Builds that were running before this record existed get one here.
+  async function recordObserved(tx, seen, parentBuild, operationId) {
+    const found = [];
+    for (const build of [seen.activeBuild, ...seen.draining]) found.push([build, await tx.get(generationRef(build))]);
+    need(seen.dispatcherBuild === seen.activeBuild || environment === 'staging', 'DISPATCHER_DRIFT');
+    return () => {
+      for (const [build, saved] of found) {
+        const { image, workers } = seen.builds[build];
+        if (saved.exists) {
+          const g = saved.data();
+          need(g.phase === 'serving' && g.image === image && roles.every((r) => g.workers[r].revision === workers[r].revision), 'BUILD_NOT_SERVING', build);
+        } else
+          tx.create(saved.ref, { schemaVersion: 1, projectId, releaseId, parentBuild, buildId: build, image, operationId, phase: 'serving', adopted: true, workers });
+      }
+    };
+  }
+  const firstFleet = (seen, anchors) => ({
+    schemaVersion: 1,
+    projectId,
+    releaseId,
+    anchors,
+    activeBuild: seen.activeBuild,
+    draining: seen.draining,
+    retired: [],
+    // Returning to a build must also return the exact dispatcher it ran with.
+    dispatchers: { [seen.activeBuild]: { build: seen.dispatcherBuild, image: seen.dispatcherImage } },
   });
 
   /** Record the intention to deploy. `contracts` holds one receipt for each build still running. */
@@ -493,37 +527,21 @@ export function createSuccession({
       need(Boolean(all.fleet) === Boolean(existing), 'FLEET_CHANGED');
       const fleet = all.fleet
         ? checkFleet(all.fleet)
-        : { schemaVersion: 1, projectId, releaseId, anchors, activeBuild: seen.activeBuild, draining: seen.draining, retired: [] };
+        : firstFleet(seen, anchors);
       need(!fleet.operation, 'OPERATION_ACTIVE', fleet.operation?.id);
       need(![fleet.activeBuild, ...fleet.draining].includes(to), 'BUILD_ALREADY_RUNNING', 'use rollback to return to it');
       need(!fleet.retired.includes(to), 'BUILD_RETIRED', 'deploy a new commit instead');
-      need(fleet.draining.length < 2, 'TOO_MANY_DRAINING_BUILDS', 'retire one of ' + fleet.draining.map(short).join(', '));
+      // The first record of a system may find one more, left by earlier tooling.
+      need(fleet.draining.length < (existing ? 2 : 3), 'TOO_MANY_DRAINING_BUILDS', 'retire one of ' + fleet.draining.map(short).join(', '));
       for (const from of [fleet.activeBuild, ...fleet.draining]) {
         const c = contracts.find((x) => x.from === from && x.to === to);
         need(c?.schemaVersion === 1 && !c.scope && /^[a-f0-9]{64}$/.test(c.digest), 'WORKER_CONTRACT_REQUIRED', from);
       }
       // The YouTube computer still runs the first build, also after its services are retired.
       need(contracts.some((c) => c.from === parentBuild && c.to === to), 'WORKER_CONTRACT_REQUIRED', parentBuild + ' (YouTube computer)');
-      const active = await tx.get(generationRef(fleet.activeBuild));
       const target = await tx.get(generationRef(to));
       need(!target.exists, 'BUILD_ALREADY_RECORDED', to);
-      if (!active.exists) {
-        // The first build of a release predates this record.
-        need(seen && seen.activeBuild === fleet.activeBuild, 'BUILD_NOT_SERVING', fleet.activeBuild);
-        tx.create(active.ref, {
-          schemaVersion: 1,
-          projectId,
-          releaseId,
-          parentBuild,
-          buildId: seen.activeBuild,
-          image: seen.image,
-          operationId,
-          phase: 'serving',
-          adopted: true,
-          workers: seen.workers,
-        });
-      }
-      if (seen) need(seen.dispatcherBuild === fleet.activeBuild || environment === 'staging', 'DISPATCHER_DRIFT');
+      const record = seen && (await recordObserved(tx, seen, parentBuild, operationId));
       const operation = {
         id: operationId,
         kind: 'deploy',
@@ -540,11 +558,8 @@ export function createSuccession({
           removedWorkflowTypes,
         })),
       };
-      // Returning to a build must also return the exact dispatcher it ran with.
-      const dispatchers = seen
-        ? { [seen.activeBuild]: { build: seen.dispatcherBuild, image: seen.dispatcherImage } }
-        : fleet.dispatchers;
-      const next = { ...fleet, dispatchers, operation };
+      record?.();
+      const next = { ...fleet, operation };
       if (all.fleet) tx.set(fleetRef, next);
       else tx.create(fleetRef, next);
       return operation;
@@ -868,6 +883,9 @@ export function createSuccession({
     if (op?.id !== operationId) {
       need(!op, 'OPERATION_ACTIVE', op?.id);
       need(fleet.draining.includes(build), 'BUILD_NOT_DRAINING', build);
+      // The first router program watches the build it is named after for ever.
+      const router = await get(routerId(fleet));
+      need(router?.template.containers[0].args?.[1]?.includes('REQUEST_ROUTER_BUILD_RETIRED'), 'ROUTER_TOO_OLD', 'finish one succession first');
       const check = await assess(build);
       need(check.eligible, 'BUILD_STILL_NEEDED', check.reasons.join('; '));
       op = await db.runTransaction(async (tx) => {

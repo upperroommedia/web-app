@@ -190,7 +190,8 @@ arrangement is in `_control/requestWorkerFleet`.
 A run stays on the build it started on until it reaches a point where it
 continues as new. The router therefore watches every build that is not retired,
 and wakes the one that a run is pinned to. Two older builds may drain at the
-same time. A third succession is refused until one of them is retired.
+same time. The next succession is refused until one of them is retired. The first
+record of an environment also takes in every build that its router already watches.
 
 ### Before you start
 

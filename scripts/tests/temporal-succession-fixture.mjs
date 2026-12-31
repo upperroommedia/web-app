@@ -311,7 +311,7 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
       api: apiFor(life),
       temporal: { namespace: 'default', service: real?.service ?? temporalFor(life) },
       routerAccount: accounts.router.email,
-      routerProgram: 'router-program',
+      routerProgram: 'router-program REQUEST_ROUTER_BUILD_RETIRED',
       probe: async () => {},
       wake: async (uri) => {
         const [, role, build] = /urm-http-([a-z]+)-([a-f0-9]{12})-/.exec(uri);
