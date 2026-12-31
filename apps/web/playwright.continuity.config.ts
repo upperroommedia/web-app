@@ -10,8 +10,11 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 15_000 },
   workers: 1,
+  forbidOnly: !!process.env.CI,
+  // A retry would hide a real flash. Tracing adds work to the frames being measured.
+  retries: 0,
   reporter: 'list',
-  use: { baseURL: 'http://127.0.0.1:3004', trace: 'off' },
+  use: { baseURL: 'http://127.0.0.1:3004', trace: 'off', screenshot: 'only-on-failure' },
   webServer: {
     command:
       'pnpm exec vite build --config tests/continuity/vite.config.mts && pnpm exec vite preview --config tests/continuity/vite.config.mts --host 127.0.0.1 --port 3004 --strictPort',
