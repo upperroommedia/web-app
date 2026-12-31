@@ -2,54 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { checkProductionSnapshot, verifyMerge } from './temporal-production-preflight.mjs';
+import { checkProductionSnapshot } from './temporal-production-preflight.mjs';
 import { initializeRequestWorkerRoutes, moveRequestWorkerRoutes } from './temporal-release-request-services.mjs';
 const base = 'b'.repeat(40),
-  head = 'a'.repeat(40),
-  tree = 'c'.repeat(40);
-test('only a human same-repository staging merge of the approved tree starts preflight', () => {
-  const repo = { id: 457572675 };
-  const input = {
-    actor: 8,
-    head,
-    base,
-    tree,
-    sourceTree: tree,
-    parents: [base, tree],
-    event: { repository: repo, forced: false, after: head, before: base, ref: 'refs/heads/main', sender: { id: 8 } },
-    pr: {
-      head: { ref: 'staging', sha: tree, repo },
-      base: { ref: 'main', repo },
-      merged: true,
-      merge_commit_sha: head,
-      merged_by: { id: 8, type: 'User' },
-    },
-  };
-  verifyMerge(input);
-  for (const change of [
-    (x) => (x.pr.head.repo = { id: 1 }),
-    (x) => (x.pr.merged = false),
-    (x) => (x.pr.head.ref = 'other'),
-    (x) => (x.event.forced = true),
-    (x) => (x.event.before = head),
-    (x) => (x.sourceTree = base),
-    (x) => (x.parents = [base]),
-    (x) => (x.parents = [tree, base]),
-    (x) => (x.pr.head.sha = head),
-    (x) => (x.actor = 7),
-    (x) => (x.pr.merged_by.type = 'Bot'),
-  ]) {
-    const v = structuredClone(input);
-    change(v);
-    assert.throws(() => verifyMerge(v));
-  }
-});
-test('legacy jobs cannot deploy from the migration push', () => {
-  for (const name of ['main-selective-deploy', 'main-process-audio-deploy']) {
+  head = 'a'.repeat(40);
+test('the old audio service deploys only when a person starts it and it is switched on', () => {
+  for (const name of ['main-process-audio-deploy']) {
     const s = readFileSync(new URL('../.github/workflows/' + name + '.yml', import.meta.url), 'utf8');
     assert.match(
       s,
-      /detect-changes:\n    #[^\n]*\n    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs\/heads\/main' && vars.PRODUCTION_LEGACY_DEPLOY == 'enabled'/
+      /detect-changes:\n    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs\/heads\/main' && vars.PRODUCTION_LEGACY_DEPLOY == 'enabled'/
     );
   }
 });

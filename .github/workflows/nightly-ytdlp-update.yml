@@ -4,9 +4,9 @@ on:
   schedule:
     - cron: '17 9 * * *'
   workflow_dispatch:
-  # Rebuild the rolling PR against staging when its generated files move.
+  # Rebuild the rolling PR when its generated files move.
   push:
-    branches: [staging]
+    branches: [main]
     paths:
       - .github/workflows/nightly-ytdlp-update.yml
       - ops/process-audio-hetzner/media-runtime-versions.env
@@ -24,6 +24,7 @@ on:
       - pnpm-lock.yaml
 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
 
@@ -36,10 +37,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout staging branch
+      - name: Checkout main
         uses: actions/checkout@v7.0.1
         with:
-          ref: staging
+          ref: main
           fetch-depth: 0
 
       - name: Identify the rolling automation PR
@@ -49,12 +50,12 @@ jobs:
         run: |
           set -euo pipefail
           branch=automation/media-tool-update
-          pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base=staging \
+          pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base=main \
             -f head="$GITHUB_REPOSITORY_OWNER:$branch" --jq '.[0] // empty')
           if [[ -n "$pr" ]]; then
             jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" '
               .user.login == "github-actions[bot]" and .user.id == 41898282 and
-              .head.repo.full_name == $repo and .head.ref == $branch and .base.ref == "staging"
+              .head.repo.full_name == $repo and .head.ref == $branch and .base.ref == "main"
             ' <<<"$pr" >/dev/null
             echo "number=$(jq -r .number <<<"$pr")" >> "$GITHUB_OUTPUT"
           fi
@@ -271,17 +272,19 @@ jobs:
           remote="refs/remotes/origin/$branch_name"
           if [[ -n "$existing_pr" ]] && git rev-parse --verify -q "$remote" >/dev/null &&
              git merge-base --is-ancestor HEAD "$remote" && git diff --cached --quiet "$remote"; then
-            echo "The open update already contains this staging revision and the same runtime changes."
+            echo "The open update already contains this revision of main and the same runtime changes."
             exit 0
           fi
           git commit -m "Bump pinned media runtimes"
           git push --force-with-lease origin HEAD:"$branch_name"
 
           title="Bump pinned media runtimes"
-          printf -v body 'Media runtime update for Moses and the browser fallbacks. Review the wheel hashes and matching runtime checks before merging.\n\n- yt-dlp: %s\n- ffmpeg: %s\n- Deno: %s\n- bgutil PO-token provider: %s@%s\n- Playwright: %s\n\nThis PR targets staging because the branch is protected and requires normal PR checks before deploy workflows can run.' "$LATEST_YTDLP_VERSION" "$LATEST_FFMPEG_VERSION" "$LATEST_DENO_VERSION" "$LATEST_POT_PROVIDER_VERSION" "$LATEST_POT_PROVIDER_DIGEST" "$LATEST_PLAYWRIGHT_VERSION"
+          printf -v body 'Media runtime update for Moses and the browser fallbacks. Review the wheel hashes and matching runtime checks before merging.\n\n- yt-dlp: %s\n- ffmpeg: %s\n- Deno: %s\n- bgutil PO-token provider: %s@%s\n- Playwright: %s' "$LATEST_YTDLP_VERSION" "$LATEST_FFMPEG_VERSION" "$LATEST_DENO_VERSION" "$LATEST_POT_PROVIDER_VERSION" "$LATEST_POT_PROVIDER_DIGEST" "$LATEST_PLAYWRIGHT_VERSION"
           if [[ -n "$existing_pr" ]]; then
             gh pr edit "$existing_pr" --title "$title" --body "$body"
             gh pr view "$existing_pr" --json url --jq .url
           else
-            gh pr create --base staging --head "$branch_name" --title "$title" --body "$body"
+            gh pr create --base main --head "$branch_name" --title "$title" --body "$body"
           fi
+          # A push made with this token starts no pull request checks, and main requires them.
+          gh workflow run temporal-application-validation.yml --ref "$branch_name"

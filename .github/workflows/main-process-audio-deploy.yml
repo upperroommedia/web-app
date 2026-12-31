@@ -1,30 +1,8 @@
 name: main-process-audio-deploy
 
+# Not part of the release pipeline. Nothing starts this except a person, and it stays as it was
+# until the owner decides what happens to the Cloud Run process-audio service.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'apps/process-audio/**'
-      - 'packages/contracts/**'
-      - 'packages/shared/**'
-      - 'packages/orchestration/**'
-      - 'patches/**'
-      - 'scripts/temporal-deploy-guard.mjs'
-      - 'scripts/temporal-deploy-source.mjs'
-      - 'scripts/temporal-release-lib.mjs'
-      - 'scripts/temporal-backfill-provider-usage.mjs'
-      - '.github/actions/setup-backend-deploy/**'
-      - 'functions/package.json'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'pnpm-workspace.yaml'
-      - 'tsconfig.json'
-      - 'turbo.json'
-      - '.npmrc'
-      - 'scripts/deploy-process-audio.sh'
-      - 'apps/process-audio/cloudbuild.yaml'
-      - '.github/workflows/main-process-audio-deploy.yml'
   workflow_dispatch:
     inputs:
       force_process_audio_redeploy:
@@ -50,7 +28,6 @@ env:
 
 jobs:
   detect-changes:
-    # Initial ownership migration is serialized by production-cutover. Never race it on push.
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.PRODUCTION_LEGACY_DEPLOY == 'enabled'
     runs-on: ubuntu-latest
     outputs:

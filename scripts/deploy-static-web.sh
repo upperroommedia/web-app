@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Deploy only the classic Firebase Hosting site from a clean release branch.
+# Deploy only the classic Firebase Hosting site from a clean checkout of a commit on main.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 case "${1:-}" in
-  staging) project=urm-app-staging; branch=staging; environment=staging ;;
-  prod) project=urm-app; branch=main; environment=production ;;
+  staging) project=urm-app-staging; environment=staging ;;
+  prod) project=urm-app; environment=production ;;
   *) echo 'Expected staging or prod' >&2; exit 2 ;;
 esac
 
 commit=$(git rev-parse HEAD)
-remote=$(git ls-remote --exit-code origin "refs/heads/$branch" | cut -f1)
-if [[ "$commit" != "$remote" || -n "$(git status --porcelain)" ]]; then
-  echo "Use a clean checkout of the current origin/$branch" >&2
+# main can move while this runs. The next staging run deploys whatever is newer.
+git fetch --quiet --no-tags origin main
+if ! git merge-base --is-ancestor "$commit" FETCH_HEAD || [[ -n "$(git status --porcelain)" ]]; then
+  echo 'Use a clean checkout of a commit on origin/main' >&2
   exit 1
 fi
 
@@ -52,5 +53,6 @@ if [[ -n "$(find apps/web/dist -name '*.map' -print -quit)" ]]; then
 fi
 pnpm exec firebase emulators:exec --only hosting --project demo-temporal-ci --config firebase.web.json \
   'node scripts/tests/static-web-smoke.mjs --hosting-emulator'
+# The message names the live commit for scripts/release-live.mjs.
 GITHUB_SHA="$commit" node scripts/temporal-deploy-guard.mjs --project "$project" -- \
-  pnpm exec firebase deploy --only hosting --config "$config" --project "$project" --non-interactive
+  pnpm exec firebase deploy --only hosting --config "$config" --project "$project" --message "$commit" --non-interactive

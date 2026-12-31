@@ -154,7 +154,7 @@ test('impact uses the actual complete git PR graph and fails closed for mismatch
     pr = { base: { sha: base, ref: 'feature-base' }, head: { sha: head } };
   assert.equal(validationMode('pull_request', pr, commit, cwd), 'prose');
   for (const event of ['push', 'workflow_dispatch']) assert.equal(validationMode(event, pr, commit, cwd), 'full');
-  for (const ref of ['staging', 'main'])
+  for (const ref of ['main'])
     assert.equal(validationMode('pull_request', { ...pr, base: { sha: base, ref } }, commit, cwd), 'full');
   assert.equal(validationMode('pull_request', pr, head, cwd), 'full');
   assert.equal(validationMode('pull_request', { ...pr, head: { sha: base } }, commit, cwd), 'full');

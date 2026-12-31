@@ -115,54 +115,6 @@ test('Successful child closes before cleanup; failures and signals retain author
     if (mode === 'signal') assert.deepEqual(killed, [[-321, 'SIGTERM']]);
   }
 });
-test('Both push/dispatch workflows guard every backend mutation and materialize env within the deployment lock', async () => {
-  for (const environment of ['staging', 'main']) {
-    const source = await readFile(
-      new URL(`../.github/workflows/${environment}-selective-deploy.yml`, import.meta.url),
-      'utf8'
-    );
-    assert.match(source, /workflow_dispatch:/);
-    assert.match(source, /gcloud functions list --project/);
-    assert.match(
-      source,
-      /rg -Fxq \"projects\/\$FIREBASE_PROJECT\/locations\/us-central1\/functions\/addintrooutrotaskhandler\"/
-    );
-    assert.equal(source.includes('no function matches'), false);
-    let count = 0;
-    for (const step of source.split(/\n      - /)) {
-      if (
-        !/run:/.test(step) ||
-        !/firebase deploy|firebase functions:delete|firebase-deploy-with-quota-retry\.sh deploy|gcloud storage buckets update/.test(
-          step
-        )
-      )
-        continue;
-      count++;
-      assert.match(
-        step,
-        /run: (?:\|\n          )?node scripts\/temporal-deploy-guard\.mjs --project "\$FIREBASE_PROJECT"/
-      );
-      if (/firebase-deploy-with-quota-retry\.sh deploy/.test(step)) assert.match(step, /--materialize-function-env --/);
-    }
-    assert.equal(count, environment === 'staging' ? 11 : 10);
-    if (environment === 'staging') {
-      assert.match(source, /staging_search_release:/);
-      assert.match(source, /--install --only-search/);
-      assert.match(source, /--phase ownership-changed --include-staging-search --materialize-function-env/);
-      assert.match(source, /--install --without-search/);
-    }
-    for (const job of source.split(/\n  (?=[a-z][\w-]*:\n)/)) {
-      const mutation = job.indexOf('run: node scripts/temporal-deploy-guard.mjs');
-      if (mutation >= 0)
-        assert.ok(
-          job.indexOf('uses: ./.github/actions/setup-backend-deploy') >= 0 &&
-            job.indexOf('uses: ./.github/actions/setup-backend-deploy') < mutation
-        );
-    }
-    assert.equal(source.includes('run: node scripts/temporal-function-env.mjs'), false);
-  }
-});
-
 test('Function env CLI refuses a relabelled checkout before materializing source files', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'temporal-deploy-source-'));
   try {

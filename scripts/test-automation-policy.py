@@ -26,98 +26,82 @@ def job(file, name):
     return yaml.safe_load((ROOT / "workflows" / (file + ".yml")).read_text())["jobs"][name]
 
 
-ROUTE = job("route-dependabot", "route")
-GATE = job("main-from-staging", "enforce-staging-source")
 MEDIA = job("nightly-ytdlp-update", "update-media-tool-pr")
 
 
-def run_step(step, event, live, run_fields=None):
+def run_step(step, live):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory)
-        run = {"event": "pull_request", "path": ".github/workflows/main-from-staging.yml",
-               "head_repository": event["head"]["repo"], "head_branch": event["head"]["ref"],
-               "head_sha": event["head"]["sha"], **(run_fields or {})}
-        (path / "event").write_text(json.dumps({"pull_request": event, "workflow_run": run}))
         (path / "live").write_text(json.dumps(live))
         (path / "out").touch()
-        # Execute the workflow's actual shell with local API responses. Reject
-        # any write except a base edit on the expected PR.
+        # Execute the workflow's actual shell with a local API response.
         mock = """
 gh() {
-  if [[ "$*" == "api --method GET repos/example/repo/pulls -f state=open -f base=main -f head=example:dependabot/npm_and_yarn/deps" ]]; then
-    jq '[.]' live
-  elif [[ "$*" == "api repos/example/repo/pulls/42" || "$*" == "api --method GET "* ]]; then
+  if [[ "$*" == "api --method GET repos/example/repo/pulls -f state=open -f base=main -f head=example:automation/media-tool-update --jq .[0] // empty" ]]; then
     cat live
-  elif [[ "$*" == "api --method PATCH repos/example/repo/pulls/42 -f base=staging" ]]; then
-    echo retarget >> out
-    jq '.base.ref = "staging"' live
   else
     echo "Unexpected API request" >&2
     return 1
   fi
 }
-sleep() { exit 2; }
 """
         result = subprocess.run(
             ["bash", "-c", mock + step["run"]], cwd=path, capture_output=True, text=True,
             env={"PATH": os.environ["PATH"], "GITHUB_REPOSITORY": REPO, "GITHUB_REPOSITORY_OWNER": "example",
-                 "GITHUB_EVENT_PATH": "event", "GITHUB_OUTPUT": "out"},
+                 "GITHUB_OUTPUT": "out"},
         )
         return result.returncode, (path / "out").read_text().strip()
 
 
 class AutomationPolicy(unittest.TestCase):
-    def test_release_only_from_our_staging(self):
-        pr = copy.deepcopy(BOT)
-        pr["user"] = {"id": 1, "login": "author", "type": "User"}
-        for branch, repository, expected in [("staging", REPO, 0), ("feature", REPO, 1),
-                                              ("staging", "fork/repo", 1), (BOT["head"]["ref"], REPO, 1)]:
-            pr["head"].update(ref=branch, repo={"full_name": repository})
-            self.assertEqual(run_step(GATE["steps"][0], pr, pr), (expected, ""))
+    def test_staging_is_not_a_branch_any_workflow_uses(self):
+        for file in (ROOT / "workflows").glob("*.yml"):
+            workflow = yaml.safe_load(file.read_text())
+            triggers = workflow[True] if isinstance(workflow[True], dict) else {}
+            for name in ("push", "pull_request"):
+                branches = (triggers.get(name) or {}).get("branches", ["main"])
+                self.assertEqual(branches, ["main"], file.name)
+            for text in ("refs/heads/staging", "ref: staging", "--base staging", "base=staging", "branch=staging"):
+                self.assertNotIn(text, file.read_text(), file.name)
 
-    def test_router_starts_from_trusted_default_branch_and_rejects_unrelated_runs(self):
-        workflow = yaml.safe_load((ROOT / "workflows/route-dependabot.yml").read_text())
-        self.assertEqual(workflow[True], {"workflow_run": {"workflows": ["main-from-staging"], "types": ["requested"]}})
-        self.assertEqual(workflow["permissions"], {})
-        for override in [{"event": "push"}, {"path": ".github/workflows/fake.yml"},
-                         {"head_repository": {"full_name": "fork/repo"}}, {"head_branch": "staging"},
-                         {"head_sha": "bad"}, {"head_sha": "b" * 40}]:
-            self.assertEqual(run_step(ROUTE["steps"][0], BOT, BOT, override), (0, ""), override)
+    def test_the_required_check_always_reports(self):
+        workflow = yaml.safe_load((ROOT / "workflows/temporal-application-validation.yml").read_text())
+        self.assertEqual(workflow[True], {"pull_request": None, "push": {"branches": ["main"]}, "workflow_dispatch": None})
+        summary = workflow["jobs"]["durable-application"]
+        self.assertEqual(summary["if"], "${{ always() }}")
+        self.assertEqual(set(summary["needs"]), set(workflow["jobs"]) - {"durable-application"})
+        step = summary["steps"][0]
+        good = {"PLAN_RESULT": "success", "PLATFORM_RESULT": "success", "KITS_RESULT": "success", "MODE": "full",
+                "GROUP_RESULT": "success", "GITHUB_RUN_ATTEMPT": "1", "PATH": os.environ["PATH"]}
+        self.assertEqual(set(step["env"]) - set(good), {"RETRY_PLAN", "MISSING", "REFRESH"})
+        def status(**changes):
+            return subprocess.run(["bash", "-e", "-c", step["run"]], env={**good, **changes}, capture_output=True).returncode
+        self.assertEqual(status(), 0)
+        for name in ("PLAN_RESULT", "PLATFORM_RESULT", "KITS_RESULT", "GROUP_RESULT"):
+            for result in ("failure", "cancelled", "skipped"):
+                self.assertNotEqual(status(**{name: result}), 0, (name, result))
 
-    def test_verified_update_must_actually_leave_main(self):
-        self.assertEqual(ROUTE["permissions"], {"pull-requests": "write"})
-        self.assertEqual(len(ROUTE["steps"]), 1)
-        self.assertNotIn("uses", ROUTE["steps"][0])
-        self.assertEqual(run_step(ROUTE["steps"][0], BOT, BOT), (0, "retarget"))
-        self.assertNotEqual(run_step(GATE["steps"][0], BOT, BOT)[0], 0)
-        staged = copy.deepcopy(BOT)
-        staged["base"]["ref"] = "staging"
-        self.assertEqual(run_step(ROUTE["steps"][0], BOT, staged), (0, ""))
-        self.assertEqual(run_step(GATE["steps"][0], BOT, staged), (0, "staged_head=" + BOT["head"]["sha"]))
-        staged["head"]["sha"] = "b" * 40
-        self.assertNotEqual(run_step(GATE["steps"][0], BOT, staged)[0], 0)
+    def test_each_workflow_names_its_permissions(self):
+        # The repository default may be read-only, so nothing can rely on it.
+        for file in (ROOT / "workflows").glob("*.yml"):
+            self.assertIn("permissions", yaml.safe_load(file.read_text()), file.name)
 
-    def test_router_refuses_lookalikes_and_stale_events(self):
-        for field, value in [("user.id", 0), ("user.type", "User"), ("user.login", "fake"),
-                             ("head.repo.full_name", "fork/repo"), ("head.sha", "b" * 40),
-                             ("head.ref", "staging"), ("base.ref", "other"), ("state", "closed")]:
-            live = copy.deepcopy(BOT)
-            *keys, leaf = field.split(".")
-            obj = live
-            for key in keys:
-                obj = obj[key]
-            obj[leaf] = value
-            self.assertEqual(run_step(ROUTE["steps"][0], BOT, live), (0, ""), field)
+    def test_media_updates_start_their_own_checks(self):
+        workflow = yaml.safe_load((ROOT / "workflows/nightly-ytdlp-update.yml").read_text())
+        self.assertEqual(workflow["permissions"]["actions"], "write")
+        self.assertIn('gh workflow run temporal-application-validation.yml --ref "$branch_name"', MEDIA["steps"][-1]["run"])
 
     def test_only_the_rolling_media_pr_is_eligible(self):
         step = next(step for step in MEDIA["steps"] if step.get("id") == "rolling")
         live = copy.deepcopy(BOT)
         live["user"] = {"login": "github-actions[bot]", "id": 41898282}
         live["head"]["ref"] = "automation/media-tool-update"
-        live["base"]["ref"] = "staging"
-        self.assertEqual(run_step(step, live, live), (0, "number=42"))
+        self.assertEqual(run_step(step, live), (0, "number=42"))
         live["user"]["id"] = 1
-        self.assertNotEqual(run_step(step, live, live)[0], 0)
+        self.assertNotEqual(run_step(step, live)[0], 0)
+        live["user"]["id"] = 41898282
+        live["base"]["ref"] = "staging"
+        self.assertNotEqual(run_step(step, live)[0], 0)
 
     def test_media_updates_keep_the_wheel_lock_and_strict_runtime_checks_together(self):
         helpers = runpy.run_path(str(ROOT.parent / "scripts" / "update-media-runtime-lock.py"))

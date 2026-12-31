@@ -146,8 +146,7 @@ for (const branch of ['main', 'staging']) {
         0,
         'no direct run bypass'
       );
-      for (const path of ['packages/orchestration/**', 'patches/**', 'scripts/temporal-deploy-guard.mjs'])
-        assert.ok(workflow.includes(`- '${path}'`));
+      assert.match(workflow, /^on:\n  workflow_dispatch:/m, 'a merge must not deploy this service');
       {
         const pattern = workflow.match(/if contains_path '(\^\(.*packages\/orchestration.*)'/)[1];
         for (const file of [

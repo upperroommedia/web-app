@@ -1,30 +1,8 @@
 name: staging-process-audio-deploy
 
+# Not part of the release pipeline. Nothing starts this except a person, and it stays as it was
+# until the owner decides what happens to the Cloud Run process-audio service.
 on:
-  push:
-    branches:
-      - staging
-    paths:
-      - 'apps/process-audio/**'
-      - 'packages/contracts/**'
-      - 'packages/shared/**'
-      - 'packages/orchestration/**'
-      - 'patches/**'
-      - 'scripts/temporal-deploy-guard.mjs'
-      - 'scripts/temporal-deploy-source.mjs'
-      - 'scripts/temporal-release-lib.mjs'
-      - 'scripts/temporal-backfill-provider-usage.mjs'
-      - '.github/actions/setup-backend-deploy/**'
-      - 'functions/package.json'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'pnpm-workspace.yaml'
-      - 'tsconfig.json'
-      - 'turbo.json'
-      - '.npmrc'
-      - 'scripts/deploy-process-audio.sh'
-      - 'apps/process-audio/cloudbuild.yaml'
-      - '.github/workflows/staging-process-audio-deploy.yml'
   workflow_dispatch:
     inputs:
       force_process_audio_redeploy:
@@ -50,6 +28,7 @@ env:
 
 jobs:
   detect-changes:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       deploy_process_audio: ${{ steps.detect.outputs.deploy_process_audio }}
@@ -91,7 +70,7 @@ jobs:
           successful_runs_json="$(curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-max-time 90 \
             -H "Authorization: Bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPOSITORY}/actions/workflows/${WORKFLOW_FILE}/runs?branch=staging&status=success&exclude_pull_requests=true&per_page=20" \
+            "https://api.github.com/repos/${REPOSITORY}/actions/workflows/${WORKFLOW_FILE}/runs?branch=main&status=success&exclude_pull_requests=true&per_page=20" \
           )"
           lookup_status=$?
           set -e
@@ -238,16 +217,16 @@ jobs:
       - name: Validate GCP OIDC secrets
         if: needs.detect-changes.outputs.anything_to_run == 'true'
         env:
-          PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER_STAGING || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL_STAGING || secrets.GCP_SERVICE_ACCOUNT_EMAIL }}
+          PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER_STAGING }}
+          SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL_STAGING }}
         run: |
           set -euo pipefail
           if [[ -z "$PROVIDER" ]]; then
-            echo "::error::Missing secret GCP_WORKLOAD_IDENTITY_PROVIDER_STAGING (or fallback GCP_WORKLOAD_IDENTITY_PROVIDER)"
+            echo "::error::Missing secret GCP_WORKLOAD_IDENTITY_PROVIDER_STAGING"
             exit 1
           fi
           if [[ -z "$SERVICE_ACCOUNT" ]]; then
-            echo "::error::Missing secret GCP_SERVICE_ACCOUNT_EMAIL_STAGING (or fallback GCP_SERVICE_ACCOUNT_EMAIL)"
+            echo "::error::Missing secret GCP_SERVICE_ACCOUNT_EMAIL_STAGING"
             exit 1
           fi
 
@@ -255,8 +234,8 @@ jobs:
         if: needs.detect-changes.outputs.anything_to_run == 'true'
         uses: google-github-actions/auth@v3.0.0
         with:
-          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER_STAGING || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL_STAGING || secrets.GCP_SERVICE_ACCOUNT_EMAIL }}
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER_STAGING }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL_STAGING }}
 
       - name: Set up gcloud
         if: needs.detect-changes.outputs.anything_to_run == 'true'

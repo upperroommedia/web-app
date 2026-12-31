@@ -19,7 +19,7 @@ export function proseOnlyDiff(raw) {
 }
 
 export function validationMode(eventName, pr, commit, cwd) {
-  if (eventName !== 'pull_request' || !pr?.base?.ref || ['staging', 'main'].includes(pr.base.ref)) return 'full';
+  if (eventName !== 'pull_request' || !pr?.base?.ref || pr.base.ref === 'main') return 'full';
   const base = pr.base.sha,
     head = pr.head?.sha;
   if (![base, head, commit].every((id) => /^[a-f0-9]{40}$/.test(id ?? ''))) return 'full';
