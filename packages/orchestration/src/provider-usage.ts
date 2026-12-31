@@ -195,7 +195,12 @@ export async function prepareProviderUsageChanges(
     for (const [index, change] of group.edges.entries()) {
       const edge = edges[index],
         edgeSnapshot = documents[cursor++];
-      if (change.wasPresent !== edgeSnapshot.exists) throw new Error('PROVIDER_USAGE_CANONICAL_EDGE_MISMATCH');
+      // A leftover edge is already right for a write that restores its reference, and
+      // is already counted. It can only prevent a deletion, never allow one. Every
+      // other difference stops, above all a reference that the index does not know.
+      const restoresLeftoverEdge = change.adding && !change.wasPresent && edgeSnapshot.exists;
+      if (change.wasPresent !== edgeSnapshot.exists && !restoresLeftoverEdge)
+        throw new Error('PROVIDER_USAGE_CANONICAL_EDGE_MISMATCH');
       if (change.adding && ['reserved', 'deleted'].includes(snapshot.get('state'))) {
         const desiredProof = objectRecord(snapshot.get('desiredDeletionProof'));
         if (
