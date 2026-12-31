@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Storage } from '@google-cloud/storage';
 import type { Firestore } from 'firebase-admin/firestore';
 import type { ImageIntent } from './types';
+import { imageVariantFolder } from '@upperroom/shared/shared/imageVariants';
 
 /** Derive provider identity from the canonical record, never trust browser IDs. */
 export async function normalizeImageAdmission(input: {
@@ -23,6 +24,15 @@ export async function normalizeImageAdmission(input: {
     if (image.source?.bucket !== input.imagesBucket) throw new Error('Image source belongs to an unapproved bucket');
     if (!image.source?.generation)
       throw new Error('Legacy image must have its source generation reconciled before deletion');
+    if (!image.source.path.startsWith('durable-image-sources/')) {
+      // The worker removes copies under the image's own date and cannot list others.
+      const own = imageVariantFolder(snapshot.id) + image.dateAddedMillis + '/';
+      const [copies] = await input.storage
+        .bucket(input.imagesBucket)
+        .getFiles({ prefix: imageVariantFolder(snapshot.id) });
+      if (copies.some((copy) => !copy.name.startsWith(own)))
+        throw new Error('Image has public copies under more than one date that deletion would leave behind');
+    }
     const allocation = image.durableJobId
       ? (await input.firestore.collection('temporalImageReceipts').doc(image.durableJobId).get()).data()
       : undefined;

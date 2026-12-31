@@ -70,3 +70,42 @@ test('canonical deletion source must match configured image bucket without rewri
   expect(deps.storage.bucket).not.toHaveBeenCalled();
   expect(original).toEqual({ bucket: 'foreign-images', path: 'speaker-images/retained', generation: '42', contentType: 'image/png' });
 });
+
+describe('deleting public artwork', () => {
+  const dated = (...dates: number[]) =>
+    dates.flatMap((date) => [160, 1080].map((width) => ({ name: `image-variants/v1/image/${date}/${width}.webp` })));
+  function deletion(source: Record<string, unknown> | undefined, files: { name: string }[]) {
+    const getFiles = jest.fn(async () => [files]);
+    const request = input();
+    request.kind = 'image.delete';
+    const image = { source, dateAddedMillis: 100, name: 'Image', type: 'wide' };
+    const get = async () => ({ exists: true, id: 'image', data: () => image });
+    request.firestore = { collection: () => ({ doc: () => ({ get }) }) } as unknown as typeof request.firestore;
+    request.storage = { bucket: () => ({ getFiles }) } as unknown as typeof request.storage;
+    return { getFiles, run: () => normalizeImageAdmission(request) };
+  }
+  const source = { bucket: 'image-bucket', path: 'speaker-images/a.png', generation: '42' };
+
+  // The worker removes only the copies under the image's own date, and cannot list
+  // the rest. Some covers have copies under a second date. Before allowing any of
+  // these, record every date in the intent and have the worker remove them all.
+  test.each([
+    ['an older image without a source generation', { ...source, generation: undefined }],
+    ['an older image whose source generation was filled in', source],
+  ])('is refused while copies would stay readable: %s', async (_name, value) => {
+    await expect(deletion(value, dated(100, 200)).run()).rejects.toThrow();
+  });
+  test('a second date alone is enough to refuse', async () => {
+    const h = deletion(source, dated(200));
+    await expect(h.run()).rejects.toThrow('more than one date');
+    expect(h.getFiles).toHaveBeenCalledWith({ prefix: 'image-variants/v1/image/' });
+  });
+  test.each([[dated(100)], [[]]])('is allowed when the worker can remove every copy', async (files) => {
+    await expect(deletion(source, files).run()).resolves.toMatchObject({ operation: 'delete', imageId: 'image' });
+  });
+  test('a private upload has no public copies to look for', async () => {
+    const h = deletion({ ...source, path: 'durable-image-sources/uid/request/source' }, dated(200));
+    await expect(h.run()).resolves.toMatchObject({ operation: 'delete' });
+    expect(h.getFiles).not.toHaveBeenCalled();
+  });
+});
