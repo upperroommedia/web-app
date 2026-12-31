@@ -182,6 +182,13 @@ export const setHidden = (page: Page, hidden: boolean) =>
     window.dispatchEvent(new Event(value ? 'blur' : 'focus'));
   }, hidden);
 
+/** The browser says nothing when only the connection dies. */
+export const muteNetworkEvents = (page: Page) =>
+  page.addInitScript(() => {
+    for (const type of ['online', 'offline'])
+      window.addEventListener(type, (event) => event.stopImmediatePropagation(), true);
+  });
+
 /** Leaves for the home screen and comes back. The phone drops the live
  * connection meanwhile, so the page is offline for a moment after it returns. */
 export async function leaveAndReturn(page: Page, { away = 500, reconnect = 1500, dropConnection = true } = {}) {

@@ -37,15 +37,18 @@ import {
   sermonResultCount,
 } from '../utils/sermonSearchResults';
 import { useVisibleJobs } from '../hooks/useDurableJobs';
+import { QUIET_SECONDS, RECHECK_SECONDS } from '../context/jobs/jobRegistry';
 import { useVisibleTimeLimit } from '../hooks/useVisibleTimeLimit';
 import { trackedSermons } from '../utils/sermonActivity';
 import useAuth from '../context/user/UserContext';
 
 const FIRESTORE_IN_QUERY_LIMIT = 30;
 
-/** Visible seconds that loaded rows may stay without a valid search key or a server-confirmed page.
- * A lost connection is noticed after 10 to 30 seconds, so about a minute altogether. */
-const UNCONFIRMED_ROWS_SECONDS = 40;
+/** Rows stay for at most a minute of viewing after the server last answered: longer than ordinary
+ * interruptions, short enough that someone who lost access meanwhile does not keep seeing them. */
+const ROWS_WITHOUT_AN_ANSWER_SECONDS = 60;
+/** Noticing a connection that died silently can use up part of that minute. */
+const UNCONFIRMED_ROWS_SECONDS = ROWS_WITHOUT_AN_ANSWER_SECONDS - (QUIET_SECONDS + RECHECK_SECONDS);
 /** Then the heading says so. A resumed page reconnects sooner. */
 const RECONNECTING_SECONDS = 10;
 /** Results usually follow a new search within half a second. Until then the earlier rows bridge

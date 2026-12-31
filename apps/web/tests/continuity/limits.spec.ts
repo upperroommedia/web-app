@@ -1,7 +1,16 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { Page } from '@playwright/test';
-import { expect, moveFirstRowDown, openSermons, seriesOrder, setHidden, test, titleOf } from './fixture';
+import {
+  expect,
+  moveFirstRowDown,
+  muteNetworkEvents,
+  openSermons,
+  seriesOrder,
+  setHidden,
+  test,
+  titleOf,
+} from './fixture';
 import { emptyGaps, frames, restartFrames, rowChanges } from './frames';
 import { type Account, accounts, admin, job, linkedSeriesId, PROJECT, seriesIds, seriesSermons, sermons } from './seed';
 
@@ -270,27 +279,41 @@ test.describe('rows that cannot be confirmed', () => {
   const rows = (page: Page) => page.locator('main [data-sermon-id]');
   const offline = (page: Page) => page.getByRole('heading', { name: 'You’re offline', exact: true });
 
-  test('are cleared after a minute offline and return with the connection', async ({ page }) => {
-    await page.clock.install();
-    await openSermons(page);
-    await page.context().setOffline(true);
-    try {
-      await page.waitForTimeout(500);
-      await page.clock.runFor(42_000);
+  // At most a minute of viewing after the server last answered. The browser announces some losses;
+  // the others take up to half of that minute to notice.
+  for (const [name, announced] of [
+    ['the network goes away', true],
+    ['only the connection dies', false],
+  ] as const)
+    test(`are cleared within a minute when ${name}, and return with it`, async ({ page }) => {
+      if (!announced) await muteNetworkEvents(page);
+      await page.clock.install();
+      await openSermons(page);
+      // From here only `runFor` moves the page's clock. Real time would add to it, more on a slow machine.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+      await page.context().setOffline(true);
+      if (announced) await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+      try {
+        await page.waitForTimeout(500);
+        // An ordinary interruption does not take the list away.
+        await page.clock.runFor(25_000);
+        await expect(rows(page).first()).toBeVisible();
+        if (announced) await expect(page.getByText('You’re offline. These sermons may be out of date.')).toBeVisible();
+        // The rest of the minute, and two seconds for timers that count whole ones.
+        await page.clock.runFor(37_000);
+        await expect(offline(page)).toBeVisible();
+        await expect(rows(page)).toHaveCount(0);
+      } finally {
+        await page.context().setOffline(false);
+      }
+      // A test machine without a network does not announce this. When nothing is announced, Firestore
+      // tries again by itself, at most a minute and a half after its last attempt.
+      if (announced) await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      else await page.clock.runFor(90_000);
+      await page.clock.resume();
       await expect(rows(page).first()).toBeVisible();
-      await expect(page.getByText('You’re offline. These sermons may be out of date.')).toBeVisible();
-      await page.clock.runFor(30_000);
-      await expect(offline(page)).toBeVisible();
-      await expect(rows(page)).toHaveCount(0);
-    } finally {
-      await page.context().setOffline(false);
-    }
-    // Browsers announce this; a test machine without a network does not.
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    await page.clock.runFor(5000);
-    await expect(rows(page).first()).toBeVisible();
-    await expect(offline(page)).toHaveCount(0);
-  });
+      await expect(offline(page)).toHaveCount(0);
+    });
 
   test('do not outlive an old key on a device that returns offline', async ({ page }) => {
     await page.clock.install();

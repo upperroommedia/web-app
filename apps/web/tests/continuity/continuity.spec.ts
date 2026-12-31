@@ -1,4 +1,14 @@
-import { expect, leaveAndReturn, moveFirstRowDown, openSermons, seriesOrder, session, test, titleOf } from './fixture';
+import {
+  expect,
+  leaveAndReturn,
+  moveFirstRowDown,
+  muteNetworkEvents,
+  openSermons,
+  seriesOrder,
+  session,
+  test,
+  titleOf,
+} from './fixture';
 import { emptyGaps, type Frame, frames, restartFrames, shown } from './frames';
 import { accounts, admin, job, seriesIds, seriesSermons, sermons } from './seed';
 
@@ -77,11 +87,7 @@ test.describe('returning to the app', () => {
     test(`stops showing an old status as current when the connection stays down (announced: ${announced})`, async ({
       page,
     }) => {
-      if (!announced)
-        await page.addInitScript(() => {
-          for (const type of ['online', 'offline'])
-            window.addEventListener(type, (event) => event.stopImmediatePropagation(), true);
-        });
+      if (!announced) await muteNetworkEvents(page);
       await openSermons(page);
       await leaveAndReturn(page, { reconnect: 0 });
       await page.context().setOffline(true);
@@ -303,23 +309,25 @@ test.describe('losing access clears the list at once', () => {
     .filter(({ uploaderId }) => uploaderId !== accounts.publisher.uid)
     .map(({ id }) => id as string);
 
-  test('signing out', async ({ page }) => {
-    await openSermons(page);
-    const stored = await session('admin');
-    await restartFrames(page);
-    // As when the account signs out in another tab.
-    await page.evaluate((key) => {
-      const oldValue = localStorage.getItem(key);
-      localStorage.removeItem(key);
-      window.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue: null, storageArea: localStorage }));
-    }, stored.name);
-    await expect(page.locator('[data-sermon-id]')).toHaveCount(0);
-    await page.waitForTimeout(1000);
-    const recorded = await frames(page);
-    const cleared = recorded.findIndex(({ rows }) => !rows.length);
-    expect(recorded.slice(cleared).flatMap(({ rows }) => rows)).toEqual([]);
-    expect(recorded.filter(({ path, rows }) => path !== '/admin/sermons' && rows.length)).toEqual([]);
-  });
+  for (const offline of [false, true])
+    test(`signing out${offline ? ' while offline' : ''}`, async ({ page }) => {
+      await openSermons(page);
+      const stored = await session('admin');
+      if (offline) await page.context().setOffline(true);
+      await restartFrames(page);
+      // As when the account signs out in another tab.
+      await page.evaluate((key) => {
+        const oldValue = localStorage.getItem(key);
+        localStorage.removeItem(key);
+        window.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue: null, storageArea: localStorage }));
+      }, stored.name);
+      await expect(page.locator('[data-sermon-id]')).toHaveCount(0, { timeout: 5000 });
+      await page.waitForTimeout(1000);
+      const recorded = await frames(page);
+      const cleared = recorded.findIndex(({ rows }) => !rows.length);
+      expect(recorded.slice(cleared).flatMap(({ rows }) => rows)).toEqual([]);
+      expect(recorded.filter(({ path, rows }) => path !== '/admin/sermons' && rows.length)).toEqual([]);
+    });
 
   test('switching to a different account', async ({ page }) => {
     await openSermons(page);
