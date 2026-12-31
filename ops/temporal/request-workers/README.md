@@ -177,3 +177,111 @@ For an incident after promotion use pause, rollback-ui, restore-reviewed-ui
 and a new read-only smoke before open. Rollback publishes the reviewed
 maintenance page while preserving Temporal ownership and existing workflow
 histories. Do not direct old mutations to the legacy backend after migration.
+
+## Replace the workers of a live release
+
+Use `scripts/temporal-worker-succession.mjs` for every worker build after the
+one that opened the release, in production and in staging. Admission stays open
+and no work is paused. The release documents, the dispatcher and router names,
+queues, triggers and schedules do not change. Each build has its own six role
+services and its own record in `_control/requestWorkers-<commit>`. The current
+arrangement is in `_control/requestWorkerFleet`.
+
+A run stays on the build it started on until it reaches a point where it
+continues as new. The router therefore watches every build that is not retired,
+and wakes the one that a run is pinned to. Two older builds may drain at the
+same time. A third succession is refused until one of them is retired.
+
+### Before you start
+
+1. Build the image from a clean commit on the target branch. Check out that
+   commit, install, and build the workspace packages. Run every command from it.
+2. Have a clean checkout, installed and built the same way, of each build that
+   is still running, and of the release's first build. The YouTube computer
+   keeps the first build for the whole release.
+3. Sign in to gcloud and its application default credentials as a release
+   operator. The account needs to manage Cloud Run services and their IAM, act
+   as the role accounts, invoke the role services, read
+   `TEMPORAL_OPERATOR_API_KEY`, and write the control documents. The key needs
+   write access to the namespace.
+4. Write the configuration. It holds no secret values.
+
+```json
+{
+  "projectId": "urm-app",
+  "releaseId": "<release id>",
+  "to": "<new commit>",
+  "image": "us-central1-docker.pkg.dev/urm-app/urm-temporal/worker@sha256:<digest>",
+  "anchors": { "router": "<commit in the router's name>", "dispatcher": "<commit in the dispatcher's name>" },
+  "trees": { "<running commit>": "/path/to/its/checkout" },
+  "accepted": [],
+  "secretVersions": { "<secret name>": "<number>" }
+}
+```
+
+`secretVersions` is for production only and has the same content as `versions`
+in the release's request snapshot. Staging copies its running services instead.
+
+### Steps
+
+Choose one UUID for the deployment and keep it. Repeat a command that stopped:
+it continues where it was. A process that was killed holds its lease for up to
+five minutes.
+
+```sh
+node scripts/temporal-worker-succession.mjs check    --config c.json
+node scripts/temporal-worker-succession.mjs begin    --config c.json --operation <uuid> --apply
+node scripts/temporal-worker-succession.mjs prepare  --config c.json --apply
+node scripts/temporal-worker-succession.mjs register --config c.json --apply
+node scripts/temporal-worker-succession.mjs switch   --config c.json --apply
+node scripts/temporal-worker-succession.mjs status   --config c.json
+```
+
+`check` compares the old and new source trees. It refuses a build that removed
+or changed an activity, signal or query that a running build can still use. Only
+a difference that is named exactly in `accepted` passes, and a removed activity
+never does. `begin` writes only the record. `prepare` creates the six private
+services with polling off. `register` turns polling on for registration, while
+no route points at them. `switch` first makes the router watch both builds, then
+moves the Temporal versions one role at a time, controls and orchestration last,
+and finally moves the dispatcher.
+
+### Go back
+
+Before `switch`, use `abandon --apply`. It deletes only the new services.
+
+After `switch` has started, use `plan-rollback --build <old commit>` and then
+`rollback --build <old commit> --operation <new uuid> --apply`. New work returns
+to the old build. Runs that already reached the new build stay there and finish,
+or return at their next continuation. The plan lists runs that would wait
+because the old build lacks something they need. The rollback then also needs
+`--acknowledge-waiting <digest>` from that plan. Use `rollback` with the newer
+commit to go forward again.
+
+### Retire the old build
+
+`assess --build <commit>` shows each reason to keep a build. It is eligible only
+when no open run is pinned to it, no activity runs on it, no role routes to it,
+nothing is queued for it, and Temporal reports every role as drained after the
+last route change. A status that is unknown or out of date counts as a reason.
+
+```sh
+node scripts/temporal-worker-succession.mjs retire --config c.json --build <commit> --operation <new uuid> --apply
+```
+
+It stops the wakes, waits until no worker of that build polls, checks again, and
+only then deletes the six services. If work appeared in between, it restores the
+wakes and deletes nothing. After it, this build cannot be used again.
+
+### Pause and other release commands
+
+An emergency `pause`, and `resume`, `rollback-ui` and `restore-reviewed-ui`, work
+during a succession. Every other release command waits until it has finished.
+Nothing here gives work back to the legacy writers.
+
+### Rehearse
+
+`scripts/rehearse-worker-succession.mjs` runs both real builds against a local
+Temporal server and the Firebase emulators, with a publish that is stuck on the
+old build. Its header shows the command. Do a staging succession before each
+production one.

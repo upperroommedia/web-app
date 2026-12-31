@@ -33,6 +33,8 @@ function readTree(checker, program, root) {
 
   // Names that any workflow of this build can schedule.
   const called = new Set();
+  // Signals, queries and updates cross builds: any run can address any other run.
+  const messages = new Map();
   const inTree = resolve(root, worker + 'workflows') + sep;
   for (const source of program.getSourceFiles()) {
     if (!source.fileName.startsWith(inTree)) continue;
@@ -46,6 +48,18 @@ function readTree(checker, program, root) {
         const type = checker.getTypeFromTypeNode(node.typeArguments[0]);
         assert(!(type.flags & ts.TypeFlags.Any), 'An activity proxy type did not resolve: ' + source.fileName);
         for (const p of checker.getPropertiesOfType(type)) called.add(p.name);
+      }
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        /^define(Signal|Query|Update)$/.test(node.expression.text)
+      ) {
+        const [name] = node.arguments;
+        assert(name && ts.isStringLiteral(name), 'A message without a literal name cannot be checked: ' + source.fileName);
+        const key = node.expression.text.slice(6).toLowerCase() + ':' + name.text;
+        const types = (node.typeArguments ?? []).map((t) => checker.getTypeFromTypeNode(t));
+        assert(types.every((t) => !isAny(t)), 'A message type did not resolve: ' + key);
+        messages.set(key, [...(messages.get(key) ?? []), types]);
       }
       ts.forEachChild(node, visit);
     };
@@ -85,7 +99,7 @@ function readTree(checker, program, root) {
         registered.set(key, { certain, types: [...(prior?.types ?? []), checker.getTypeOfSymbolAtLocation(p, factories)] });
       }
   }
-  return { workflowTypes, called, registered };
+  return { workflowTypes, called, registered, messages };
 }
 
 function signature(checker, type) {
@@ -126,7 +140,7 @@ function difference(checker, prior, next) {
 }
 
 function compare(checker, caller, server) {
-  const gaps = { workflowTypes: [], activities: [] };
+  const gaps = { workflowTypes: [], activities: [], messages: [] };
   for (const name of caller.workflowTypes) if (!server.workflowTypes.includes(name)) gaps.workflowTypes.push(name);
   let checked = 0;
   for (const [key, prior] of caller.registered) {
@@ -141,6 +155,15 @@ function compare(checker, caller, server) {
     const reason = prior.types.flatMap((p) => next.types.map((n) => difference(checker, p, n))).find(Boolean);
     if (reason) gaps.activities.push({ queue, name, reason });
   }
+  // Either side can be the sender, so the types must agree in both directions.
+  for (const [key, prior] of caller.messages) {
+    const next = server.messages.get(key);
+    const same = (a, b) =>
+      a.length === b.length && a.every((t, i) => checker.isTypeAssignableTo(t, b[i]) && checker.isTypeAssignableTo(b[i], t));
+    if (!next) gaps.messages.push(key + ':removed');
+    else if (!prior.every((a) => next.every((b) => same(a, b)))) gaps.messages.push(key + ':changed');
+  }
+  gaps.messages.sort();
   gaps.activities.sort((a, b) => (a.queue + a.name).localeCompare(b.queue + b.name));
   assert(checked > 20, 'The activity registry was not read');
   return { checked, ...gaps };
@@ -172,12 +195,24 @@ export function compareWorkerTrees(fromRoot, toRoot) {
   return { schemaVersion: 1, forward: compare(checker, from, to), backward: compare(checker, to, from) };
 }
 
-/** Bind the comparison to both build IDs. A gap can only be accepted by naming it exactly. */
-export function checkWorkerContract({ from, to, fromRoot, toRoot, accepted = [], verify = verifyTree, compareTrees = compareWorkerTrees }) {
+/** Bind the comparison to both build IDs. A gap can only be accepted by naming it exactly.
+ * With `messagesOnly`, `from` is the build of the YouTube computer. It serves only its
+ * own queue, so its runs share nothing with other builds except messages. */
+export function checkWorkerContract({ from, to, fromRoot, toRoot, accepted = [], messagesOnly = false, verify = verifyTree, compareTrees = compareWorkerTrees }) {
   verify(fromRoot, from);
   verify(toRoot, to);
   const { forward, backward } = compareTrees(fromRoot, toRoot);
+  if (messagesOnly) {
+    if (forward.messages.length)
+      throw Object.assign(new Error('WORKER_CONTRACT_INCOMPATIBLE\n' + forward.messages.join('\n')), {
+        code: 'WORKER_CONTRACT_INCOMPATIBLE',
+        gaps: forward.messages,
+      });
+    const receipt = { schemaVersion: 1, from, to, scope: 'messages' };
+    return { ...receipt, digest: createHash('sha256').update(JSON.stringify(receipt)).digest('hex') };
+  }
   const open = [
+    ...forward.messages.map((m) => 'message:' + m),
     ...forward.workflowTypes.map((name) => 'workflow:' + name + ':removed'),
     ...forward.activities.map((a) => 'activity:' + a.queue + '/' + a.name + ':' + a.reason),
   ];

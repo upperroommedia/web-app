@@ -16,6 +16,7 @@ function tree({
   workflows = ['SearchDocument', 'SearchBackfill'],
   searchFactory,
   extra = '',
+  messages = '',
 } = {}) {
   const root = join(base, String(count++));
   const put = (path, text) => {
@@ -29,6 +30,8 @@ function tree({
     'src/workflows/index.ts',
     `declare function proxyActivities<T>(options: object): T;
      interface Ref { jobId: string }
+     declare function defineSignal<T extends unknown[] = []>(name: string): T;
+     ${messages}
      const a = proxyActivities<{ ${calls} ${filler.map((n) => n + '(ref: Ref): Promise<void>;').join(' ')} }>({});
      ${workflows.map((name) => `export async function ${name}(ref: Ref) { await a.step0(ref); }`).join('\n')}`
   );
@@ -51,7 +54,7 @@ const original = tree();
 const forward = (options) => compareWorkerTrees(original, tree(options)).forward;
 
 test('an unchanged worker, or one that only adds work, stays compatible', () => {
-  assert.deepEqual(forward({}), { checked: 25, workflowTypes: [], activities: [] });
+  assert.deepEqual(forward({}), { checked: 25, workflowTypes: [], activities: [], messages: [] });
   const added = compareWorkerTrees(
     original,
     tree({
@@ -60,7 +63,7 @@ test('an unchanged worker, or one that only adds work, stays compatible', () => 
       sync: 'syncSearchDocument(ref: Ref, page?: number): Promise<{ state: "done" | "again" }> { throw 0; }, async rebuildSearch(ref: Ref) {}',
     })
   );
-  assert.deepEqual(added.forward, { checked: 25, workflowTypes: [], activities: [] });
+  assert.deepEqual(added.forward, { checked: 25, workflowTypes: [], activities: [], messages: [] });
   // The same comparison names what a run on the new build would miss after a rollback.
   assert.deepEqual(added.backward.workflowTypes, ['SearchRebuild']);
   assert.deepEqual(added.backward.activities, [{ queue: 'urm-search', name: 'rebuildSearch', reason: 'removed' }]);
@@ -91,6 +94,25 @@ test('incompatible inputs and results are refused', () => {
   // Accepting more, or returning less, cannot surprise an old workflow.
   assert.equal(reason(`syncSearchDocument(ref: { jobId?: string }, page?: number, limit?: number): Promise<{ state: "done" }> { throw 0; }`), undefined);
 });
+test('a signal that another build can still send, or receive, keeps its name and type', () => {
+  const before = tree({ messages: "export const done = defineSignal<[{ jobId: string }]>('media.completed');" });
+  const gaps = (messages) => compareWorkerTrees(before, tree({ messages })).forward.messages;
+  assert.deepEqual(gaps("export const other = defineSignal<[{ jobId: string }]>('media.completed'); defineSignal('new.one');"), []);
+  assert.deepEqual(gaps(''), ['signal:media.completed:removed']);
+  // An added field is fine for the old receiver but missing from the old sender.
+  assert.deepEqual(gaps("export const done = defineSignal<[{ jobId: string; page: number }]>('media.completed');"), [
+    'signal:media.completed:changed',
+  ]);
+  const check = (messages, messagesOnly) =>
+    checkWorkerContract({
+      from: 'a'.repeat(40), to: 'b'.repeat(40), fromRoot: before, messagesOnly, verify() {},
+      toRoot: tree({ messages, workflows: ['SearchDocument'] }),
+    });
+  // The YouTube computer calls no activity of another build, but it does send signals.
+  assert.equal(check("export const done = defineSignal<[{ jobId: string }]>('media.completed');", true).scope, 'messages');
+  assert.throws(() => check('', true), /media.completed:removed/);
+  assert.throws(() => check('', false), /message:signal:media.completed:removed/);
+});
 test('an unresolved import is refused instead of being treated as compatible', () => {
   assert.throws(() => forward({ extra: "import type { Missing } from './missing';" }), /Build the workspace packages/);
 });
@@ -99,7 +121,7 @@ test('acceptance names one exact difference and can never cover a removed activi
   const check = (forward, accepted) =>
     checkWorkerContract({
       from, to, accepted, fromRoot: 'x', toRoot: 'y', verify() {},
-      compareTrees: () => ({ forward: { checked: 25, workflowTypes: [], activities: [], ...forward }, backward: { workflowTypes: [], activities: [] } }),
+      compareTrees: () => ({ forward: { checked: 25, workflowTypes: [], activities: [], messages: [], ...forward }, backward: { workflowTypes: [], activities: [] } }),
     });
   const changed = { activities: [{ queue: 'urm-search', name: 'sync', reason: 'an input was removed' }] };
   const gap = 'activity:urm-search/sync:an input was removed';

@@ -500,8 +500,10 @@ export function createSuccession({
       need(fleet.draining.length < 2, 'TOO_MANY_DRAINING_BUILDS', 'retire one of ' + fleet.draining.map(short).join(', '));
       for (const from of [fleet.activeBuild, ...fleet.draining]) {
         const c = contracts.find((x) => x.from === from && x.to === to);
-        need(c?.schemaVersion === 1 && /^[a-f0-9]{64}$/.test(c.digest), 'WORKER_CONTRACT_REQUIRED', from);
+        need(c?.schemaVersion === 1 && !c.scope && /^[a-f0-9]{64}$/.test(c.digest), 'WORKER_CONTRACT_REQUIRED', from);
       }
+      // The YouTube computer still runs the first build, also after its services are retired.
+      need(contracts.some((c) => c.from === parentBuild && c.to === to), 'WORKER_CONTRACT_REQUIRED', parentBuild + ' (YouTube computer)');
       const active = await tx.get(generationRef(fleet.activeBuild));
       const target = await tx.get(generationRef(to));
       need(!target.exists, 'BUILD_ALREADY_RECORDED', to);
@@ -531,7 +533,7 @@ export function createSuccession({
         image,
         startedAt: now(),
         lease: { holder, expiresAt: now() + LEASE_MS },
-        contracts: contracts.map(({ from, digest: d, backward, removedWorkflowTypes = [] }) => ({
+        contracts: contracts.filter((c) => !c.scope).map(({ from, digest: d, backward, removedWorkflowTypes = [] }) => ({
           from,
           digest: d,
           backward,

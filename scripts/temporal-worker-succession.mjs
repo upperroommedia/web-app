@@ -29,6 +29,7 @@ export const commands = {
   register: [true, true],
   switch: [true, true],
   status: [false, false],
+  assess: [false, false],
   'plan-rollback': [false, false],
   rollback: [true, false],
   abandon: [true, false],
@@ -51,7 +52,7 @@ export function parseArguments(argv) {
   }
   if (!options.config) throw new Error('--config is required');
   if (commands[command][0] && !options.apply) throw new Error('This command changes the running system; add --apply');
-  if (['rollback', 'plan-rollback', 'retire'].includes(command) && !BUILD.test(options.build ?? '')) throw new Error('--build <full commit> is required');
+  if (['rollback', 'plan-rollback', 'assess', 'retire'].includes(command) && !BUILD.test(options.build ?? '')) throw new Error('--build <full commit> is required');
   // Named by the operator, so that a retry after a crash resumes the same operation.
   if (['begin', 'rollback', 'retire'].includes(command) && !UUID.test(options.operationId ?? ''))
     throw new Error('--operation <uuid> is required; reuse it to resume. A new one: ' + randomUUID());
@@ -136,10 +137,11 @@ async function main() {
   const config = validateConfig(JSON.parse(readFileSync(options.config, 'utf8')));
   const { projectId, releaseId, to } = config;
   if (commands[options.command][1]) verifyTree(root, to);
-  const contracts = (from) =>
-    from.map((build) => {
+  // The YouTube computer keeps the release's first build for as long as the release lives.
+  const contracts = (from, first) =>
+    [...new Set([...from, first])].map((build) => {
       assert(config.trees[build], 'The configuration names no source tree for the running build ' + build);
-      return checkWorkerContract({ from: build, to, fromRoot: resolve(config.trees[build]), toRoot: root, accepted: config.accepted });
+      return checkWorkerContract({ from: build, to, fromRoot: resolve(config.trees[build]), toRoot: root, accepted: config.accepted, messagesOnly: !from.includes(build) });
     });
 
   const { firebaseAdmin } = await import('./temporal-release-lib.mjs');
@@ -186,13 +188,14 @@ async function main() {
       holder: randomUUID(),
       log: (line) => console.error(new Date().toISOString() + ' ' + line),
     });
+    const firstBuild = async () => (await resources.firestore.doc('_control/temporalReleaseState').get()).get('compatibilityCommit');
     const show = (value) => console.log(JSON.stringify(value, null, 2));
     switch (options.command) {
       case 'check': {
         const fleet = await succession.readFleet();
         const seen = fleet ?? (await succession.observeFleet(config.anchors));
         const running = [seen.activeBuild, ...seen.draining];
-        show({ running, target: to, contracts: contracts(running) });
+        show({ running, target: to, contracts: contracts(running, await firstBuild()) });
         break;
       }
       case 'begin': {
@@ -204,7 +207,7 @@ async function main() {
             to,
             image: config.image,
             anchors: config.anchors,
-            contracts: fleet?.operation?.id === options.operationId ? [] : contracts([seen.activeBuild, ...seen.draining]),
+            contracts: fleet?.operation?.id === options.operationId ? [] : contracts([seen.activeBuild, ...seen.draining], await firstBuild()),
           })
         );
         break;
@@ -215,6 +218,10 @@ async function main() {
         break;
       case 'switch':
         await succession.switchOver();
+        break;
+      case 'assess':
+        // Any build, also one that this procedure never recorded.
+        show(await succession.assess(options.build));
         break;
       case 'plan-rollback':
         show(await succession.planReturn(options.build));
