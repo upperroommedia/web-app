@@ -59,27 +59,28 @@ test('pre-patch histories still schedule the original hourly timer', async () =>
   expect(mockCondition).toHaveBeenCalledWith(expect.any(Function), '1 hour');
 });
 
-test.each(['urm-app', 'urm-app-staging'])(
-  'permanent proof refusal waits for evidence without resuming the mutation on %s',
-  async (projectId) => {
-    let evidence = 0,
-      resumed = false;
-    mockCompile.mockRejectedValue({ cause: { type: 'PERMISSION_CHANGED', nonRetryable: true } });
-    mockCondition.mockImplementation(async (predicate: () => boolean, delay: number | string) => {
-      expect(predicate()).toBe(false);
-      expect(delay).toBe(projectId === 'urm-app' ? '1 hour' : 3600000);
-      if (evidence === 0) evidence++;
-      else resumed = true;
-      expect(predicate()).toBe(true);
-    });
-    await awaitPublishingReview(
-      { ...ref, projectId },
-      { resumed: () => resumed, evidenceVersion: () => evidence, rotate: mockRotate }
-    );
-    expect(mockCompile).toHaveBeenCalledTimes(2);
-    expect(mockSleep).not.toHaveBeenCalled();
-  }
-);
+test.each([
+  ['urm-app', 'PERMISSION_CHANGED'],
+  ['urm-app-staging', 'PERMISSION_CHANGED'],
+  ['urm-app', 'OPERATION_INVALID'],
+])('permanent refusal waits for evidence without resuming the mutation on %s (%s)', async (projectId, type) => {
+  let evidence = 0,
+    resumed = false;
+  mockCompile.mockRejectedValue({ cause: { type, nonRetryable: true } });
+  mockCondition.mockImplementation(async (predicate: () => boolean, delay: number | string) => {
+    expect(predicate()).toBe(false);
+    expect(delay).toBe(projectId === 'urm-app' ? '1 hour' : 3600000);
+    if (evidence === 0) evidence++;
+    else resumed = true;
+    expect(predicate()).toBe(true);
+  });
+  await awaitPublishingReview(
+    { ...ref, projectId },
+    { resumed: () => resumed, evidenceVersion: () => evidence, rotate: mockRotate }
+  );
+  expect(mockCompile).toHaveBeenCalledTimes(2);
+  expect(mockSleep).not.toHaveBeenCalled();
+});
 test.each([
   [false, true],
   [true, false],
@@ -95,5 +96,23 @@ test.each([
     await awaitPublishingReview(ref, { resumed: () => resumed, evidenceVersion: () => 0, rotate: mockRotate });
     expect(mockSleep).toHaveBeenCalledWith('30 seconds');
     expect(mockCondition).not.toHaveBeenCalled();
+  }
+);
+test.each(['failing', 'pending without progress'])(
+  'checks that keep %s slow down and pass on their count',
+  async (kind) => {
+    let resumed = false;
+    if (kind === 'failing') mockCompile.mockRejectedValue({ cause: { type: 'ACTIVITY_UNAVAILABLE' } });
+    else mockCompile.mockResolvedValue({ state: 'pending' });
+    mockCondition.mockImplementation(async (predicate: () => boolean) => {
+      expect(predicate()).toBe(false);
+      resumed = mockCondition.mock.calls.length === 2;
+      expect(predicate()).toBe(resumed);
+      return resumed;
+    });
+    await awaitPublishingReview(ref, { resumed: () => resumed, evidenceVersion: () => 0, rotate: mockRotate });
+    expect(mockSleep.mock.calls).toEqual(Array(9).fill(['30 seconds']));
+    expect(mockCondition.mock.calls.map(([, delay]) => delay)).toEqual(['5 minutes', '5 minutes']);
+    expect(mockCompile.mock.calls.map(([, stalled]) => stalled)).toEqual([...Array(10).fill(undefined), 10]);
   }
 );
