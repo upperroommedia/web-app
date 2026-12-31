@@ -998,6 +998,13 @@ test('going back or forward during a repair says what happens to it, and needs a
   assert.deepEqual(forward.repairs.map((r) => r.jobId), ['elsewhere']);
   await assert.rejects(world.controller().rollback({ operationId: randomUUID(), to: B }), code('RUNS_WOULD_WAIT'));
 });
+test('a run that is on its way to a build counts as a run of that build', async () => {
+  const world = await createWorld();
+  await deploy(world);
+  world.runs.push({ workflowId: 'arriving', type: 'publishingWorkflow', role: 'orchestration', build: A, moving: B, activities: [] });
+  world.runs.push({ workflowId: 'leaving', type: 'publishingWorkflow', role: 'orchestration', build: B, moving: A, activities: [] });
+  assert.deepEqual((await world.controller().planReturn(A)).pinned.map((r) => r.workflowId), ['arriving']);
+});
 test('going forward again names work of a type that the newer build no longer has', async () => {
   const world = await createWorld();
   await deploy(world, { contracts: world.contracts(A, B, undefined, ['SearchDocument']) });

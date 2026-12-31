@@ -803,7 +803,7 @@ export function createSuccession({
     const moveDispatcher = () => reviseDispatcher(op, anyTime, fleet, 'dispatch', dispatcher.build, dispatcher.image);
     // Going back, the dispatcher returns first. This does not hold work back: every
     // dispatcher starts whatever was accepted, also a type that the old build lacks.
-    // Such a run waits, and `planReturn` lists it when the routes go forward again.
+    // Such a run waits there, and starts when the newer build is current again.
     if (op.older) await moveDispatcher();
     const draining = stillRunning(op, fleet);
     await reviseRouter(op, anyTime, fleet, 'route', { active: op.to, draining, image });
@@ -905,8 +905,9 @@ export function createSuccession({
     const waiting = [];
     const pinned = [];
     const runs = await openRuns();
-    for (const run of runs) {
-      if (run.build !== from) continue;
+    // A run whose first or next task is on its way to a build belongs there already.
+    const here = runs.filter((r) => (r.moving ?? r.build) === from);
+    for (const run of here) {
       pinned.push({ workflowId: run.workflowId, type: run.type });
       if (gaps.workflowTypes.includes(run.type))
         waiting.push({ workflowId: run.workflowId, type: run.type, reason: 'the ' + other + ' build does not have this workflow' });
@@ -919,7 +920,7 @@ export function createSuccession({
     }
     // Accepted work of a type that the target does not have must not start there.
     waiting.push(...(await typesInUse(gaps.workflowTypes)).filter((u) => u.reason !== 'open'));
-    const repairs = (await repairsIn(runs.filter((r) => r.build === from))).map((x) => ({ ...x, effect: repairEffect(x, Boolean(contract)) }));
+    const repairs = (await repairsIn(here)).map((x) => ({ ...x, effect: repairEffect(x, Boolean(contract)) }));
     // Anything else that a run may hand over in a shape the old build does not know.
     const differences = pinned.length ? [...(gaps.messages ?? []), ...(gaps.changes ?? [])] : [];
     const said = [from, to, waiting.map((w) => w.workflowId).sort(), repairs.map((x) => [x.workflowId, x.state]).sort(), differences];
