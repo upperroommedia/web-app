@@ -8,3 +8,10 @@ export interface RefusedReads {
   refusals: number;
   waitedMs: number;
 }
+
+/** Wait before asking a silent provider again: at least as long as it asked, otherwise 5 seconds and
+ * twice as long each time, up to 5 minutes. Undefined when the time is up or it asked for longer. */
+export function providerWaitMs(retryAfterMs: number, earlierWaits: number, remainingMs: number): number | undefined {
+  if (remainingMs <= 0 || retryAfterMs > remainingMs) return undefined;
+  return Math.min(remainingMs, Math.max(retryAfterMs, Math.min(5_000 * 2 ** earlierWaits, 300_000)));
+}

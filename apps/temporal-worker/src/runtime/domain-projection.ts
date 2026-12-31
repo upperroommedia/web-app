@@ -1,4 +1,4 @@
-import type { DurableJob } from '@upperroom/contracts/temporal';
+import { providerWaitText, type DurableJob } from '@upperroom/contracts/temporal';
 import type { DurableJobPatch } from '@upperroom/orchestration/job-store';
 export interface DomainStepResult {
   state: string;
@@ -9,6 +9,7 @@ export interface DomainStepResult {
   mutationSessionId?: string;
   result?: Record<string, unknown>;
   cancelOnly?: boolean;
+  waitForProvider?: { provider: 'subsplash' | 'soundcloud' };
 }
 export const isRetryingDomainStep = (code?: string): boolean =>
   [
@@ -85,6 +86,7 @@ export function createDomainAttentionProjection(
   const graphChangedMessage = listChangedUnsent
     ? 'A selected list changed before its update was sent. Confirmed list publications remain in place. Review list status before publishing the remaining lists.'
     : 'The destination changed before any request was sent. Refresh it and submit a new task.';
+  const waitingFor = temporary ? result.waitForProvider?.provider : undefined;
   const quarantinedResult = result.code === 'PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED';
   const mutationResult =
     result.mutationSessionId && /^[a-f0-9]{64}$/.test(result.mutationSessionId)
@@ -230,7 +232,12 @@ export function createDomainAttentionProjection(
       ? { result: { ...(result.receiptId ? { receiptId: result.receiptId } : {}), ...blockedByJob, ...mutationResult } }
       : {}),
     error: {
-      code: /^[A-Z0-9_]{1,100}$/.test(result.code ?? '') ? result.code! : 'DOMAIN_REVIEW_REQUIRED',
+      ...(waitingFor && { provider: waitingFor }),
+      code: waitingFor
+        ? 'PUBLISHING_PROVIDER_WAITING'
+        : /^[A-Z0-9_]{1,100}$/.test(result.code ?? '')
+        ? result.code!
+        : 'DOMAIN_REVIEW_REQUIRED',
       message: listDependency
         ? listDependencyMessage
         : metadataDestinationsChanged
@@ -251,6 +258,8 @@ export function createDomainAttentionProjection(
         ? 'Waiting for another publishing task to finish or be reviewed.'
         : result.code === 'PUBLISHING_DELETION_SETTLEMENT_PENDING'
         ? 'Confirming deletion tracking before completing this task.'
+        : waitingFor
+        ? providerWaitText(waitingFor).detail
         : temporary
         ? 'This step is waiting to retry automatically.'
         : soundCloudReconnect

@@ -1,5 +1,6 @@
 import axios, { type AxiosRequestConfig } from 'axios';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
+import { harmlessProviderRefusal } from '../../helpers/providerRefusal';
 import {
   authenticateSubsplash,
   clearSubsplashInMemoryAuthCacheForTests,
@@ -148,6 +149,18 @@ describe('subsplash auth cache', () => {
     const firstRequest = mockAxios.mock.calls[0][0] as AxiosRequestConfig;
     const secondRequest = mockAxios.mock.calls[1][0] as AxiosRequestConfig;
     expect(firstRequest.data).not.toBe(secondRequest.data);
+  });
+
+  it('blames the connection, not a block, when Subsplash cannot be reached', async () => {
+    (axios.isAxiosError as unknown as jest.Mock).mockReturnValue(true);
+    const config = { url: 'https://core.subsplash.com/accounts/v1/oauth/token', method: 'post' };
+    mockAxios.mockRejectedValue(
+      Object.assign(new Error('timeout of 8000ms exceeded'), { isAxiosError: true, code: 'ECONNABORTED', config })
+    );
+    const failure = await authenticateSubsplash().catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: 'unavailable', message: expect.stringContaining('couldn’t reach Subsplash') });
+    expect(harmlessProviderRefusal(failure)).toMatchObject({ provider: 'subsplash', status: 0 });
+    expect(mockAxios).toHaveBeenCalledTimes(4);
   });
 
   it('does not retry a JSON permission error', async () => {

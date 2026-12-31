@@ -64,6 +64,28 @@ test('a foreign list lock is retryable without presenting an unknown provider re
   });
   expect(projection.attention).toBeUndefined();
 });
+test('waiting to reach a provider stays cancellable and says so without asking for a review', () => {
+  const waiting = {
+    state: 'failed',
+    code: 'PUBLISHING_TRANSIENT',
+    waitForProvider: { provider: 'subsplash' as const, retryAfterMs: 0 },
+  };
+  const projection = createDomainAttentionProjection({ kind: 'sermon.publish' }, 'lists', waiting);
+  expect(projection).toEqual({
+    state: 'retrying',
+    actions: ['cancel'],
+    error: {
+      code: 'PUBLISHING_PROVIDER_WAITING',
+      provider: 'subsplash',
+      message: 'We can’t reach Subsplash right now. We’ll keep trying for about 30 minutes.',
+      retryable: true,
+    },
+  });
+  const attention = { kind: 'external_result_unknown' as const, stepId: 'soundcloud-track', message: 'Review' };
+  expect(
+    createDomainAttentionProjection({ kind: 'sermon.publish', state: 'needs_attention', attention }, 'lists', waiting)
+  ).toMatchObject({ state: 'needs_attention', attention });
+});
 test('a list held by a task that needs review shows it at once and clears when the retry can wait normally', () => {
   const busy = { state: 'blocked', code: 'PUBLISHING_LIST_RESOURCE_BUSY', mutationSessionId: 'a'.repeat(64) };
   const shown = createDomainAttentionProjection({ kind: 'sermon.publish', state: 'running' }, 'lists', {

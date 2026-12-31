@@ -30,6 +30,7 @@ import { getAuthenticatedSoundCloudAccountId, formatTagList } from '../../soundc
 import type { ProviderMutationResource } from './providerMutationGuard';
 import {
   abortProvablyUnsentProviderMutationSessionsForJob,
+  jobHoldsProviderItems,
   ForeignProviderMutationLockError,
 } from './providerMutationGuard';
 import { reconcilePublishingDeletionCheckpoints } from './providerDeletion';
@@ -357,6 +358,7 @@ async function recoverLegacyUpload(
 /** All provider responses stay in private activity memory/receipts, never in workflow results. */
 export function createFirebasePublishingDependencies(store: Store): PublishingDomainDependencies {
   const dependencies: PublishingDomainDependencies = {
+    holdsProviderItems: (ref) => jobHoldsProviderItems(db(), ref),
     ...store,
     async ensureSubsplashMedia(ref, intent) {
       const sermon = await canonical(intent);

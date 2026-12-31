@@ -2,6 +2,7 @@ jest.mock('./providerReceipts', () => ({ listProviderReceiptsForJob: jest.fn() }
 import { listProviderReceiptsForJob } from './providerReceipts';
 import { createPublishingActivities } from './activities';
 import { createSoundCloudReconnectRequiredError } from '../../soundcloudAuthErrors';
+import { keepRefusal } from '../../helpers/providerRefusal';
 import type { PublishingDomainDependencies, PrivatePublishingIntent } from './types';
 
 const intent: PrivatePublishingIntent = {
@@ -33,6 +34,53 @@ function dependencies(): PublishingDomainDependencies {
     reconcile: jest.fn().mockResolvedValue(undefined),
   };
 }
+const refusedCall = (method: string) =>
+  Object.assign(new Error('private'), {
+    isAxiosError: true,
+    config: { url: 'https://core.subsplash.com/builder/v1/lists/private-id', method },
+    response: { status: 429, headers: { 'retry-after': '20' } },
+  });
+describe('waiting for a provider that refuses to answer', () => {
+  const ref = { projectId: 'test', jobId: 'job-1' };
+  const wait = {
+    state: 'failed',
+    code: 'PUBLISHING_TRANSIENT',
+    waitForProvider: { provider: 'subsplash', retryAfterMs: 20_000 },
+  };
+  beforeEach(() => {
+    (listProviderReceiptsForJob as jest.Mock).mockResolvedValue([]);
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+  afterEach(() => jest.restoreAllMocks());
+  const run = async (error: unknown, holdsProviderItems?: () => Promise<boolean>) => {
+    const deps = { ...dependencies(), holdsProviderItems, mutateLists: jest.fn().mockRejectedValue(error) };
+    const result = await createPublishingActivities(deps).applyPublishingLists(ref);
+    expect(deps.recordStep).toHaveBeenLastCalledWith(ref, 'lists', result);
+    return result;
+  };
+  it('waits when a read is refused and nothing is held, also behind a friendlier error', async () => {
+    const free = async () => false;
+    expect(await run(refusedCall('get'), free)).toEqual(wait);
+    const wrapped = Object.assign(new Error('failed for list'), { code: 'internal' });
+    expect(await run(keepRefusal(wrapped, refusedCall('get')), free)).toEqual(wait);
+  });
+  it('keeps the usual handling while a list is held, or when that is unknown', async () => {
+    const usual = { state: 'failed', code: 'PUBLISHING_TRANSIENT' };
+    expect(await run(refusedCall('get'), async () => true)).toEqual(usual);
+    expect(await run(refusedCall('get'), async () => Promise.reject(new Error('lookup failed')))).toEqual(usual);
+    expect(await run(refusedCall('get'))).toEqual(usual);
+  });
+  it('never turns a refused write or an uncertain create into a wait', async () => {
+    const free = jest.fn(async () => false);
+    expect(await run(refusedCall('patch'), free)).toEqual({ state: 'failed', code: 'PUBLISHING_TRANSIENT' });
+    const uncertain = Object.assign(new Error('unknown'), { code: 'PROVIDER_MUTATION_UNRESOLVED' });
+    expect(await run(keepRefusal(uncertain, refusedCall('get')), free)).toMatchObject({
+      state: 'blocked',
+      code: 'PROVIDER_MUTATION_UNRESOLVED',
+    });
+    expect(free).not.toHaveBeenCalled();
+  });
+});
 describe('publishing activity boundary', () => {
   it('exposes only routing references and selections in plan history', async () => {
     const plan = await createPublishingActivities(dependencies()).loadPublishingPlan({

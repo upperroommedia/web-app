@@ -10,6 +10,7 @@ import type {
 import { listProviderReceiptsForJob } from './providerReceipts';
 import { runDurablePublishingOperation } from './durableOperationContext';
 import { describeError, isTransientGrpcError } from './operationErrors';
+import { waitForRefusingProvider } from './providerWait';
 
 /** Domain composition remains outside Firebase/Temporal transports and is testable with provider adapters. */
 export function createPublishingActivities(dependencies: PublishingDomainDependencies) {
@@ -185,6 +186,11 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
             receipts.find((value) => value.receipt.state === 'confirmed')?.receiptId;
         } catch {}
       }
+      const wait = await waitForRefusingProvider(
+        error,
+        code,
+        dependencies.holdsProviderItems && (() => dependencies.holdsProviderItems!(ref))
+      );
       // Provider messages may contain credentials or URLs. Only stable classifications enter history.
       const result: PublishingStepResult = {
         state:
@@ -210,7 +216,8 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
               code === 'PUBLISHING_LEGACY_SOUNDCLOUD_RETENTION_REQUIRED'
             ? 'blocked'
             : 'failed',
-        code,
+        code: wait.waitForProvider ? 'PUBLISHING_TRANSIENT' : code,
+        ...wait,
         ...(receiptId ? { receiptId } : {}),
         ...(blockingJobId ? { blockingJobId } : {}),
         ...(mutationSessionId ? { mutationSessionId } : {}),

@@ -40,6 +40,25 @@ it.each(['PUBLISHING_AUDIO_PROCESSING', 'unavailable'])(
     expect(deps.recordResult).toHaveBeenCalledWith(ref, outcome);
   }
 );
+it('waits for a provider that refuses a read only while nothing is held', async () => {
+  const refused = Object.assign(new Error('private'), {
+    isAxiosError: true,
+    config: { url: 'https://core.subsplash.com/media/v1/media-series/private-id', method: 'get' },
+    response: { status: 503, headers: {} },
+  });
+  mockExecute.mockRejectedValue(refused);
+  const run = async (held: boolean) => {
+    const deps = { ...store(), holdsProviderItems: jest.fn().mockResolvedValue(held) };
+    const outcome = await createPublishingEntityActivities(deps).executePublishingEntityActivity(ref);
+    expect(deps.recordResult).toHaveBeenCalledWith(ref, outcome);
+    expect(deps.releaseAudio).toHaveBeenCalledWith(ref);
+    return outcome;
+  };
+  const usual = { state: 'failed', code: 'PUBLISHING_TRANSIENT' };
+  expect(await run(false)).toEqual({ ...usual, waitForProvider: { provider: 'subsplash', retryAfterMs: 0 } });
+  jest.spyOn(console, 'warn').mockImplementation(() => {});
+  expect(await run(true)).toEqual(usual);
+});
 it('retains audio admission when a provider create is unresolved', async () => {
   const deps = store();
   mockExecute.mockRejectedValue({

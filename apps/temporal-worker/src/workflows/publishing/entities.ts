@@ -14,7 +14,8 @@ import {
 } from '@temporalio/workflow';
 import type { DurableJobRef } from '../../../../../packages/contracts/temporal';
 import type { createPublishingEntityActivities } from '../../../../../functions/src/temporal/publishing/entityActivities';
-import { repairWaitMs, type RefusedReads } from './repairWait';
+import { PROVIDER_WAIT_MINUTES } from '../../../../../packages/contracts/temporal';
+import { providerWaitMs, repairWaitMs, type RefusedReads } from './repairWait';
 import { awaitPublishingReview, receivePublishingEvidence } from './review';
 import { withDurableLifecycle } from '../lifecycle';
 import { publishingResume, publishingCriticalRepair } from './index';
@@ -44,10 +45,18 @@ const cleanup = proxyActivities<
   cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
   retry: { maximumAttempts: 1 },
 });
+interface EntityAttempts {
+  audio: number;
+  allocation: number;
+  settlement: number;
+  transient: number;
+  providerWaits: number;
+  providerDeadline?: number;
+}
 async function waitForEntityRetry(
   ref: DurableJobRef,
-  outcome: { code?: string },
-  attempt: { audio: number; allocation: number; settlement: number; transient: number },
+  outcome: { code?: string; waitForProvider?: { retryAfterMs: number } },
+  attempt: EntityAttempts,
   resumed: () => boolean,
   evidenceVersion: () => number,
   rotate: () => Promise<never>
@@ -72,7 +81,18 @@ async function waitForEntityRetry(
     await sleep('30 seconds');
     return;
   }
-  if (outcome.code === 'PUBLISHING_TRANSIENT' && attempt.transient < 5) {
+  // The change holds nothing and sent nothing, so a long wait blocks no other task.
+  const waitFor =
+    outcome.waitForProvider && patched('publishing-provider-wait-v1') ? outcome.waitForProvider : undefined;
+  if (waitFor) {
+    attempt.providerDeadline ??= Date.now() + PROVIDER_WAIT_MINUTES * 60_000;
+    const delayMs = providerWaitMs(waitFor.retryAfterMs, attempt.providerWaits, attempt.providerDeadline - Date.now());
+    if (delayMs !== undefined) {
+      attempt.providerWaits += 1;
+      await sleep(delayMs);
+      return;
+    }
+  } else if (outcome.code === 'PUBLISHING_TRANSIENT' && attempt.transient < 5) {
     await sleep(Math.min(60_000, 1000 * 2 ** attempt.transient));
     attempt.transient += 1;
     return;
@@ -91,6 +111,8 @@ async function waitForEntityRetry(
   attempt.audio = 0;
   attempt.allocation = 0;
   attempt.transient = 0;
+  attempt.providerWaits = 0;
+  attempt.providerDeadline = undefined;
 }
 export interface PublishingEntityContinuation {
   reviewOnly?: true;
@@ -333,7 +355,7 @@ export async function publishingEntityWorkflow(
         if (continuation.cleanupOnly || criticalCertificateId)
           throw new CancelledFailure('Continue cancellation cleanup');
         return await desiredScope.run(async () => {
-          const attempt = { audio: 0, allocation: 0, settlement: 0, transient: 0 };
+          const attempt: EntityAttempts = { audio: 0, allocation: 0, settlement: 0, transient: 0, providerWaits: 0 };
           for (;;) {
             const before = version;
             let outcome;
@@ -441,7 +463,7 @@ export async function maintenanceWorkflow(
           throw new CancelledFailure('Continue cancellation cleanup');
         return await desiredScope.run(async () => {
           let pages = 0;
-          const attempt = { audio: 0, allocation: 0, settlement: 0, transient: 0 };
+          const attempt: EntityAttempts = { audio: 0, allocation: 0, settlement: 0, transient: 0, providerWaits: 0 };
           for (;;) {
             const before = version;
             let outcome: Awaited<ReturnType<typeof activities.executePublishingMaintenancePage>>;

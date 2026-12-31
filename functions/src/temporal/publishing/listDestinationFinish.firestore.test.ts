@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { initializeApp, deleteApp } from 'firebase-admin/app';
 import { getFirestore, type Firestore, type Transaction } from 'firebase-admin/firestore';
 import { addPublishingListDestination } from '../../addToList';
+import { harmlessProviderRefusal } from '../../helpers/providerRefusal';
+import { authenticateSubsplash } from '../../subsplashUtils';
 import {
   chooseListDestinationFormat,
   listDestinationOperation,
@@ -13,6 +15,7 @@ import {
   abortUnsentProviderMutationSession,
   acquireProviderMutationSession,
   executeProviderMutationOnce,
+  jobHoldsProviderItems,
   providerMutationFingerprint as digest,
   PROVIDER_MUTATION_FACTS,
   PROVIDER_MUTATION_SESSIONS,
@@ -24,6 +27,7 @@ import {
   prepareSealedSessionCommit,
 } from './criticalAcknowledgedRepair';
 import { runDurablePublishingOperation, runPublishingProviderMutation } from './durableOperationContext';
+import { waitForRefusingProvider } from './providerWait';
 import type { PrivatePublishingIntent } from './types';
 
 let mockDb: Firestore;
@@ -43,7 +47,7 @@ jest.mock('./mutationResourcePlan', () => {
   const actual = jest.requireActual('./mutationResourcePlan');
   return { ...actual, assertListDestinationPlanCurrent: jest.fn(actual.assertListDestinationPlanCurrent) };
 });
-jest.mock('../../subsplashUtils', () => ({ authenticateSubsplash: async () => 'token' }));
+jest.mock('../../subsplashUtils', () => ({ authenticateSubsplash: jest.fn(async () => 'token') }));
 
 /** Where the process dies or a commit fails during the first attempt. */
 type Fault =
@@ -52,7 +56,8 @@ type Fault =
   | 'after the last request'
   | 'both local commits fail'
   | 'last commit fails'
-  | 'last commit response lost';
+  | 'last commit response lost'
+  | { write: object };
 
 const emulator = process.env.FIRESTORE_EMULATOR_HOST?.endsWith(':18081') ? describe : describe.skip;
 emulator('finishing a list whose Subsplash requests are complete', () => {
@@ -133,6 +138,7 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
             payload,
             send: async () => {
               sends.push(step);
+              if (typeof fault === 'object') throw fault.write;
               return { completion: 'acknowledged', result: { id: remoteId } };
             },
           });
@@ -214,7 +220,9 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
       expect((await sessionRef.get()).get('state')).toBe('active');
       expect((await membership.get()).exists).toBe(false);
     }
-    return { attempt, sends, sessionRef, expectPublished, expectStopped };
+    const wait = (error: unknown) =>
+      waitForRefusingProvider(error, 'PUBLISHING_TRANSIENT', () => jobHoldsProviderItems(db, ref));
+    return { attempt, sends, sessionRef, expectPublished, expectStopped, wait };
   }
 
   test('a crash before any request can publish normally', async () => {
@@ -303,6 +311,51 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
     else if (evidence === 'receipt for another media item')
       await f.sessionRef.update({ 'finishedProviderWork.mediaId': 'other' });
     else await request.ref.update({ state: evidence });
+    await f.expectStopped();
+  });
+
+  const refused = (method: string, answer: object) => ({
+    isAxiosError: true,
+    config: {
+      url: 'http://relay.invalid/',
+      providerRelayOriginalUrl: 'https://core.subsplash.com/builder/v1/lists/remote',
+      method,
+    },
+    ...answer,
+  });
+  test('an outage before the lists are held sends and holds nothing, and a later retry publishes', async () => {
+    const f = await fixture();
+    const outage = refused('get', { response: { status: 502, headers: {} } });
+    for (let count = 0; count < 3; count++) {
+      jest.mocked(authenticateSubsplash).mockRejectedValueOnce(outage);
+      const failure = await f.attempt().catch((error: unknown) => error);
+      expect(await f.wait(failure)).toEqual({ waitForProvider: { provider: 'subsplash', retryAfterMs: 0 } });
+      expect((await f.sessionRef.get()).exists).toBe(false);
+      expect(f.sends).toEqual([]);
+    }
+    await f.attempt();
+    await f.expectPublished();
+    expect(f.sends).toEqual(['remove-oldest', 'add-new']);
+  });
+
+  test.each([
+    ['a relay 502', { response: { status: 502, headers: { 'x-provider-relay': 'own-error' } } }],
+    ['a relay timeout', { code: 'ECONNABORTED' }],
+    ['a 503', { response: { status: 503, headers: {} } }],
+    ['an edge block', { response: { status: 403, headers: {}, data: '<html>blocked</html>' } }],
+  ])('%s on a write stays uncertain: never waited out, never sent again', async (_name, answer) => {
+    const f = await fixture();
+    const write = refused('patch', answer);
+    const failure = await f.attempt({ write }).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: 'PROVIDER_MUTATION_UNRESOLVED' });
+    expect(harmlessProviderRefusal(failure)).toBeUndefined();
+    expect(await f.wait(failure)).toEqual({});
+    // Even a refused read afterwards may not wait, because the list is still held.
+    jest.spyOn(console, 'warn').mockImplementationOnce(() => {});
+    expect(await f.wait(refused('get', answer))).toEqual({});
+    const requests = await f.sessionRef.collection('requests').get();
+    expect(requests.docs.map((doc) => doc.get('state'))).toEqual(['unknown']);
+    expect(f.sends).toEqual(['remove-oldest']);
     await f.expectStopped();
   });
 });
