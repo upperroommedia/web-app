@@ -4,6 +4,9 @@
 import stagingSchema from './staging-search.json';
 import { DocumentReference, DocumentSnapshot, GeoPoint, Timestamp } from 'firebase-admin/firestore';
 
+/** This document can never be stored as it is. Retrying will not help until it changes. */
+export class RecordRejected extends Error {}
+
 export interface RecordConfig { fields: string; altObjectId: string; transformFunction: string; location: string; projectId: string }
 export const fields = (value: string): string[] => value.split(/[ ,]+/).filter(Boolean);
 export function objectId(snapshot: DocumentSnapshot, alternate: string): string {
@@ -75,6 +78,6 @@ export async function extract(snapshot: DocumentSnapshot, config: RecordConfig):
     if (!body.result || typeof body.result !== 'object' || Array.isArray(body.result)) throw new Error('Algolia transform returned no record');
     payload = {...body.result, objectID: payload.objectID, path: payload.path};
   }
-  if (Buffer.byteLength(JSON.stringify(payload)) >= 102400) throw new Error(`Algolia record is too large: ${snapshot.ref.path}`);
+  if (Buffer.byteLength(JSON.stringify(payload)) >= 102400) throw new RecordRejected(`Algolia record is too large: ${snapshot.ref.path}`);
   return payload;
 }
