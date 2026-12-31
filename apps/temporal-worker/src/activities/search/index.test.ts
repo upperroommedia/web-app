@@ -22,7 +22,8 @@ const configuration = {
   writeKey: 'synthetic-write-key',
 };
 function fixture() {
-  let source: { title: string } | undefined = { title: 'First' };
+  let source: { title: string; searchPending?: boolean; searchSyncError?: string } | undefined = { title: 'First' };
+  const updates: Record<string, unknown>[] = [];
   let version = 1;
   let nextTask = 0;
   const locks = new Map<string, Record<string, unknown>>();
@@ -35,7 +36,7 @@ function fixture() {
     id: 'a',
     ref: { path: 'sermons/a' },
     data: () => source,
-    get: (key: string) => (key === 'title' ? source?.title : undefined),
+    get: (key: string) => source?.[key as 'title'],
     updateTime: source ? Timestamp.fromMillis(version) : undefined,
   });
   // Rows left by failed direct runs, by row ID. A row's version changes whenever it is written.
@@ -55,7 +56,7 @@ function fixture() {
   };
   const reference = (path: string) => ({
     path,
-    get: async () => (path === 'sermons/a' ? snapshot() : { data: () => locks.get(path) }),
+    get: async () => (path === 'sermons/a' ? snapshot() : { data: () => locks.get(path), get: () => undefined }),
   });
   const getPage = jest.fn(async () => ({ docs: [], size: 0 }));
   const firestore = {
@@ -81,6 +82,11 @@ function fixture() {
         get: (doc: ReturnType<typeof reference>) => doc.get(),
         set: (doc: ReturnType<typeof reference>, patch: Record<string, unknown>) =>
           writes.push({ path: doc.path, patch }),
+        update: (_doc: unknown, patch: Record<string, unknown>) => {
+          updates.push(patch);
+          source = { ...source!, ...patch };
+          version++;
+        },
       });
       for (const { path, patch } of writes) locks.set(path, { ...locks.get(path), ...patch });
       return result;
@@ -132,6 +138,7 @@ function fixture() {
       version++;
     },
     saved: () => locks.get(lockPath)!,
+    updates,
   };
 }
 beforeEach(() => jest.clearAllMocks());
@@ -358,4 +365,57 @@ test('a failure recorded while a queued run was working is kept', async () => {
   await f.activity().syncSearchDocument(ref);
   expect(f.failures.get('sermons-index:a')).toBe(2);
   expect(f.deps.project).toHaveBeenLastCalledWith(ref, { state: 'succeeded' });
+});
+test('a new upload is acknowledged once its version is confirmed, and only once', async () => {
+  const f = fixture();
+  f.change({ title: 'New', searchPending: true });
+  f.session.waitPublished.mockRejectedValueOnce(new SearchProviderError('SearchCompletionPending'));
+  await expect(f.activity().syncSearchDocument(ref)).rejects.toMatchObject({ type: 'SearchCompletionPending' });
+  expect(f.updates).toEqual([{ searchSyncError: expect.stringContaining('Timed out') }]);
+  f.context.info.attempt = 2;
+  await f.activity().syncSearchDocument(ref);
+  expect(f.updates[1]).toMatchObject({ searchPending: false, searchIndexedAtMillis: expect.any(Number) });
+  expect(f.deps.project).toHaveBeenLastCalledWith(ref, { state: 'succeeded' });
+  // The acknowledgement is a sermon change too. Its own job must change nothing more.
+  await f.activity().syncSearchDocument({ ...ref, jobId: 'acknowledgement-job' });
+  expect(f.updates).toHaveLength(2);
+});
+test('the acknowledgement is retried if it could not be saved', async () => {
+  const f = fixture();
+  f.change({ title: 'New', searchPending: true });
+  const firestore = f.deps.firestore as unknown as { runTransaction: (run: (tx: unknown) => unknown) => unknown };
+  const run = firestore.runTransaction;
+  let refuse = true;
+  firestore.runTransaction = (body) =>
+    run((tx) =>
+      body({
+        ...(tx as object),
+        update: (...args: unknown[]) => {
+          if (refuse) throw Object.assign(new Error('unavailable'), { code: 14 });
+          (tx as { update: (...input: unknown[]) => void }).update(...args);
+        },
+      })
+    );
+  await expect(f.activity().syncSearchDocument(ref)).rejects.toMatchObject({ nonRetryable: false });
+  refuse = false;
+  await f.activity().syncSearchDocument(ref);
+  expect(f.updates).toMatchObject([{ searchPending: false }]);
+  expect(f.session.client.saveObjects).toHaveBeenCalledTimes(1);
+});
+test('an edit between confirmation and acknowledgement stays pending', async () => {
+  const f = fixture();
+  f.change({ title: 'New', searchPending: true });
+  const firestore = f.deps.firestore as unknown as { doc: (path: string) => { get: () => Promise<unknown> } };
+  const doc = firestore.doc;
+  let reads = 0;
+  firestore.doc = (path) => ({
+    ...doc(path),
+    get: async () => {
+      const read = await doc(path).get();
+      if (path === 'sermons/a' && ++reads === 2) f.change({ title: 'Edited', searchPending: true });
+      return read;
+    },
+  });
+  await f.activity().syncSearchDocument(ref);
+  expect(f.updates).toEqual([]);
 });

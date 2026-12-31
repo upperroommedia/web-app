@@ -208,6 +208,7 @@ test('watch task uses only the pinned router, an opaque job ID and a determinist
 test('observers cannot starve the wake queue or fan out over a search batch', () => {
   const { needsObservation, followTask } = require('./router.cjs');
   assert.equal(needsObservation('search.sync', 'urm-orchestration'), false);
+  assert.equal(needsObservation('search.backfill', 'urm-orchestration'), true);
   assert.equal(needsObservation('audio.process', 'urm-moses-youtube'), false);
   assert.equal(needsObservation('sermon.delete', 'urm-orchestration'), true);
   const request = followTask(

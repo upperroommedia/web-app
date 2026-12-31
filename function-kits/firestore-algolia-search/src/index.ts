@@ -12,6 +12,7 @@ import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { onTaskDispatched } from 'firebase-functions/v2/tasks';
 import { extract, objectId, stagingRecordPolicy } from './records';
 import { DIRECT_OPTIONS, syncDirect } from './direct';
+import { acknowledgeSermon } from './acknowledgement';
 import { converge } from './sync';
 import { migratedRuntimeOptions } from './runtime-options';
 import { enqueueSearchIntent, temporalSearchEnabled, assertLegacySearchOwnership } from './temporal-outbox';
@@ -148,7 +149,7 @@ async function syncDocument(path: string, previous?: DocumentSnapshot): Promise<
   let confirmedVersion: DocumentSnapshot['updateTime'];
   let converged = false;
   try {
-    await converge(
+    const confirmed = await converge(
       () => db.doc(path).get(),
       async (snapshot) => {
         if (Date.now() > deadline) throw new Error('Algolia sync lease budget exhausted; retry required');
@@ -194,6 +195,7 @@ async function syncDocument(path: string, previous?: DocumentSnapshot): Promise<
         confirmedVersion = snapshot.updateTime;
       }
     );
+    await acknowledgeSermon(db, confirmed);
     converged = true;
     logger.info('Algolia document synchronized', { path, indexName: indexName.value(), instanceId });
   } finally {

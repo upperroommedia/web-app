@@ -1,5 +1,6 @@
 import type { DocumentSnapshot, Firestore } from 'firebase-admin/firestore';
 import { logger } from 'firebase-functions';
+import { acknowledgeSermon, reportSermonDelay } from './acknowledgement';
 import { AlgoliaFailure, algoliaFailure, createAlgoliaSession } from './algolia-session';
 import { clearFailures, openFailures, recordFailure } from './failures';
 import { reconcile } from './reconcile';
@@ -33,6 +34,7 @@ export async function syncDirect(db: Firestore, config: DirectConfig, documentId
   let failures: DocumentSnapshot[] = [];
   let failure: AlgoliaFailure | undefined;
   let errorType: string | undefined;
+  let confirmed: DocumentSnapshot | undefined;
   try {
     if (config.altObjectId || config.transformFunction || config.collectionPath.includes('{'))
       throw new AlgoliaFailure('DirectSyncUnsupported', true);
@@ -47,6 +49,7 @@ export async function syncDirect(db: Firestore, config: DirectConfig, documentId
         extract: (snapshot) => extract(snapshot, config),
         write: (operations) => session.write(config.indexName, operations),
         waitPublished: (taskID) => session.waitPublished(config.indexName, taskID),
+        confirmed: (snapshot) => (confirmed = snapshot),
       });
       // Trying again cannot help until the document changes, and that will send a new event.
       if (rejected.length) failure = new AlgoliaFailure('SearchRecordRejected', true);
@@ -54,6 +57,7 @@ export async function syncDirect(db: Firestore, config: DirectConfig, documentId
       session.close();
     }
     if (!failure) {
+      if (confirmed) await acknowledgeSermon(db, confirmed);
       await clearFailures(failures);
       logger.info('Search document synchronized', { instanceId: config.instanceId, documentPath });
       return;
@@ -77,5 +81,7 @@ export async function syncDirect(db: Firestore, config: DirectConfig, documentId
     logger.error('Search failure could not be recorded', details);
     throw failure;
   }
+  // Only informs people, so it must not change how the failure is handled.
+  await reportSermonDelay(db, documentPath).catch(() => logger.warn('Search delay could not be shown', details));
   if (failure.code !== 'SearchRecordRejected') throw failure;
 }

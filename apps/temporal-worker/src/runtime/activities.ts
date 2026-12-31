@@ -557,6 +557,9 @@ export function createRuntimeActivities(
     regenerateBundle: { id: 'bundle', label: 'Refresh cached content' },
     uploadImageBytes: { id: 'upload', label: 'Upload image' },
     syncSearchDocument: { id: 'search', label: 'Update search' },
+    listSearchDocuments: { id: 'search', label: 'Update search' },
+    listStaleSearchRecords: { id: 'search', label: 'Update search' },
+    reconcileSearchDocuments: { id: 'search', label: 'Update search' },
     executePublishingEntityActivity: { id: 'entity', label: 'Update publishing' },
     executeReviewedPublishingEntityCreate: { id: 'entity', label: 'Finish reviewed publishing setup' },
     executePublishingMaintenancePage: { id: 'entity', label: 'Maintain publishing' },
@@ -1046,6 +1049,12 @@ export function createRuntimeActivities(
       });
 
       return protect({
+        ...select(search, [
+          'listSearchDocuments',
+          'listStaleSearchRecords',
+          'reconcileSearchDocuments',
+          'finishSearchRebuild',
+        ] as const),
         ...(projectId === 'urm-app-staging'
           ? select(search, ['confirmSearchPage', 'finishSearch', 'finishSearchBackfill'] as const)
           : {}),

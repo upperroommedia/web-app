@@ -1,5 +1,6 @@
 import { createSearchControlActivities } from './controls';
 export { createSearchControlActivities, type SearchControlActivities } from './controls';
+import { createSearchRebuildActivities, type SearchRebuildActivities } from './rebuild';
 import { createHash, randomUUID } from 'node:crypto';
 import { Context, heartbeat } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
@@ -15,6 +16,10 @@ import {
   type ConfirmedSearchSave,
 } from './checkpoint';
 import type { DurableJobRef } from '../../../../../packages/contracts/temporal';
+import {
+  acknowledgeSermon,
+  reportSermonDelay,
+} from '../../../../../function-kits/firestore-algolia-search/src/acknowledgement';
 import { syncQueued } from '../../../../../function-kits/firestore-algolia-search/src/sync';
 import { clearFailures, openFailures } from '../../../../../function-kits/firestore-algolia-search/src/failures';
 import {
@@ -33,6 +38,19 @@ export interface SearchIntent {
   instanceId: string;
   documentPath?: string;
   previousObjectId?: string;
+  /** Rebuild only: how many stale records the operator agreed to remove. */
+  maxRemovals?: number;
+}
+export interface SearchRebuildCounts {
+  count: number;
+  removedCount: number;
+  rejectedCount: number;
+  /** Why it last stopped for a person: an error type, never a provider message. */
+  stoppedBy?: string;
+  /** How many records would have been removed, if that is why it stopped. */
+  staleCount?: number;
+  /** Set when a cancelled rebuild could not confirm its last page. */
+  status?: 'unconfirmed_writes';
 }
 export interface SearchDependencies {
   firestore: Firestore;
@@ -43,14 +61,14 @@ export interface SearchDependencies {
   project(
     ref: DurableJobRef,
     patch: {
-      state: 'running' | 'retrying' | 'succeeded' | 'superseded' | 'cancelled' | 'needs_attention';
+      state?: 'running' | 'retrying' | 'succeeded' | 'superseded' | 'cancelled' | 'needs_attention';
       actions?: ('resume' | 'cancel')[];
       result?: Record<string, unknown>;
     }
   ): Promise<void>;
   enqueueDocument(input: { instanceId: string; documentPath: string; requestId: string }): Promise<DurableJobRef>;
 }
-export interface SearchActivities {
+export interface SearchActivities extends SearchRebuildActivities {
   syncSearchDocument(ref: DurableJobRef): Promise<void>;
   searchBackfillPage(
     ref: DurableJobRef,
@@ -59,6 +77,12 @@ export interface SearchActivities {
   confirmSearchPage(jobs: DurableJobRef[]): Promise<boolean>;
   finishSearch(ref: DurableJobRef, state: 'cancelled' | 'needs_attention' | 'superseded'): Promise<void>;
   finishSearchBackfill(ref: DurableJobRef, count: number): Promise<void>;
+  /** False if the job had already ended or been replaced, so nobody can act on this state. */
+  finishSearchRebuild(
+    ref: DurableJobRef,
+    state: 'succeeded' | 'cancelled' | 'needs_attention' | 'superseded',
+    result: SearchRebuildCounts
+  ): Promise<boolean>;
 }
 export function createSearchActivities(deps: SearchDependencies): SearchActivities {
   async function authorizeSearch(ref: DurableJobRef) {
@@ -219,7 +243,7 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
         // Rows that direct runs left for this document. Read first, so newer failures are kept.
         const documentId = intent.documentPath.split('/').at(-1)!;
         const failures = await openFailures(deps.firestore, intent.instanceId, [documentId]);
-        await syncQueued({
+        const confirmed = await syncQueued({
           read: () => {
             activeSession.check();
             return deps.firestore.doc(intent.documentPath!).get();
@@ -247,8 +271,9 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
           },
           settled: async (id) => mutateOwned(() => ({ lastObjectId: id ?? null, pendingObjectId: null })),
         });
-        await clearFailures(failures);
         activeSession.check();
+        await acknowledgeSermon(deps.firestore, confirmed);
+        await clearFailures(failures);
         await deps.project(ref, { state: 'succeeded' });
       } catch (error) {
         if ((error as { code?: string })?.code === 'STALE_GENERATION') {
@@ -256,6 +281,8 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
           return;
         }
         if (Context.current().cancellationSignal.aborted) throw error;
+        // Only informs people, so it must not change how the failure is handled.
+        await reportSermonDelay(deps.firestore, intent.documentPath).catch(() => {});
         if (error instanceof ApplicationFailure) throw error;
         const failure = classifyProviderError(error);
         throw ApplicationFailure.create({
@@ -304,6 +331,7 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
         ...(page.size ? { cursor: group ? page.docs.at(-1)!.ref.path : page.docs.at(-1)!.id } : {}),
       };
     },
+    ...createSearchRebuildActivities(deps),
     ...createSearchControlActivities(deps),
   };
 }

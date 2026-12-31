@@ -9,14 +9,20 @@ export const FAILURES = '_searchSyncFailures';
 const row = (db: Firestore, instanceId: string, documentId: string) =>
   db.collection(FAILURES).doc(`${instanceId}:${documentId}`);
 
+export async function listFailures(db: Firestore, instanceId: string): Promise<string[]> {
+  const rows = await db.collection(FAILURES).where('instanceId', '==', instanceId).select('documentId').get();
+  return rows.docs.map((each) => each.get('documentId') as string);
+}
 /** Read before indexing starts, so that clearing cannot remove a failure recorded since. */
 export async function openFailures(
   db: Firestore,
   instanceId: string,
   documentIds: readonly string[]
 ): Promise<DocumentSnapshot[]> {
-  if (!documentIds.length) return [];
-  return (await db.getAll(...documentIds.map((id) => row(db, instanceId, id)))).filter((each) => each.exists);
+  // An index can hold an ID that no document could have, so no row can exist for it either.
+  const possible = documentIds.filter((id) => !id.includes('/') && Buffer.byteLength(id) < 1000);
+  if (!possible.length) return [];
+  return (await db.getAll(...possible.map((id) => row(db, instanceId, id)))).filter((each) => each.exists);
 }
 /** A row that changed since it was read belongs to a newer failure, whose own retry will clear it. */
 export async function clearFailures(rows: readonly DocumentSnapshot[]): Promise<void> {

@@ -433,7 +433,7 @@ const SAFE_RESULT_KEYS = new Set([
 // These are public, action-specific summaries from publishing/entityMutations.
 // Keep them out of the generic scalar allowlist. A malformed count, a boolean
 // in the wrong job or any arbitrary provider data must still be rejected.
-const ENTITY_RESULT_FIELDS: Partial<Record<DurableJobKind, Record<string, 'count' | 'boolean' | 'true'>>> = {
+const ENTITY_RESULT_FIELDS: Partial<Record<DurableJobKind, Record<string, 'count' | 'boolean' | 'true' | 'code'>>> = {
   'list.delete': { deletedCount: 'count' },
   'series.delete': { deletedCount: 'count' },
   'speaker.mutate': { removedFromSermonsCount: 'count' },
@@ -442,6 +442,7 @@ const ENTITY_RESULT_FIELDS: Partial<Record<DurableJobKind, Record<string, 'count
   'list.membership': { processed: 'count' },
   'list.publish': { processed: 'count' },
   'series.publish': { processed: 'count' },
+  'search.backfill': { removedCount: 'count', rejectedCount: 'count', staleCount: 'count', stoppedBy: 'code' },
 };
 
 const UNSAFE_KEYS =
@@ -715,6 +716,8 @@ function validatePatch(patch: DurableJobPatch, job: DurableJob): void {
         invalid(`Invalid result count ${key}`);
       if (type === 'boolean' && typeof value !== 'boolean') invalid(`Invalid result flag ${key}`);
       if (type === 'true' && value !== true) invalid(`Invalid result marker ${key}`);
+      if (type === 'code' && (typeof value !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value)))
+        invalid(`Invalid result code ${key}`);
       if (key === 'sourceJobId' && (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)))
         invalid('Invalid source job id');
       if (

@@ -13,6 +13,8 @@ export interface ReconcileIO {
   write(operations: SearchOperation[]): Promise<number>;
   /** Resolve only once Algolia reports the task as `published`. */
   waitPublished(taskID: number): Promise<void>;
+  /** Called for each version that the index is confirmed to hold. */
+  confirmed?(snapshot: DocumentSnapshot): void;
 }
 export interface ReconcileResult {
   present: number;
@@ -90,8 +92,10 @@ export async function reconcile(ids: readonly string[], io: ReconcileIO, attempt
         (!snapshot.exists || snapshot.updateTime!.isEqual(current[i].updateTime!));
       if (!same) changed.push(i);
       else if (rejected.has(pending[i])) result.rejected.push(pending[i]);
-      else if (snapshot.exists) result.present++;
-      else result.absent++;
+      else if (snapshot.exists) {
+        result.present++;
+        io.confirmed?.(snapshot);
+      } else result.absent++;
     }
     if (!changed.length) return result;
     snapshots = changed.map((i) => current[i]);
