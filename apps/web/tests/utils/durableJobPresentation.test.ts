@@ -18,6 +18,9 @@ describe('honest job presentation', () => {
     } as DurableJob;
     expect(jobStateLabel(stopped)).toBe('Stopped');
     expect(stoppedRepairMessage(stopped)).toContain('Remaining content was kept');
+    expect(stoppedRepairMessage({ ...stopped, kind: 'sermon.publish' })).toContain(
+      'Nothing already published was removed'
+    );
     expect(jobStateLabel({ ...stopped, state: 'cancel_requested' })).toBe('Stopping');
     expect(jobStateLabel({ ...stopped, state: 'succeeded' })).toBe('Stopped');
     for (const result of [
