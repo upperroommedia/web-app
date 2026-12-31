@@ -354,8 +354,13 @@ export function normalizeUploadSource(
           _durableMembershipJobId: ref.jobId,
         });
         tx.update(list.ref, {
-          count: Number(list.get('count') ?? 0) + 1,
-          logicalCount: Number(list.get('logicalCount') ?? list.get('count') ?? 0) + 1,
+          // A draft does not change what is published. See listItemOnCreate.
+          ...(list.get('subsplashId')
+            ? {}
+            : {
+                count: Number(list.get('count') ?? 0) + 1,
+                logicalCount: Number(list.get('logicalCount') ?? list.get('count') ?? 0) + 1,
+              }),
           updatedAtMillis: now,
         });
       }
