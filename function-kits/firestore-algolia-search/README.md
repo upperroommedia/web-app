@@ -54,6 +54,8 @@ Both read the current document, write it, wait until Algolia reports the write a
 
 A failure leaves no row when the function never ran (no free instance, a failed start, or missing permission to invoke it), when it was killed (out of memory, or the platform timeout), or when Firestore was unavailable too. Eventarc still retries all of these. If they last the full 24 hours, nothing lists the documents, so watch the subscription's oldest unacknowledged message.
 
+**New uploads.** An uploaded sermon has `searchPending: true` until it can be found in search. In both modes, and in a rebuild, the run that confirms the sermon in the index sets it to `false`, but only if the sermon still has exactly the version it confirmed. A newer edit is acknowledged by its own run. The update is one more sermon change and is indexed once; that run finds nothing pending and stops. If an attempt fails, `searchSyncError` is set once and stays until the sermon is confirmed.
+
 **Capacity.** Each running event has at most one unfinished Algolia task, so an index has at most 40. Algolia slows an application down above 100 pending requests, and refuses writes above 500 or 5,000 (its [support page](https://support.algolia.com/hc/en-us/articles/4406975251089-Is-there-a-rate-limit-for-indexing-on-Algolia) and [limits page](https://www.algolia.com/doc/guides/scaling/algolia-service-limits) differ). `test/direct.test.cjs` calculates how long bulk edits take: about 40 minutes for 300 documents and 7 hours for every sermon, even if every confirmation takes the full four minutes allowed.
 
 ## Replacement staging search policy

@@ -16,6 +16,10 @@ import {
   type ConfirmedSearchSave,
 } from './checkpoint';
 import type { DurableJobRef } from '../../../../../packages/contracts/temporal';
+import {
+  acknowledgeSermon,
+  reportSermonDelay,
+} from '../../../../../function-kits/firestore-algolia-search/src/acknowledgement';
 import { syncQueued } from '../../../../../function-kits/firestore-algolia-search/src/sync';
 import { clearFailures, openFailures } from '../../../../../function-kits/firestore-algolia-search/src/failures';
 import {
@@ -235,7 +239,7 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
         // Rows that direct runs left for this document. Read first, so newer failures are kept.
         const documentId = intent.documentPath.split('/').at(-1)!;
         const failures = await openFailures(deps.firestore, intent.instanceId, [documentId]);
-        await syncQueued({
+        const confirmed = await syncQueued({
           read: () => {
             activeSession.check();
             return deps.firestore.doc(intent.documentPath!).get();
@@ -263,8 +267,9 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
           },
           settled: async (id) => mutateOwned(() => ({ lastObjectId: id ?? null, pendingObjectId: null })),
         });
-        await clearFailures(failures);
         activeSession.check();
+        await acknowledgeSermon(deps.firestore, confirmed);
+        await clearFailures(failures);
         await deps.project(ref, { state: 'succeeded' });
       } catch (error) {
         if ((error as { code?: string })?.code === 'STALE_GENERATION') {
@@ -272,6 +277,8 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
           return;
         }
         if (Context.current().cancellationSignal.aborted) throw error;
+        // Only informs people, so it must not change how the failure is handled.
+        await reportSermonDelay(deps.firestore, intent.documentPath).catch(() => {});
         if (error instanceof ApplicationFailure) throw error;
         const failure = classifyProviderError(error);
         throw ApplicationFailure.create({

@@ -57,6 +57,18 @@ function world(t, initial = {}) {
     },
   });
   w.db = {
+    doc: ref,
+    runTransaction: async (run) =>
+      run({
+        get: (each) => each.get(),
+        update: ({ path }, patch) => {
+          const next = { ...w.docs.get(path).data };
+          for (const [key, value] of Object.entries(patch))
+            if (value?.constructor?.name === 'DeleteTransform') delete next[key];
+            else next[key] = value;
+          w.set(path, next);
+        },
+      }),
     collection: (name) => ({ doc: (id) => ref(`${name}/${id}`) }),
     getAll: async (...refs) => Promise.all(refs.map((each) => each.get())),
   };
@@ -125,6 +137,32 @@ test('every failed attempt updates one row, and success removes it', async (t) =
   await w.sync();
   assert.equal(w.docs.has(ROW), false);
   assert.equal(w.index.get('a').title, 'A');
+});
+test('a new upload is acknowledged once indexed, and a delay is shown until then', async (t) => {
+  const w = world(t, { 'sermons/a': { title: 'New', searchPending: true } });
+  const sermon = () => w.docs.get('sermons/a').data;
+  w.algolia.status = 503;
+  await assert.rejects(w.sync());
+  assert.match(sermon().searchSyncError, /Timed out/);
+  assert.equal(sermon().searchPending, true);
+  w.algolia.status = undefined;
+  await w.sync();
+  assert.equal(sermon().searchPending, false);
+  assert.equal(sermon().searchSyncError, undefined);
+  assert.equal(typeof sermon().searchIndexedAtMillis, 'number');
+  await w.sync(); // The event for the acknowledgement itself.
+  assert.equal(w.index.get('a').searchPending, false);
+});
+test('an edit made just after indexing is not acknowledged by the older run', async (t) => {
+  const w = world(t, { 'sermons/a': { title: 'New', searchPending: true } });
+  const run = w.db.runTransaction;
+  w.db.runTransaction = async (body) => {
+    w.db.runTransaction = run;
+    w.set('sermons/a', { title: 'Edited', searchPending: true });
+    return run(body);
+  };
+  await w.sync();
+  assert.equal(w.docs.get('sermons/a').data.searchPending, true);
 });
 test('a run that started before another one failed leaves that failure listed', async (t) => {
   for (const alreadyFailing of [false, true]) {

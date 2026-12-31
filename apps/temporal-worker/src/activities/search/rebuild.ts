@@ -2,6 +2,7 @@ import { Context } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
 import { FieldPath, type DocumentSnapshot } from 'firebase-admin/firestore';
 import type { DurableJobRef } from '../../../../../packages/contracts/temporal';
+import { acknowledgeSermon } from '../../../../../function-kits/firestore-algolia-search/src/acknowledgement';
 import { reconcile, type ReconcileResult } from '../../../../../function-kits/firestore-algolia-search/src/reconcile';
 import { extract } from '../../../../../function-kits/firestore-algolia-search/src/records';
 import {
@@ -117,6 +118,7 @@ export function createSearchRebuildActivities(
         throw ApplicationFailure.nonRetryable('This search index must stay empty', 'SearchRebuildUnsupported');
       return withProvider(config, async (session) => {
         const failures = await openFailures(deps.firestore, instanceId, ids);
+        const pending: DocumentSnapshot[] = [];
         const result = await reconcile(ids, {
           read: async (wanted) => {
             session.check();
@@ -126,7 +128,11 @@ export function createSearchRebuildActivities(
           extract: (snapshot) => extract(snapshot, config),
           write: (requests) => session.write(config.indexName, requests),
           waitPublished: (taskID) => session.waitPublished(config.indexName, taskID),
+          confirmed: (snapshot) => {
+            if (snapshot.get('searchPending') === true) pending.push(snapshot);
+          },
         });
+        for (const snapshot of pending) await acknowledgeSermon(deps.firestore, snapshot);
         const listed = (id: string) => failures.find((row) => row.get('documentId') === id);
         await clearFailures(failures.filter((row) => !result.rejected.includes(row.get('documentId'))));
         for (const documentId of result.rejected)

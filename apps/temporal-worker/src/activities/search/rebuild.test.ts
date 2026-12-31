@@ -26,7 +26,7 @@ const configuration = {
   location: 'us-central1',
   writeKey: 'synthetic-write-key',
 };
-type Row = { title: string; version: number };
+type Row = { title: string; version: number; searchPending?: boolean };
 
 function fixture(initial: Record<string, string>, indexed = Object.keys(initial), config = {}, payload = {}) {
   const docs = new Map<string, Row>(Object.entries(initial).map(([id, title]) => [id, { title, version: 1 }]));
@@ -40,7 +40,7 @@ function fixture(initial: Record<string, string>, indexed = Object.keys(initial)
       id,
       ref: { path: `sermons/${id}` },
       exists: row !== undefined,
-      get: (field: string) => (field === 'title' ? row?.title : undefined),
+      get: (field: string) => (['title', 'searchPending'].includes(field) ? row?.[field as 'title'] : undefined),
       updateTime: row && { version: row.version, isEqual: (other: Row) => other?.version === row.version },
     };
   };
@@ -79,6 +79,16 @@ function fixture(initial: Record<string, string>, indexed = Object.keys(initial)
     }),
   };
   const firestore = {
+    doc: (path: string) => ({ path }),
+    runTransaction: async (run: (tx: unknown) => Promise<void>) =>
+      run({
+        get: async ({ path }: { path: string }) =>
+          path.startsWith('sermons/') ? snapshot(path.split('/')[1]) : { get: () => undefined },
+        update: ({ path }: { path: string }, patch: object) => {
+          const id = path.split('/')[1];
+          docs.set(id, { ...docs.get(id)!, ...patch, version: docs.get(id)!.version + 1 });
+        },
+      }),
     collection: (name: string) => (name === '_searchSyncFailures' ? failureRows : query),
     getAll: async (...refs: { id?: string; failure?: string }[]) =>
       refs.flatMap((row) => (row.failure ? [failureRow(row.failure)] : row.id ? [snapshot(row.id)] : [])),
@@ -193,6 +203,36 @@ test('an approved removal count is honoured, and long lists are paged', async ()
   } while (cursor);
   expect(pages).toEqual([500, 500, 201]);
   expect([...f.index.keys()]).toEqual(['a']);
+});
+test('acknowledges uploads that were still waiting for search', async () => {
+  const f = fixture({ a: 'A', b: 'B' });
+  f.docs.set('b', { title: 'B', version: 2, searchPending: true });
+  await f.activities.reconcileSearchDocuments(ref, ['a', 'b']);
+  expect(f.docs.get('b')).toMatchObject({ searchPending: false, version: 3 });
+  expect(f.docs.get('a')).toEqual({ title: 'A', version: 1 });
+});
+test('an edit between confirmation and acknowledgement stays pending', async () => {
+  const f = fixture({ a: 'A' });
+  f.docs.set('a', { title: 'A', version: 2, searchPending: true });
+  const firestore = f.deps.firestore as unknown as { getAll: (...refs: { id?: string }[]) => Promise<unknown[]> };
+  const getAll = firestore.getAll;
+  let reads = 0;
+  firestore.getAll = async (...refs) => {
+    const read = await getAll(...refs);
+    if (refs[0].id && ++reads === 2) f.docs.set('a', { title: 'Edited', version: 3, searchPending: true });
+    return read;
+  };
+  await f.activities.reconcileSearchDocuments(ref, ['a']);
+  expect(f.docs.get('a')).toEqual({ title: 'Edited', version: 3, searchPending: true });
+});
+test('a change made while Algolia was still working is written before the page is done', async () => {
+  const f = fixture({ a: 'A', b: 'B' });
+  f.session.waitPublished.mockImplementationOnce(async () => {
+    f.docs.set('a', { title: 'Edited meanwhile', version: 2 });
+    f.docs.delete('b');
+  });
+  expect(await f.activities.reconcileSearchDocuments(ref, ['a', 'b'])).toEqual({ present: 1, absent: 1, rejected: [] });
+  expect([...f.index.values()]).toMatchObject([{ title: 'Edited meanwhile' }]);
 });
 test('repairs documents whose last update failed, and clears their rows', async () => {
   const f = fixture({ a: 'A' }, ['a']);
