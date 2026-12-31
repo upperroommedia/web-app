@@ -200,6 +200,13 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
     if (!d.versions.has(build)) d.versions.set(build, { backlog: 0 });
     world.deployments.set(name, d);
   };
+  const routeLabel = (request) => 'route ' + request.deploymentName + ' ' + request.buildId.slice(0, 1);
+  /** The real server of a rehearsal, with its route changes among the counted writes. */
+  const countedService = (life) =>
+    new Proxy(real.service, {
+      get: (target, name) =>
+        name === 'setWorkerDeploymentCurrentVersion' ? (request) => step(life, routeLabel(request), () => target[name](request)) : (request) => target[name](request),
+    });
   const temporalFor = (life) => ({
     async describeWorkerDeployment({ deploymentName: name }) {
       const d = world.deployments.get(name);
@@ -234,7 +241,7 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
       };
     },
     async setWorkerDeploymentCurrentVersion(request) {
-      return step(life, 'route ' + request.deploymentName + ' ' + request.buildId.slice(0, 1), async () => {
+      return step(life, routeLabel(request), async () => {
         const d = world.deployments.get(request.deploymentName);
         world.onRoute?.();
         if (Buffer.from(request.conflictToken).toString() !== d.token) throw Object.assign(new Error('conflict'), { code: 9 });
@@ -352,7 +359,7 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
     return createSuccession({
       db: counted, projectId, releaseId, plansFor, holder,
       api: apiFor(life),
-      temporal: { namespace: 'default', service: real?.service ?? temporalFor(life) },
+      temporal: { namespace: 'default', service: real ? countedService(life) : temporalFor(life) },
       routerAccount: accounts.router.email,
       routerProgram: newRouterProgram,
       reconcile: async (uri) => {
