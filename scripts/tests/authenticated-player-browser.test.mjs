@@ -114,6 +114,7 @@ test('runs owned checks serially through unchanged dedicated emulator config', (
     'tests/admin-debug.spec.ts',
     'tests/guides.spec.ts',
     'tests/mobile-directory.spec.ts',
+    'tests/publish-dialog.spec.ts',
   ]);
 });
 
@@ -220,6 +221,7 @@ test('every media case consumes guarded worker authentication and bounded per-ca
     'tests/admin-debug.spec.ts': 1,
     'tests/guides.spec.ts': 2,
     'tests/mobile-directory.spec.ts': 2,
+    'tests/publish-dialog.spec.ts': 1,
   };
   assert.deepEqual([...SPECS].sort(), Object.keys(minimumCases).sort());
   for (const spec of SPECS) {
