@@ -144,6 +144,10 @@ test('a difference that types allow is still refused until it is accepted by nam
   assert.deepEqual(names({ rule: "test ? 'urm-controls' : queue" }), ['queues:index.ts:changed']);
   assert.deepEqual(names({ sync: 'syncSearchDocument(ref: Ref, page?: number, limit?: number): Promise<{ state: "done" | "again" }> { throw 0; }' }), ['activity:urm-search/syncSearchDocument:changed']);
   assert.deepEqual(names({ sync: 'syncSearchDocument(ref: Ref, page?: number): Promise<{ state: "done" }> { throw 0; }' }), ['activity:urm-search/syncSearchDocument:changed']);
+  // A field that the next workflow reads, although no registered result shows it.
+  const calls = (result) => 'syncSearchDocument(ref: Ref): Promise<' + result + '>; ';
+  const reads = compareWorkerTrees(tree({ calls: calls('{ state: string }') }), tree({ calls: calls('{ state: string; retryAfterMs?: number }') }));
+  assert.match(reads.forward.changes.map((c) => c.name).join(), /^call:syncSearchDocument:changed:[a-f0-9]{12}$/);
   // Accepting one change says nothing about another one in the same place.
   const limit = { queue: "'urm-controls'" };
   assert.deepEqual(check(limit, gaps(limit)).accepted, gaps(limit));

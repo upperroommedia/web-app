@@ -120,7 +120,14 @@ function readTree(checker, program, root) {
         assert(node.typeArguments?.length === 1, 'An untyped activity proxy cannot be checked: ' + source.fileName);
         const type = checker.getTypeFromTypeNode(node.typeArguments[0]);
         assert(!(type.flags & ts.TypeFlags.Any), 'An activity proxy type did not resolve: ' + source.fileName);
-        for (const p of checker.getPropertiesOfType(type)) called.add(p.name);
+        for (const p of checker.getPropertiesOfType(type)) {
+          called.add(p.name);
+          // What the workflow sends and reads. The registry can show less: TypeScript
+          // drops a field that only one of several results has.
+          const key = 'call:' + p.name;
+          const text = describeCallable(checker, checker.getTypeOfSymbolAtLocation(p, node));
+          shapes.set(key, [...new Set([...(shapes.get(key)?.split('\n') ?? []), text])].sort().join('\n'));
+        }
       }
       if (
         ts.isCallExpression(node) &&
@@ -248,6 +255,7 @@ function compare(checker, caller, server) {
     const after = server.shapes.get(key);
     if (after === before) continue;
     // What is gone completely is reported above, except for a workflow's queues.
+    // A call that is gone is only work that the next build no longer needs.
     if (after === undefined && !key.startsWith('queues:')) continue;
     gaps.changes.push({
       // Accepting one difference never accepts the next one in the same place.
@@ -268,7 +276,7 @@ function compare(checker, caller, server) {
   gaps.activities.sort((a, b) => (a.queue + a.name).localeCompare(b.queue + b.name));
   assert(checked > 20, 'The activity registry was not read');
   // Nothing can compare what these fields really hold. `check` prints them.
-  const opaque = [...caller.shapes].filter(([, text]) => /(^|[^"\w])(any|unknown)([^"\w]|$)/.test(text)).map(([key]) => key).sort();
+  const opaque = [...caller.shapes].filter(([key, text]) => !key.startsWith('call:') && /(^|[^"\w])(any|unknown)([^"\w]|$)/.test(text)).map(([key]) => key).sort();
   return { checked, ...gaps, opaque };
 }
 
