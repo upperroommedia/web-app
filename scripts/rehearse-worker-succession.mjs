@@ -238,6 +238,11 @@ try {
   const outbox = () => dispatcher.tick();
   await outbox();
   await until('the first list is repaired', async () => (await list(stuck, 0)).title === 'After', 180_000);
+  const repairs = async () => (await control().status()).repairs.filter((x) => x.workflowId === stuck.workflowId);
+  const [running] = await repairs();
+  say('status during the repair: ' + JSON.stringify(running));
+  assert.equal(running.state, 'approved and running');
+  assert(running.writes.done >= 1 && running.writes.total >= 2);
   say('second list now: ' + (await list(stuck, 1)).title + ', run on ' + ((await buildOf(stuck)) === B ? 'B' : 'A'));
   const settled = async () => ['cancelled', 'succeeded', 'failed'].includes((await read('durableJobs/' + stuck.ref.jobId)).state);
   await until('the run moved to A, or finished', async () => (await buildOf(stuck)) === A || settled(), 400_000);
@@ -251,14 +256,13 @@ try {
   plan = await control().planReturn(B);
   say('plan to return to B: ' + JSON.stringify(plan));
   await time('return to B', () => control().rollback({ operationId: randomUUID(), to: B, acknowledged: plan.acknowledge ? plan.digest : undefined }));
-  await until('the repair is ready for approval again, or finished', async () => (await settled()) || ((await onBuild(stuck, B)()) && (await covers(stuck))), 700_000);
-  if (!(await settled())) {
-    const j = await read('durableJobs/' + stuck.ref.jobId);
-    say('job: ' + j.state + ' ' + JSON.stringify(j.actions) + ' ' + JSON.stringify(j.attention));
-    if (j.actions.includes('resolve')) {
-      await jobs.approve(tools[B], people, stuck.ref);
-      await outbox();
-    }
+  // Approve again only when the tool says that this is needed.
+  await until('the repair finished by itself, or its new proof waits for approval', async () => (await settled()) || ((await onBuild(stuck, B)()) && (await covers(stuck)) && (await repairs())[0]?.state === 'waiting for approval'), 700_000);
+  if (await settled()) say('no second approval was needed');
+  else {
+    say('a second approval is needed: ' + JSON.stringify(await repairs()));
+    await jobs.approve(tools[B], people, stuck.ref);
+    await outbox();
   }
   await until('the stuck job finished', settled, 700_000);
   for (const i of [0, 1]) assert.equal((await list(stuck, i)).title, 'After');

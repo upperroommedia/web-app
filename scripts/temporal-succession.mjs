@@ -855,18 +855,23 @@ export function createSuccession({
       const jobs = await db.collection('durableJobs').where('workflowId', '==', run.workflowId).get();
       for (const job of jobs.docs) {
         if (['succeeded', 'failed', 'cancelled', 'superseded'].includes(job.get('state'))) continue;
-        const waiting = job.get('attention.resolutionKind') === 'critical_repair' && (job.get('actions') ?? []).includes('resolve');
+        const offered = job.get('attention.resolutionKind') === 'critical_repair' && (job.get('actions') ?? []).includes('resolve');
         const grant = await db.doc('durableJobCriticalRepairGrants/' + job.id).get();
-        if (!waiting && !grant.exists) continue;
+        if (!offered && !grant.exists) continue;
+        // The job still offers the approval while the approved repair runs. Only a
+        // proof that differs from the approved one is waiting for somebody.
+        const waiting = offered && !(grant.exists && grant.get('certificateId') === job.get('attention.certificateId'));
         const certificate = waiting ? job.get('attention.certificateId') : grant.get('certificateId');
         const operations = certificate && (await db.doc('temporalPublishingCriticalRepairs/' + certificate).get()).get('certificate.operations');
         const writes = { done: 0, total: 0 };
         for (const { kind, sessionId } of operations ?? []) {
           if (kind !== 'acknowledged_projection') continue;
-          const [plan, progress] = await Promise.all(
-            ['temporalPublishingAcknowledgedProjections/', 'temporalPublishingAcknowledgedProjectionProgress/'].map((c) => db.doc(c + sessionId).get())
-          );
-          writes.total += plan.get('programCount') ?? 0;
+          const [progress, proofs] = await Promise.all([
+            db.doc('temporalPublishingAcknowledgedProjectionProgress/' + sessionId).get(),
+            db.collection('temporalPublishingAcknowledgedRepairCandidates').where('sessionId', '==', sessionId).get(),
+          ]);
+          const proof = proofs.docs.find((d) => (progress.exists ? d.id === progress.get('candidateId') : d.get('phase') === 'ready'));
+          writes.total += proof?.get('programCount') ?? 0;
           writes.done += progress.get('programIndex') ?? 0;
         }
         found.push({ workflowId: run.workflowId, jobId: job.id, build: run.build, state: waiting ? 'waiting for approval' : 'approved and running', writes });

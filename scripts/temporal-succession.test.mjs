@@ -611,6 +611,17 @@ test('new services admit only the router, and a policy or template from someone 
     if (url.includes('/revisions/' + id + '-serve-')) w.policies.get(id).bindings.push({ role: 'roles/run.invoker', members: ['allUsers'] });
   }, code('PUBLIC_SERVICE'));
   assert.equal(phase, 'prepared');
+  // Someone replaces a revision that did not start. It must not be overwritten.
+  const disturbed = await createWorld();
+  await deploy(disturbed, { stop: 'register' });
+  disturbed.failStart.set(id, 1);
+  disturbed.beforeSend = () => {
+    const service = disturbed.services.get(id);
+    if (disturbed.log.some((l) => /did not become ready/.test(l))) service.latestCreatedRevision = service.latestCreatedRevision.replace(/[^/]+$/, 'theirs');
+  };
+  const before = disturbed.writes.length;
+  await assert.rejects(disturbed.controller().register(), code('SERVICE_DRIFT'));
+  assert.equal(disturbed.writes.slice(before).filter((w) => w === 'PATCH ' + id).length, 1);
 });
 test('the router runs the image of the newer build, whichever way work moves', async () => {
   const world = await createWorld();
@@ -988,33 +999,38 @@ test('going back or forward during a repair says what happens to it, and needs a
   };
   const waiting = { state: 'cancel_requested', actions: ['resolve'], attention: { resolutionKind: 'critical_repair', certificateId: 'c1' } };
   await repair('waiting', B, waiting);
-  // After the approval the old attention stays, but nothing can be approved.
-  await repair('running', B, { ...waiting, actions: [] });
+  // The job keeps offering the approval while the approved repair runs.
+  await repair('running', B, waiting);
+  // It moved in the middle: the new proof differs from the approved one.
+  await repair('again', B, waiting);
+  await put('durableJobCriticalRepairGrants/again', { certificateId: 'c0' });
   await repair('finished', B, { state: 'succeeded', actions: [] });
   await repair('plain', B, { state: 'running', actions: ['cancel'] });
   await repair('elsewhere', A, waiting);
   for (const id of ['running', 'finished']) await put('durableJobCriticalRepairGrants/' + id, { certificateId: 'c1' });
   await put('temporalPublishingCriticalRepairs/c1', { certificate: { operations: [{ kind: 'provider_read' }, { kind: 'acknowledged_projection', sessionId: 's1' }] } });
-  await put('temporalPublishingAcknowledgedProjections/s1', { programCount: 363 });
-  await put('temporalPublishingAcknowledgedProjectionProgress/s1', { programIndex: 40 });
+  await put('temporalPublishingAcknowledgedRepairCandidates/old', { sessionId: 's1', phase: 'ready', programCount: 7 });
+  await put('temporalPublishingAcknowledgedRepairCandidates/p1', { sessionId: 's1', phase: 'ready', programCount: 363 });
+  await put('temporalPublishingAcknowledgedProjectionProgress/s1', { candidateId: 'p1', programIndex: 40 });
   const plan = await world.controller().planReturn(A);
   assert.deepEqual(plan.waiting, []);
   assert.deepEqual(plan.repairs.map((r) => [r.jobId, r.state, r.writes]), [
     ['waiting', 'waiting for approval', { done: 40, total: 363 }],
     ['running', 'approved and running', { done: 40, total: 363 }],
+    ['again', 'waiting for approval', { done: 40, total: 363 }],
   ]);
   assert.match(plan.repairs[1].effect, /lists locked.*second approval/);
   const back = (acknowledged) => world.controller().rollback({ operationId: op2, to: A, acknowledged });
   await assert.rejects(back(), (e) => e.code === 'RUNS_WOULD_WAIT' && /repair approved and running: run-running/.test(e.message));
   // Its progress does not change the answer, but an approval in between does.
-  await put('temporalPublishingAcknowledgedProjectionProgress/s1', { programIndex: 41 });
+  await put('temporalPublishingAcknowledgedProjectionProgress/s1', { candidateId: 'p1', programIndex: 41 });
   assert.equal((await world.controller().planReturn(A)).digest, plan.digest);
-  await put('durableJobs/waiting', { workflowId: 'run-waiting', ...waiting, actions: [] });
+  await put('durableJobs/waiting', { workflowId: 'run-waiting', ...waiting });
   await put('durableJobCriticalRepairGrants/waiting', { certificateId: 'c1' });
   await assert.rejects(back(plan.digest), code('RUNS_WOULD_WAIT'));
   assert.deepEqual(world.routes(), all(B));
   await back((await world.controller().planReturn(A)).digest);
-  assert.equal((await world.controller().status()).repairs.length, 3);
+  assert.equal((await world.controller().status()).repairs.length, 4);
   // The same holds in the other direction.
   const forward = await world.controller().planReturn(B);
   assert.deepEqual(forward.repairs.map((r) => r.jobId), ['elsewhere']);
