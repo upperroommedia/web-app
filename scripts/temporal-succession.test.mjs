@@ -240,6 +240,17 @@ test('no command reports success while the router does not answer its recovery c
   await retire(world, A, last);
   await findsWork(world, [B]);
 });
+test('the identifier of a finished operation cannot start another one', async () => {
+  const world = await createWorld();
+  await deploy(world);
+  await world.controller().rollback({ operationId: op2, to: A });
+  const fleet = await world.fleet();
+  for (const id of [op1, op2]) await assert.rejects(world.controller().rollback({ operationId: id, to: B }), code('OPERATION_ID_USED'));
+  world.time += 10 * 60_000;
+  world.drain(B);
+  await assert.rejects(retire(world, B, op2), code('OPERATION_ID_USED'));
+  assert.deepEqual(await world.fleet(), fleet);
+});
 test('the fleet check compares the program and image of the router, not only its variables', async () => {
   for (const change of [(c) => (c.args[1] = firstRouterProgram), (c) => (c.args[1] += ' '), (c) => (c.image = imageOf(C))]) {
     const world = await createWorld();

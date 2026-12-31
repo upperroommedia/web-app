@@ -139,6 +139,12 @@ export function createSuccession({
       return entry;
     });
   }
+  /** An identifier names one operation for ever. Its journal must never steer another one. */
+  async function claim(tx, operationId) {
+    const ref = db.doc(journalPath(operationId, 'started'));
+    need(!(await tx.get(ref)).exists, 'OPERATION_ID_USED', 'choose a new identifier');
+    return () => tx.create(ref, { at: now() });
+  }
   const readJournal = async (operationId, key) => (await db.doc(journalPath(operationId, key)).get()).data();
 
   /** Take the lease of the recorded operation, or wait for it to expire. */
@@ -580,6 +586,7 @@ export function createSuccession({
       need(contracts.some((c) => c.from === parentBuild && c.to === to), 'WORKER_CONTRACT_REQUIRED', parentBuild + ' (YouTube computer)');
       const target = await tx.get(generationRef(to));
       need(!target.exists, 'BUILD_ALREADY_RECORDED', to);
+      const claimed = await claim(tx, operationId);
       const record = seen && (await recordObserved(tx, seen, parentBuild, operationId));
       const operation = {
         id: operationId,
@@ -597,6 +604,7 @@ export function createSuccession({
           removedWorkflowTypes,
         })),
       };
+      claimed();
       record?.();
       const next = { ...fleet, operation };
       if (all.fleet) tx.set(fleetRef, next);
@@ -847,6 +855,7 @@ export function createSuccession({
         need(digest(fleet.operation?.id ?? null) === digest(before.operation?.id ?? null) && fleet.activeBuild === before.activeBuild, 'FLEET_CHANGED');
         const held = fleet.operation?.lease;
         need(!held || held.holder === holder || held.expiresAt <= now(), 'LEASE_HELD', 'another process holds this operation');
+        const claimed = await claim(tx, operationId);
         const next = {
           id: operationId,
           kind: 'return',
@@ -859,6 +868,7 @@ export function createSuccession({
           supersedes: fleet.operation?.id ?? null,
           lease: { holder, expiresAt: now() + LEASE_MS },
         };
+        claimed();
         tx.update(fleetRef, { operation: next });
         return next;
       });
@@ -958,6 +968,7 @@ export function createSuccession({
         assertRelease(all, releaseId, anyTime);
         const current = checkFleet(all.fleet);
         need(!current.operation && current.draining.includes(build), 'FLEET_CHANGED');
+        const claimed = await claim(tx, operationId);
         const next = {
           id: operationId,
           kind: 'retire',
@@ -967,6 +978,7 @@ export function createSuccession({
           startedAt: now(),
           lease: { holder, expiresAt: now() + LEASE_MS },
         };
+        claimed();
         tx.update(fleetRef, { operation: next });
         return next;
       });
