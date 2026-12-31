@@ -191,8 +191,29 @@ const AdminSeriesPage = () => {
   useEffect(() => {
     viewer.current = user;
   }, [user]);
+  // A refused or failed listener is finished. Start another when something that could change
+  // the answer happens: a refreshed token, returning to the page or reconnecting.
+  const [attempt, setAttempt] = useState(0);
+  const failedRef = useRef(false);
+  const recover = useCallback(() => {
+    if (!failedRef.current || document.visibilityState !== 'visible') return;
+    failedRef.current = false;
+    setAttempt((count) => count + 1);
+  }, []);
+  useEffect(recover, [recover, user]);
+  useEffect(() => {
+    window.addEventListener('focus', recover);
+    window.addEventListener('online', recover);
+    document.addEventListener('visibilitychange', recover);
+    return () => {
+      window.removeEventListener('focus', recover);
+      window.removeEventListener('online', recover);
+      document.removeEventListener('visibilitychange', recover);
+    };
+  }, [recover]);
   useEffect(() => {
     if (!uid) return;
+    failedRef.current = false;
     setLoading(true);
     setError(null);
     setCursor(undefined);
@@ -218,11 +239,12 @@ const AdminSeriesPage = () => {
       },
       (err) => {
         rememberPage(viewer.current, 'series', []);
+        failedRef.current = true;
         setError(getErrorMessage(err, 'Failed to fetch series'));
         setLoading(false);
       }
     );
-  }, [uid, seriesQuery]);
+  }, [uid, seriesQuery, attempt]);
 
   useEffect(() => {
     if (!loading)
