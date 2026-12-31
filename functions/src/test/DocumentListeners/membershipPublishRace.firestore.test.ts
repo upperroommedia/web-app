@@ -1,13 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { deleteApp, initializeApp, type App } from 'firebase-admin/app';
-import { getFirestore, type Firestore, type Transaction } from 'firebase-admin/firestore';
+import { getFirestore, Transaction, type Firestore } from 'firebase-admin/firestore';
 import { withProviderIndexedTransaction } from '@upperroom/orchestration/provider-transaction';
 import { PROVIDER_USAGE_CONTROL, providerEdgeKey, providerResourceKey } from '@upperroom/orchestration/provider-usage';
-import { syncMembershipInvariants } from '../../DocumentListeners/SermonLists/syncMembershipInvariants';
+import {
+  MEMBERSHIP_SYNCS_OWED,
+  runOwedMembershipSyncs,
+  syncMembershipInvariants,
+} from '../../DocumentListeners/SermonLists/syncMembershipInvariants';
 import {
   acquireProviderMutationSession,
   PROVIDER_MUTATION_SESSIONS,
 } from '../../temporal/publishing/providerMutationGuard';
+
+const mockReport = jest.fn(async (_error: Error) => undefined);
+jest.mock('../../sentry', () => ({
+  ...jest.requireActual('../../sentry'),
+  captureFunctionsExceptionAndFlush: (error: Error) => mockReport(error),
+}));
 
 const projectId = 'urm-app';
 const enabled =
@@ -99,6 +109,19 @@ const enabled =
       },
     };
   }
+  /** Runs once, inside the listener's transaction, right after it has read this document. */
+  function afterListenerReads(path: string, run: () => Promise<unknown>) {
+    const read = Transaction.prototype.get as (this: Transaction, ref: unknown) => Promise<unknown>;
+    const hook = { ran: 0, restore: () => spy.mockRestore() };
+    const spy = jest
+      .spyOn(Transaction.prototype, 'get')
+      .mockImplementation(async function (this: Transaction, ref: unknown) {
+        const result = await read.call(this, ref);
+        if ((ref as { path?: string }).path === path && !hook.ran++) await run();
+        return result;
+      } as never);
+    return hook;
+  }
   const published = { status: 'UPLOADED', placed: true, edge: true, count: 1 };
   const removed = { status: 'NOT_UPLOADED', placed: false, edge: false, count: 0 };
 
@@ -147,22 +170,140 @@ const enabled =
     expect(await f.state()).toEqual(removed);
   });
 
-  it.each(['another sermon', 'a deleted membership'])(
-    'retries a removal until the publish of the list settles: %s',
-    async (kind) => {
+  // No later membership write ever comes in these cases, only the end of the session.
+  it.each([
+    ['another sermon', 'committed'],
+    ['another sermon', 'aborted'],
+    ['its own publish', 'aborted'],
+    ['its own publish, now deleted', 'committed'],
+  ])('finishes a removal that waited for %s once that is %s', async (owner, state) => {
+    const f = await fixture();
+    const session = db.collection(PROVIDER_MUTATION_SESSIONS).doc((await f.acquire()).id);
+    await f.publishRow();
+    if (owner === 'another sermon') await db.doc(`durableJobs/${f.jobId}`).update({ 'entity.id': 'someone-else' });
+    if (owner.endsWith('deleted')) await f.membership.delete();
+    await f.listener();
+    await f.listener();
+    expect(await f.state()).toEqual(published);
+    expect((await session.collection(MEMBERSHIP_SYNCS_OWED).get()).size).toBe(1);
+    await session.update({ state });
+    await runOwedMembershipSyncs(session);
+    expect(await f.state()).toEqual(removed);
+    expect((await session.collection(MEMBERSHIP_SYNCS_OWED).get()).size).toBe(0);
+  });
+
+  it('loses no removal when the session settles while the listener runs', async () => {
+    for (let round = 0; round < 12; round++) {
       const f = await fixture();
-      const first = await f.acquire();
+      const session = db.collection(PROVIDER_MUTATION_SESSIONS).doc((await f.acquire()).id);
       await f.publishRow();
-      if (kind === 'another sermon') await db.doc(`durableJobs/${f.jobId}`).update({ 'entity.id': 'someone-else' });
-      else await f.membership.delete();
-      await expect(f.listener()).rejects.toMatchObject({
-        code: 'aborted',
-        details: { code: 'MEMBERSHIP_SYNC_DEFERRED' },
-      });
-      expect(await f.state()).toEqual(published);
-      await db.collection(PROVIDER_MUTATION_SESSIONS).doc(first.id).update({ state: 'committed' });
-      await f.listener();
+      const settle = new Promise((resolve) => setTimeout(resolve, round * 5))
+        .then(() => session.update({ state: 'aborted' }))
+        .then(() => runOwedMembershipSyncs(session));
+      await Promise.all([f.listener(), settle]);
       expect(await f.state()).toEqual(removed);
     }
+  }, 60000);
+
+  // The listener has read the old membership when the publish takes the list and writes the row.
+  it.each(['stays active', 'also settles'])(
+    'keeps a placement written between its two reads by a publish that %s',
+    async (then) => {
+      const f = await fixture();
+      let session = '';
+      let settling: Promise<unknown> | undefined;
+      const hook = afterListenerReads(f.membership.path, async () => {
+        session = (await f.acquire()).id;
+        await f.publishRow();
+        if (then === 'stays active') return;
+        // The listener's read may hold this write back until its transaction ends, so do not wait for it.
+        settling = f.settle(session);
+        settling.catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      });
+      try {
+        await f.listener();
+      } finally {
+        hook.restore();
+      }
+      expect(hook.ran).toBeGreaterThan(0);
+      expect(await f.state()).toEqual(published);
+      await (settling ?? f.settle(session));
+      await runOwedMembershipSyncs(db.collection(PROVIDER_MUTATION_SESSIONS).doc(session));
+      expect(await f.state()).toEqual(published);
+    },
+    60000
   );
+
+  it('removes a placement when its session ends between the row read and the owner read', async () => {
+    const f = await fixture();
+    const session = db.collection(PROVIDER_MUTATION_SESSIONS).doc((await f.acquire()).id);
+    await f.publishRow();
+    const hook = afterListenerReads(f.row.path, () => session.update({ state: 'aborted' }));
+    try {
+      await f.listener();
+    } finally {
+      hook.restore();
+    }
+    expect(await f.state()).toEqual(removed);
+  });
+
+  it('finishes the other rows when one fails, and a repeated delivery changes nothing', async () => {
+    const f = await fixture();
+    const session = db.collection(PROVIDER_MUTATION_SESSIONS).doc((await f.acquire()).id);
+    await f.publishRow();
+    await f.listener();
+    const owed = session.collection(MEMBERSHIP_SYNCS_OWED);
+    // An invalid path makes this record fail every time. It sorts before the real one.
+    const broken = owed.doc('0');
+    await broken.set({ sermonId: 'private//name', membershipId: 'x', rootListId: 'x' });
+    await session.update({ state: 'committed' });
+    await expect(runOwedMembershipSyncs(session)).rejects.toThrow(/^MEMBERSHIP_SYNC_STILL_OWED: \S+$/);
+    expect(await f.state()).toEqual(removed);
+    expect((await owed.get()).docs.map((doc) => doc.id)).toEqual(['0']);
+
+    // Later sessions try it again. They report it, but it cannot fail them.
+    const later = db.collection(PROVIDER_MUTATION_SESSIONS).doc((await (await fixture()).acquire()).id);
+    await later.update({ state: 'committed' });
+    mockReport.mockClear();
+    await runOwedMembershipSyncs(later);
+    expect(mockReport.mock.calls.map(([error]) => error.message)).toEqual([
+      expect.stringMatching(/^MEMBERSHIP_SYNC_STILL_OWED: \S+$/),
+    ]);
+    await broken.delete();
+    await Promise.all([runOwedMembershipSyncs(session), runOwedMembershipSyncs(session)]);
+    expect(await f.state()).toEqual(removed);
+  });
+
+  it('picks up a row that an earlier session left behind, but none that still waits', async () => {
+    const [left, waiting, next] = [await fixture(), await fixture(), await fixture()];
+    const sessions = [];
+    for (const f of [left, waiting, next]) {
+      sessions.push(db.collection(PROVIDER_MUTATION_SESSIONS).doc((await f.acquire()).id));
+      await f.publishRow();
+    }
+    await left.listener();
+    await waiting.listener();
+    // Nothing ran for the first session. The second is still active.
+    await sessions[0].update({ state: 'committed' });
+    await next.settle(sessions[2].id);
+    await runOwedMembershipSyncs(sessions[2]);
+    expect(await left.state()).toEqual(removed);
+    expect(await waiting.state()).toEqual(published);
+    expect((await sessions[0].collection(MEMBERSHIP_SYNCS_OWED).get()).size).toBe(0);
+    expect((await sessions[1].collection(MEMBERSHIP_SYNCS_OWED).get()).size).toBe(1);
+  });
+
+  it('clears the record of a sermon that was deleted meanwhile, and recreates nothing', async () => {
+    const f = await fixture();
+    const session = db.collection(PROVIDER_MUTATION_SESSIONS).doc((await f.acquire()).id);
+    await f.publishRow();
+    await f.listener();
+    const sermon = f.membership.parent.parent!;
+    await Promise.all([sermon.delete(), f.membership.delete(), f.row.delete()]);
+    await session.update({ state: 'committed' });
+    await runOwedMembershipSyncs(session);
+    expect((await sermon.get()).exists || (await f.row.get()).exists).toBe(false);
+    expect((await session.collection(MEMBERSHIP_SYNCS_OWED).get()).size).toBe(0);
+  });
 });
