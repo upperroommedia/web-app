@@ -442,6 +442,7 @@ const ENTITY_RESULT_FIELDS: Partial<Record<DurableJobKind, Record<string, 'count
   'list.membership': { processed: 'count' },
   'list.publish': { processed: 'count' },
   'series.publish': { processed: 'count' },
+  'search.backfill': { removedCount: 'count', rejectedCount: 'count', staleCount: 'count' },
 };
 
 const UNSAFE_KEYS =

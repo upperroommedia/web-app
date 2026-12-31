@@ -135,6 +135,7 @@ export class ActivityExecutionContext {
                 'loadPublishingCreateReviewContinuation',
                 'finishSearch',
                 'finishSearchBackfill',
+                'finishSearchRebuild',
                 'resolveLatestBundleJob',
               ].includes(name),
           });

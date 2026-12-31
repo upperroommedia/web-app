@@ -4,7 +4,7 @@ import type { SearchActivities, SearchDependencies } from './index';
 
 export type SearchControlActivities = Pick<
   SearchActivities,
-  'confirmSearchPage' | 'finishSearch' | 'finishSearchBackfill'
+  'confirmSearchPage' | 'finishSearch' | 'finishSearchBackfill' | 'finishSearchRebuild'
 >;
 export function createSearchControlActivities(
   deps: Pick<SearchDependencies, 'firestore' | 'project'>
@@ -33,6 +33,19 @@ export function createSearchControlActivities(
     },
     async finishSearchBackfill(ref, count) {
       await deps.project(ref, { state: 'succeeded', result: { count } });
+    },
+    async finishSearchRebuild(ref, state, result) {
+      try {
+        const actions: ('resume' | 'cancel')[] = state === 'needs_attention' ? ['resume', 'cancel'] : [];
+        await deps.project(ref, { state, actions, result: { ...result } });
+        return true;
+      } catch (error) {
+        const code = (error as { code?: string })?.code;
+        if (code === 'STALE_GENERATION') await deps.project(ref, { state: 'superseded', actions: [] });
+        // A cancel can arrive just after success was saved. The finished job stands.
+        else if (code !== 'TERMINAL_JOB') throw error;
+        return false;
+      }
     },
   };
 }

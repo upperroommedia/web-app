@@ -190,10 +190,10 @@ function pendingRoles(events) {
   }
   return [...new Set(pending.values())];
 }
-// Search uses persistent, signalled workflows shared by many outbox records.
-// Never replay one shared history per indexed document.
+// Document syncs use persistent, signalled workflows shared by many outbox records.
+// Never replay one shared history per indexed document. A rebuild is a single workflow, so it is followed.
 function needsObservation(kind, queue) {
-  return queue === 'urm-orchestration' && !kind.startsWith('search.') && roles(kind, queue).length > 1;
+  return queue === 'urm-orchestration' && kind !== 'search.sync' && roles(kind, queue).length > 1;
 }
 function followTask(id, targets, buildId, account, delivery) {
   assert(typeof id === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(id));
@@ -305,7 +305,7 @@ async function follow(id, targets) {
     const job = await readDoc('durableJobs', id, access);
     if (!job || !observableStates.has(job.state?.stringValue)) return;
     assert(job.projectId.stringValue === project && job.jobId.stringValue === id);
-    if (job.kind.stringValue.startsWith('search.')) return;
+    if (job.kind.stringValue === 'search.sync') return;
     workflowId = job.workflowId.stringValue;
     assert(workflowId && workflowId.length <= 1024);
   }

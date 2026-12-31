@@ -1,5 +1,6 @@
 import { createSearchControlActivities } from './controls';
 export { createSearchControlActivities, type SearchControlActivities } from './controls';
+import { createSearchRebuildActivities, type SearchRebuildActivities } from './rebuild';
 import { createHash, randomUUID } from 'node:crypto';
 import { Context, heartbeat } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
@@ -33,6 +34,15 @@ export interface SearchIntent {
   instanceId: string;
   documentPath?: string;
   previousObjectId?: string;
+  /** Rebuild only: how many stale records the operator agreed to remove. */
+  maxRemovals?: number;
+}
+export interface SearchRebuildCounts {
+  count: number;
+  removedCount: number;
+  rejectedCount: number;
+  /** Set when a cancelled rebuild could not confirm its last page. */
+  status?: 'unconfirmed_writes';
 }
 export interface SearchDependencies {
   firestore: Firestore;
@@ -43,14 +53,14 @@ export interface SearchDependencies {
   project(
     ref: DurableJobRef,
     patch: {
-      state: 'running' | 'retrying' | 'succeeded' | 'superseded' | 'cancelled' | 'needs_attention';
+      state?: 'running' | 'retrying' | 'succeeded' | 'superseded' | 'cancelled' | 'needs_attention';
       actions?: ('resume' | 'cancel')[];
       result?: Record<string, unknown>;
     }
   ): Promise<void>;
   enqueueDocument(input: { instanceId: string; documentPath: string; requestId: string }): Promise<DurableJobRef>;
 }
-export interface SearchActivities {
+export interface SearchActivities extends SearchRebuildActivities {
   syncSearchDocument(ref: DurableJobRef): Promise<void>;
   searchBackfillPage(
     ref: DurableJobRef,
@@ -59,6 +69,12 @@ export interface SearchActivities {
   confirmSearchPage(jobs: DurableJobRef[]): Promise<boolean>;
   finishSearch(ref: DurableJobRef, state: 'cancelled' | 'needs_attention' | 'superseded'): Promise<void>;
   finishSearchBackfill(ref: DurableJobRef, count: number): Promise<void>;
+  /** False if the job had already ended or been replaced, so nobody can act on this state. */
+  finishSearchRebuild(
+    ref: DurableJobRef,
+    state: 'succeeded' | 'cancelled' | 'needs_attention' | 'superseded',
+    result: SearchRebuildCounts
+  ): Promise<boolean>;
 }
 export function createSearchActivities(deps: SearchDependencies): SearchActivities {
   async function authorizeSearch(ref: DurableJobRef) {
@@ -304,6 +320,7 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
         ...(page.size ? { cursor: group ? page.docs.at(-1)!.ref.path : page.docs.at(-1)!.id } : {}),
       };
     },
+    ...createSearchRebuildActivities(deps),
     ...createSearchControlActivities(deps),
   };
 }

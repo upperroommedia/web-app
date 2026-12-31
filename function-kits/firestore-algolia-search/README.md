@@ -31,7 +31,7 @@ The live handler binds `ALGOLIA_API_KEY` explicitly. Transforms receive the same
 
 The code declares `firestore.googleapis.com`, `cloudtasks.googleapis.com`, and roles `datastore.user`, `cloudtasks.enqueuer`, and `run.invoker`. Firebase grants them to the kit's managed service account. The CLI also provisions event delivery permissions. All functions within this instance share these permissions.
 
-No deployment starts a full rebuild, and neither does a task: `executeFullIndexOperation` acknowledges whatever reaches it and does nothing. Only an operator starts a rebuild. The function can be deleted once the release tooling stops expecting it and its queue is empty.
+No deployment starts a full rebuild, and neither does a task: `executeFullIndexOperation` acknowledges whatever reaches it and does nothing. Only an operator starts a rebuild, with `scripts/temporal-rebuild-search.mjs` (see `docs/temporal/IMAGE_SEARCH.md`). The function can be deleted once the release tooling stops expecting it and its queue is empty.
 
 Source reads and `_algoliaSyncLocks` metadata writes incur Firestore charges in addition to Cloud Functions, Cloud Tasks and Algolia costs. The private metadata collection stores one small record per indexed source document and kit instance, including its last Algolia ID and a lease. It must not be readable or writable by clients. Metadata is retained after source deletion to remove stale alternate IDs on later retries. A terminated worker's lease expires after ten minutes; queued retries then recover.
 
