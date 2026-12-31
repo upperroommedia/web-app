@@ -23,7 +23,9 @@ Because rules go first, a rule that takes access away can break the web app that
 
 ### Search
 
-The search kit goes out with the rest, on staging and on production, when all of this is true. Otherwise the run leaves it, says why, and continues with the other parts:
+The search kit goes out with the rest, on staging and on production, when all of this is true. Otherwise a staging run leaves it, says why, and continues with the other parts. On production, the [release rule](#which-versions-may-go-out) decides whether the release can go out without it.
+
+The conditions:
 
 - no controlled release is in progress, admission is open and Temporal owns search;
 - the live workers have every change that search may need: no search code in the workers is newer than the live build, and no merge changed both search and the workers.
