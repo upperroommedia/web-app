@@ -16,6 +16,7 @@ const ref = { projectId: 'urm-app', jobId: 'rebuild' };
 function world(documents: string[], records: string[] = [], pageSize = 2) {
   const docs = new Set(documents),
     index = new Set(records),
+    failed = new Set<string>(), // Documents with a failure row, which the stale listing includes.
     calls: string[] = [],
     finished: unknown[][] = [];
   const page = (all: string[], cursor?: string) => {
@@ -31,7 +32,11 @@ function world(documents: string[], records: string[] = [], pageSize = 2) {
     listStaleSearchRecords: jest.fn(async (_ref: unknown, cursor?: string) => {
       calls.push('stale');
       const stale = [...index].filter((id) => !docs.has(id));
-      return page(stale, cursor);
+      return page([...new Set([...stale, ...failed])], cursor) as {
+        ids: string[];
+        cursor?: string;
+        needsApproval?: number;
+      };
     }),
     reconcileSearchDocuments: jest.fn(async (_ref: unknown, ids: string[]) => {
       calls.push(`write ${ids.join(',')}`);
@@ -44,7 +49,7 @@ function world(documents: string[], records: string[] = [], pageSize = 2) {
       return true;
     }),
   };
-  return { docs, index, calls, finished, activities };
+  return { docs, index, failed, calls, finished, activities };
 }
 type World = ReturnType<typeof world>;
 
@@ -173,7 +178,11 @@ describe.each([['time skipping'], ['local server']])('%s', (kind) => {
     await withWorkers(w.activities, async () => {
       const handle = await start();
       await until(() => w.finished.length === 1);
-      expect(w.finished[0].slice(0, 2)).toEqual(['urm-controls', 'needs_attention']);
+      expect(w.finished[0]).toEqual([
+        'urm-controls',
+        'needs_attention',
+        { count: 0, removedCount: 0, rejectedCount: 0, stoppedBy: 'SearchAuthorizationRejected' },
+      ]);
       await handle.signal('search.resume');
       await handle.result();
       expect(w.calls).toEqual(['stale', 'list', 'write a,b', 'list', 'write c', 'stale']);
@@ -188,7 +197,11 @@ describe.each([['time skipping'], ['local server']])('%s', (kind) => {
       const handle = await start();
       await until(() => w.finished.length === 1);
       expect(w.finished).toEqual([
-        ['urm-controls', 'needs_attention', { count: 2, removedCount: 0, rejectedCount: 1 }],
+        [
+          'urm-controls',
+          'needs_attention',
+          { count: 2, removedCount: 0, rejectedCount: 1, stoppedBy: 'SearchRecordRejected' },
+        ],
       ]);
       await handle.signal('search.resume');
       await handle.result();
@@ -197,17 +210,43 @@ describe.each([['time skipping'], ['local server']])('%s', (kind) => {
     });
   }, 120_000);
 
+  test('a document that is too large is tried and counted once, although its failure is listed again', async () => {
+    const w = world(['a', 'b', 'c']);
+    const normal = w.activities.reconcileSearchDocuments.getMockImplementation()!;
+    let tooLarge = true;
+    w.activities.reconcileSearchDocuments.mockImplementation(async (_ref, ids) => {
+      const { present, absent } = await normal(_ref, ids);
+      if (!tooLarge || !ids.includes('b')) return { present, absent, rejected: [] };
+      w.failed.add('b');
+      return { present: present - 1, absent, rejected: ['b'] };
+    });
+    await withWorkers(w.activities, async () => {
+      const handle = await start();
+      await until(() => w.finished.length === 1);
+      expect(w.finished[0][2]).toMatchObject({ count: 2, rejectedCount: 1 });
+      expect(w.calls.filter((call) => call.includes('b') && call.startsWith('write'))).toEqual(['write a,b']);
+      tooLarge = false;
+      await handle.signal('search.resume');
+      await handle.result();
+      expect(w.finished[1]).toEqual(['urm-search', 'succeeded', { count: 3, removedCount: 0, rejectedCount: 0 }]);
+    });
+  }, 120_000);
+
   test('an implausible removal count stops everything before the first write', async () => {
     const w = world(['a'], ['ghost']);
-    w.activities.listStaleSearchRecords.mockRejectedValue(
-      ApplicationFailure.nonRetryable('too many', 'SearchRemovalNeedsApproval')
-    );
+    w.activities.listStaleSearchRecords.mockResolvedValue({ ids: [], needsApproval: 1 });
     await withWorkers(w.activities, async () => {
       const handle = await start();
       await until(() => w.finished.length === 1);
       await handle.cancel();
       await expect(handle.result()).rejects.toBeInstanceOf(WorkflowFailedError);
-      expect(w.finished.map((row) => row[1])).toEqual(['needs_attention', 'cancelled']);
+      // Cancelling must not erase why it stopped or how many records were affected.
+      const why = { stoppedBy: 'SearchRemovalNeedsApproval', staleCount: 1 };
+      const counts = { count: 0, removedCount: 0, rejectedCount: 0, ...why };
+      expect(w.finished).toEqual([
+        ['urm-controls', 'needs_attention', counts],
+        ['urm-controls', 'cancelled', counts],
+      ]);
       expect(w.activities.reconcileSearchDocuments).not.toHaveBeenCalled();
       expect([...w.index]).toEqual(['ghost']);
     });
@@ -250,6 +289,41 @@ describe.each([['time skipping'], ['local server']])('%s', (kind) => {
     },
     120_000
   );
+
+  test('cancelling without any search worker still finishes, and says what was not confirmed', async () => {
+    const w = world(['a']);
+    const { finishSearchRebuild } = w.activities;
+    const base = { connection: environment.nativeConnection };
+    const workflows = await Worker.create({
+      ...base,
+      taskQueue: 'urm-orchestration',
+      workflowsPath,
+      interceptors: { workflowModules: [require.resolve('../../test-support/faster-timeouts')] },
+    });
+    const controls = await Worker.create({ ...base, taskQueue: 'urm-controls', activities: { finishSearchRebuild } });
+    const progress = { phase: 'documents' as const, cursor: 'a', pending: ['a'], rejected: [], count: 7, removed: 0 };
+    await workflows.runUntil(() =>
+      controls.runUntil(async () => {
+        const handle = await environment.client.workflow.start(SearchRebuild, {
+          workflowId: `rebuild-${randomUUID()}`,
+          taskQueue: 'urm-orchestration',
+          args: [{ ref, progress }],
+        });
+        const writes = async () =>
+          ((await handle.fetchHistory()).events ?? [])
+            .map((event) => event.activityTaskScheduledEventAttributes)
+            .filter((scheduled) => scheduled?.activityType?.name === 'reconcileSearchDocuments');
+        await until(async () => (await writes()).length === 1);
+        await handle.cancel();
+        await until(() => w.finished.length === 1, 'cancelled');
+        await expect(handle.result()).rejects.toBeInstanceOf(WorkflowFailedError);
+        const counts = { count: 7, removedCount: 0, rejectedCount: 0, status: 'unconfirmed_writes' };
+        expect(w.finished).toEqual([['urm-controls', 'cancelled', counts]]);
+        // A stopped worker gets ten minutes to start, which is one second here.
+        expect(Number((await writes())[1]!.scheduleToStartTimeout!.seconds)).toBe(1);
+      })
+    );
+  }, 60_000);
 
   describe('worker rollback', () => {
     // The search workflows alone: a build from before SearchRebuild was added.

@@ -8,6 +8,7 @@ import {
   makeContinueAsNewFunc,
   proxyActivities,
   setHandler,
+  TimeoutFailure,
   workflowInfo,
 } from '@temporalio/workflow';
 import type { DurableJobRef } from '../../../../../packages/contracts/temporal';
@@ -31,9 +32,13 @@ const writes = proxyActivities<Writes>({
   startToCloseTimeout: '10 minutes',
   retry: { ...retry, maximumAttempts: 20 },
 });
+// Used while cancelling, which must end even if no search worker ever starts. Starting one normally
+// takes up to about three minutes, and seven at worst with a backlog.
 const lastWrites = proxyActivities<Writes>({
   ...shared,
+  scheduleToStartTimeout: '10 minutes',
   startToCloseTimeout: '10 minutes',
+  scheduleToCloseTimeout: '30 minutes',
   retry: { ...retry, maximumAttempts: 3 },
 });
 // Success is saved beside the work, so no other worker has to start. Attention and cancellation
@@ -49,6 +54,13 @@ const PAGE = 500;
 const MAX_REJECTED = 500;
 const resume = defineSignal('search.resume');
 
+/** Activities keep only an error's type, so this never holds provider text. */
+function failureType({ cause }: ActivityFailure): string {
+  if (cause instanceof TimeoutFailure) return 'SearchStepTimedOut';
+  const type = (cause as { type?: string | null })?.type ?? '';
+  return /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(type) ? type : 'SearchStepFailed';
+}
+
 export interface SearchRebuildProgress {
   phase: 'check' | 'documents' | 'stale' | 'done';
   cursor?: string;
@@ -57,6 +69,8 @@ export interface SearchRebuildProgress {
   rejected: string[];
   count: number;
   removed: number;
+  /** Why it is waiting for a person. Kept until someone resumes it, so that cancelling keeps it too. */
+  stopped?: Pick<SearchRebuildCounts, 'stoppedBy' | 'staleCount'>;
 }
 export interface SearchRebuildInput {
   ref: DurableJobRef;
@@ -83,6 +97,7 @@ export async function SearchRebuild(input: SearchRebuildInput): Promise<void> {
     count: state.count,
     removedCount: state.removed,
     rejectedCount: state.rejected.length,
+    ...state.stopped,
   });
   const waitForResume = async () => {
     await waitForAttentionResume(
@@ -95,6 +110,7 @@ export async function SearchRebuild(input: SearchRebuildInput): Promise<void> {
         })
     );
     resumed = false;
+    state.stopped = undefined;
     state.pending.push(...state.rejected.splice(0));
   };
   const writePending = async ({ reconcileSearchDocuments }: Writes) => {
@@ -105,17 +121,22 @@ export async function SearchRebuild(input: SearchRebuildInput): Promise<void> {
     state.rejected.push(...result.rejected);
   };
   const step = async () => {
-    if (state.pending.length) await writePending(writes);
-    else if (state.phase === 'check') {
-      // Prove the index is readable and the removals are plausible before writing anything.
-      await lists.listStaleSearchRecords(ref);
-      state.phase = 'documents';
-    } else {
-      const page =
-        state.phase === 'documents'
-          ? await lists.listSearchDocuments(ref, state.cursor)
-          : await lists.listStaleSearchRecords(ref, state.cursor);
-      state.pending = page.ids;
+    if (state.pending.length) {
+      await writePending(writes);
+      return;
+    }
+    const page =
+      state.phase === 'documents'
+        ? await lists.listSearchDocuments(ref, state.cursor)
+        : await lists.listStaleSearchRecords(ref, state.cursor);
+    if (page.needsApproval !== undefined)
+      state.stopped = { stoppedBy: 'SearchRemovalNeedsApproval', staleCount: page.needsApproval };
+    // This first listing proves the index is readable and the removals are plausible before
+    // anything is written. Its IDs are listed again at the end.
+    else if (state.phase === 'check') state.phase = 'documents';
+    else {
+      // A rejected document has a failure row, which the stale listing includes. It waits already.
+      state.pending = page.ids.filter((id) => !state.rejected.includes(id));
       state.cursor = page.cursor;
       if (!page.cursor) state.phase = state.phase === 'documents' ? 'stale' : 'done';
     }
@@ -123,7 +144,6 @@ export async function SearchRebuild(input: SearchRebuildInput): Promise<void> {
   const run = async () => {
     if (input.attention) await waitForResume();
     for (let steps = 1; ; steps++) {
-      let attention = false;
       if (state.pending.length || state.phase !== 'done') {
         try {
           await step();
@@ -133,15 +153,17 @@ export async function SearchRebuild(input: SearchRebuildInput): Promise<void> {
             await finishOn('urm-search')(ref, 'superseded', counts());
             return;
           }
-          attention = true;
+          state.stopped = { stoppedBy: failureType(error) };
         }
       }
       const finished = !state.pending.length && state.phase === 'done';
-      if (finished && !state.rejected.length && !attention) {
+      if (finished && !state.rejected.length && !state.stopped) {
         await finishOn('urm-search')(ref, 'succeeded', counts());
         return;
       }
-      if (attention || state.rejected.length >= MAX_REJECTED || (finished && state.rejected.length)) {
+      if (state.rejected.length >= MAX_REJECTED || (finished && state.rejected.length))
+        state.stopped ??= { stoppedBy: 'SearchRecordRejected' };
+      if (state.stopped) {
         if (!(await finishOn('urm-controls')(ref, 'needs_attention', counts()))) return;
         await waitForResume();
       }

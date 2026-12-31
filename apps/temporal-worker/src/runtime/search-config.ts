@@ -2,6 +2,16 @@ import { readFileSync, statSync } from 'node:fs';
 import target from '../../../../packages/contracts/staging-search.json';
 import type { SearchConfig } from '../activities/search';
 
+/**
+ * Each production index and its collection. They have the same name, as in the search kit's
+ * `.env.urm-app` files. A swapped pair would fill an index with another collection's records.
+ */
+const production = {
+  projectId: 'urm-app',
+  appId: '8OY07SOBO5',
+  collections: ['users', 'speakers', 'sermons', 'images', 'lists'],
+};
+
 type PrivateSearchConfig = SearchConfig & { writeKey: string; recordPolicy?: string };
 
 /** Never derive provider credentials or targets from generic ALGOLIA_* environment values. */
@@ -17,6 +27,21 @@ export function validateSearchConfigurations(value: unknown, projectId: string):
       /REQUIRED|PLACEHOLDER/.test(config.writeKey)
     )
       throw new Error('Invalid project-scoped search configuration');
+  }
+  if (projectId === production.projectId) {
+    const exact = production.collections.every((name) => {
+      const config = configurations[`${name}-index`];
+      return (
+        config?.appId === production.appId &&
+        config.indexName === name &&
+        config.collectionPath === name &&
+        !config.altObjectId &&
+        !config.transformFunction &&
+        !config.recordPolicy
+      );
+    });
+    if (!exact || Object.keys(configurations).length !== production.collections.length)
+      throw new Error('Production search configuration differs from the reviewed indexes and collections');
   }
   if (projectId === target.projectId) {
     if (

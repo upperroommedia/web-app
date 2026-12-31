@@ -1164,7 +1164,7 @@ describe('publishing entity outcomes', () => {
     ['series.publish', { seriesId: 's', processed: 0 }],
     ['search.backfill', { count: 4033, removedCount: 19, rejectedCount: 0 }],
     ['search.backfill', { count: 1, removedCount: 0, rejectedCount: 0, status: 'unconfirmed_writes' }],
-    ['search.backfill', { staleCount: 900 }],
+    ['search.backfill', { staleCount: 900, stoppedBy: 'SearchRemovalNeedsApproval' }],
   ] as const)('records the completed entity step and %s result', async (kind, result) => {
     const store = await forKind(kind);
     await store.project(ref, { result });
@@ -1186,6 +1186,8 @@ describe('publishing entity outcomes', () => {
     ['series.membership', { processed: { raw: 'private' } }],
     ['series.publish', { rawResponse: 'private' }],
     ['search.backfill', { removedCount: -1 }],
+    ['search.backfill', { stoppedBy: 'a provider message' }],
+    ['search.sync', { stoppedBy: 'SearchRecordRejected' }],
     ['search.sync', { removedCount: 1 }],
   ] as const)('rejects unexpected or malformed %s results', async (kind, result) => {
     const store = await forKind(kind);

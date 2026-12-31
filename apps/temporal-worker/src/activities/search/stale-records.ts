@@ -52,6 +52,10 @@ export async function findStaleRecords(
   return { indexed, stale: stale.sort() };
 }
 
-/** More removals than this suggests a wrong target or an unreadable source, so a person decides. */
+/**
+ * More removals than this suggests a wrong target or an unreadable source, so a person decides.
+ * 50 records or 5 percent, whichever is more, but never more than a fifth of the index: a small
+ * index must not be emptied just because it is small.
+ */
 export const removalLimit = (indexed: number, approved?: number) =>
-  approved ?? Math.max(50, Math.floor(indexed * 0.05));
+  approved ?? Math.min(Math.max(50, Math.floor(indexed / 20)), Math.floor(indexed / 5));

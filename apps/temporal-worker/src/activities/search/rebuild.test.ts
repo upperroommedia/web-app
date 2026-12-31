@@ -167,27 +167,28 @@ test('a document deleted after a crashed attempt is removed when the same IDs ar
   expect(await f.activities.listSearchDocuments(ref)).toEqual({ ids: [] });
 });
 test('finds and removes records whose document no longer exists', async () => {
-  const f = fixture({ a: 'A', b: 'B' }, ['a', 'b', 'ghost', 'bad/id', '__reserved__']);
+  const f = fixture({ a: 'A', b: 'B' }, ['a', 'b', 'ghost', 'bad/id', '__reserved__'], {}, { maxRemovals: 3 });
   const { ids } = await f.activities.listStaleSearchRecords(ref);
   expect(ids).toEqual(['__reserved__', 'bad/id', 'ghost']);
   expect(await f.activities.reconcileSearchDocuments(ref, ids)).toEqual({ present: 0, absent: 3, rejected: [] });
   expect([...f.index.keys()]).toEqual(['a', 'b']);
 });
 test('a record recreated after the stale listing is written, not removed', async () => {
-  const f = fixture({ a: 'A' }, ['a', 'ghost']);
+  const f = fixture({ a: 'A' }, ['a', 'ghost'], {}, { maxRemovals: 1 });
   const { ids } = await f.activities.listStaleSearchRecords(ref);
   f.docs.set('ghost', { title: 'Back', version: 9 });
   expect(await f.activities.reconcileSearchDocuments(ref, ids)).toMatchObject({ present: 1, absent: 0 });
   expect(f.index.get('ghost')).toMatchObject({ title: 'Back' });
 });
-test('stops before removing an implausible number of records', async () => {
-  const ghosts = Array.from({ length: 51 }, (_, i) => `ghost${i}`);
-  const f = fixture({ a: 'A' }, ['a', ...ghosts]);
-  await expect(f.activities.listStaleSearchRecords(ref)).rejects.toMatchObject({
-    type: 'SearchRemovalNeedsApproval',
-    nonRetryable: true,
-  });
-  expect(f.deps.project).toHaveBeenCalledWith(ref, { result: { staleCount: 51 } });
+test.each([
+  ['more than the limit', 500, 51],
+  ['a large share of a small index', 9, 3],
+  ['every record of a small index', 0, 50],
+])('asks for approval instead of listing %s', async (_name, present, stale) => {
+  const documents = Object.fromEntries(Array.from({ length: present }, (_, i) => [`d${i}`, 'x']));
+  const ghosts = Array.from({ length: stale }, (_, i) => `ghost${i}`);
+  const f = fixture(documents, [...Object.keys(documents), ...ghosts]);
+  expect(await f.activities.listStaleSearchRecords(ref)).toEqual({ ids: [], needsApproval: stale });
   expect(f.session.write).not.toHaveBeenCalled();
 });
 test('an approved removal count is honoured, and long lists are paged', async () => {
@@ -266,8 +267,11 @@ test('an unconfirmed page keeps its failure rows', async () => {
   await expect(f.activities.reconcileSearchDocuments(ref, ['a'])).rejects.toBeDefined();
   expect(f.failures.size).toBe(1);
 });
-test('the default removal limit is 50 records or 5 percent', () => {
-  expect([removalLimit(0), removalLimit(1000), removalLimit(4048), removalLimit(4048, 0)]).toEqual([50, 50, 202, 0]);
+test('the default removal limit is 50 records or 5 percent, and never more than a fifth of the index', () => {
+  expect([0, 4, 5, 50, 249, 250, 1000, 4048].map((indexed) => removalLimit(indexed))).toEqual([
+    0, 0, 1, 10, 49, 50, 50, 202,
+  ]);
+  expect([removalLimit(4048, 0), removalLimit(10, 10)]).toEqual([0, 10]);
 });
 test('the private staging users index is neither read nor written', async () => {
   const f = fixture({ a: 'A' }, ['a'], { recordPolicy: 'empty-private' });
@@ -302,7 +306,12 @@ test('finishing records the counts and reports whether the job was still live', 
   expect(f.deps.project).toHaveBeenLastCalledWith(ref, { state: 'succeeded', actions: [], result: counts });
   f.deps.project.mockRejectedValueOnce(Object.assign(new Error('replaced'), { code: 'STALE_GENERATION' }));
   expect(await finishSearchRebuild(ref, 'needs_attention', counts)).toBe(false);
-  expect(f.deps.project).toHaveBeenLastCalledWith(ref, { state: 'superseded', actions: [] });
+  expect(f.deps.project).toHaveBeenLastCalledWith(ref, { state: 'superseded', actions: [], result: counts });
+  // Replaced and already finished: there is nothing left to save, so it must not be retried.
+  f.deps.project
+    .mockRejectedValueOnce(Object.assign(new Error('replaced'), { code: 'STALE_GENERATION' }))
+    .mockRejectedValueOnce(Object.assign(new Error('finished'), { code: 'TERMINAL_JOB' }));
+  expect(await finishSearchRebuild(ref, 'cancelled', counts)).toBe(false);
   f.deps.project.mockRejectedValueOnce(Object.assign(new Error('finished'), { code: 'TERMINAL_JOB' }));
   expect(await finishSearchRebuild(ref, 'cancelled', counts)).toBe(false);
 });

@@ -97,11 +97,12 @@ test('without --apply it only reports, including how many records would be remov
     staleRecords: 1,
     staleExamples: ['ghost'],
     failedDocuments: 1,
-    removalLimit: 50,
-    blocker: null,
+    removalLimit: 0,
+    blocker: 'SEARCH_REBUILD_REMOVALS_NEED_APPROVAL',
   });
   assert.deepEqual([...w.data], before);
   assert.doesNotMatch(JSON.stringify(report), /CANARY/);
+  assert.equal((await w.run({ maxRemovals: 1 })).blocker, null);
 });
 test('--apply admits exactly one SearchRebuild job, and a second one is refused until it ends', async () => {
   const w = world();

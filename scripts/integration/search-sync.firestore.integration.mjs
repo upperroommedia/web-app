@@ -123,7 +123,7 @@ test('operator rebuild: the real job store accepts the job once, and the dry run
   await sermon.set({ title: 'A' });
   index.set('a', {}).set('ghost', {});
   const run = (apply) => {
-    const options = { projectId, instanceId: 'sermons-index', apply };
+    const options = { projectId, instanceId: 'sermons-index', maxRemovals: 1, apply };
     const config = { ...base, appId: 'app-rebuild', writeKey: 'none' };
     return runRebuild(options, createRebuild(db, options, config, modules, { workerHasRebuild: () => true }));
   };

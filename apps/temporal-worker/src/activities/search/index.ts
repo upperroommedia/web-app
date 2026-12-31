@@ -45,6 +45,10 @@ export interface SearchRebuildCounts {
   count: number;
   removedCount: number;
   rejectedCount: number;
+  /** Why it last stopped for a person: an error type, never a provider message. */
+  stoppedBy?: string;
+  /** How many records would have been removed, if that is why it stopped. */
+  staleCount?: number;
   /** Set when a cancelled rebuild could not confirm its last page. */
   status?: 'unconfirmed_writes';
 }

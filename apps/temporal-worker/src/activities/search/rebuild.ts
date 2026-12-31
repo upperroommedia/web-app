@@ -28,6 +28,8 @@ export interface SearchIdPage {
   ids: string[];
   /** Absent once there is nothing more to list. */
   cursor?: string;
+  /** Set, with no IDs, when this many removals are more than allowed without approval. */
+  needsApproval?: number;
 }
 export interface SearchRebuildActivities {
   listSearchDocuments(ref: DurableJobRef, cursor?: string): Promise<SearchIdPage>;
@@ -98,13 +100,8 @@ export function createSearchRebuildActivities(
       if (config.recordPolicy === 'empty-private') return { ids: [] };
       return withProvider(config, async (session) => {
         const { indexed, stale } = await findStaleRecords(deps.firestore, config, session.client, session.check);
-        if (cursor === undefined && stale.length > removalLimit(indexed, maxRemovals)) {
-          await deps.project(ref, { result: { staleCount: stale.length } });
-          throw ApplicationFailure.nonRetryable(
-            'More search records would be removed than allowed',
-            'SearchRemovalNeedsApproval'
-          );
-        }
+        if (cursor === undefined && stale.length > removalLimit(indexed, maxRemovals))
+          return { ids: [], needsApproval: stale.length };
         // A failed document can be missing from both sides, and then only its row still names it.
         const ids = [...new Set([...stale, ...(await listFailures(deps.firestore, instanceId))])].sort();
         const remaining = cursor === undefined ? ids : ids.filter((id) => id > cursor);
