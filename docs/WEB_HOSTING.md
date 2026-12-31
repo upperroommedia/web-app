@@ -22,6 +22,34 @@ original source. The Latin font subset loads first. Other scripts keep the
 original variable font. Sentry error capture starts immediately and the
 masked replay recorder starts on interaction or after five seconds.
 
+## Artwork delivery
+
+Covers, thumbnails and avatars load files that already exist. They never call
+an image-resizing function.
+
+- **Public artwork** (originals under `speaker-images/`) has four WebP copies at
+  `image-variants/v1/{imageId}/{dateAddedMillis}/{width}.webp` in the images
+  bucket. The upload function and the Subsplash image import write them.
+- **Private uploads** (`durable-image-sources/`) get no public copy. Signed-in
+  users see the preview stored at `images/{id}/previews/card`.
+- **If a copy is missing**, the browser shows the original file and remembers the
+  miss for an hour.
+
+Copies are cached for 30 days and never change: a replaced image gets a new
+`dateAddedMillis` and so a new URL. **Deleting an image deletes its copies, but a
+browser or shared cache that already holds one can show it for up to 30 days.**
+If you delete an image by hand, also delete its whole `image-variants/v1/{imageId}/`
+folder. Some covers have copies under more than one date.
+
+Fill in missing copies with the batch. It is a dry run unless `--apply` repeats
+the project ID. It only adds files under `image-variants/v1/`, and it can be
+stopped and rerun safely. Run `pnpm run build:packages` first.
+
+```sh
+pnpm run batch:image-variants --project urm-app --out /tmp/image-variants
+pnpm run batch:image-variants --project urm-app --out /tmp/image-variants --apply urm-app
+```
+
 ## Development and verification
 
 Run `pnpm dev` from the repository root. The frontend listens on port 3000. The local proxy uses the Functions emulator. Existing `NEXT_PUBLIC_*` configuration names are retained for shared Firebase code. The Vite configuration compiles only explicitly listed values.
