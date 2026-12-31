@@ -1,8 +1,7 @@
-import Skeleton from '@mui/material/Skeleton';
 import { subscribeVisibleIds } from '../utils/subscribeVisibleIds';
 import { rememberPage, previewPage } from '../utils/browsePreview';
 import { phase, milestone } from '../utils/pageTiming';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { useHits, useInstantSearch } from 'react-instantsearch';
 import List from '@mui/material/List';
 import Button from '@mui/material/Button';
@@ -62,29 +61,23 @@ export const sermonListSx = {
   py: { xs: 0.5, sm: 1 },
 };
 
+export const SermonsHeading = ({ children }: { children: ReactNode }) => (
+  <Typography
+    variant="subtitle1"
+    sx={{ px: { xs: 1, sm: 1.5 }, fontSize: { xs: '0.65rem', sm: '0.8rem' }, color: 'text.secondary' }}
+  >
+    {children}
+  </Typography>
+);
+
+// Recent labels fill the same card layout, so nothing moves when the rows arrive.
 export const SermonRowsLoading = ({ hidden, browse = true }: { hidden?: string[]; browse?: boolean }) => {
   const { user } = useAuth();
   const labels = browse ? previewPage(user, 'sermons', hidden) : [];
-  if (labels.length)
-    return (
-      <Box component="li" aria-busy="true" sx={{ listStyle: 'none' }}>
-        <Typography variant="caption" color="text.secondary">
-          Refreshing sermons…
-        </Typography>
-        {labels.map(({ id, label }) => (
-          <Box key={id} sx={{ display: 'flex', alignItems: 'center', gap: 2, py: 1 }}>
-            <Skeleton variant="rounded" width={70} height={70} sx={{ flexShrink: 0 }} />
-            <Typography noWrap fontWeight={600}>
-              {label}
-            </Typography>
-          </Box>
-        ))}
-      </Box>
-    );
   return (
     <Box component="li" aria-label="Loading sermons" sx={{ listStyle: 'none' }}>
-      {Array.from({ length: 8 }, (_, index) => (
-        <SermonListCardSkeloten key={index} />
+      {Array.from({ length: labels.length || 8 }, (_, index) => (
+        <SermonListCardSkeloten key={index} title={labels[index]?.label} />
       ))}
     </Box>
   );
@@ -200,9 +193,11 @@ const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAd
 
 interface SearchResultSermonListProps extends BoxProps {
   hiddenSermonIds?: string[];
+  /** Changes when a replaced search key makes the displayed results older than the client. */
+  refreshKey?: number;
 }
 
-const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResultSermonListProps) => {
+const SearchResultSermonList = ({ hiddenSermonIds = [], refreshKey = 0, ...props }: SearchResultSermonListProps) => {
   const { hits } = useHits();
   const { status, results, indexUiState, refresh } = useInstantSearch({ catchError: true });
   const { currentSermonId, setCurrentSermon } = useAudioPlayer();
@@ -352,6 +347,39 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
     }
   }, [hasSettledResults, failed, ready, displayRows.length]);
 
+  useEffect(() => {
+    if (refreshKey) refresh();
+  }, [refreshKey, refresh]);
+
+  // Rechecking is not a reason to remove what was already confirmed. A phone
+  // drops its Firestore stream in the background, so every resume passes
+  // through an unconfirmed state. Keep the last confirmed page for this exact
+  // viewer until a newer page is confirmed. Failures and access changes do not
+  // reach this path: they clear their rows below or unmount the list.
+  const viewer = JSON.stringify([userUid, user?.role]);
+  const view = JSON.stringify([searchText ?? '', refinementList ?? {}, indexUiState.page ?? 1]);
+  const count = sermonResultCount(
+    results.nbHits,
+    hits.length,
+    displayRows.length,
+    visiblePendingSermons.filter(({ id }) => !visibleHitIds.includes(id)).length
+  );
+  const confirmed = useRef<{ viewer: string; view: string; rows: typeof displayRows; count: string } | null>(null);
+  useEffect(() => {
+    if (failed) confirmed.current = null;
+    else if (ready) confirmed.current = { viewer, view, rows: displayRows, count };
+  }, [failed, ready, viewer, view, displayRows, count]);
+  const kept = !ready && !failed && confirmed.current?.viewer === viewer ? confirmed.current : null;
+  const rows = kept
+    ? kept.rows.flatMap((row) => {
+        const { id } = row.sermon;
+        if (hiddenSermonIdSet.has(id)) return [];
+        if (!resolvedLiveSermonIds.has(id)) return [row];
+        const live = liveSermonsById[id];
+        return live ? [{ ...row, sermon: live }] : [];
+      })
+    : displayRows;
+
   const browse =
     showPendingOverlay && !searchText && !Object.values(refinementList ?? {}).some((values) => values.length);
   useEffect(() => {
@@ -363,20 +391,12 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
         displayRows.map(({ sermon }) => ({ id: sermon.id, label: sermon.title }))
       );
   }, [user, failed, ready, browse, hasSettledResults, displayRows]);
-  const extraRows = visiblePendingSermons.filter(({ id }) => !visibleHitIds.includes(id)).length;
   return (
     <Box display="flex" flexDirection="column" justifyContent="start" flex={3} overflow="hidden" {...props}>
-      <Typography
-        variant="subtitle1"
-        sx={{ px: { xs: 1, sm: 1.5 }, fontSize: { xs: '0.65rem', sm: '0.8rem' }, color: 'text.secondary' }}
-      >
-        {failed
-          ? 'Search incomplete'
-          : !ready
-          ? 'Loading...'
-          : sermonResultCount(results.nbHits, hits.length, displayRows.length, extraRows)}
-      </Typography>
-      <List aria-busy={waiting} sx={sermonListSx}>
+      <SermonsHeading>
+        {failed ? 'Search incomplete' : ready ? count : kept?.view === view ? kept.count : 'Loading...'}
+      </SermonsHeading>
+      <List aria-busy={waiting || Boolean(kept)} sx={sermonListSx}>
         {status === 'error' && (
           <Box component="li" role="alert" sx={{ listStyle: 'none', px: 1 }}>
             Search results couldn’t load.{' '}
@@ -396,10 +416,10 @@ const SearchResultSermonList = ({ hiddenSermonIds = [], ...props }: SearchResult
           </Typography>
         )}
         {jobsFailed && <Typography color="error.main">Recent activity could not be refreshed.</Typography>}
-        {waiting ? (
+        {waiting && !kept ? (
           <SermonRowsLoading hidden={hiddenSermonIds} browse={browse && !failed} />
         ) : (
-          displayRows.map(({ sermon, enableProcessingProgress }) => (
+          rows.map(({ sermon, enableProcessingProgress }) => (
             <SermonListCard
               key={sermon.id}
               sermon={sermon}

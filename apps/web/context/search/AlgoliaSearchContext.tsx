@@ -25,6 +25,8 @@ type AlgoliaSearchContextValue = {
   sharedSearchClient: SearchClient | null;
   loading: boolean;
   error: string | null;
+  /** The server refused this account; content it could read before must not stay visible. */
+  accessDenied: boolean;
   clearCache: () => Promise<void>;
   sermonSearchRevision: number;
   invalidateSermonSearch: () => Promise<void>;
@@ -65,6 +67,16 @@ const getCallableErrorCode = (error: unknown): string | null => {
   return typeof code === 'string' ? code : null;
 };
 
+// A network failure keeps the previous answer. These codes withdraw access.
+const isAccessDenied = (error: unknown) =>
+  [
+    'functions/permission-denied',
+    'functions/unauthenticated',
+    'auth/user-token-expired',
+    'auth/invalid-user-token',
+    'auth/user-disabled',
+  ].includes(getCallableErrorCode(error) ?? '');
+
 export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode }) => {
   const { user } = useAuth();
   const appId = browserAlgoliaAppId;
@@ -77,6 +89,7 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(!isEmulatorMode && !appId ? browserSearchUnavailableMessage : null);
+  const [accessDenied, setAccessDenied] = useState(false);
   const [sermonSearchRevision, setSermonSearchRevision] = useState(0);
   const [consumers, setConsumers] = useState(0);
   const requested = consumers > 0;
@@ -110,6 +123,7 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
     let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     if (!requested || isEmulatorMode || !appId || externalSearchDisabled || !allowed || !ownerUid) {
       setCredentials(null);
+      setAccessDenied(false);
       setLoading(false);
       setError(!isEmulatorMode && (!appId || externalSearchDisabled) ? browserSearchUnavailableMessage : null);
       return;
@@ -174,6 +188,7 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
             if (authorization.current === result) authorization.current = null;
           }, result.expiresAt - Date.now());
         }
+        setAccessDenied(false);
         phase('search_key');
         const module = await vendor;
         if (cancelled) return;
@@ -206,6 +221,7 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
           clearTimeout(expiryTimer.current);
           authorization.current = null;
           setCredentials(null);
+          if (isAccessDenied(error)) setAccessDenied(true);
           setError(error instanceof Error ? error.message : 'Failed to initialize Algolia search.');
           schedule(30_000);
         }
@@ -284,11 +300,13 @@ export const AlgoliaSearchProvider = ({ children }: { children: React.ReactNode 
       loading:
         !searchClient && (loading || (!requested && !!appId && !externalSearchDisabled && !isEmulatorMode && allowed)),
       error,
+      accessDenied,
       clearCache,
       sermonSearchRevision,
       invalidateSermonSearch,
     }),
     [
+      accessDenied,
       appId,
       clearCache,
       error,

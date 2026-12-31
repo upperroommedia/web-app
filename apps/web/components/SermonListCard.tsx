@@ -51,6 +51,7 @@ import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
 import { jobStateLabel, stoppedRepairMessage } from '../utils/durableJobPresentation';
 import { publicationStatus, publishingJob, sermonDeletionStatus } from '../utils/sermonActivity';
 import { getSermonProcessing } from '../utils/sermonProcessing';
+import { sermonCardSize } from '../utils/sermonCardSize';
 
 const ManagePublishingPopup = deferred(() => import('./ManagePublishingPopup'));
 
@@ -233,11 +234,12 @@ const SermonListCard: FunctionComponent<Props> = ({
   const isSubsplashComplete = subsplashTotal > 0 && subsplashUploaded === subsplashTotal;
   const isCurrentlyPlaying = audioPlayerCurrentSermonId === currentSermon.id && playing;
   const jobEntity = useMemo(() => ({ type: 'sermon' as const, id: currentSermon.id }), [currentSermon.id]);
-  const {
-    job: latestJob,
-    jobs,
-    stale: jobStateStale,
-  } = useEntityJobSummary(jobEntity, currentSermon.activeDurableJobs);
+  const { job: latestJob, jobs, stale, rechecking } = useEntityJobSummary(jobEntity, currentSermon.activeDurableJobs);
+  // A known status stays while the connection is re-established. If that takes
+  // too long or fails, it is shown as unconfirmed again.
+  const jobStateStale = stale && !rechecking;
+  const [statusConfirmed, setStatusConfirmed] = useState(false);
+  if (!stale && !statusConfirmed) setStatusConfirmed(true);
   const {
     pending: isPending,
     processing: isProcessing,
@@ -449,15 +451,23 @@ const SermonListCard: FunctionComponent<Props> = ({
       ? publicationStatus(currentSermon, publishingJob(jobs, currentSermon), jobStateStale)
       : undefined);
   const publicationLine = publication && (
-    <Box role="status" aria-live="polite" sx={{ minWidth: 0, width: '100%' }}>
+    <Box role="status" aria-live="polite" sx={{ position: 'relative', minWidth: 0, width: '100%' }}>
       <Typography
         component="div"
         title={publication.detail}
+        noWrap={isMobile}
         sx={{
           fontSize: isMobile ? '0.72rem' : '0.81rem',
           fontWeight: 600,
           lineHeight: 1.35,
           color: publication.warning ? 'warning.main' : 'text.secondary',
+          // Nothing is known on a first load. Its answer usually takes a moment, so
+          // fill the reserved line once instead of flashing a placeholder first.
+          ...(jobStateStale &&
+            !statusConfirmed && {
+              animation: 'publication-pending 1ms 1s both',
+              '@keyframes publication-pending': { from: { opacity: 0 }, to: { opacity: 1 } },
+            }),
         }}
       >
         {publication.label}
@@ -466,7 +476,10 @@ const SermonListCard: FunctionComponent<Props> = ({
           : ''}
       </Typography>
       {publication.busy && (
-        <LinearProgress aria-label={publication.label} sx={{ height: 2, borderRadius: 1, mt: 0.5 }} />
+        <LinearProgress
+          aria-label={publication.label}
+          sx={{ height: 2, borderRadius: 1, position: 'absolute', left: 0, right: 0, bottom: -3 }}
+        />
       )}
     </Box>
   );
@@ -486,7 +499,10 @@ const SermonListCard: FunctionComponent<Props> = ({
       }}
     />
   );
-  const imageSize = isDesktop ? 150 : isTablet ? 90 : 70;
+  const { image: imageSize, height: cardHeight } = sermonCardSize(
+    isDesktop ? 'desktop' : isTablet ? 'tablet' : 'phone',
+    canPublish
+  );
   const sermonImage = currentSermon.images?.find((image) => image.type === 'square');
   const seriesImage =
     series?.images?.find((img) => img.type === 'wide') ||
@@ -828,11 +844,12 @@ const SermonListCard: FunctionComponent<Props> = ({
           overflow: 'hidden',
           mb: { xs: 1, sm: 1.5 },
           height: isMobile ? 'auto' : imageSize,
-          minHeight: imageSize,
+          minHeight: cardHeight,
           width: '100%',
           position: 'relative',
           contentVisibility: 'auto',
-          containIntrinsicSize: 'auto ' + imageSize + 'px',
+          // Excludes the card's 1px borders.
+          containIntrinsicSize: 'auto ' + (cardHeight - 2) + 'px',
           '&::before': {
             content: '""',
             position: 'absolute',
@@ -919,7 +936,15 @@ const SermonListCard: FunctionComponent<Props> = ({
               </Box>
 
               <Box
-                sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 0.5, minWidth: 0 }}
+                sx={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 0.5,
+                  minWidth: 0,
+                  // The series tag arrives after the row; keep its height out of the layout.
+                  height: 14,
+                }}
               >
                 <Typography
                   color="text.secondary"
@@ -989,7 +1014,8 @@ const SermonListCard: FunctionComponent<Props> = ({
                 ) : null}
               </Box>
               {processingBar}
-              {publicationLine}
+              {publicationLine ||
+                (canPublish && !processingBar && <Box aria-hidden="true" sx={{ height: '0.972rem', flexShrink: 0 }} />)}
             </Box>
           ) : (
             <Box
