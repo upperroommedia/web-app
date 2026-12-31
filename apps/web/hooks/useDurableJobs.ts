@@ -19,9 +19,9 @@ import firestore, {
 import firebase from '../firebase/firebase';
 import useAuth from '../context/user/UserContext';
 import { ACTIVITY_PAGE_SIZE, buildJobPage, compareJobCreationDescending, type JobPageCursor } from '../utils/jobPaging';
-import { jobRegistry, type JobSnapshot, type JobSource } from '../context/jobs/jobRegistry';
+import { combineFreshness, jobRegistry, type JobSnapshot, type JobSource } from '../context/jobs/jobRegistry';
 
-const EMPTY: JobSnapshot = { jobs: [], loading: false, stale: true, error: null };
+const EMPTY: JobSnapshot = { jobs: [], loading: false, stale: true, rechecking: false, error: null };
 const JOB_COLLECTION = 'durableJobs';
 const ACTIVE_STATES = [
   'awaiting_source',
@@ -185,8 +185,7 @@ export function useVisibleJobs(activeOnly = false, attentionOnly = false): JobSn
   return {
     jobs,
     loading: actorJobs.loading || (observesSubject && subjectJobs.loading),
-    stale: actorJobs.stale || (observesSubject && subjectJobs.stale),
-    error: actorJobs.error ?? subjectJobs.error,
+    ...combineFreshness(actorJobs, ...(observesSubject ? [subjectJobs] : [])),
   };
 }
 /** Activity pages retain only one bounded live window, never an accumulated collection. */
@@ -209,8 +208,7 @@ export function useVisibleJobPage(filter: 'all' | 'active' | 'attention', cursor
   return {
     ...page,
     loading: actorJobs.loading || (observesSubject && subjectJobs.loading),
-    stale: actorJobs.stale || (observesSubject && subjectJobs.stale),
-    error: actorJobs.error ?? subjectJobs.error,
+    ...combineFreshness(actorJobs, ...(observesSubject ? [subjectJobs] : [])),
   };
 }
 export function useEntityJobs(
@@ -228,8 +226,7 @@ export function useEntityJobs(
   return {
     jobs,
     loading: recent.loading || (ids.length > 0 && active.loading),
-    stale: recent.stale || (ids.length > 0 && active.stale),
-    error: recent.error ?? active.error,
+    ...combineFreshness(recent, ...(ids.length > 0 ? [active] : [])),
   };
 }
 export function useDurableJob(jobId?: string) {
@@ -250,8 +247,7 @@ export function useEntityJobSummary(entity: DurableEntityRef, activeRefs?: Recor
     .sort(compareJobCreationDescending);
   return {
     ...status,
-    stale: status.stale || (ids.length > 0 && outsideWindow.stale),
-    error: status.error ?? outsideWindow.error,
+    ...combineFreshness(status, ...(ids.length > 0 ? [outsideWindow] : [])),
     jobs: entityJobs,
     job: entityJobs.find((job) => !isDurableJobTerminal(job.state)) ?? entityJobs[0],
   };

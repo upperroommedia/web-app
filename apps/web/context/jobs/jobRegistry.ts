@@ -4,11 +4,27 @@ export interface JobSnapshot {
   jobs: readonly DurableJob[];
   loading: boolean;
   stale: boolean;
+  /** Stale, but server-confirmed on this subscription moments ago. Display only: actions must use `stale`. */
+  rechecking: boolean;
   error: string | null;
 }
+/** Seconds of running, visible time before a known status is shown as unconfirmed. */
+export const RECHECK_SECONDS = 10;
+type Freshness = Pick<JobSnapshot, 'stale' | 'rechecking' | 'error'>;
+/** A combined view is only rechecking if every stale part of it is. */
+export function combineFreshness(...parts: Freshness[]): Freshness {
+  const error = parts.find((part) => part.error)?.error ?? null;
+  const unconfirmed = parts.filter((part) => part.stale);
+  return {
+    stale: unconfirmed.length > 0,
+    rechecking: !error && unconfirmed.length > 0 && unconfirmed.every((part) => part.rechecking),
+    error,
+  };
+}
+
 export type JobObserver = (jobs: DurableJob[], fromCache: boolean) => void;
 export type JobSource = (next: JobObserver, fail: (error: string) => void) => () => void;
-const INITIAL: JobSnapshot = { jobs: [], loading: true, stale: true, error: null };
+const INITIAL: JobSnapshot = { jobs: [], loading: true, stale: true, rechecking: false, error: null };
 
 /** One bounded transport subscription per scope, irrespective of mounted consumers. */
 export class JobRegistry {
@@ -19,6 +35,7 @@ export class JobRegistry {
       listeners: Set<() => void>;
       stop?: () => void;
       release?: ReturnType<typeof setTimeout>;
+      recheck?: ReturnType<typeof setInterval>;
       selections: Map<string, JobSnapshot>;
     }
   >();
@@ -53,6 +70,7 @@ export class JobRegistry {
       previous.jobs.every((candidate, index) => candidate === selected[index]) &&
       previous.loading === entry.snapshot.loading &&
       previous.stale === entry.snapshot.stale &&
+      previous.rechecking === entry.snapshot.rechecking &&
       previous.error === entry.snapshot.error
     )
       return previous;
@@ -88,17 +106,35 @@ export class JobRegistry {
             const next = preserveWindow ? match : job;
             return prior.revision >= next.revision ? prior : next;
           });
-          if (!fromCache) confirmed = true;
+          if (!fromCache) {
+            confirmed = true;
+            clearInterval(current.recheck);
+            current.recheck = undefined;
+          } else if (confirmed && !current.snapshot.stale) {
+            // Count ticks, not clock time: a phone suspends this page for minutes,
+            // then needs a moment after resuming to reconnect.
+            let remaining = RECHECK_SECONDS;
+            current.recheck = setInterval(() => {
+              if (globalThis.document?.visibilityState === 'hidden' || --remaining > 0) return;
+              clearInterval(current.recheck);
+              current.recheck = undefined;
+              current.snapshot = { ...current.snapshot, rechecking: false };
+              current.listeners.forEach((notify) => notify());
+            }, 1000);
+          }
           current.snapshot = {
             jobs,
             loading: false,
             stale: fromCache,
+            rechecking: current.recheck !== undefined,
             error: null,
           };
           current.listeners.forEach((notify) => notify());
         },
         (error) => {
-          current.snapshot = { ...current.snapshot, loading: false, stale: true, error };
+          clearInterval(current.recheck);
+          current.recheck = undefined;
+          current.snapshot = { ...current.snapshot, loading: false, stale: true, rechecking: false, error };
           current.listeners.forEach((notify) => notify());
         }
       );
@@ -110,6 +146,7 @@ export class JobRegistry {
         entry!.release = setTimeout(() => {
           if (entry!.listeners.size === 0) {
             entry!.stop?.();
+            clearInterval(entry!.recheck);
             this.entries.delete(key);
           }
         }, 0);
@@ -120,6 +157,7 @@ export class JobRegistry {
   clear(): void {
     this.entries.forEach((entry) => {
       if (entry.release) clearTimeout(entry.release);
+      clearInterval(entry.recheck);
       entry.stop?.();
       entry.snapshot = INITIAL;
       entry.selections.clear();

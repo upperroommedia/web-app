@@ -1,4 +1,4 @@
-import { JobRegistry, type JobObserver } from '../../context/jobs/jobRegistry';
+import { combineFreshness, JobRegistry, RECHECK_SECONDS, type JobObserver } from '../../context/jobs/jobRegistry';
 import type { DurableJob } from '@upperroom/contracts/temporal';
 import { sermonStatusType } from '../../types/SermonTypes';
 import { getSermonProcessing } from '../../utils/sermonProcessing';
@@ -123,5 +123,73 @@ describe('shared durable job observations', () => {
       false
     );
     expect(processing()).toMatchObject({ stopped: false, pending: true, label: 'Waiting for file' });
+  });
+
+  describe('rechecking a confirmed status', () => {
+    const open = () => {
+      const registry = new JobRegistry();
+      let next!: JobObserver;
+      let fail!: (error: string) => void;
+      registry.subscribe(
+        'mine',
+        (observer, onError) => {
+          next = observer;
+          fail = onError;
+          return () => undefined;
+        },
+        jest.fn()
+      );
+      return { state: () => registry.snapshot('mine'), next, fail };
+    };
+    afterEach(() => Reflect.deleteProperty(globalThis, 'document'));
+
+    it('is never claimed before the server has confirmed anything', () => {
+      const { state, next } = open();
+      next([job(1)], true);
+      expect(state()).toMatchObject({ stale: true, rechecking: false });
+    });
+    it('marks a dropped connection for a limited time, while actions still see it as stale', () => {
+      const { state, next } = open();
+      next([job(1)], false);
+      expect(state()).toMatchObject({ stale: false, rechecking: false });
+      next([job(1)], true);
+      expect(state()).toMatchObject({ stale: true, rechecking: true });
+      jest.advanceTimersByTime((RECHECK_SECONDS - 1) * 1000);
+      // Repeated cache snapshots do not extend the limit.
+      next([job(1)], true);
+      expect(state().rechecking).toBe(true);
+      jest.advanceTimersByTime(1000);
+      expect(state()).toMatchObject({ stale: true, rechecking: false });
+      next([job(2)], false);
+      expect(state()).toMatchObject({ stale: false, rechecking: false });
+    });
+    it('does not count time spent in the background', () => {
+      const document = { visibilityState: 'hidden' };
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: document });
+      const { state, next } = open();
+      next([job(1)], false);
+      next([job(1)], true);
+      jest.advanceTimersByTime(10 * 60_000);
+      expect(state().rechecking).toBe(true);
+      document.visibilityState = 'visible';
+      jest.advanceTimersByTime(RECHECK_SECONDS * 1000);
+      expect(state().rechecking).toBe(false);
+    });
+    it('ends at once when the check fails', () => {
+      const { state, next, fail } = open();
+      next([job(1)], false);
+      next([job(1)], true);
+      fail('permission-denied');
+      expect(state()).toMatchObject({ stale: true, rechecking: false, error: 'permission-denied' });
+    });
+    it('covers a combined status only when every unconfirmed part is rechecking', () => {
+      const confirmed = { stale: false, rechecking: false, error: null };
+      const rechecking = { stale: true, rechecking: true, error: null };
+      const unknown = { stale: true, rechecking: false, error: null };
+      expect(combineFreshness(confirmed, rechecking)).toEqual(rechecking);
+      expect(combineFreshness(rechecking, unknown)).toEqual(unknown);
+      expect(combineFreshness(rechecking, { ...unknown, error: 'denied' })).toEqual({ ...unknown, error: 'denied' });
+      expect(combineFreshness(confirmed, confirmed)).toEqual(confirmed);
+    });
   });
 });
