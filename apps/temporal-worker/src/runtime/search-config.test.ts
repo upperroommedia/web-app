@@ -43,6 +43,54 @@ test('validates exact staging private instance map and rejects production app, e
   expect(() => validateSearchConfigurations(missing, target.projectId)).toThrow();
   expect(() => validateSearchConfigurations({ ...valid(), unknown: {} }, target.projectId)).toThrow();
 });
+const productionTarget = { projectId: 'urm-app', appId: '8OY07SOBO5' };
+/** What the search kit deploys for production, plus a key. */
+const production = () =>
+  Object.fromEntries(
+    ['users', 'speakers', 'sermons', 'images', 'lists'].map((name) => {
+      const kit = '../../../../function-kits/firestore-algolia-search';
+      const file = readFileSync(resolve(__dirname, kit, `config-${name}-index/.env.urm-app`), 'utf8');
+      const env = Object.fromEntries(file.split('\n').map((line) => line.split(/=(.*)/s, 2)));
+      return [
+        `${name}-index`,
+        {
+          projectId: 'urm-app',
+          appId: env.ALGOLIA_APP_ID,
+          indexName: env.ALGOLIA_INDEX_NAME,
+          collectionPath: env.COLLECTION_PATH,
+          fields: env.FIELDS ?? '',
+          altObjectId: env.ALT_OBJECT_ID ?? '',
+          transformFunction: env.TRANSFORM_FUNCTION ?? '',
+          location: 'us-central1',
+          writeKey: `private-${name}`,
+        },
+      ];
+    })
+  );
+test('production accepts what the search kit deploys, and refuses a swapped or redirected index', () => {
+  expect(Object.keys(validateSearchConfigurations(production(), productionTarget.projectId))).toHaveLength(5);
+  for (const patch of [
+    { indexName: 'lists' },
+    { collectionPath: 'lists' },
+    { indexName: 'lists', collectionPath: 'lists' },
+    { appId: target.appId },
+    { altObjectId: 'slug' },
+    { transformFunction: 'anything' },
+    { recordPolicy: 'empty-private' },
+  ]) {
+    const configs = production();
+    Object.assign(configs['sermons-index'], patch);
+    expect(() => validateSearchConfigurations(configs, productionTarget.projectId)).toThrow('Production search');
+  }
+  const swapped = production();
+  [swapped['sermons-index'], swapped['lists-index']] = [swapped['lists-index'], swapped['sermons-index']];
+  expect(() => validateSearchConfigurations(swapped, productionTarget.projectId)).toThrow('Production search');
+  const missing = production();
+  delete missing['users-index'];
+  expect(() => validateSearchConfigurations(missing, productionTarget.projectId)).toThrow('Production search');
+  const extra = { ...production(), 'other-index': production()['users-index'] };
+  expect(() => validateSearchConfigurations(extra, productionTarget.projectId)).toThrow('Production search');
+});
 test('only search role requires private file and generic Algolia variables never substitute for it', () => {
   expect(loadSearchConfigurations(target.projectId, ['urm-images'], {})).toEqual({});
   expect(() =>

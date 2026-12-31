@@ -54,14 +54,17 @@ service firebase.storage {
     match /speaker-images/{filePath=**} {
       allow write: if canUpload() && legacyWritesAllowed('images');
     }
+    // Only folders the app shows or plays, and only by exact path: nothing here can be listed.
+    // Every other folder is private, so a new one is never public by accident.
     match /{topLevel}/{remaining=**} {
-      allow read: if !(topLevel in ['durable-upload-sources', 'durable-image-sources', 'speaker-request-images', '_providerSandbox']);
+      allow get: if topLevel in ['app-images', 'bundles', 'image-variants', 'intro-outro-sermons', 'intros', 'outros',
+        'processed-sermons', 'sermons', 'speaker-images', 'speakers', 'workflow-audio'];
     }
     match /speaker-request-images/{fileName} {
       allow create: if resource == null && request.auth != null && admissionOpen('accounts')
         && request.resource.size > 0 && request.resource.size <= 26214400
         && request.resource.contentType.matches('image/(jpeg|png|webp|gif|tiff)');
-      allow read: if request.auth != null;
+      allow get: if request.auth != null;
       allow update, delete: if false;
     }
   }

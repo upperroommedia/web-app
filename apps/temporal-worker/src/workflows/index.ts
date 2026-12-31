@@ -5,6 +5,7 @@ export { bundlesWorkflow } from './bundles';
 export { emailDeliveryWorkflow } from './email';
 export { ImageIngest, ImageDelete, ImageReceiptReconciliation } from './images';
 export { SearchDocument, SearchBackfill } from './search';
+export { SearchRebuild } from './search/rebuild';
 export { ProviderOrphanReview } from './provider-review';
 
 export { publishingEntityWorkflow, maintenanceWorkflow } from './publishing/entities';
