@@ -31,9 +31,19 @@ describe('listOnUpdate', () => {
   });
   it('avoids fanout for count and timestamp-only changes', async () => {
     await handler(
-      event({ name: 'Same', count: 1, updatedAtMillis: 1 }, { name: 'Same', count: 2, updatedAtMillis: 2 })
+      event(
+        { name: 'Same', count: 1, logicalCount: 1, updatedAtMillis: 1 },
+        { name: 'Same', count: 2, logicalCount: 2, updatedAtMillis: 2 }
+      )
     );
     expect(reconcileCurrentCanonicalMirrors).not.toHaveBeenCalled();
+  });
+  it('leaves logicalCount out of the memberships when another field changes', async () => {
+    await handler(event({ name: 'Old' }, { name: 'New' }));
+    const [, options] = jest.mocked(reconcileCurrentCanonicalMirrors).mock.calls[0];
+    expect(options.project({ name: 'New', logicalCount: 7 }, { name: 'Old', logicalCount: 3 })).toEqual({
+      name: 'New',
+    });
   });
   it('propagates a failed reconciliation so the event can retry', async () => {
     jest.mocked(reconcileCurrentCanonicalMirrors).mockRejectedValue(new Error('PAGE_FAILED'));
