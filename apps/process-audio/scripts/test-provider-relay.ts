@@ -63,6 +63,7 @@ const main = async (): Promise<void> => {
       headers: { 'x-provider-relay-token': 'shared-test-token' },
     });
     assert.equal(forbiddenTarget.status, 404);
+    assert.equal(forbiddenTarget.headers.get('x-provider-relay'), 'own-error');
     assert.equal(forwarded.length, 0);
 
     const forbiddenTokenSubpath = await fetch(`${base}/subsplash/accounts/v1/oauth/token/extra`, {
@@ -95,6 +96,7 @@ const main = async (): Promise<void> => {
       body: JSON.stringify({ title: 'Updated' }),
     });
     assert.equal(subsplash.status, 200);
+    assert.equal(subsplash.headers.get('x-provider-relay'), 'passed-on');
     assert.equal(forwarded[1].url, 'https://core.subsplash.com/media/v1/media-items/item-1?include=images');
     assert.equal(forwarded[1].method, 'PATCH');
     assert.equal(forwarded[1].headers.get('authorization'), 'Bearer provider-token');
@@ -158,6 +160,7 @@ const main = async (): Promise<void> => {
       headers: { 'x-provider-relay-token': 'shared-test-token' },
     });
     assert.equal(oversizedSubsplashList.status, 502);
+    assert.equal(oversizedSubsplashList.headers.get('x-provider-relay'), 'own-error');
     assert.deepEqual(await oversizedSubsplashList.json(), { error: 'Provider response exceeded the relay limit.' });
     const uploadById = (id: string) => fetch(`${base}/soundcloud/tracks`, {
       method: 'POST', body: '--test--\r\n',
