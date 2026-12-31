@@ -29,7 +29,10 @@ const REGISTRATION_MS = 30 * 60_000;
 export const IN_FLIGHT_MS = 60_000;
 export const POLLER_QUIET_MS = 90_000;
 const MAX_REVISIONS = 6;
-const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+/** Firestore does not promise to return the fields of a map in the order they were written. */
+const sorted = (v) =>
+  Array.isArray(v) ? v.map(sorted) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v;
+const digest = (value) => createHash('sha256').update(JSON.stringify(sorted(value))).digest('hex');
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const refuse = (code, detail) => {
   throw Object.assign(new Error(detail ? code + ': ' + detail : code), { code });

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { assertNoSuccession, FLEET, generationPath, roles } from './temporal-succession.mjs';
-import { A, B, C, createWorld, firstRouterProgram, imageOf, newRouterProgram, releaseId, seconds } from './tests/temporal-succession-fixture.mjs';
+import { A, B, C, createWorld, firstRouterProgram, imageOf, memoryFirestore, newRouterProgram, releaseId, seconds } from './tests/temporal-succession-fixture.mjs';
 
 const all = (build) => Object.fromEntries(roles.map((r) => [r, build]));
 const code = (value) => (e) => e.code === value || assert.fail('expected ' + value + ', got ' + e.stack);
@@ -688,4 +688,17 @@ test('the fleet record keeps the fields that the search deployment check reads',
   given.time += 6 * 60_000;
   await given.controller().abandon();
   await shape(given, A, [], undefined);
+});
+test('nothing depends on the order in which Firestore returns the fields of a map', async () => {
+  const flip = (v) => (Array.isArray(v) ? v.map(flip) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().reverse().map((k) => [k, flip(v[k])])) : v);
+  const db = memoryFirestore();
+  const get = db.docs.get.bind(db.docs);
+  db.docs.get = (path) => flip(get(path));
+  const world = await createWorld({ db });
+  await deploy(world, { stop: 'register' });
+  // As if it had stopped just before this phase was recorded.
+  const fleet = await world.fleet();
+  await db.doc(FLEET).set({ ...fleet, operation: { ...fleet.operation, phase: 'preparing' } });
+  await deploy(world);
+  await deployed(world);
 });
