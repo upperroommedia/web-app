@@ -39,16 +39,28 @@ function fixture({
   providerError,
   owner = 'legacy',
   projectId = 'urm-app',
+  variantError,
 } = {}) {
   const calls = [];
   const logs = [];
   let options;
   let sourceOptions;
+  let canonical;
+  let variants;
   const record = (name) => calls.push(name);
   const firestore = {
     collection(name) {
       assert.equal(name, 'images');
-      return { withConverter: () => ({ doc: () => ({ set: async () => record('canonical-write') }) }) };
+      return {
+        withConverter: () => ({
+          doc: () => ({
+            set: async (image) => {
+              canonical = image;
+              record('canonical-write');
+            },
+          }),
+        }),
+      };
     },
   };
   const remote = { download: async () => record('download') };
@@ -190,6 +202,19 @@ function fixture({
         }
       },
     },
+    './imageVariants': {
+      retireReplacedVariants: async ({ path: name, generation }) => {
+        assert.equal(name, event.data.name);
+        assert.equal(generation, event.data.generation);
+        record('retire-variants');
+      },
+      publishImageVariants: async (input) => {
+        variants = input;
+        record('publish-variants');
+        if (variantError) throw variantError;
+        return { result: 'created' };
+      },
+    },
     './temporal/images/admission': { enqueueSystemImage: async () => record('durable-ingress') },
     './temporal/publishing/providerTransportPolicy': {
       assertProviderMutationTransportAllowed: () => record('provider-fence'),
@@ -203,6 +228,8 @@ function fixture({
     logs,
     options: () => options,
     sourceOptions: () => sourceOptions,
+    canonical: () => canonical,
+    variants: () => variants,
     request: (config) => http.default(config),
   };
 }
@@ -240,7 +267,7 @@ test('accepted legacy work pins source generation and acknowledges effects befor
   assert.equal(f.options().operation, 'uploadimage');
   assert.equal(f.options().projectId, 'urm-app');
   assert.equal(f.sourceOptions().generation, event.data.generation);
-  for (const effect of ['metadata-write', 'provider-post', 'provider-put', 'canonical-write']) {
+  for (const effect of ['retire-variants', 'metadata-write', 'provider-post', 'provider-put', 'canonical-write']) {
     assert.ok(f.calls.indexOf(effect) > f.calls.indexOf('effects-ack'));
   }
   assert.equal(f.calls.at(-1), 'lease-completed');
@@ -260,7 +287,24 @@ test('failure after effect acknowledgement rejects the lease and cleans its priv
 test('Temporal-owned deployment uses only the durable ingress path', async () => {
   const f = fixture({ owner: 'temporal' });
   await f.invoke();
-  assert.deepEqual(f.calls, ['durable-ingress']);
+  assert.deepEqual(f.calls, ['storage-client', 'retire-variants', 'durable-ingress']);
+});
+
+test('an upload stores its variants under the stamp every copy of the image will carry', async () => {
+  const f = fixture();
+  await f.invoke();
+  assert.ok(f.calls.indexOf('publish-variants') > f.calls.indexOf('canonical-write'));
+  assert.equal(f.variants().path, event.data.name);
+  assert.equal(f.variants().imageId, f.canonical().id);
+  assert.equal(f.variants().stamp, f.canonical().dateAddedMillis);
+});
+
+test('a variant failure never retries an upload the provider already accepted', async () => {
+  const f = fixture({ variantError: new Error('PRIVATE_VARIANT_DETAIL') });
+  await f.invoke();
+  assert.equal(f.calls.at(-1), 'lease-completed');
+  assert.ok(!f.calls.includes('alert'));
+  assert.ok(!JSON.stringify(f.logs).includes('PRIVATE_'));
 });
 
 test('actual staging profile without explicit sandbox mode refuses transport without any side effect', async () => {

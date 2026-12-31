@@ -192,6 +192,35 @@ test('confirmed remote and storage deletion finalizes canonical consistency afte
     },
   });
 });
+test('deleting public artwork removes the original first, then its variants, and a failed variant delete is retried', async () => {
+  const h = harness();
+  h.records.set('images/image', { ...h.records.get('images/image'), dateAddedMillis: 1700000000000 });
+  const removed: string[] = [];
+  let failure: Error | undefined = new Error('storage unavailable');
+  (h.deps.storage as unknown as { bucket: unknown }).bucket = () => ({
+    file: (name: string) => ({
+      delete: async () => {
+        if (name.endsWith('/640.webp') && failure) {
+          const error = failure;
+          failure = undefined;
+          throw error;
+        }
+        removed.push(name);
+      },
+    }),
+  });
+  await expect(new MockActivityEnvironment().run(h.activities.deleteImageProviders, ref)).rejects.toMatchObject({
+    type: 'ImageProviderFailure',
+  });
+  expect(removed[0]).toBe('speaker-images/source');
+  expect(h.records.has('images/image')).toBe(true);
+  removed.length = 0;
+  await new MockActivityEnvironment().run(h.activities.deleteImageProviders, ref);
+  expect(removed.slice(1).sort()).toEqual(
+    [1080, 160, 320, 640].map((width) => `image-variants/v1/image/1700000000000/${width}.webp`)
+  );
+  expect(h.records.has('images/image')).toBe(false);
+});
 test('partial acknowledged deletion pauses on revocation; fresh admin continuation finishes without repeating confirmed remote effects', async () => {
   const h = harness();
   jest.mocked(axios).mockImplementationOnce(async () => {

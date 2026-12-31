@@ -14,6 +14,7 @@ import { firestoreAdminImagesConverter } from '../firestoreDataConverter';
 import { Firestore } from 'firebase-admin/firestore';
 import { SubsplashImage } from '../types/Subsplash';
 import { ensureFirebaseDownloadUrl } from '../storageDownloadUrl';
+import { publishImageVariants, retireReplacedVariants } from '../imageVariants';
 import { extractStoragePathFromDownloadUrl } from '@upperroom/shared/shared/firebaseStorageUrls';
 
 const getImageDimensions = async (file: File): Promise<{ width: number; height: number }> => {
@@ -130,6 +131,23 @@ async function populateImages(
       };
       if (shouldUploadImage) {
         await firestoreImages.doc(finalImage.id).set(finalImage, { merge: true });
+        try {
+          const [{ generation }] = await file.getMetadata();
+          await retireReplacedVariants({
+            firestore: db,
+            bucket,
+            path: destinationFilePath,
+            generation: String(generation),
+          });
+          await publishImageVariants({
+            bucket,
+            imageId,
+            path: destinationFilePath,
+            stamp: finalImage.dateAddedMillis,
+          });
+        } catch {
+          logger.warn(`Smaller copies of image ${imageId} were not stored; rerun the image variant batch.`);
+        }
       }
       logger.log(`Created image object for ${type} image ${imageId} for ${imageName}`);
       firestoreImagesMap.set(imageId, finalImage);

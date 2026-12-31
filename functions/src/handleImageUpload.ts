@@ -28,6 +28,7 @@ import { withLegacyAdmissionLease } from './temporal/legacyAdmissionLease';
 import { enqueueSystemImage } from './temporal/images/admission';
 import { assertProviderMutationTransportAllowed } from './temporal/publishing/providerTransportPolicy';
 import { createHash } from 'node:crypto';
+import { publishImageVariants, retireReplacedVariants } from './imageVariants';
 // import { resize } from 'imagemagick';
 
 // const adminImageConvertor = {
@@ -129,7 +130,17 @@ const handleImageUpload = onObjectFinalized(
     }
     logger.log('ImageName', imageName);
 
+    // A replaced original must not leave smaller copies of the old picture readable.
+    const retireReplaced = () =>
+      retireReplacedVariants({
+        firestore: firebaseAdmin.firestore(),
+        bucket: firebaseAdmin.storage().bucket(object.bucket),
+        path: filePath,
+        generation: String(object.generation),
+      });
+
     if (process.env.TASK_ORCHESTRATOR_IMAGES === 'temporal') {
+      await retireReplaced();
       const projectId = firebaseAdmin.app().options.projectId ?? process.env.GCLOUD_PROJECT ?? '';
       await enqueueSystemImage({
         firestore: firebaseAdmin.firestore(),
@@ -179,6 +190,7 @@ const handleImageUpload = onObjectFinalized(
           // Download tokens and provider allocation are mutations. Register their start
           // before either can occur so a pause cannot silently drain this invocation.
           await lease.markEffectsStarted();
+          await retireReplaced();
           const downloadUrl = await ensureFirebaseDownloadUrl(remoteFile);
           logger.log('uploading to subsplash');
           const imageType = metadata.type as ImageSizeType;
@@ -205,6 +217,18 @@ const handleImageUpload = onObjectFinalized(
             .withConverter(firestoreAdminImagesConverter)
             .doc(subsplashImageId)
             .set(image);
+          try {
+            await publishImageVariants({
+              bucket,
+              imageId: image.id,
+              path: filePath,
+              stamp: image.dateAddedMillis,
+            });
+          } catch {
+            // Retrying would upload to the provider again. The app shows the original
+            // until the image variant batch is rerun.
+            logger.log('Image variants were not stored', { imageId: subsplashImageId });
+          }
         } catch (e) {
           if (e instanceof HttpsError) throw e;
           handleError(e, {

@@ -20,6 +20,8 @@ import type {
 import { authenticateSubsplash, createAxiosConfig } from '../../subsplashUtils';
 import type computeMetadataForImage from '../../computeMetadataForImage';
 import { ensureFirebaseDownloadUrl } from '../../storageDownloadUrl';
+import { deleteImageVariants } from '../../imageVariants';
+import { isPublicImagePath } from '@upperroom/shared/shared/imageVariants';
 import { createDurableJobStore } from '../../../../packages/orchestration/src/job-store';
 import type { ImageActivities, ImageIntent } from './types';
 import { assertProviderMutationTransportAllowed } from '../publishing/providerTransportPolicy';
@@ -456,6 +458,15 @@ export function createImageActivities(deps: ImageDependencies): ImageActivities 
             .bucket(intent.source.bucket)
             .file(intent.source.path, { generation: intent.source.generation })
             .delete({ ignoreNotFound: true, ifGenerationMatch: intent.source.generation });
+          // After the original, so a concurrent writer sees it is gone and cleans up after itself.
+          if (isPublicImagePath(intent.source.path)) {
+            const image = await deps.firestore.collection('images').doc(intent.imageId).get();
+            await deleteImageVariants(
+              deps.storage.bucket(intent.source.bucket),
+              intent.imageId,
+              image.data()?.dateAddedMillis
+            );
+          }
           await target.set(
             { deletion: { storageState: 'confirmed', storageConfirmedAt: Date.now() } },
             { merge: true }
