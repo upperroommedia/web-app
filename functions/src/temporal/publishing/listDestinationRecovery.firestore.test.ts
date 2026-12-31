@@ -109,11 +109,16 @@ emulator('parallel list format, crash budget, and independent factual repair', (
       });
     };
     const sends = new Map<string, number>();
-    async function mutate(i: number, ack: boolean) {
+    async function mutate(
+      i: number,
+      ack: boolean,
+      { step, payload }: { step: string; payload: Record<string, unknown> } = {
+        step: 'list-patch',
+        payload: { title: 'After' },
+      }
+    ) {
       const session = await acquire(i),
-        target = session.resources[0],
-        payload = { title: 'After' },
-        step = 'list-patch';
+        target = session.resources[0];
       const frozen = {
         step,
         method: 'PATCH' as const,
@@ -257,6 +262,38 @@ emulator('parallel list format, crash budget, and independent factual repair', (
     });
     expect(result.settledUiStepIds).toBeUndefined();
     expect([...f.sends.values()]).toEqual([1, 1]);
+  }, 90000);
+  test('several acknowledged updates of one list compile, settle and release the list without another send', async () => {
+    const f = await fixture();
+    // A real publish patches the same list document more than once, for
+    // example to remove the oldest row and then to add the new one.
+    const session = await f.mutate(0, true, { step: 'first', payload: { title: 'Between', subtitle: 'Kept' } });
+    expect((await f.mutate(0, true, { step: 'second', payload: { title: 'After' } })).id).toBe(session.id);
+    expect(f.sends.get(session.id)).toBe(2);
+    const later = { projectId, jobId: 'later-' + randomUUID(), operation: 'later-publish' };
+    const laterPublish = () =>
+      acquireProviderMutationSession({
+        db,
+        scope: later,
+        resources: session.resources,
+        assertCurrentInTransaction: fence,
+      });
+    await expect(laterPublish()).rejects.toThrow('PROVIDER_MUTATION_UNRESOLVED');
+    const prepared = await f.certify();
+    expect(
+      prepared.certificate.operations.filter((op) => op.kind === 'acknowledged_projection').map((op) => op.sessionId)
+    ).toEqual([session.id]);
+    expect(await f.recover(prepared, (id) => ({ id, title: 'After', subtitle: 'Kept' }))).toMatchObject({
+      state: 'completed',
+      settledMutationSessionIds: [session.id],
+    });
+    expect((await db.doc('lists/' + f.listIds[0]).get()).data()).toMatchObject({ title: 'After', subtitle: 'Kept' });
+    expect((await db.doc(PROVIDER_MUTATION_SESSIONS + '/' + session.id).get()).get('state')).toBe('committed');
+    // The later publish now takes over the list.
+    const next = await laterPublish();
+    expect((await db.collection(PROVIDER_MUTATION_LOCKS).where('sessionId', '==', session.id).get()).size).toBe(0);
+    expect((await db.collection(PROVIDER_MUTATION_LOCKS).where('sessionId', '==', next.id).get()).size).toBe(1);
+    expect([...f.sends.values()]).toEqual([2]);
   }, 90000);
   test.each([
     { overflow: true, existing: false, crashBeforeProjection: true },
