@@ -35,6 +35,7 @@ import {
   loadValidatedPublishingCriticalRepairCertificate,
   preparePublishingCriticalRepair,
 } from '../../../../functions/src/temporal/publishing/criticalRepair';
+import { pauseAfterRefusedRead } from '../../../../functions/src/temporal/publishing/repairReadRefusal';
 import { createHash } from 'node:crypto';
 import { Context } from '@temporalio/activity';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
@@ -884,7 +885,7 @@ export function createRuntimeActivities(
                     });
                   });
                 },
-              })
+              }).catch(pauseAfterRefusedRead)
             );
           });
           const settled = createMutationSettlementProjection(await store.loadJob(ref), result, Date.now());

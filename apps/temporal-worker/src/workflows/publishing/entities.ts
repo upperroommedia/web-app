@@ -6,6 +6,7 @@ import {
   continueAsNew,
   makeContinueAsNewFunc,
   isCancellation,
+  patched,
   proxyActivities,
   setHandler,
   sleep,
@@ -13,6 +14,7 @@ import {
 } from '@temporalio/workflow';
 import type { DurableJobRef } from '../../../../../packages/contracts/temporal';
 import type { createPublishingEntityActivities } from '../../../../../functions/src/temporal/publishing/entityActivities';
+import { repairWaitMs } from './repairWait';
 import { awaitPublishingReview, receivePublishingEvidence } from './review';
 import { withDurableLifecycle } from '../lifecycle';
 import { publishingResume, publishingCriticalRepair } from './index';
@@ -116,7 +118,14 @@ const criticalRepair = proxyActivities<{
   repairPublishingCritical(
     ref: DurableJobRef,
     certificateId: string
-  ): Promise<{ state: string; code?: string; mode?: string; providerEffects?: string; contentPreserved?: boolean }>;
+  ): Promise<{
+    state: string;
+    code?: string;
+    mode?: string;
+    providerEffects?: string;
+    contentPreserved?: boolean;
+    retryAfterMs?: number;
+  }>;
 }>({
   taskQueue: 'urm-orchestration',
   startToCloseTimeout: '20 minutes',
@@ -131,7 +140,8 @@ async function waitForEntityCriticalRepair(
   rotate: () => Promise<never>
 ): Promise<boolean> {
   return CancellationScope.nonCancellable(async () => {
-    let polls = 0;
+    let polls = 0,
+      refusals = 0;
     for (;;) {
       const id = certificate();
       if (!id) return false;
@@ -142,7 +152,14 @@ async function waitForEntityCriticalRepair(
       )
         return rotate();
       const before = version();
-      let result: { state: string; code?: string; mode?: string; providerEffects?: string; contentPreserved?: boolean };
+      let result: {
+        state: string;
+        code?: string;
+        mode?: string;
+        providerEffects?: string;
+        contentPreserved?: boolean;
+        retryAfterMs?: number;
+      };
       try {
         result = await criticalRepair.repairPublishingCritical(ref, id);
       } catch {
@@ -160,7 +177,10 @@ async function waitForEntityCriticalRepair(
           ['not_started', 'partial'].includes(result.providerEffects ?? '')
         );
       if (result.code === 'PUBLISHING_CRITICAL_REPAIR_PROJECTION_PENDING') {
-        await sleep('30 seconds');
+        refusals = result.retryAfterMs === undefined ? 0 : refusals + 1;
+        await sleep(
+          patched('publishing-repair-write-wait-v1') ? repairWaitMs(result.retryAfterMs, refusals) : '30 seconds'
+        );
         continue;
       }
       await condition(() => version() > before, '5 minutes');
