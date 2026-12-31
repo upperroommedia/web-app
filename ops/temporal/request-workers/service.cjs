@@ -95,13 +95,14 @@ async function gate(db, config, witness) {
       );
       assert(s.phase === 'complete' && c.revision === s.controlRevision);
       if (s.compatibilityCommit !== config.buildId) {
-        // A separately released staging worker generation does not replace the
-        // application compatibility checkpoint or authorize a desktop release.
-        assert(!production);
+        // A later worker generation does not replace the application
+        // compatibility checkpoint or authorize a desktop release.
         const generation = (await tx.get(db.doc('_control/requestWorkers-' + config.buildId))).data();
         assert(generation?.schemaVersion === 1 && generation.projectId === project);
         assert(generation.releaseId === c.releaseId && generation.parentBuild === s.compatibilityCommit);
         assert(generation.buildId === config.buildId && generation.image === env.TEMPORAL_WORKER_IMAGE);
+        // Production generations are written only by the succession controller.
+        assert(!production || /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(generation.operationId));
         assert(
           generation.phase === 'serving' || (generation.phase === 'registering' && generation.expiresAt > Date.now())
         );

@@ -407,3 +407,71 @@ test('a dispatched resolution wakes a sleeping cancellation with a fresh, dedupl
     assert.equal(commandWake(command, { ...job, ...patch }, outbox, 'c'), undefined);
   assert.equal(commandWake(command, job, undefined, 'c'), undefined);
 });
+test('a retained router lists the builds it may wake and fails closed on an ambiguous list', () => {
+  const { workerBuilds } = require('./router.cjs');
+  const [first, second, third] = ['1', '2', '3'].map((c) => c.repeat(40));
+  const plain = (env) => JSON.parse(JSON.stringify(workerBuilds(env)));
+  assert.deepEqual(plain({ REQUEST_BUILD: first }), { active: first, builds: [first] });
+  // The original build stays covered until its retirement is explicit.
+  assert.deepEqual(plain({ REQUEST_BUILD: first, REQUEST_ACTIVE_BUILD: second }), {
+    active: second,
+    builds: [second, first],
+  });
+  assert.deepEqual(plain({ REQUEST_BUILD: first, REQUEST_ACTIVE_BUILD: second, REQUEST_DRAIN_BUILD: first }), {
+    active: second,
+    builds: [second, first],
+  });
+  const later = { REQUEST_BUILD: first, REQUEST_ACTIVE_BUILD: third, REQUEST_ROUTER_BUILD_RETIRED: 'true' };
+  assert.deepEqual(plain({ ...later, REQUEST_DRAIN_BUILD: second }), { active: third, builds: [third, second] });
+  for (const env of [
+    { ...later, REQUEST_DRAIN_BUILD: first },
+    { ...later, REQUEST_ACTIVE_BUILD: '' },
+    { ...later, REQUEST_DRAIN_BUILD: third },
+    { REQUEST_BUILD: first, REQUEST_ACTIVE_BUILD: 'latest' },
+    { REQUEST_BUILD: first, REQUEST_DRAIN_BUILD: second + ', ' + third },
+  ])
+    assert.throws(() => workerBuilds(env));
+});
+test('a pinned run wakes its own coordinator while its activities follow the current version', () => {
+  const { observedWakes } = require('./router.cjs');
+  const [active, drain] = ['2'.repeat(40), '1'.repeat(40)];
+  const plan = (pinned, work = ['orchestration', 'controls']) => observedWakes(work, active, [active, drain], pinned);
+  assert.deepEqual(plan(drain), [
+    { build: active, work: ['controls'] },
+    { build: drain, work: ['orchestration'] },
+  ]);
+  assert.deepEqual(plan(active), [{ build: active, work: ['orchestration', 'controls'] }]);
+  assert.deepEqual(plan(drain, ['controls']), [{ build: active, work: ['controls'] }]);
+  // A missing or unlisted pin never selects an unlisted service.
+  for (const unknown of [undefined, '9'.repeat(40)])
+    assert.deepEqual(plan(unknown), [
+      { build: active, work: ['orchestration', 'controls'] },
+      { build: drain, work: ['orchestration'] },
+    ]);
+});
+test('production can wake a later build through its original queues and identity', () => {
+  const path = require.resolve('./router.cjs');
+  const cached = require.cache[path];
+  const before = process.env.REQUEST_PROJECT;
+  process.env.REQUEST_PROJECT = 'urm-app';
+  delete require.cache[path];
+  try {
+    const { routedWakeTask } = require(path);
+    const from = '1'.repeat(40),
+      to = '2'.repeat(40);
+    const uri = 'https://urm-http-controls-111111111111-yshbijirxq-uc.a.run.app';
+    const args = ['controls', uri, from, 'td-r-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com', 10000];
+    const old = routedWakeTask(...args, from),
+      next = routedWakeTask(...args, to);
+    assert.equal(next.parent, 'projects/urm-app/locations/us-central1/queues/urm-wake-controls-111111111111/tasks');
+    assert.equal(next.parent, old.parent);
+    assert.notEqual(next.task.name, old.task.name);
+    assert.equal(next.task.httpRequest.url, uri.replace('111111111111', '222222222222') + '/wake');
+    assert.throws(() => routedWakeTask(...args, 'latest'));
+  } finally {
+    delete require.cache[path];
+    if (cached) require.cache[path] = cached;
+    if (before === undefined) delete process.env.REQUEST_PROJECT;
+    else process.env.REQUEST_PROJECT = before;
+  }
+});
