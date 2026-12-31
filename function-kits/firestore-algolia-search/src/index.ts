@@ -5,14 +5,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { algoliasearch } from 'algoliasearch';
 import { getApps, initializeApp } from 'firebase-admin/app';
-import { DocumentSnapshot, FieldPath, getFirestore } from 'firebase-admin/firestore';
-import { getFunctions } from 'firebase-admin/functions';
+import { DocumentSnapshot, getFirestore } from 'firebase-admin/firestore';
 import { requiresAPI, requiresRole, logger } from 'firebase-functions';
-import { afterFirstDeploy } from 'firebase-functions/lifecycle';
 import { defineSecret, defineString, expr } from 'firebase-functions/params';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { onTaskDispatched } from 'firebase-functions/v2/tasks';
 import { extract, objectId, stagingRecordPolicy } from './records';
+import { DIRECT_OPTIONS, syncDirect } from './direct';
 import { converge } from './sync';
 import { migratedRuntimeOptions } from './runtime-options';
 import { enqueueSearchIntent, temporalSearchEnabled, assertLegacySearchOwnership } from './temporal-outbox';
@@ -29,7 +28,9 @@ const indexedFields = defineString('FIELDS', { default: '' });
 const alternateId = defineString('ALT_OBJECT_ID', { default: '' });
 const transformFunction = defineString('TRANSFORM_FUNCTION', { default: '' });
 const stagingTemporalOnly = defineString('STAGING_TEMPORAL_SEARCH_ONLY', { default: 'false' });
-const fullIndexing = defineString('DO_FULL_INDEXING', { default: 'true' });
+/** How this index follows document changes: `queued` through a durable job, or `direct` to Algolia. */
+const documentSyncMode = defineString('DOCUMENT_SYNC_MODE', { default: 'queued' });
+defineString('DO_FULL_INDEXING', { default: 'true' }); // Kept so that existing configurations still validate.
 // Retain the existing extension parameter for configuration export compatibility.
 // All writes now read current state; FORCE_DATA_SYNC=no also gains ordering protection.
 defineString('FORCE_DATA_SYNC', { default: 'yes' });
@@ -215,8 +216,7 @@ async function syncDocument(path: string, previous?: DocumentSnapshot): Promise<
 
 export const executeIndexOperation = onDocumentWritten(
   {
-    timeoutSeconds: 180,
-    maxInstances: 20,
+    ...(process.env.DOCUMENT_SYNC_MODE === 'direct' ? DIRECT_OPTIONS : { timeoutSeconds: 180, maxInstances: 20 }),
     ...migratedOptions,
     document: expr`${collectionPath}/{documentId}`,
     database: databaseId,
@@ -226,6 +226,28 @@ export const executeIndexOperation = onDocumentWritten(
   },
   async (event) => {
     if (!event.data) return;
+    const mode = documentSyncMode.value() || 'queued';
+    if (mode === 'direct') {
+      // The event only says which document changed. Its data is never used.
+      await syncDirect(
+        getFirestore(getApps()[0] ?? initializeApp(), databaseId.value()),
+        {
+          instanceId: process.env.FIREBASE_KIT_INSTANCE_ID ?? '',
+          projectId: process.env.GCLOUD_PROJECT ?? process.env.GOOGLE_CLOUD_PROJECT ?? '',
+          appId: appId.value(),
+          apiKey: apiKey.value(),
+          indexName: indexName.value(),
+          collectionPath: collectionPath.value(),
+          fields: indexedFields.value(),
+          altObjectId: alternateId.value(),
+          transformFunction: transformFunction.value(),
+          location: location.value(),
+        },
+        event.data.after.id
+      );
+      return;
+    }
+    if (mode !== 'queued') throw new Error(`Unknown DOCUMENT_SYNC_MODE: ${mode}`);
     assertSearchIngressPolicy();
     if (temporalSearchEnabled()) {
       const { db } = runtime();
@@ -236,7 +258,11 @@ export const executeIndexOperation = onDocumentWritten(
         documentPath: event.data.after.ref.path,
         documentEventContinuation: true,
         appId: appId.value(),
-        ...(event.data.before.exists ? { previousObjectId: objectId(event.data.before, alternateId.value()) } : {}),
+        // Also for a new document: an earlier attempt of this event may have written its record in
+        // direct mode, and only this ID lets the job remove it if the document is gone by now.
+        ...(event.data.before.exists || !alternateId.value()
+          ? { previousObjectId: objectId(event.data.before, alternateId.value()) }
+          : {}),
       });
       return;
     }
@@ -244,59 +270,13 @@ export const executeIndexOperation = onDocumentWritten(
   }
 );
 
-interface FullIndexData {
-  docId?: string;
-  successCount?: number;
-}
-export const executeFullIndexOperation = onTaskDispatched<FullIndexData>(
-  {
-    timeoutSeconds: 540,
-    maxInstances: 2,
-    ...migratedOptions,
-    region: location,
-    secrets: [apiKey],
-    retryConfig: { maxAttempts: 10, minBackoffSeconds: 30 },
-    rateLimits: { maxConcurrentDispatches: 1 },
-  },
-  async (request) =>
-    safeBoundary('full-index', async () => {
-      assertSearchIngressPolicy();
-      if (fullIndexing.value() !== 'true') {
-        logger.info('Full Algolia indexing disabled');
-        return;
-      }
-      const { db } = runtime();
-      if (temporalSearchEnabled()) {
-        await enqueueSearchIntent(db, {
-          projectId: process.env.GCLOUD_PROJECT ?? process.env.GOOGLE_CLOUD_PROJECT ?? '',
-          instanceId: process.env.FIREBASE_KIT_INSTANCE_ID ?? '',
-          requestId: request.id,
-        });
-        return;
-      }
-      await assertLegacySearchOwnership(db, undefined, true);
-      const path = collectionPath.value();
-      const group = /\{[^}]+\}/.test(path);
-      let query = (group ? db.collectionGroup(path.split('/').at(-1)!) : db.collection(path))
-        .orderBy(FieldPath.documentId())
-        .limit(25);
-      if (request.data.docId) query = query.startAfter(group ? db.doc(request.data.docId) : request.data.docId);
-      const page = await query.get();
-      // All settled ensures no in-flight work remains after a failed page starts its retry.
-      for (let offset = 0; offset < page.size; offset += 5) {
-        const results = await Promise.allSettled(
-          page.docs.slice(offset, offset + 5).map((doc) => syncDocument(doc.ref.path, doc))
-        );
-        const failed = results.find((result) => result.status === 'rejected');
-        if (failed?.status === 'rejected') throw failed.reason;
-      }
-      const successCount = (request.data.successCount ?? 0) + page.size;
-      if (page.size === 25) {
-        const cursor = page.docs.at(-1)!;
-        await getFunctions()
-          .taskQueue(`locations/${location.value()}/functions/executeFullIndexOperation`)
-          .enqueue({ docId: group ? cursor.ref.path : cursor.id, successCount });
-      } else logger.info('Full Algolia indexing complete', { successCount, indexName: indexName.value() });
-    })
+/**
+ * Does nothing: only an operator may start a full rebuild. It stays deployed so that a task left in
+ * its queue is acknowledged, and because release tooling still expects the function and its queue.
+ */
+export const executeFullIndexOperation = onTaskDispatched(
+  { timeoutSeconds: 60, maxInstances: 1, ...migratedOptions, region: location },
+  async () => {
+    logger.warn('Ignored a full index task; rebuilds are started by an operator');
+  }
 );
-afterFirstDeploy({ task: { function: 'executeFullIndexOperation', body: { data: {} } } });
