@@ -59,7 +59,8 @@ export function assertRelease({ control, state, lock }, releaseId, { mayBePaused
   );
   const open =
     c.admission === 'open' && s.phase === 'complete' && Object.values(c.domains).every((d) => d.admission === 'open');
-  const paused = c.admission === 'paused' && s.phase === 'paused';
+  // After `resume`, the release waits in ui-ready until it is opened again.
+  const paused = c.admission === 'paused' && ['paused-for-recovery', 'ui-ready'].includes(s.phase);
   need(open || (mayBePaused && paused), 'RELEASE_NOT_OPEN');
   return s.compatibilityCommit;
 }
@@ -928,6 +929,36 @@ export function createSuccession({
     log('retired ' + short(build));
   }
 
+  /** The whole running system, after any number of successions. Reads only. */
+  async function verifyFleet() {
+    const fleet = checkFleet(await readFleet());
+    need(!fleet.operation, 'OPERATION_ACTIVE', fleet.operation?.id);
+    const [live, router, dispatcher] = await Promise.all([routes(), get(routerId(fleet)), get(dispatcherId(fleet))]);
+    need(roles.every((r) => live[r].current === fleet.activeBuild && !live[r].ramping), 'ROUTES_NOT_UNIFORM');
+    await Promise.all([fleet.activeBuild, ...fleet.draining].map(verifyBuild));
+    for (const s of [router, dispatcher]) {
+      need(s && ready(s), 'SERVICE_DRIFT');
+      private_(s, await api(base + area + last(s.name) + ':getIamPolicy'));
+    }
+    const envOf = (s) => Object.fromEntries(s.template.containers[0].env.map((e) => [e.name, e.value]));
+    const r = envOf(router),
+      d = envOf(dispatcher),
+      expected = fleet.dispatchers[fleet.activeBuild];
+    need(
+      r.REQUEST_BUILD === fleet.anchors.router &&
+        r.REQUEST_ENABLED !== 'false' &&
+        (r.REQUEST_ACTIVE_BUILD || r.REQUEST_BUILD) === fleet.activeBuild &&
+        (r.REQUEST_DRAIN_BUILD ?? '') === fleet.draining.join(','),
+      'ROUTER_DRIFT'
+    );
+    need(
+      d.TEMPORAL_BUILD_ID === expected.build &&
+        dispatcher.template.containers[0].image === expected.image &&
+        d.TEMPORAL_DISPATCH_ADMISSION === 'enabled',
+      'DISPATCHER_DRIFT'
+    );
+    return fleet;
+  }
   async function status() {
     const fleet = await readFleet();
     const live = await routes();
@@ -940,7 +971,7 @@ export function createSuccession({
       retirement: await Promise.all(builds.filter((b) => b !== live.orchestration.current).map(assess)),
     };
   }
-  return { begin, prepare, register, switchOver, planReturn, rollback, abandon, retire, assess, polling, status, release, verifyBuild, observeFleet, openRuns, readFleet };
+  return { begin, prepare, register, switchOver, planReturn, rollback, abandon, retire, assess, polling, status, release, verifyBuild, verifyFleet, observeFleet, openRuns, readFleet };
 }
 
 /** For the release controller, after it has taken its own lock. It may still pause,

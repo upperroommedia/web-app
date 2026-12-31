@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { checkProductionSnapshot } from './temporal-production-preflight.mjs';
 import { planServingRevisions, prepare } from '../ops/temporal/request-workers/production.mjs';
@@ -20,7 +20,16 @@ const roles = ['controls', 'email', 'images', 'media', 'orchestration', 'search'
 const base = 'https://run.googleapis.com/v2/';
 const area = 'projects/urm-app/locations/us-central1/services/';
 const detail = (o) => JSON.parse(JSON.stringify(o));
-export function requestInputs(config, platform, peer, report) {
+// The release keeps running the programs of its compatibility commit, however far
+// this checkout has moved on. Compare it with those, so that a pause or a
+// reopening still works after the programs have changed.
+export function releasePrograms(commit, show = (path) => execFileSync('git', ['show', commit + ':' + path], {
+  cwd: new URL('..', import.meta.url), encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'],
+})) {
+  assert.match(commit, /^[a-f0-9]{40}$/);
+  return Object.fromEntries(['service', 'router'].map((k) => [k, show('ops/temporal/request-workers/' + k + '.cjs')]));
+}
+export function requestInputs(config, platform, peer, report, programs = releasePrograms(config.compatibilityCommit)) {
   assert.equal(config.mode, 'initial-cutover');
   assert.equal(config.projectId, 'urm-app');
   assert.equal(config.environment, 'production');
@@ -63,6 +72,7 @@ export function requestInputs(config, platform, peer, report) {
     buildId: platform.workerBuildId,
     versions,
     accounts: identities,
+    programs,
   };
   const plans = prepare(input);
   for (const plan of plans.workers) {
@@ -245,6 +255,21 @@ export async function ensureRequestWorkers({
     const receipt = detail({ operationId: first, services });
     if (!mutate) assert.deepEqual(receipt, state.requestActivation);
     return { ...platform, requestActivation: receipt };
+  } finally {
+    await connection.close();
+  }
+}
+/** Read-only check of a release whose workers have been replaced since it opened. */
+export async function verifyWorkerFleet({ firestore, config, api, connect = connectProduction }) {
+  const { createSuccession } = await import('./temporal-succession.mjs');
+  const connection = await connect(config.projectId + '.qwejt');
+  try {
+    const refuse = async () => assert.fail('This check cannot change workers');
+    return await createSuccession({
+      db: firestore, projectId: config.projectId, releaseId: config.releaseId, api,
+      temporal: { namespace: config.projectId + '.qwejt', service: connection.workflowService },
+      plansFor: refuse, probe: refuse, wake: refuse, holder: randomUUID(),
+    }).verifyFleet();
   } finally {
     await connection.close();
   }

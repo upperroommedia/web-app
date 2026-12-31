@@ -83,6 +83,7 @@ async function deployed(world) {
   // The release itself is untouched: its compatibility commit is still A.
   assert.deepEqual((await world.db.doc('_control/temporalRelease').get()).data(), world.control);
   assert.deepEqual((await world.db.doc('_control/temporalReleaseState').get()).data(), world.state);
+  assert.equal((await world.controller().verifyFleet()).activeBuild, B);
   for (const [id, s] of world.services) {
     assert(!s.scaling.minInstanceCount && !s.template.scaling?.minInstanceCount, id);
     assert(!JSON.stringify(world.policies.get(id)).includes('allUsers'));
@@ -326,7 +327,7 @@ test('a release operation, a pause or a changed release stops the succession', a
   paused.admission = 'paused';
   for (const d of Object.values(paused.domains)) d.admission = 'paused';
   await world.db.doc('_control/temporalRelease').set(paused);
-  await world.db.doc('_control/temporalReleaseState').set({ ...world.state, phase: 'paused' });
+  await world.db.doc('_control/temporalReleaseState').set({ ...world.state, phase: 'paused-for-recovery' });
   await deploy(world, { stop: undefined }).catch(() => {});
   world.time += 6 * 60_000;
   await world.controller().switchOver().catch((e) => assert.equal(e.code, 'NO_OPERATION'));
