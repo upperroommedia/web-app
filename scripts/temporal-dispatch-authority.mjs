@@ -12,7 +12,7 @@ const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
  */
 export function dispatchPreparationAuthority(options) {
   const { platform, role, settings, releaseId, evidenceDigest, runnerReceipt, eventReceipt, schedulerReceipt, serviceReceipt, diagnostic } = options;
-  const workload = renderPreparationWorkload(platform, role, settings);
+  const workload = renderPreparationWorkload(platform, role, settings, serviceReceipt?.identityState?.plan?.body);
   if (role !== 'dispatch' || !uuid.test(releaseId ?? '') || !/^[a-f0-9]{64}$/.test(evidenceDigest ?? '')) fail();
   const original = serviceReceipt?.identityState;
   if (serviceReceipt?.releaseId !== releaseId || original?.stage !== 'completed' ||
