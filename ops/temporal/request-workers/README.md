@@ -249,15 +249,26 @@ and finally moves the dispatcher.
 
 ### Go back
 
-Before `switch`, use `abandon --apply`. It deletes only the new services.
+As long as no route has moved, use `abandon --apply`, also when `switch` has
+started. It gives the router back exactly the program and variables it had, and
+deletes only the new services. `rollback` then answers `NOTHING_MOVED`.
 
-After `switch` has started, use `plan-rollback --build <old commit>` and then
+After a route has moved, `abandon` answers `WRONG_PHASE`. Use
+`plan-rollback --build <old commit>` and then
 `rollback --build <old commit> --operation <new uuid> --apply`. New work returns
 to the old build. Runs that already reached the new build stay there and finish,
 or return at their next continuation. The plan lists runs that would wait
 because the old build lacks something they need. The rollback then also needs
 `--acknowledge-waiting <digest>` from that plan. Use `rollback` with the newer
 commit to go forward again.
+
+Both first wait a minute when they replace an interrupted command, so that
+nothing it sent can still arrive.
+
+`switch`, `rollback`, `abandon` and `retire` send the router one real recovery
+check and need its answer before they move a route, delete a service or report
+success. `ROUTER_NOT_WORKING` means that waiting work would not be found. Read
+the router's log, then repeat the command, or go back as described here.
 
 ### Retire the old build
 

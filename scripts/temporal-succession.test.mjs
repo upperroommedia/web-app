@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { assertNoSuccession, FLEET, generationPath, roles } from './temporal-succession.mjs';
-import { A, B, C, createWorld, imageOf, releaseId, seconds } from './tests/temporal-succession-fixture.mjs';
+import { A, B, C, createWorld, firstRouterProgram, imageOf, newRouterProgram, releaseId, seconds } from './tests/temporal-succession-fixture.mjs';
 
 const all = (build) => Object.fromEntries(roles.map((r) => [r, build]));
 const code = (value) => (e) => e.code === value || assert.fail('expected ' + value + ', got ' + e.stack);
@@ -33,6 +33,23 @@ async function retire(world, build, id = randomUUID()) {
   if (fleet.retired.includes(build)) return;
   await world.controller().retire({ operationId: id, build });
 }
+/** The live router, running its real program, must find work that waits on any watched build. */
+async function findsWork(world, builds) {
+  const queue = (build, count) => {
+    for (const d of world.deployments.values()) if (d.versions.has(build)) d.versions.get(build).backlog = count;
+  };
+  for (const build of builds) queue(build, 1);
+  const { status, tasks } = await world.callRouter();
+  assert.equal(status, 204, 'the router does not answer its recovery check');
+  for (const build of builds)
+    for (const role of roles)
+      assert(tasks.some((url) => url.startsWith('https://urm-http-' + role + '-' + build.slice(0, 12)) && url.endsWith('/wake')), role + ' of ' + build[0] + ' is not woken');
+  for (const build of builds) queue(build, 0);
+}
+const routerTemplate = (world) => {
+  const { revision, ...template } = structuredClone(world.services.get('urm-http-router-' + A.slice(0, 12)).template);
+  return template;
+};
 /** Repeat one command until it survives a crash at every outside write in turn. */
 async function everyCrash(setup, command, verify) {
   let points = 0;
@@ -84,6 +101,7 @@ async function deployed(world) {
   assert.deepEqual((await world.db.doc('_control/temporalRelease').get()).data(), world.control);
   assert.deepEqual((await world.db.doc('_control/temporalReleaseState').get()).data(), world.state);
   assert.equal((await world.controller().verifyFleet()).activeBuild, B);
+  await findsWork(world, [A, B]);
   for (const [id, s] of world.services) {
     assert(!s.scaling.minInstanceCount && !s.template.scaling?.minInstanceCount, id);
     assert(!JSON.stringify(world.policies.get(id)).includes('allUsers'));
@@ -112,12 +130,13 @@ test('a deployment resumes after a crash at every outside write', async () => {
   const points = await everyCrash(async () => {}, deploy, deployed);
   assert(points > 200, 'only ' + points + ' crash points');
 });
-test('rollback works from every point of the switch, and keeps the newer build finishing its runs', async () => {
-  // Stop the switch at each write, then return instead of resuming.
-  let points = 0;
+test('every point of the switch has a way back, and the router still finds waiting work', async () => {
+  // Stop the switch at each write, then go back instead of resuming.
+  const points = { abandon: 0, rollback: 0 };
   for (const after of [false, true])
     for (let at = 1; ; at++) {
       const world = await createWorld();
+      const original = routerTemplate(world);
       await deploy(world, { stop: 'switchOver' });
       Object.assign(world, { count: 0, crashAt: at, crashAfter: after });
       let crashed = false;
@@ -129,20 +148,32 @@ test('rollback works from every point of the switch, and keeps the newer build f
       world.crashAt = undefined;
       world.time += 6 * 60_000;
       const { operation } = await world.fleet();
-      if (operation?.phase === 'ready') {
-        // Nothing has moved: remove the new build instead.
-        await assert.rejects(world.controller().rollback({ operationId: op2, to: A }), code('OPERATION_ACTIVE'));
+      const back = () => world.controller().rollback({ operationId: op2, to: A });
+      const refusal = !operation ? undefined : await world.controller().planReturn(A).then(() => undefined, (e) => e.code);
+      if (refusal) {
+        // No route has moved. The router gets back exactly what it had.
+        points.abandon++;
+        assert.equal(refusal, operation.phase === 'ready' ? 'OPERATION_ACTIVE' : 'NOTHING_MOVED');
+        assert.deepEqual(world.routes(), all(A));
+        await assert.rejects(back(), code(refusal));
         await world.controller().abandon();
         assert.equal(world.has(B), 0);
         assert.equal((await world.generation(B)).phase, 'retired');
+        assert.deepEqual(routerTemplate(world), original);
+        await findsWork(world, [A]);
       } else {
-        points++;
-        await world.controller().rollback({ operationId: op2, to: A });
+        points.rollback++;
+        // A route change is on record, so nothing may be removed any more.
+        if (operation) await assert.rejects(world.controller().abandon(), code('WRONG_PHASE'));
+        // The refused attempt held the lease until it expired.
+        world.time += 6 * 60_000;
+        await back();
         assert.equal(world.has(B), 6);
-        const fleet = await world.fleet();
-        assert.deepEqual(fleet.draining, [B]);
+        assert.deepEqual((await world.fleet()).draining, [B]);
         assert.equal(world.router().REQUEST_DRAIN_BUILD, B);
         assert.equal(world.router().REQUEST_ACTIVE_BUILD, A);
+        assert.equal(routerTemplate(world).containers[0].args[1], newRouterProgram);
+        await findsWork(world, [A, B]);
       }
       const fleet = await world.fleet();
       assert.equal(fleet.activeBuild, A);
@@ -151,9 +182,71 @@ test('rollback works from every point of the switch, and keeps the newer build f
       assert.equal(world.dispatcher().image, imageOf(A));
       assert.equal(world.dispatcher().TEMPORAL_BUILD_ID, A);
       assert.equal(world.dispatcher().TEMPORAL_DISPATCH_SERVICE_BUILD, undefined);
+      assert.equal((await world.controller().verifyFleet()).activeBuild, A);
       assert.deepEqual((await world.db.doc('_control/temporalRelease').get()).data(), world.control);
     }
-  assert(points > 30, 'only ' + points + ' rollback points');
+  assert(points.abandon >= 10 && points.rollback > 30, JSON.stringify(points));
+});
+test('the first router program is the one that is live, and it refuses the names of other builds', async () => {
+  assert.equal(createHash('sha256').update(firstRouterProgram).digest('hex'), 'fbe67a94dce157e4bfc904d7390e562122b047783cd33875006fcdb00218baa0');
+  const world = await createWorld();
+  await findsWork(world, [A]);
+  const c = world.services.get('urm-http-router-' + A.slice(0, 12)).template.containers[0];
+  c.env.push({ name: 'REQUEST_ACTIVE_BUILD', value: A }, { name: 'REQUEST_DRAIN_BUILD', value: B });
+  assert.equal((await world.callRouter()).status, 503);
+});
+test('abandoning a switch that has moved nothing also resumes after a crash at every write', async () => {
+  const setup = async (world) => {
+    await deploy(world, { stop: 'switchOver' });
+    world.original = routerTemplate(world);
+    // The router has its new program, but it does not work, so no route moved.
+    world.routerFails = 5;
+    await assert.rejects(deploy(world), code('ROUTER_NOT_WORKING'));
+    world.time += 6 * 60_000;
+  };
+  const command = async (world) => {
+    if ((await world.fleet()).operation) await world.controller().abandon();
+  };
+  const points = await everyCrash(setup, command, async (world) => {
+    assert.deepEqual(routerTemplate(world), world.original);
+    assert.equal(world.has(B), 0);
+    await findsWork(world, [A]);
+  });
+  assert(points > 40, String(points));
+});
+test('no command reports success while the router does not answer its recovery check', async () => {
+  const broken = async (world, run) => {
+    world.routerFails = Infinity;
+    await assert.rejects(run(), code('ROUTER_NOT_WORKING'));
+    world.routerFails = 0;
+    world.time += 6 * 60_000;
+  };
+  const world = await createWorld();
+  await deploy(world, { stop: 'switchOver' });
+  await broken(world, () => deploy(world));
+  assert.deepEqual(world.routes(), all(A), 'no route may move behind a router that does not work');
+  await deploy(world);
+  await broken(world, () => world.controller().verifyFleet());
+  const back = () => world.controller().rollback({ operationId: op2, to: A });
+  await broken(world, back);
+  assert((await world.fleet()).operation);
+  await back();
+  await world.controller().rollback({ operationId: randomUUID(), to: B });
+  world.time += 10 * 60_000;
+  world.drain(A);
+  const last = randomUUID();
+  await broken(world, () => retire(world, A, last));
+  assert.equal(world.has(A), 6, 'nothing is deleted');
+  await retire(world, A, last);
+  await findsWork(world, [B]);
+});
+test('the fleet check compares the program and image of the router, not only its variables', async () => {
+  for (const change of [(c) => (c.args[1] = firstRouterProgram), (c) => (c.args[1] += ' '), (c) => (c.image = imageOf(C))]) {
+    const world = await createWorld();
+    await deploy(world);
+    change(world.services.get('urm-http-router-' + A.slice(0, 12)).template.containers[0]);
+    await assert.rejects(world.controller().verifyFleet(), code('ROUTER_DRIFT'));
+  }
 });
 test('a rollback also resumes after a crash at every outside write', async () => {
   const command = async (world) => {
@@ -505,7 +598,7 @@ test('the fleet record keeps the fields that the search deployment check reads',
     world.crashAt = undefined;
     world.time += 6 * 60_000;
   };
-  await stop(8, (s) => s.switchOver());
+  await stop(16, (s) => s.switchOver());
   await shape(world, A, [], ['deploy', 'switching', A, B]);
   await stop(6, (s) => s.rollback({ operationId: op2, to: A }));
   await shape(world, A, [], ['return', 'returning', B, A]);

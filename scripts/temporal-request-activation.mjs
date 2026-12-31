@@ -260,8 +260,9 @@ export async function ensureRequestWorkers({
   }
 }
 /** Read-only check of a release whose workers have been replaced since it opened. */
-export async function verifyWorkerFleet({ firestore, config, api, connect = connectProduction }) {
+export async function verifyWorkerFleet({ firestore, config, api, connect = connectProduction, reconcile }) {
   const { createSuccession } = await import('./temporal-succession.mjs');
+  const { createTransport, operatorIdentityToken } = await import('./temporal-worker-succession.mjs');
   const connection = await connect(config.projectId + '.qwejt');
   try {
     const refuse = async () => assert.fail('This check cannot change workers');
@@ -269,6 +270,7 @@ export async function verifyWorkerFleet({ firestore, config, api, connect = conn
       db: firestore, projectId: config.projectId, releaseId: config.releaseId, api,
       temporal: { namespace: config.projectId + '.qwejt', service: connection.workflowService },
       plansFor: refuse, probe: refuse, wake: refuse, holder: randomUUID(),
+      reconcile: reconcile ?? createTransport({ identityToken: operatorIdentityToken }).reconcile,
     }).verifyFleet();
   } finally {
     await connection.close();

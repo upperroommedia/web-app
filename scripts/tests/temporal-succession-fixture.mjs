@@ -3,11 +3,16 @@
 // test can stop the process just before or just after any of them.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { planServingRevisions, prepare } from '../../ops/temporal/request-workers/production.mjs';
 import { createSuccession, deploymentName, FLEET, generationPath, roles } from '../temporal-succession.mjs';
+import { callRouter } from './router-program.mjs';
 
 const require = createRequire(import.meta.url);
+/** The program that production and staging routers run before their first succession. */
+export const firstRouterProgram = readFileSync(new URL('router-5e462b0b.cjs.txt', import.meta.url), 'utf8');
+export const newRouterProgram = readFileSync(new URL('../../ops/temporal/request-workers/router.cjs', import.meta.url), 'utf8');
 const accounts = require('../../ops/temporal/request-workers/production-identities.json');
 export const projectId = 'urm-app';
 export const releaseId = '00000000-0000-4000-a000-000000000001';
@@ -246,7 +251,9 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
         pendingActivities: r.activities ?? [],
       };
     },
-    async describeTaskQueue({ taskQueue }) {
+    async describeTaskQueue({ taskQueue, apiMode }) {
+      const idle = { stats: { approximateBacklogCount: 0 } };
+      if (apiMode) return { versionsInfo: { '': { typesInfo: { 1: idle, 2: idle } } } };
       return { pollers: (world.pollers.get(taskQueue.name) ?? []).map(({ build, at }) => ({ lastAccessTime: seconds(at), deploymentOptions: { buildId: build } })) };
     },
   });
@@ -286,6 +293,16 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
   await db.doc('_control/temporalRelease').set(world.control);
   await db.doc('_control/temporalReleaseState').set(world.state);
 
+  const routerService = () => world.services.get('urm-http-router-' + first.slice(0, 12));
+  routerService().template.containers[0].args[1] = firstRouterProgram;
+  /** One request to the router that is live now, answered by its real program. */
+  world.callRouter = async () => {
+    const service = real
+      ? new Proxy(real.service, { get: (target, name) => (request) => target[name]({ ...request, namespace: 'default' }) })
+      : temporalFor(dead);
+    if (world.routerFails > 0) return world.routerFails--, { status: 503, tasks: [] };
+    return callRouter({ container: routerService().template.containers[0], account: accounts.router.email, service });
+  };
   world.router = () => Object.fromEntries(world.services.get('urm-http-router-' + first.slice(0, 12)).template.containers[0].env.map((e) => [e.name, e.value]));
   world.dispatcher = () => {
     const c = world.services.get('urm-dispatch-' + first.slice(0, 20)).template.containers[0];
@@ -312,7 +329,11 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
       api: apiFor(life),
       temporal: { namespace: 'default', service: real?.service ?? temporalFor(life) },
       routerAccount: accounts.router.email,
-      routerProgram: 'router-program REQUEST_ROUTER_BUILD_RETIRED',
+      routerProgram: newRouterProgram,
+      reconcile: async (uri) => {
+        assert.equal(uri, routerService().uri);
+        return (await world.callRouter()).status;
+      },
       probe: async () => {},
       wake: async (uri) => {
         const [, role, build] = /urm-http-([a-z]+)-([a-f0-9]{12})-/.exec(uri);

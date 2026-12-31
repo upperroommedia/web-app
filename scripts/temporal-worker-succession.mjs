@@ -110,6 +110,8 @@ export function boundedService(connection, timeout = 20_000) {
       typeof target[name] === 'function' ? (request) => connection.withDeadline(Date.now() + timeout, () => target[name](request)) : target[name],
   });
 }
+export const operatorIdentityToken = () =>
+  execFileSync('gcloud', ['auth', 'print-identity-token'], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 export function createTransport({ identityToken, request = fetch }) {
   const post = async (url, authenticated, timeout) => {
     const response = await request(url, {
@@ -125,6 +127,10 @@ export function createTransport({ identityToken, request = fetch }) {
     async probe(uri) {
       assert.equal(await post(uri + '/check', false, 90_000), 403, 'The service answered without authentication');
       assert.equal(await post(uri + '/check', true, 180_000), 204, 'The service did not pass its own check');
+    },
+    async reconcile(uri) {
+      // An unreachable router and a failing one mean the same: work may wait unseen.
+      return post(uri + '/reconcile', true, 60_000).catch(() => 0);
     },
     async wake(uri) {
       assert.equal(await post(uri + '/wake', true, 300_000), 204, 'The service did not finish its wake');
@@ -184,7 +190,7 @@ async function main() {
           : plansFromRunning({ api, projectId, releaseId }),
       routerAccount,
       routerProgram: program('router'),
-      ...createTransport({ identityToken: () => gcloud('auth', 'print-identity-token') }),
+      ...createTransport({ identityToken: operatorIdentityToken }),
       holder: randomUUID(),
       log: (line) => console.error(new Date().toISOString() + ' ' + line),
     });

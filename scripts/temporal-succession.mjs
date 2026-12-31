@@ -35,6 +35,7 @@ const refuse = (code, detail) => {
   throw Object.assign(new Error(detail ? code + ': ' + detail : code), { code });
 };
 const need = (condition, code, detail) => condition || refuse(code, detail);
+const withoutRevision = ({ revision, ...template }) => template;
 const short = (build) => build.slice(0, 12);
 const last = (name) => name.split('/').at(-1);
 const millis = (t) => (t ? Number(t.seconds ?? 0) * 1000 + Math.floor(Number(t.nanos ?? 0) / 1e6) : 0);
@@ -76,6 +77,8 @@ export function createSuccession({
   routerProgram,
   probe,
   wake,
+  /** Sends one recovery check to the router and returns its HTTP status. */
+  reconcile,
   holder,
   now = Date.now,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -326,7 +329,9 @@ export function createSuccession({
     const start = await settle(operationId, options, id);
     const plan = await readJournal(operationId, key);
     const template = plan ? plan.template : plain(build(start));
-    const entry = plan ?? (await journal(operationId, options, key, { id, uid: start.uid, prior: start.latestCreatedRevision, template }));
+    const entry =
+      plan ??
+      (await journal(operationId, options, key, { id, uid: start.uid, prior: start.latestCreatedRevision, previous: withoutRevision(start.template), template }));
     const names = Array.from({ length: MAX_REVISIONS }, (_, i) =>
       [id, tag, operationId.slice(0, 8), ...(i ? ['r' + (i + 1)] : [])].join('-')
     );
@@ -402,10 +407,26 @@ export function createSuccession({
     container.env = container.env.filter((e) => !Object.hasOwn(values, e.name));
     for (const [name, value] of Object.entries(values)) if (value !== undefined) container.env.push({ name, value });
   };
+  const envOf = (c) => Object.fromEntries(c.env.map((e) => [e.name, e.value]));
+  /** The first router program ignores or rejects the names of further builds.
+   * A production router then answers no recovery check at all. */
+  const understands = ({ args, env }) => {
+    const e = envOf({ env });
+    if (args?.[1]?.includes('REQUEST_ROUTER_BUILD_RETIRED')) return true;
+    if (environment === 'production') return !e.REQUEST_ACTIVE_BUILD && !e.REQUEST_DRAIN_BUILD && !e.REQUEST_ROUTER_BUILD_RETIRED;
+    return !e.REQUEST_DRAIN_BUILD?.includes(',') && !e.REQUEST_ROUTER_BUILD_RETIRED;
+  };
+  /** A router keeps watching the build it is named after until that one is retired. */
+  const alsoWatched = (e) => {
+    const named = (e.REQUEST_DRAIN_BUILD ?? '').split(',').filter(Boolean);
+    if (e.REQUEST_ROUTER_BUILD_RETIRED !== 'true') named.push(e.REQUEST_BUILD);
+    return [...new Set(named)].filter((b) => b !== (e.REQUEST_ACTIVE_BUILD || e.REQUEST_BUILD));
+  };
+  const routerIdentity = ({ template: { containers: [c] } }) => ({ image: c.image, program: digest(c.args) });
   const routerId = (fleet) => 'urm-http-router-' + short(fleet.anchors.router);
   const dispatcherId = (fleet) => 'urm-dispatch-' + fleet.anchors.dispatcher.slice(0, 20);
   /** One build takes new work. The rest are only watched until they finish theirs. */
-  function reviseRouter(op, options, fleet, tag, { active, draining, image }) {
+  function reviseRouter(op, options, fleet, tag, { active, draining, image, replace = false }) {
     const watched = [active, ...draining];
     return revise(op.id, options, routerId(fleet), tag, (s) => {
       const template = plain(s.template);
@@ -417,12 +438,30 @@ export function createSuccession({
         REQUEST_DRAIN_BUILD: draining.length ? draining.join(',') : undefined,
         REQUEST_ROUTER_BUILD_RETIRED: watched.includes(fleet.anchors.router) ? undefined : 'true',
       });
-      if (image) {
+      // Never assume that an earlier step has installed a program for these values.
+      if (replace || !understands(c)) {
         c.image = image;
         c.args = ['-e', routerProgram];
       }
       return template;
     });
+  }
+  /** The only proof that waiting work will be found: the router's own check, on
+   * the real system, answering for every build it watches. */
+  async function confirmRouter(fleet, op) {
+    const s = await get(routerId(fleet));
+    need(s && ready(s) && understands(s.template.containers[0]), 'ROUTER_DRIFT');
+    for (let i = 0; ; i++) {
+      // A new revision takes a few seconds to receive every request.
+      if (op) await sleep(10_000);
+      const status = await reconcile(s.uri);
+      if (status === 204) break;
+      log('the router answered its recovery check with ' + status);
+      need(i < 4, 'ROUTER_NOT_WORKING', 'waiting work would not be found');
+      if (!op) await sleep(10_000);
+      else await renew(op.id, anyTime);
+    }
+    return routerIdentity(s);
   }
   function reviseDispatcher(op, options, fleet, tag, build, image) {
     return revise(op.id, options, dispatcherId(fleet), tag, (s) => {
@@ -447,18 +486,15 @@ export function createSuccession({
     const fleet = { anchors };
     const [router, dispatcher] = await Promise.all([get(routerId(fleet)), get(dispatcherId(fleet))]);
     need(router && dispatcher && ready(router) && ready(dispatcher), 'ANCHOR_MISSING');
-    const envOf = (s) => Object.fromEntries(s.template.containers[0].env.map((e) => [e.name, e.value]));
-    const r = envOf(router),
-      d = envOf(dispatcher);
+    const r = envOf(router.template.containers[0]),
+      d = envOf(dispatcher.template.containers[0]);
+    need(understands(router.template.containers[0]), 'ROUTER_DRIFT');
     need(r.REQUEST_BUILD === anchors.router && r.REQUEST_ENABLED !== 'false', 'ROUTER_DRIFT');
     need((r.REQUEST_ACTIVE_BUILD || r.REQUEST_BUILD) === activeBuild, 'ROUTER_AND_ROUTES_DISAGREE');
     need(d.TEMPORAL_DISPATCH_ADMISSION === 'enabled' && BUILD.test(d.TEMPORAL_BUILD_ID), 'DISPATCHER_DRIFT');
-    const named = (r.REQUEST_DRAIN_BUILD ?? '').split(',').filter(Boolean);
-    // A router keeps watching the build it is named after until that one is retired.
-    if (r.REQUEST_ROUTER_BUILD_RETIRED !== 'true') named.push(anchors.router);
-    const draining = [...new Set(named)].filter((b) => b !== activeBuild);
+    const draining = alsoWatched(r);
     const builds_ = Object.fromEntries(await Promise.all([activeBuild, ...draining].map(async (b) => [b, await observeBuild(b)])));
-    return { activeBuild, draining, builds: builds_, dispatcherImage: dispatcher.template.containers[0].image, dispatcherBuild: d.TEMPORAL_BUILD_ID };
+    return { activeBuild, draining, builds: builds_, router: routerIdentity(router), dispatcherImage: dispatcher.template.containers[0].image, dispatcherBuild: d.TEMPORAL_BUILD_ID };
   }
   async function observeBuild(build) {
     const workers = {};
@@ -510,6 +546,7 @@ export function createSuccession({
     activeBuild: seen.activeBuild,
     draining: seen.draining,
     retired: [],
+    router: seen.router,
     // Returning to a build must also return the exact dispatcher it ran with.
     dispatchers: { [seen.activeBuild]: { build: seen.dispatcherBuild, image: seen.dispatcherImage } },
   });
@@ -700,16 +737,19 @@ export function createSuccession({
   const stillRunning = (op, fleet) =>
     [...new Set([op.from, fleet.activeBuild, ...fleet.draining])].filter((b) => b !== op.to);
   async function complete(op, dispatcher) {
+    const router = await confirmRouter(await readFleet(), op);
     await owned(op.id, anyTime, async (tx, fleet) => {
       const { operation, ...rest } = fleet;
       const dispatchers = { ...fleet.dispatchers, [op.to]: dispatcher };
-      tx.set(fleetRef, { ...rest, activeBuild: op.to, draining: stillRunning(op, fleet), dispatchers, changedAt: now() });
+      tx.set(fleetRef, { ...rest, activeBuild: op.to, draining: stillRunning(op, fleet), router, dispatchers, changedAt: now() });
     });
     log(short(op.to) + ' takes new work; ' + short(op.from) + ' is draining');
   }
   /** Watch both builds, move new work, then let the dispatcher start the newest kinds of work. */
-  async function advance(op, fleet, dispatcher, image) {
-    await reviseRouter(op, anyTime, fleet, 'route', { active: op.to, draining: stillRunning(op, fleet), image });
+  async function advance(op, fleet, dispatcher, { image, replace }) {
+    await reviseRouter(op, anyTime, fleet, 'route', { active: op.to, draining: stillRunning(op, fleet), image, replace });
+    // Until here `abandon` can still undo everything.
+    await confirmRouter(fleet, op);
     await moveRoutes(op, false);
     await reviseDispatcher(op, anyTime, fleet, 'dispatch', dispatcher.build, dispatcher.image);
     await complete(op, dispatcher);
@@ -740,15 +780,22 @@ export function createSuccession({
       await assertTypesUnused(op.contracts);
       op = await patch(op.id, anyTime, { phase: 'switching' });
     }
-    await advance(op, fleet, { build: op.to, image: op.image }, op.image);
+    await advance(op, fleet, { build: op.to, image: op.image }, { image: op.image, replace: true });
+    await verifyFleet();
   }
 
+  /** Written before each route change is sent, so none of these means that none moved. */
+  const routeJournals = (op) => roles.map((role) => db.doc(journalPath(op.id, 'route-' + role)));
   /** What would wait if new work returned to `to`. Reads only. */
   async function planReturn(to) {
     const fleet = checkFleet(await readFleet());
     const op = fleet.operation;
     const switching = op && ['switching', 'returning'].includes(op.phase);
     need(!op || switching, 'OPERATION_ACTIVE', 'abandon the deployment instead; no route has moved');
+    if (op?.kind === 'deploy') {
+      const sent = await Promise.all(routeJournals(op).map((ref) => ref.get()));
+      need(sent.some((d) => d.exists), 'NOTHING_MOVED', 'use abandon, or repeat switch');
+    }
     const from = switching ? (op.to === to ? op.from : op.to) : fleet.activeBuild;
     need(from !== to && BUILD.test(to), 'NOTHING_TO_RETURN');
     need([fleet.activeBuild, ...fleet.draining].includes(to) || (switching && [op.from, op.to].includes(to)), 'BUILD_NOT_RUNNING', to);
@@ -776,6 +823,12 @@ export function createSuccession({
     waiting.push(...(await typesInUse(gaps.workflowTypes)).filter((u) => u.reason !== 'open'));
     return { from, to, older: Boolean(contract), pinned, waiting, digest: digest([from, to, waiting.map((w) => w.workflowId).sort()]) };
   }
+  async function settleBefore(op) {
+    while (now() < (op.settleAfter ?? 0)) {
+      await sleep(Math.min(5000, op.settleAfter - now()));
+      await renew(op.id, anyTime);
+    }
+  }
   /** Return new work to a build that is still running. The newer one keeps finishing its runs. */
   async function rollback({ operationId, to, acknowledged }) {
     assert(UUID.test(operationId));
@@ -785,15 +838,8 @@ export function createSuccession({
       const plan = await planReturn(to);
       need(!plan.waiting.length || acknowledged === plan.digest, 'RUNS_WOULD_WAIT', plan.waiting.map((w) => w.workflowId).join(', '));
       await verifyBuild(to);
-      // A route change that was sent but never answered could still arrive.
-      let settleAfter = 0;
-      if (op) {
-        const live = await routes();
-        for (const role of roles) {
-          const sent = await readJournal(op.id, 'route-' + role);
-          if (sent && live[role].current !== op.to) settleAfter = Math.max(settleAfter, sent.at + IN_FLIGHT_MS);
-        }
-      }
+      // Whatever the interrupted process sent last could still arrive.
+      const settleAfter = op ? now() + IN_FLIGHT_MS : 0;
       op = await db.runTransaction(async (tx) => {
         const all = await readAll(tx);
         assertRelease(all, releaseId, anyTime);
@@ -818,43 +864,60 @@ export function createSuccession({
       });
     } else op = await hold(anyTime);
     need(op.kind === 'return' && op.phase === 'returning', 'WRONG_PHASE', op.phase);
-    while (now() < op.settleAfter) {
-      await sleep(Math.min(5000, op.settleAfter - now()));
-      await renew(op.id, anyTime);
-    }
+    await settleBefore(op);
     const fleet = await readFleet();
     const { image } = await verifyBuild(op.to);
+    // The router's program always comes from the newer of the two builds.
+    const newer = op.older ? (await generationRef(op.from).get()).get('image') : image;
     // A build that never finished its own switch has no recorded dispatcher yet.
     const dispatcher = fleet.dispatchers[op.to] ?? { build: op.to, image };
-    if (!op.older) return advance(op, fleet, dispatcher);
+    if (!op.older) {
+      await advance(op, fleet, dispatcher, { image: newer });
+      return verifyFleet();
+    }
     // Stop starting work that only the newer build understands, then move back.
-    // The router keeps its newer program, which watches both builds.
     await reviseDispatcher(op, anyTime, fleet, 'dispatch', dispatcher.build, dispatcher.image);
     await moveRoutes(op, true);
-    await reviseRouter(op, anyTime, fleet, 'route', { active: op.to, draining: stillRunning(op, fleet), image: undefined });
+    await reviseRouter(op, anyTime, fleet, 'route', { active: op.to, draining: stillRunning(op, fleet), image: newer });
     await complete(op, dispatcher);
+    await verifyFleet();
   }
 
-  /** Give up before any route has moved. Removes only what this operation created. */
+  /** Give up before any route has moved. Removes only what this operation created,
+   * and gives the router back exactly what it had. */
   async function abandon() {
-    const op = await hold(anyTime);
-    need(op.kind === 'deploy' && !['switching'].includes(op.phase), 'WRONG_PHASE', 'routes may have moved; use rollback');
-    const live = await routes();
-    need(roles.every((r) => live[r].current !== op.to && !live[r].ramping), 'ROUTES_NOT_UNIFORM');
-    if (op.phase !== 'abandoning') {
-      await owned(op.id, anyTime, async (tx, fleet, current) => {
-        const ref = generationRef(op.to);
-        const saved = await tx.get(ref);
-        // Refuses every further poll before the services go away.
-        if (saved.exists) tx.set(ref, { ...saved.data(), phase: 'retired', retiredAt: now() });
-        tx.update(fleetRef, { operation: { ...current, phase: 'abandoning' } });
+    let op = await hold(anyTime);
+    need(op.kind === 'deploy', 'WRONG_PHASE', op.kind + ' is ' + op.phase);
+    if (op.phase !== 'abandoning')
+      op = await owned(op.id, anyTime, async (tx, fleet, current) => {
+        const sent = await tx.getAll(...routeJournals(current));
+        need(!sent.some((d) => d.exists), 'WRONG_PHASE', 'a route may have moved; use rollback');
+        const next = { ...current, phase: 'abandoning', settleAfter: now() + IN_FLIGHT_MS };
+        tx.update(fleetRef, { operation: next });
+        return next;
       });
-    }
-    await remove(op, op.to, (s) => s.labels?.['urm-succession'] === op.id);
-    await owned(op.id, anyTime, async (tx, fleet) => {
-      const { operation, ...rest } = fleet;
-      tx.set(fleetRef, { ...rest, retired: [...new Set([...fleet.retired, op.to])] });
+    const live = await routes();
+    need(roles.every((r) => live[r].current === op.from && !live[r].ramping), 'ROUTES_NOT_UNIFORM');
+    await settleBefore(op);
+    const fleet = await readFleet();
+    const id = routerId(fleet);
+    const changed = await readJournal(op.id, 'revision-' + id + '-route');
+    // Also when the change was only written down: a new revision outdates one that was sent.
+    if (changed) await revise(op.id, anyTime, id, 'restore', () => changed.previous);
+    const router = await confirmRouter(fleet, op);
+    need(digest(router) === digest(fleet.router), 'ROUTER_DRIFT');
+    await owned(op.id, anyTime, async (tx) => {
+      const ref = generationRef(op.to);
+      const saved = await tx.get(ref);
+      // Refuses every further poll before the services go away.
+      if (saved.exists) tx.set(ref, { ...saved.data(), phase: 'retired', retiredAt: now() });
     });
+    await remove(op, op.to, (s) => s.labels?.['urm-succession'] === op.id);
+    await owned(op.id, anyTime, async (tx, current) => {
+      const { operation, ...rest } = current;
+      tx.set(fleetRef, { ...rest, retired: [...new Set([...current.retired, op.to])] });
+    });
+    await verifyFleet();
   }
   async function remove(op, build, mine) {
     for (const role of roles) {
@@ -912,7 +975,8 @@ export function createSuccession({
     fleet = await readFleet();
     const others = fleet.draining.filter((b) => b !== build);
     if (op.phase === 'unwatching') {
-      await reviseRouter(op, anyTime, fleet, 'route', { active: fleet.activeBuild, draining: others });
+      await reviseRouter(op, anyTime, fleet, 'route', { active: fleet.activeBuild, draining: others, image: fleet.router.image });
+      await confirmRouter(fleet, op);
       // Let a wake that was already sent arrive and finish before looking again.
       await sleep(30_000);
       for (let i = 0; ; i++) {
@@ -930,7 +994,8 @@ export function createSuccession({
       } else op = await patch(op.id, anyTime, { phase: 'deleting' });
     }
     if (op.phase === 'rewatching') {
-      await reviseRouter(op, anyTime, fleet, 'rewatch', { active: fleet.activeBuild, draining: fleet.draining });
+      await reviseRouter(op, anyTime, fleet, 'rewatch', { active: fleet.activeBuild, draining: fleet.draining, image: fleet.router.image });
+      await confirmRouter(fleet, op);
       await owned(op.id, anyTime, async (tx, current) => {
         const { operation, ...rest } = current;
         tx.set(fleetRef, rest);
@@ -950,6 +1015,7 @@ export function createSuccession({
       tx.set(fleetRef, { ...rest, draining: current.draining.filter((b) => b !== build), retired: [...current.retired, build] });
     });
     log('retired ' + short(build));
+    await verifyFleet();
   }
 
   /** The whole running system, after any number of successions. Reads only. */
@@ -963,23 +1029,24 @@ export function createSuccession({
       need(s && ready(s), 'SERVICE_DRIFT');
       private_(s, await api(base + area + last(s.name) + ':getIamPolicy'));
     }
-    const envOf = (s) => Object.fromEntries(s.template.containers[0].env.map((e) => [e.name, e.value]));
-    const r = envOf(router),
-      d = envOf(dispatcher),
+    const r = envOf(router.template.containers[0]),
+      d = envOf(dispatcher.template.containers[0]),
       expected = fleet.dispatchers[fleet.activeBuild];
     need(
       r.REQUEST_BUILD === fleet.anchors.router &&
         r.REQUEST_ENABLED !== 'false' &&
         (r.REQUEST_ACTIVE_BUILD || r.REQUEST_BUILD) === fleet.activeBuild &&
-        (r.REQUEST_DRAIN_BUILD ?? '') === fleet.draining.join(','),
+        digest(alsoWatched(r).sort()) === digest([...fleet.draining].sort()),
       'ROUTER_DRIFT'
     );
+    need(digest(routerIdentity(router)) === digest(fleet.router), 'ROUTER_DRIFT', 'another program or image');
     need(
       d.TEMPORAL_BUILD_ID === expected.build &&
         dispatcher.template.containers[0].image === expected.image &&
         d.TEMPORAL_DISPATCH_ADMISSION === 'enabled',
       'DISPATCHER_DRIFT'
     );
+    await confirmRouter(fleet);
     return fleet;
   }
   async function status() {
