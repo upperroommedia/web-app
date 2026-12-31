@@ -97,6 +97,8 @@ export class OutboxDispatcher {
   private stopped = false;
   private timer?: ReturnType<typeof setTimeout>;
   private inflight?: Promise<void>;
+  /** Sends in progress here, by lease token. */
+  private readonly sending = new Map<string, Promise<void>>();
   healthy = false;
   constructor(private readonly options: DispatcherOptions) {
     this.owner = options.owner ?? randomUUID();
@@ -143,6 +145,17 @@ export class OutboxDispatcher {
       });
       return { ref, value, token, expiresAt, authority };
     });
+  }
+  /** Whether nothing is left to do for this record. If it is being sent here, waits for the result. */
+  async settled(path: string): Promise<boolean> {
+    const read = async () => (await this.options.db.doc(path).get()).data() as OutboxRecord | undefined;
+    let value = await read();
+    const sending = value?.state === 'dispatching' ? this.sending.get(value.leaseToken ?? '') : undefined;
+    if (sending) {
+      await sending;
+      value = await read();
+    }
+    return !value || value.state === 'dispatched';
   }
   private ownsLease(lease: Lease, current: OutboxRecord | undefined): boolean {
     return (
@@ -396,6 +409,8 @@ export class OutboxDispatcher {
         const lease = await this.claim(snapshot.ref, signal);
         if (lease === null) return;
         if (!lease) continue;
+        let sent!: () => void;
+        this.sending.set(lease.token, new Promise<void>((resolve) => (sent = resolve)));
         try {
           await this.send(lease, signal);
           if (this.stopped || signal?.aborted) return;
@@ -404,6 +419,9 @@ export class OutboxDispatcher {
           if (this.stopped || signal?.aborted) return;
           await this.settle(lease, 'retry');
           successful = false;
+        } finally {
+          this.sending.delete(lease.token);
+          sent();
         }
       }
     }

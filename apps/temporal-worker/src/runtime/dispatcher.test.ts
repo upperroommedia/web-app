@@ -1,6 +1,7 @@
 import { providerMutationFingerprint } from '../../../../functions/src/temporal/publishing/providerMutationGuard';
 import { durableEntityKey } from '@upperroom/orchestration/job-store';
 import { OutboxDispatcher } from './dispatcher';
+import { createServerlessDispatchHandler } from './serverless-dispatch';
 import { loadRuntimeConfig } from './config';
 import { safeActivities } from './safe-activities';
 import {
@@ -437,6 +438,89 @@ test('a new coalesced fact arriving while signaling remains pending after old le
     acknowledgedEvidenceVersion: 1,
     nextAttemptAt: 0,
   });
+});
+
+test('a record is settled only once dispatched, and the check waits for a send in progress here', async () => {
+  const path = 'durableJobOutbox/a';
+  const records: Record<string, any> = {
+    [path]: pending(),
+    'durableJobOutbox/other': pending({ state: 'dispatching', leaseToken: 'other', leaseExpiresAt: 5000 }),
+  };
+  const { dispatcher, workflow } = harness(records);
+  expect(await dispatcher.settled(path)).toBe(false);
+  const duringSend: Array<Promise<boolean>> = [];
+  const checkDuringSend = async () => {
+    duringSend.push(dispatcher.settled(path));
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  workflow.start.mockImplementationOnce(async () => {
+    await checkDuringSend();
+    throw new Error('lost');
+  });
+  await dispatcher.tick();
+  expect(records[path].state).toBe('pending');
+  expect(await dispatcher.settled(path)).toBe(false);
+  expect(await dispatcher.settled('durableJobOutbox/other')).toBe(false);
+  expect(await dispatcher.settled('durableJobOutbox/missing')).toBe(true);
+  records[path].nextAttemptAt = 0;
+  workflow.start.mockImplementationOnce(checkDuringSend);
+  await dispatcher.tick();
+  expect(await dispatcher.settled(path)).toBe(true);
+  expect(await Promise.all(duringSend)).toEqual([false, true]);
+});
+
+test('40 jobs written at once are all sent, with no 503 and no pass for our own claims and acknowledgements', async () => {
+  const records: Record<string, any> = {};
+  const { dispatcher, workflow, db } = harness(records);
+  let passes = 0;
+  const handler = createServerlessDispatchHandler({
+    projectId: 'urm-app-staging',
+    admission: 'enabled',
+    reconcileJob: 'projects/urm-app-staging/locations/us-central1/jobs/reconcile',
+    authorization: { verify: async () => ({ kind: 'event', subject: 'events' }), drain: async () => undefined },
+    settled: (path) => dispatcher.settled(path),
+    run: async (signal) => {
+      passes++;
+      await dispatcher.tick(signal);
+      return dispatcher.healthy;
+    },
+  });
+  // Every write to a record causes an event, as it does in Firestore.
+  const answers: Array<Promise<number>> = [];
+  const deliver = (path: string) =>
+    answers.push(
+      new Promise((resolve) => {
+        const headers = {
+          'ce-id': `event-${answers.length}`,
+          'ce-type': 'google.cloud.firestore.document.v1.written',
+          'ce-source': '//firestore.googleapis.com/projects/urm-app-staging/databases/(default)',
+          'ce-subject': `documents/${path}`,
+        };
+        const response = { writeHead: (status: number) => ({ end: () => resolve(status) }) };
+        void handler({ method: 'POST', url: '/dispatch', headers, resume: () => undefined } as any, response as any);
+      })
+    );
+  const run = db.runTransaction;
+  db.runTransaction = (mutate: any) =>
+    run((tx: any) =>
+      mutate({
+        ...tx,
+        update: (reference: any, patch: any) => {
+          tx.update(reference, patch);
+          deliver(reference.id);
+        },
+      })
+    );
+  for (let job = 0; job < 40; job++) {
+    records[`durableJobOutbox/${job}`] = pending();
+    deliver(`durableJobOutbox/${job}`);
+  }
+  const statuses: number[] = [];
+  while (statuses.length < answers.length) statuses.push(await answers[statuses.length]);
+  expect(statuses).toEqual(Array(120).fill(204));
+  expect(workflow.start).toHaveBeenCalledTimes(40);
+  expect(Object.values(records).map((record) => record.state)).toEqual(Array(40).fill('dispatched'));
+  expect(passes).toBeLessThanOrEqual(2);
 });
 
 test('an interrupted pass leaves ambiguous leases and does not claim its next record', async () => {
