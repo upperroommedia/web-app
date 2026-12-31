@@ -21,7 +21,7 @@ import firestore, {
   startAfter,
   type QueryDocumentSnapshot,
 } from '../../firebase/firestore';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import SeriesCard from '../../components/SeriesCard';
 import Skeleton from '@mui/material/Skeleton';
 import Typography from '@mui/material/Typography';
@@ -185,6 +185,12 @@ const AdminSeriesPage = () => {
     [uid, isAdmin]
   );
 
+  // A refreshed sign-in token is a new user object for the same viewer. It must
+  // not restart the list; the page itself remounts when the uid or role changes.
+  const viewer = useRef(user);
+  useEffect(() => {
+    viewer.current = user;
+  }, [user]);
   useEffect(() => {
     if (!uid) return;
     setLoading(true);
@@ -201,7 +207,7 @@ const AdminSeriesPage = () => {
         phase('list_query');
         const rows = snapshot.docs.map((item) => item.data());
         rememberPage(
-          user,
+          viewer.current,
           'series',
           rows.map((series) => ({ id: series.id, label: series.name }))
         );
@@ -211,12 +217,12 @@ const AdminSeriesPage = () => {
         setError(null);
       },
       (err) => {
-        rememberPage(user, 'series', []);
+        rememberPage(viewer.current, 'series', []);
         setError(getErrorMessage(err, 'Failed to fetch series'));
         setLoading(false);
       }
     );
-  }, [uid, user, seriesQuery]);
+  }, [uid, seriesQuery]);
 
   useEffect(() => {
     if (!loading)

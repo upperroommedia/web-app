@@ -78,7 +78,7 @@ export default function SeriesCover({ series, sizes }: { series: Series; sizes: 
               : setUnavailable((previous) => [...previous, image.downloadLink])
           }
         />
-      ) : (
+      ) : image ? null : (
         <EmptyCover id={series.id} />
       )}
     </Box>
