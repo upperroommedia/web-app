@@ -238,10 +238,14 @@ node scripts/temporal-worker-succession.mjs switch   --config c.json --apply
 node scripts/temporal-worker-succession.mjs status   --config c.json
 ```
 
-`check` compares the old and new source trees. It refuses a build that removed
-or changed an activity, signal or query that a running build can still use. Only
-a difference that is named exactly in `accepted` passes, and a removed activity
-never does. `begin` writes only the record. `prepare` creates the six private
+`check` compares the old and new source trees: queue names, the inputs of each
+workflow, which are also what a run hands over when it continues as new, and the
+inputs and results of activities, signals, queries and updates. It refuses every
+difference, also one that is probably harmless, and prints the old and new shape.
+Decide whether a run or message from either build still works. Then add the exact
+name, including its last part, to `accepted`. A removed activity or message can
+never be accepted. `opaque` lists shapes with a field that has no type to compare;
+look at those by hand when their code changed. `begin` writes only the record. `prepare` creates the six private
 services with polling off. `register` turns polling on for registration, while
 no route points at them. `switch` first makes the router watch both builds, then
 moves the Temporal versions one role at a time, controls and orchestration last,
@@ -249,27 +253,45 @@ and finally moves the dispatcher.
 
 ### Go back
 
+**Do not roll back while a publishing repair runs, unless leaving it running is
+worse.** `status` and `plan-rollback` list such repairs and how many writes are
+done. A repair with hundreds of writes takes from half an hour to several hours.
+A rollback in the middle never leaves a write half done. But the repair moves to
+the old build after its next write, and stops with its lists locked at the first
+write that build cannot do. It then needs the newer build back, and possibly a
+second approval by an administrator. A new `switch` during a repair also moves it
+to another build. Wait for the repair before `retire` too; it is refused until then.
+
 As long as no route has moved, use `abandon --apply`, also when `switch` has
 started. It gives the router back exactly the program and variables it had, and
 deletes only the new services. That commit cannot be deployed again; use a new
-one. Until then `rollback` answers `NOTHING_MOVED`.
+one. Until a route has moved, `rollback` answers `NOTHING_MOVED`.
 
-After a route has moved, `abandon` answers `WRONG_PHASE`. Use
+After a route has moved, `abandon` answers `WRONG_PHASE` and changes nothing. Use
 `plan-rollback --build <old commit>` and then
 `rollback --build <old commit> --operation <new uuid> --apply`. New work returns
 to the old build. Runs that already reached the new build stay there and finish,
-or return at their next continuation. The plan lists runs that would wait
-because the old build lacks something they need. The rollback then also needs
-`--acknowledge-waiting <digest>` from that plan. Use `rollback` with the newer
-commit to go forward again.
+or return at their next continuation. The plan lists
 
-Both first wait a minute when they replace an interrupted command, so that
+- `waiting`: runs that would wait, because the target lacks something they need;
+- `repairs`: publishing repairs, with what would happen to each;
+- `differences`: other values that a run could carry in a changed shape.
+
+If any of these is not empty, the rollback also needs
+`--acknowledge-waiting <digest>` from that plan. Use `rollback` with the newer
+commit to go forward again. It makes the same plan for that direction.
+
+Both commands wait a minute when they replace an interrupted one, so that
 nothing it sent can still arrive.
 
-`switch`, `rollback`, `abandon` and `retire` send the router one real recovery
-check and need its answer before they move a route, delete a service or report
-success. `ROUTER_NOT_WORKING` means that waiting work would not be found. Read
-the router's log, then repeat the command, or go back as described here.
+`switch`, `rollback`, `abandon` and `retire` always install the router's program
+together with its variables. They send the router one real recovery check and
+need its answer before they move a route, delete a service or report success.
+`ROUTER_NOT_WORKING` means that waiting work would not be found. Read the
+router's log, then repeat the command, or go back as described here.
+`REVISION_NOT_READY` means that Cloud Run could not start a revision in six
+attempts, and repeating the command cannot help. Use `abandon`, or `rollback` with
+a new identifier when a route has moved. Then start again.
 
 ### Retire the old build
 
@@ -277,6 +299,9 @@ the router's log, then repeat the command, or go back as described here.
 when no open run is pinned to it, no activity runs on it, no role routes to it,
 nothing is queued for it, and Temporal reports every role as drained after the
 last route change. A status that is unknown or out of date counts as a reason.
+After a switch that stopped half-way, some roles never sent the build any work,
+so Temporal has no drain to report. Such a role counts only when the fleet record
+(`routed`) and Temporal both say so, and nothing polls for it.
 
 ```sh
 node scripts/temporal-worker-succession.mjs retire --config c.json --build <commit> --operation <new uuid> --apply
