@@ -741,6 +741,12 @@ test('a version without a drain period is retired only when the record and Tempo
   await refused((w) => w.runs.push({ workflowId: 'x', type: 'publishingWorkflow', build: B }), /run x .* is pinned/);
   await refused((w) => w.pollers.set('urm-media', [{ build: B, at: w.time }]), /media is still polling/);
 });
+test('a run that continued as new while the runs were read still keeps its build', async () => {
+  const world = await createWorld();
+  await drained(world);
+  world.runs.push({ workflowId: 'coordinator', type: 'SermonAudioCoordinator', build: A, listedAs: 'old' });
+  await assert.rejects(retire(world, A), (e) => e.code === 'BUILD_STILL_NEEDED' && /run coordinator .* is pinned/.test(e.message));
+});
 test('nothing depends on the order in which Firestore returns the fields of a map', async () => {
   const flip = (v) => (Array.isArray(v) ? v.map(flip) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().reverse().map((k) => [k, flip(v[k])])) : v);
   const db = memoryFirestore();

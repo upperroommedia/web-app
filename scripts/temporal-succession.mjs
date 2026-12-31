@@ -236,19 +236,20 @@ export function createSuccession({
         nextPageToken,
       });
       for (const { execution } of page.executions) {
-        let d;
-        try {
-          d = await service.describeWorkflowExecution({ namespace, execution });
-        } catch (e) {
-          if (e.code === 5) continue;
-          throw e;
-        }
+        const describe = (which) =>
+          service.describeWorkflowExecution({ namespace, execution: which }).catch((e) => {
+            if (e.code !== 5) throw e;
+          });
+        let d = await describe(execution);
+        // It may have continued as a new run that the list does not show yet.
+        if (d && d.workflowExecutionInfo.status !== 1) d = await describe({ workflowId: execution.workflowId });
+        if (d?.workflowExecutionInfo.status !== 1) continue;
         const info = d.workflowExecutionInfo;
-        if (info.status !== 1) continue;
+        if (runs.some((r) => r.workflowId === execution.workflowId)) continue;
         const v = info.versioningInfo;
         runs.push({
           workflowId: execution.workflowId,
-          runId: execution.runId,
+          runId: info.execution?.runId ?? execution.runId,
           type: info.type.name,
           deployment: v?.deploymentVersion?.deploymentName ?? null,
           build: v?.deploymentVersion?.buildId ?? null,
