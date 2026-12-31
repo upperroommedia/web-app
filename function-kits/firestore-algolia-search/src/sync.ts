@@ -6,13 +6,14 @@ import { DocumentSnapshot } from 'firebase-admin/firestore';
 export async function converge(
   read: () => Promise<DocumentSnapshot>,
   write: (snapshot: DocumentSnapshot) => Promise<void>,
-  attempts = 6,
+  attempts = 6
 ): Promise<DocumentSnapshot> {
   for (let attempt = 0; attempt < attempts; attempt++) {
     const snapshot = await read();
     await write(snapshot);
     const current = await read();
-    if (snapshot.exists === current.exists && (!snapshot.exists || snapshot.updateTime?.isEqual(current.updateTime!))) return snapshot;
+    if (snapshot.exists === current.exists && (!snapshot.exists || snapshot.updateTime?.isEqual(current.updateTime!)))
+      return snapshot;
   }
   throw new Error('Document kept changing during Algolia sync; retry required');
 }
@@ -38,7 +39,8 @@ export interface QueuedIO {
 export const syncQueued = (io: QueuedIO): Promise<DocumentSnapshot> =>
   converge(io.read, async (snapshot) => {
     const current = snapshot.exists ? io.objectId(snapshot) : undefined;
-    for (const known of new Set(io.knownIds())) if (known !== undefined && known !== current) await io.remove(known, snapshot);
+    for (const known of new Set(io.knownIds()))
+      if (known !== undefined && known !== current) await io.remove(known, snapshot);
     if (current !== undefined) await io.save(current, snapshot);
     await io.settled?.(current);
   });

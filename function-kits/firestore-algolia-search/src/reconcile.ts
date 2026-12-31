@@ -85,7 +85,8 @@ export async function reconcile(ids: readonly string[], io: ReconcileIO, attempt
     const current = await io.read(pending);
     const changed: number[] = [];
     for (const [i, snapshot] of snapshots.entries()) {
-      const same = snapshot.exists === current[i].exists &&
+      const same =
+        snapshot.exists === current[i].exists &&
         (!snapshot.exists || snapshot.updateTime!.isEqual(current[i].updateTime!));
       if (!same) changed.push(i);
       else if (rejected.has(pending[i])) result.rejected.push(pending[i]);
@@ -93,8 +94,8 @@ export async function reconcile(ids: readonly string[], io: ReconcileIO, attempt
       else result.absent++;
     }
     if (!changed.length) return result;
-    snapshots = changed.map(i => current[i]);
-    pending = changed.map(i => pending[i]);
+    snapshots = changed.map((i) => current[i]);
+    pending = changed.map((i) => pending[i]);
   }
   throw new Error('Documents kept changing during Algolia sync; retry required');
 }

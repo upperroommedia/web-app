@@ -43,9 +43,7 @@ export async function enqueueSearchIntent(
   const ref = { projectId: input.projectId, jobId };
   const entity = {
     type: 'maintenance',
-    id: createHash('sha256')
-      .update(`${input.instanceId}:${input.documentPath}`)
-      .digest('hex'),
+    id: createHash('sha256').update(`${input.instanceId}:${input.documentPath}`).digest('hex'),
   };
   const entityKey = createHash('sha256')
     .update(JSON.stringify([input.projectId, entity.type, entity.id, 'search']))
@@ -65,15 +63,20 @@ export async function enqueueSearchIntent(
       domain?.owner !== 'temporal'
     )
       throw new Error('Search Temporal release ownership is unavailable');
-    const instance = stagingSearch.instances.find(row => row.instanceId === input.instanceId);
+    const instance = stagingSearch.instances.find((row) => row.instanceId === input.instanceId);
     const documentSegments = input.documentPath.split('/');
-    const pausedDocumentContinuation = input.documentEventContinuation === true &&
-      input.projectId === stagingSearch.projectId && input.appId === stagingSearch.appId &&
+    const pausedDocumentContinuation =
+      input.documentEventContinuation === true &&
+      input.projectId === stagingSearch.projectId &&
+      input.appId === stagingSearch.appId &&
       (control.projectId === undefined || control.projectId === stagingSearch.projectId) &&
-      instance !== undefined && documentSegments.length === 2 &&
-      documentSegments[0] === instance.collectionPath && !!documentSegments[1] &&
+      instance !== undefined &&
+      documentSegments.length === 2 &&
+      documentSegments[0] === instance.collectionPath &&
+      !!documentSegments[1] &&
       !['.', '..'].includes(documentSegments[1]) &&
-      ['open', 'paused'].includes(control.admission) && ['open', 'paused'].includes(domain.admission);
+      ['open', 'paused'].includes(control.admission) &&
+      ['open', 'paused'].includes(domain.admission);
     if ((control.admission !== 'open' || domain.admission !== 'open') && !pausedDocumentContinuation)
       throw new Error('New search admissions are paused');
     // Only the reviewed staging sermon index uses the document ID without
@@ -82,17 +85,26 @@ export async function enqueueSearchIntent(
     // both here makes a concurrent worker claim conflict and retry this tx.
     const latest = entitySnapshot.data();
     let previousObjectId = input.previousObjectId;
-    if (pausedDocumentContinuation && instance?.instanceId === 'sermons-index' &&
-        !instance.altObjectId && !instance.transformFunction &&
-        (!previousObjectId || previousObjectId === documentSegments[1])) {
+    if (
+      pausedDocumentContinuation &&
+      instance?.instanceId === 'sermons-index' &&
+      !instance.altObjectId &&
+      !instance.transformFunction &&
+      (!previousObjectId || previousObjectId === documentSegments[1])
+    ) {
       const source = await tx.get(db.doc(input.documentPath));
       if (!source.exists) {
         // A delayed create event after deletion must still remove the object.
         previousObjectId = source.id;
       } else if (latest?.activeJobId && latest.scope === 'search' && latest.projectId === input.projectId) {
         const active = (await tx.get(db.collection('durableJobs').doc(latest.activeJobId))).data();
-        if (active?.projectId === input.projectId && active.kind === kind && active.jobId === latest.activeJobId &&
-            active.entity?.id === entity.id && active.generation === latest.generation) {
+        if (
+          active?.projectId === input.projectId &&
+          active.kind === kind &&
+          active.jobId === latest.activeJobId &&
+          active.entity?.id === entity.id &&
+          active.generation === latest.generation
+        ) {
           if (active.state === 'queued') return;
           // A finished sync is never reused: in direct mode the index can change without a job,
           // so an old receipt does not say what the index holds now.

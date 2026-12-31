@@ -94,7 +94,14 @@ test('paused, missing and legacy-owned controls reject fresh Temporal admission 
     const db = memoryDb();
     if (control) db.records.set('_control/temporalRelease', control);
     else db.records.delete('_control/temporalRelease');
-    await assert.rejects(enqueueSearchIntent(db, { projectId: 'project', instanceId: 'images', requestId: 'fresh', documentPath: 'images/one' }));
+    await assert.rejects(
+      enqueueSearchIntent(db, {
+        projectId: 'project',
+        instanceId: 'images',
+        requestId: 'fresh',
+        documentPath: 'images/one',
+      })
+    );
     assert.equal(
       [...db.records.keys()].some((key) => key.startsWith('durableJobs/')),
       false
@@ -111,7 +118,14 @@ test('duplicate admitted event remains readable during a release pause', async (
   assert.equal([...db.records.keys()].filter((key) => key.startsWith('durableJobs/')).length, 1);
 });
 
-const stagedDocument = () => ({projectId:'urm-app-staging', appId:'2VZFOFLFHE', instanceId:'sermons-index', requestId:'staging-paused-event', documentPath:'sermons/current-document', documentEventContinuation:true});
+const stagedDocument = () => ({
+  projectId: 'urm-app-staging',
+  appId: '2VZFOFLFHE',
+  instanceId: 'sermons-index',
+  requestId: 'staging-paused-event',
+  documentPath: 'sermons/current-document',
+  documentEventContinuation: true,
+});
 function pauseSearch(db) {
   const control = db.records.get('_control/temporalRelease');
   control.admission = 'paused';
@@ -119,45 +133,72 @@ function pauseSearch(db) {
   return control;
 }
 test('trusted replacement-app staging document events durably converge during global/search pause', async () => {
-  const db = memoryDb(); pauseSearch(db);
-  db.records.set(stagedDocument().documentPath,{title:'current'});
-  await enqueueSearchIntent(db,stagedDocument());
-  const job = [...db.records].find(([path])=>path.startsWith('durableJobs/'))[1];
-  assert.equal(job.kind,'search.sync');
-  assert.equal(job.projectId,'urm-app-staging');
-  const intent = db.records.get('durableJobIntents/'+job.jobId);
-  assert.deepEqual(intent.payload,{instanceId:'sermons-index',documentPath:'sermons/current-document'});
-  assert.equal(JSON.stringify(intent).includes('documentEventContinuation'),false);
-  const outbox = db.records.get('durableJobOutbox/'+job.jobId);
-  assert.equal(outbox.dispatch.workflowType,'SearchDocument');
-  assert.equal(outbox.state,'pending');
-  await enqueueSearchIntent(db,stagedDocument());
-  assert.equal([...db.records.keys()].filter(path=>path.startsWith('durableJobs/')).length,1);
+  const db = memoryDb();
+  pauseSearch(db);
+  db.records.set(stagedDocument().documentPath, { title: 'current' });
+  await enqueueSearchIntent(db, stagedDocument());
+  const job = [...db.records].find(([path]) => path.startsWith('durableJobs/'))[1];
+  assert.equal(job.kind, 'search.sync');
+  assert.equal(job.projectId, 'urm-app-staging');
+  const intent = db.records.get('durableJobIntents/' + job.jobId);
+  assert.deepEqual(intent.payload, { instanceId: 'sermons-index', documentPath: 'sermons/current-document' });
+  assert.equal(JSON.stringify(intent).includes('documentEventContinuation'), false);
+  const outbox = db.records.get('durableJobOutbox/' + job.jobId);
+  assert.equal(outbox.dispatch.workflowType, 'SearchDocument');
+  assert.equal(outbox.state, 'pending');
+  await enqueueSearchIntent(db, stagedDocument());
+  assert.equal([...db.records.keys()].filter((path) => path.startsWith('durableJobs/')).length, 1);
 });
 test('paused continuation is denied for unmarked/full-backfill/foreign target or malformed source authority', async () => {
   for (const patch of [
-    {documentEventContinuation:undefined}, {documentEventContinuation:false}, {documentPath:undefined},
-    {projectId:'urm-app'}, {projectId:'other'}, {appId:'8OY'}, {appId:undefined},
-    {instanceId:'kit-sermons-index'}, {instanceId:'other'}, {documentPath:'users/one'},
-    {documentPath:'sermons/'}, {documentPath:'/sermons/one'}, {documentPath:'sermons/one/subcollection/two'},
-    {documentPath:'sermons/..'}, {documentPath:'sermons/.'},
+    { documentEventContinuation: undefined },
+    { documentEventContinuation: false },
+    { documentPath: undefined },
+    { projectId: 'urm-app' },
+    { projectId: 'other' },
+    { appId: '8OY' },
+    { appId: undefined },
+    { instanceId: 'kit-sermons-index' },
+    { instanceId: 'other' },
+    { documentPath: 'users/one' },
+    { documentPath: 'sermons/' },
+    { documentPath: '/sermons/one' },
+    { documentPath: 'sermons/one/subcollection/two' },
+    { documentPath: 'sermons/..' },
+    { documentPath: 'sermons/.' },
   ]) {
-    const db = memoryDb(); pauseSearch(db);
-    await assert.rejects(enqueueSearchIntent(db,{...stagedDocument(),...patch}));
-    assert.equal([...db.records.keys()].some(path=>path.startsWith('durableJobs/')),false);
+    const db = memoryDb();
+    pauseSearch(db);
+    await assert.rejects(enqueueSearchIntent(db, { ...stagedDocument(), ...patch }));
+    assert.equal(
+      [...db.records.keys()].some((path) => path.startsWith('durableJobs/')),
+      false
+    );
   }
-  for (const mutate of [control=>control.domains.search.owner='legacy', control=>control.projectId='urm-app', control=>control.admission='unknown', control=>control.domains.search.admission='unknown']) {
-    const db = memoryDb(); mutate(pauseSearch(db));
-    await assert.rejects(enqueueSearchIntent(db,stagedDocument()));
-    assert.equal([...db.records.keys()].some(path=>path.startsWith('durableJobs/')),false);
+  for (const mutate of [
+    (control) => (control.domains.search.owner = 'legacy'),
+    (control) => (control.projectId = 'urm-app'),
+    (control) => (control.admission = 'unknown'),
+    (control) => (control.domains.search.admission = 'unknown'),
+  ]) {
+    const db = memoryDb();
+    mutate(pauseSearch(db));
+    await assert.rejects(enqueueSearchIntent(db, stagedDocument()));
+    assert.equal(
+      [...db.records.keys()].some((path) => path.startsWith('durableJobs/')),
+      false
+    );
   }
 });
 test('trusted document continuation does not broaden production pause behavior', async () => {
-  const db=memoryDb(); pauseSearch(db);
-  await assert.rejects(enqueueSearchIntent(db,{...stagedDocument(),projectId:'urm-app',appId:'8OYPRODUCTION'}));
-  const control=db.records.get('_control/temporalRelease'); control.admission='open';control.domains.search.admission='open';
-  await enqueueSearchIntent(db,{...stagedDocument(),projectId:'urm-app',appId:'8OYPRODUCTION'});
-  assert.equal([...db.records.keys()].filter(path=>path.startsWith('durableJobs/')).length,1);
+  const db = memoryDb();
+  pauseSearch(db);
+  await assert.rejects(enqueueSearchIntent(db, { ...stagedDocument(), projectId: 'urm-app', appId: '8OYPRODUCTION' }));
+  const control = db.records.get('_control/temporalRelease');
+  control.admission = 'open';
+  control.domains.search.admission = 'open';
+  await enqueueSearchIntent(db, { ...stagedDocument(), projectId: 'urm-app', appId: '8OYPRODUCTION' });
+  assert.equal([...db.records.keys()].filter((path) => path.startsWith('durableJobs/')).length, 1);
 });
 
 test('burst of staging sermon writes reuses one queued sync, then fences the running generation', async () => {
@@ -165,29 +206,32 @@ test('burst of staging sermon writes reuses one queued sync, then fences the run
   const input = stagedDocument();
   const jobs = () => [...db.records].filter(([key]) => key.startsWith('durableJobs/')).map(([, j]) => j);
   async function admit(n, title, extra = {}) {
-    db.records.set(input.documentPath, {title, ...extra});
-    await enqueueSearchIntent(db, {...input,requestId:String(n)});
+    db.records.set(input.documentPath, { title, ...extra });
+    await enqueueSearchIntent(db, { ...input, requestId: String(n) });
   }
-  for(let i=0;i<9;i++) await admit(i,'version '+i);
-  assert.equal(jobs().length,1);
+  for (let i = 0; i < 9; i++) await admit(i, 'version ' + i);
+  assert.equal(jobs().length, 1);
   jobs()[0].state = 'running';
   await admit(9, 'new edit');
-  assert.equal(jobs().length,2);
+  assert.equal(jobs().length, 2);
   const active = jobs()[1];
   active.state = 'succeeded';
   // The index now holds something newer than this receipt, written in direct mode. After a return
   // to queued mode the same content must be indexed again, even though the receipt matches it.
-  db.records.set('_algoliaSyncLocks/'+active.entity.id, {lastObjectId:'current-document', confirmedSearchSave:{confirmedForJobId:active.jobId}});
-  await admit(11,'new edit');
-  assert.equal(jobs().length,3);
+  db.records.set('_algoliaSyncLocks/' + active.entity.id, {
+    lastObjectId: 'current-document',
+    confirmedSearchSave: { confirmedForJobId: active.jobId },
+  });
+  await admit(11, 'new edit');
+  assert.equal(jobs().length, 3);
   jobs()[2].state = 'succeeded';
   db.records.delete(input.documentPath);
-  await enqueueSearchIntent(db,{...input,requestId:'deleted',previousObjectId:'current-document'});
-  assert.equal(jobs().length,4);
+  await enqueueSearchIntent(db, { ...input, requestId: 'deleted', previousObjectId: 'current-document' });
+  assert.equal(jobs().length, 4);
   jobs()[3].state = 'running';
-  await admit(13,'recreated');
-  assert.equal(jobs().length,5);
+  await admit(13, 'recreated');
+  assert.equal(jobs().length, 5);
   jobs()[4].state = 'failed';
-  await admit(14,'recreated');
-  assert.equal(jobs().length,6);
+  await admit(14, 'recreated');
+  assert.equal(jobs().length, 6);
 });
