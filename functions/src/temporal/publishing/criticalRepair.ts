@@ -78,6 +78,7 @@ import {
 } from './criticalAcknowledgedRepair';
 import { uploadStatus } from '@upperroom/shared/types/SermonTypes';
 import type { PublishingStepResult } from './types';
+import { readListRowSoftDeletion, type ListRowSoftDeletion } from './listRowSoftDeletion';
 import {
   LEGACY_SOUNDCLOUD_RETENTION_OBSERVATIONS,
   LEGACY_SOUNDCLOUD_RETENTION_CERTIFICATES,
@@ -642,6 +643,8 @@ export interface CriticalRepairObservation {
   accountId: string;
   body?: Record<string, unknown>;
   originalHttpStatus?: number;
+  /** The row was still returned, marked as deleted. There is no 404 or 410 in this case. */
+  softDeletion?: ListRowSoftDeletion;
 }
 export interface CriticalRepairDependencies {
   authorizePartialStopInTransaction?: SermonDeletionPartialStopDependencies['authorizeInTransaction'];
@@ -838,7 +841,7 @@ async function readCompleteRepairSeriesItems(seriesId: string, token: string): P
   }
   return [...items.values()];
 }
-async function readConcrete(
+export async function readConcrete(
   op: Extract<FixedRepairOperation, { kind: 'provider_read' }>
 ): Promise<CriticalRepairObservation> {
   if (op.provider === 'soundcloud')
@@ -909,6 +912,13 @@ async function readConcrete(
     throw error;
   }
   if (body.id !== op.resourceId || body.app_key !== '9XTSHD') fail();
+  if (body.deleted_at !== undefined && body.deleted_at !== null) {
+    // Only list rows are known to behave like this. Anything else marked as
+    // deleted is neither proof that it is gone nor something to treat as live.
+    const softDeletion = op.resourceType === 'list-row' ? readListRowSoftDeletion(body, op.resourceId) : undefined;
+    if (!softDeletion) fail();
+    return { state: 'absent', providerId: op.resourceId, accountId: op.accountId, softDeletion };
+  }
   if (op.resourceType === 'list') {
     const rows = await readCompleteRepairListRows(op.resourceId, token);
     body._embedded = { ...object(body._embedded), 'list-rows': rows };
@@ -1440,6 +1450,7 @@ export async function repairPublishingCritical(
       resourceId: op.resourceId,
       state: value.state,
       ...(value.body ? { body: value.body } : {}),
+      ...(value.softDeletion ? { softDeletion: value.softDeletion } : {}),
     });
     readsCompleted++;
     if (value.state === 'absent' && persistAbsence)
