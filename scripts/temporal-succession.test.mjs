@@ -519,6 +519,95 @@ test('a third build works after the first is retired, and never more than three 
   assert.equal(crowded.router().REQUEST_DRAIN_BUILD, B + ',' + A);
   await assert.rejects(deploy(crowded, { id: randomUUID(), from: C, to: 'd'.repeat(40) }), code('TOO_MANY_DRAINING_BUILDS'));
 });
+test('nothing is deleted while a worker of the retired build still polls, or when a service is not its own', async () => {
+  const world = await createWorld();
+  await drained(world);
+  const until = world.time + 5 * 60_000;
+  world.onSleep = () => {
+    if (world.time < until) world.pollers.set('urm-email', [{ build: A, at: world.time }]);
+    assert.equal(world.time > until || world.has(A) === 6, true, 'deleted too early');
+  };
+  await retire(world, A);
+  assert(world.time > until && world.has(A) === 0);
+
+  const stuck = await createWorld();
+  await drained(stuck);
+  stuck.onSleep = () => stuck.pollers.set('urm-email', [{ build: A, at: stuck.time }]);
+  await assert.rejects(retire(stuck, A), code('BUILD_STILL_POLLING'));
+  assert.equal(stuck.has(A), 6);
+
+  // A wake that was sent just before the router stopped watching arrives late.
+  const late = await createWorld();
+  await drained(late);
+  let unwatched;
+  late.onSleep = () => {
+    if (late.router().REQUEST_ROUTER_BUILD_RETIRED) unwatched ??= late.time;
+    const age = late.time - (unwatched ?? Infinity);
+    if (age >= 20_000 && age <= 120_000) late.pollers.set('urm-email', [{ build: A, at: late.time }]);
+  };
+  late.beforeSend = (method) => method === 'DELETE' && assert(late.time - unwatched > 120_000, 'deleted too early');
+  await retire(late, A);
+  assert.equal(late.has(A), 0);
+
+  const foreign = await createWorld();
+  await drained(foreign);
+  foreign.services.get('urm-http-email-' + A.slice(0, 12)).latestReadyRevision += 'x';
+  await assert.rejects(retire(foreign, A), code('FOREIGN_SERVICE'));
+  assert.equal(foreign.services.has('urm-http-email-' + A.slice(0, 12)), true);
+});
+test('a process that lost its lease just before it sends a request does not send it', async () => {
+  for (const [command, setup] of [
+    ['prepare', { stop: 'prepare' }],
+    ['switchOver', { stop: 'switchOver' }],
+    ['abandon', { stop: 'switchOver' }],
+  ]) {
+    const world = await createWorld();
+    await deploy(world, setup);
+    let sent;
+    world.beforeSend = (method) => {
+      if (method === 'GET' || sent) return;
+      sent = world.writes.length;
+      const fleet = world.db.docs.get(FLEET);
+      world.db.docs.set(FLEET, { ...fleet, operation: { ...fleet.operation, lease: { holder: 'other', expiresAt: world.time + 60_000 } } });
+    };
+    await assert.rejects(world.controller()[command](), code('LEASE_LOST'), command);
+    assert.deepEqual(world.writes.slice(sent).filter((w) => w !== 'commit'), [], command);
+  }
+});
+test('a rollback does not begin when the services it returns to are not intact', async () => {
+  const world = await createWorld();
+  await deploy(world);
+  world.services.get('urm-http-media-' + A.slice(0, 12)).latestReadyRevision += 'x';
+  await assert.rejects(world.controller().rollback({ operationId: op2, to: A }), code('SERVICE_DRIFT'));
+  assert.equal((await world.fleet()).operation, undefined);
+});
+test('new services admit only the router, and a policy or template from someone else is refused', async () => {
+  const id = 'urm-http-email-' + B.slice(0, 12);
+  const world = await createWorld();
+  await deploy(world);
+  for (const role of roles) {
+    const { bindings } = world.policies.get('urm-http-' + role + '-' + B.slice(0, 12));
+    const router = world.services.get('urm-http-router-' + A.slice(0, 12)).template.serviceAccount;
+    assert.deepEqual(bindings.find((b) => b.role === 'roles/run.invoker').members, ['serviceAccount:' + router]);
+  }
+  const during = async (change, expected) => {
+    const other = await createWorld();
+    await deploy(other, { stop: 'prepare' });
+    other.beforeSend = (method, url) => method === 'GET' && other.services.has(id) && change(other, url);
+    await assert.rejects(deploy(other), expected);
+    assert.deepEqual(other.routes(), all(A));
+  };
+  await during((w) => (w.policies.get(id).bindings ??= [{ role: 'roles/run.invoker', members: ['user:someone'] }]), code('FOREIGN_POLICY'));
+  // Cloud Run serves something else than what was sent.
+  await during((w, url) => {
+    const live = url.includes('-serve-') && [...w.revisions.entries()].find(([name]) => name.includes(id + '-serve-'))?.[1];
+    if (live) live.containers[0].env.push({ name: 'EXTRA', value: '1' });
+  }, /./);
+  // Someone opens a service while its revision starts.
+  await during((w, url) => {
+    if (url.includes('/revisions/' + id + '-serve-')) w.policies.get(id).bindings.push({ role: 'roles/run.invoker', members: ['allUsers'] });
+  }, code('PUBLIC_SERVICE'));
+});
 test('the router runs the image of the newer build, whichever way work moves', async () => {
   const world = await createWorld();
   const image = () => routerTemplate(world).containers[0].image;
@@ -527,6 +616,75 @@ test('the router runs the image of the newer build, whichever way work moves', a
   assert.equal(image(), imageOf(B));
   await world.controller().rollback({ operationId: op2, to: A });
   assert.equal(image(), imageOf(B));
+});
+test('a signal, a followed run and the YouTube queue each wake the build that must act', async () => {
+  const world = await createWorld();
+  await deploy(world);
+  const text = (stringValue) => ({ stringValue });
+  const job = { projectId: text('urm-app'), jobId: text('job1'), kind: text('sermon.publish'), state: text('needs_attention'), workflowId: text('run') };
+  const docs = {
+    'durableJobs/job1': job,
+    'durableJobOutbox/job1': { projectId: text('urm-app'), jobId: text('job1'), dispatch: { mapValue: { fields: { taskQueue: text('urm-orchestration') } } } },
+    'durableJobCommands/c1': { projectId: text('urm-app'), jobId: text('job1'), workflowId: text('run'), state: text('dispatched') },
+  };
+  const wakes = async (request) => {
+    const { status, tasks } = await world.callRouter({ docs, ...request });
+    assert.equal(status, 204);
+    return tasks.filter((url) => url.endsWith('/wake')).map((url) => {
+      const [, role, build] = /urm-http-([a-z]+)-([a-f0-9])/.exec(url);
+      return role + ' ' + build;
+    }).sort();
+  };
+  const follow = { path: '/follow', headers: { 'x-job-id': 'job1' } };
+  // Only its own build can take a run's next step. Its activities go to the current one.
+  for (const build of [A, B]) {
+    world.runs = [{ workflowId: 'run', type: 'publishingWorkflow', build }];
+    assert.deepEqual(await wakes(follow), ['controls b', 'orchestration ' + build[0]]);
+  }
+  const signal = {
+    path: '/dispatch-watch',
+    headers: {
+      'ce-source': '//firestore.googleapis.com/projects/urm-app/databases/(default)',
+      'ce-type': 'google.cloud.firestore.document.v1.written',
+      'ce-subject': 'documents/durableJobCommands/c1',
+    },
+  };
+  assert.deepEqual(await wakes(signal), ['controls b', 'orchestration a', 'orchestration b']);
+  world.youtubeBacklog = 1;
+  const { tasks } = await world.callRouter();
+  assert.equal(tasks.filter((url) => url.includes('moses')).length, 1, 'exactly one build asks for it');
+});
+test('each route settles before the next one moves, controls and orchestration stay together, and a foreign change stops it', async () => {
+  const world = await createWorld();
+  world.settling = 4;
+  const order = (from) => world.writes.slice(from).filter((w) => w.startsWith('route ')).map((w) => /urm-worker-(?:([a-z]+)-)?production/.exec(w)[1] ?? 'orchestration');
+  await deploy(world, { stop: 'switchOver' });
+  const settled = [];
+  world.onRoute = () => settled.push([...world.deployments.values()].every((d) => !(d.settling > 0)));
+  await deploy(world);
+  assert.deepEqual(settled, Array(6).fill(true));
+  const forward = ['email', 'images', 'search', 'media', 'controls', 'orchestration'];
+  assert.deepEqual(order(0), forward);
+  const from = world.writes.length;
+  await world.controller().rollback({ operationId: op2, to: A });
+  assert.deepEqual(order(from), forward.reverse());
+
+  const slow = await createWorld();
+  await deploy(slow, { stop: 'switchOver' });
+  slow.settling = Infinity;
+  await assert.rejects(deploy(slow), /ROUTING/);
+  assert.deepEqual(slow.routes(), { ...all(A), email: B }, 'the next route waits for the first one');
+
+  const other = await createWorld();
+  await deploy(other, { stop: 'switchOver' });
+  other.crashOn = /^route urm-worker-images/;
+  await assert.rejects(deploy(other), /CRASH/);
+  other.crashOn = undefined;
+  other.time += 6 * 60_000;
+  // Someone else touched the route that was about to move.
+  other.deployments.get('urm-worker-images-production').modifier = 'someone';
+  await assert.rejects(deploy(other), /FOREIGN_CHANGE/);
+  assert.equal(other.routes().images, A);
 });
 test('while routes are half-way between two builds, no third build can be chosen', async () => {
   const world = await createWorld();
@@ -542,6 +700,23 @@ test('while routes are half-way between two builds, no third build can be chosen
   assert.deepEqual(world.routes(), all(A));
   assert.deepEqual((await world.fleet()).draining, [B, C]);
   await findsWork(world, [A, B, C]);
+});
+test('a build is used only after Temporal knows each of its queues', async () => {
+  const world = await createWorld();
+  await deploy(world, { stop: 'register' });
+  const known = world.registerVersion;
+  let wakes = 0;
+  world.registerVersion = (role, build) => (role !== 'media' || ++wakes === 3) && known(role, build);
+  await deploy(world);
+  assert.equal(wakes, 3);
+  await deployed(world);
+
+  const never = await createWorld();
+  await deploy(never, { stop: 'register' });
+  const register = never.registerVersion;
+  never.registerVersion = (role, build) => role !== 'media' && register(role, build);
+  await assert.rejects(deploy(never), code('REGISTRATION_INCOMPLETE'));
+  assert.deepEqual(never.routes(), all(A));
 });
 test('two controllers never act at once', async () => {
   const world = await createWorld();
