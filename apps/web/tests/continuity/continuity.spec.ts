@@ -1,6 +1,6 @@
-import { expect, leaveAndReturn, openSermons, session, test } from './fixture';
+import { expect, leaveAndReturn, moveFirstRowDown, openSermons, seriesOrder, session, test, titleOf } from './fixture';
 import { emptyGaps, type Frame, frames, restartFrames, shown } from './frames';
-import { accounts, admin, job, seriesIds, sermons } from './seed';
+import { accounts, admin, job, seriesIds, seriesSermons, sermons } from './seed';
 
 const CHECKING = 'Checking publishing status';
 /** Same rows, same elements, same images, same status text, in every frame. */
@@ -71,18 +71,29 @@ test.describe('returning to the app', () => {
     expectUntouched(await frames(page));
   });
 
-  test('stops showing an old status as current when the connection stays down', async ({ page }) => {
-    await openSermons(page);
-    await leaveAndReturn(page, { reconnect: 0 });
-    await page.context().setOffline(true);
-    try {
-      await expect(page.getByText(CHECKING).first()).toBeVisible({ timeout: 20_000 });
-      expect((await frames(page)).at(-1)!.rows.length).toBeGreaterThan(1);
-    } finally {
-      await page.context().setOffline(false);
-    }
-    await expect(page.getByText(CHECKING)).toHaveCount(0);
-  });
+  // The browser usually says that the network went away, but not always, and it says nothing when
+  // only the connection died. The status may not depend on being told.
+  for (const announced of [true, false])
+    test(`stops showing an old status as current when the connection stays down (announced: ${announced})`, async ({
+      page,
+    }) => {
+      if (!announced)
+        await page.addInitScript(() => {
+          for (const type of ['online', 'offline'])
+            window.addEventListener(type, (event) => event.stopImmediatePropagation(), true);
+        });
+      await openSermons(page);
+      await leaveAndReturn(page, { reconnect: 0 });
+      await page.context().setOffline(true);
+      if (announced) await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+      try {
+        await expect(page.getByText(CHECKING).first()).toBeVisible({ timeout: 20_000 });
+        expect((await frames(page)).at(-1)!.rows.length).toBeGreaterThan(1);
+      } finally {
+        await page.context().setOffline(false);
+      }
+      await expect(page.getByText(CHECKING)).toHaveCount(0);
+    });
 
   for (const dropConnection of [false, true])
     test(`keeps the Series list (connection dropped: ${dropConnection})`, async ({ page }) => {
@@ -126,6 +137,116 @@ test.describe('loading', () => {
   });
 });
 
+test.describe('phone rows stay compact through every status', () => {
+  test.skip(
+    ({ isMobile, colorScheme }) => !isMobile || colorScheme !== 'dark',
+    'Only phones reserve a status line, and the theme does not change sizes'
+  );
+  const running = (...ids: string[]) => ids.map((id) => ({ id, label: id, state: 'running' }));
+  const destinations = ['subsplash', 'soundcloud'].map((destination) => ({ destination, state: 'running' }));
+  const providers = running('subsplash-media', 'soundcloud-track');
+  const shared: Array<[text: string, job: Record<string, unknown>]> = [
+    ['Normalizing volume', { kind: 'audio.process', state: 'running', steps: running('Normalizing volume') }],
+    ['Deleting sermon…', { kind: 'sermon.delete', state: 'running' }],
+    ['Deletion needs review', { kind: 'sermon.delete', state: 'needs_attention' }],
+  ];
+  const publishing: typeof shared = [
+    ['Publishing queued', { state: 'queued' }],
+    ['Publishing to Subsplash and SoundCloud…', { state: 'running', steps: providers, destinations }],
+    ['Publishing to lists…', { state: 'running', steps: running('lists') }],
+    ['Waiting for a shared list…', { state: 'retrying', error: { code: 'PUBLISHING_LIST_RESOURCE_BUSY' } }],
+    ['List publishing needs review', { state: 'needs_attention', steps: [{ id: 'lists', state: 'waiting' }] }],
+    [
+      'Unpublishing from Subsplash and SoundCloud…',
+      { kind: 'sermon.unpublish', state: 'running', steps: providers, destinations },
+    ],
+  ];
+  const cases = [
+    { account: 'admin', sermon: sermons[2], height: 82, states: [...publishing, ...shared] },
+    { account: 'publisher', sermon: sermons[5], height: 82, states: [...publishing, ...shared] },
+    { account: 'uploader', sermon: sermons[29], height: 72, states: shared },
+  ] as const;
+
+  for (const { account, sermon, height, states } of cases)
+    test.describe(account, () => {
+      test.use({ account });
+      for (const [width, text] of [
+        [393, 16],
+        [320, 16],
+        [393, 32],
+      ])
+        test(`at ${width}px with ${text}px text`, async ({ page }) => {
+          const { db } = admin();
+          const target = db.doc(`sermons/${sermon.id}`);
+          const live = db.doc('durableJobs/continuity-status');
+          await page.setViewportSize({ width, height: 700 });
+          await page.goto('/admin/sermons');
+          await page.evaluate((size) => (document.documentElement.style.fontSize = `${size}px`), text);
+          const row = page.locator(`[data-sermon-id="${sermon.id}"]`);
+          await expect(row.getByRole('button', { name: 'Play sermon' })).toBeVisible();
+          await expect(row.getByRole('status')).toHaveCount(0);
+          await restartFrames(page);
+          const cutOff = () =>
+            row.evaluate((card) => {
+              const box = card.getBoundingClientRect();
+              return [...card.querySelectorAll('*')]
+                .filter((element) => !element.children.length && element.textContent)
+                .filter((element) => {
+                  const { top, bottom, left, right } = element.getBoundingClientRect();
+                  return (
+                    top < box.top ||
+                    bottom > box.bottom ||
+                    left < box.left ||
+                    right > box.right ||
+                    // Shortened with an ellipsis. Only the status has nowhere else to be read.
+                    (Boolean(element.closest('[role=status]')) && element.scrollWidth > element.clientWidth)
+                  );
+                })
+                .map(({ textContent }) => textContent);
+            });
+          try {
+            for (const [index, [label, values]] of states.entries()) {
+              await live.set(
+                job('continuity-status', {
+                  kind: 'sermon.publish',
+                  entity: { type: 'sermon', id: sermon.id, label: sermon.title },
+                  requestedBy: accounts[account].uid,
+                  createdAt: Date.now(),
+                  revision: index + 1,
+                  ...values,
+                })
+              );
+              // The series tag comes and goes too.
+              await target.update({
+                seriesId: index % 2 ? null : seriesIds[0],
+                seriesName: index % 2 ? null : 'Continuity Series 1',
+              });
+              await expect(row).toContainText(label);
+              // An uploader's row shows a deletion in place of the speaker and the tag.
+              const replaced = account === 'uploader' && values.kind === 'sermon.delete';
+              await expect(row.getByText('Continuity Series 1')).toHaveCount(index % 2 || replaced ? 0 : 1);
+              expect(await cutOff(), `cut off while "${label}"`).toEqual([]);
+            }
+          } finally {
+            await live.delete();
+            await target.update({ seriesId: null, seriesName: null });
+          }
+          await expect(row.getByRole('status')).toHaveCount(0);
+          const heights = (await frames(page))
+            .flatMap(({ rows }) => rows)
+            .filter(({ id }) => id === sermon.id)
+            .map((shownRow) => shownRow.height);
+          // Ordinary text at an ordinary size takes one height. Where a status needs a second
+          // line its own row grows, and nothing else about the row changes.
+          if (width === 393 && text === 16) expect([...new Set(heights)]).toEqual([height]);
+          else if (text === 16) {
+            expect(Math.min(...heights)).toBe(height);
+            expect(Math.max(...heights)).toBeLessThanOrEqual(height + 16);
+          }
+        });
+    });
+});
+
 test('a finished publishing job refreshes the open series in place', async ({ page }) => {
   const [id] = seriesIds;
   const live = admin().db.doc('durableJobs/continuity-live');
@@ -155,23 +276,10 @@ test('a finished job keeps an order that has not been saved', async ({ page }) =
   const [, id] = seriesIds;
   const finished = admin().db.doc('durableJobs/continuity-reorder');
   await page.goto(`/admin/series/${id}`);
-  // Each row renders its title for both layouts.
-  const order = async () => [
-    ...new Set(
-      await page
-        .locator('main')
-        .getByText(/^Continuity Homily \d+$/)
-        .allTextContents()
-    ),
-  ];
-  await expect.poll(order).toEqual([sermons[2].title, sermons[1].title]);
-  const handle = page.locator('main [aria-roledescription="sortable"]:visible').first();
-  await handle.focus();
-  for (const key of ['Space', 'ArrowDown', 'Space']) {
-    await page.keyboard.press(key);
-    await page.waitForTimeout(300);
-  }
-  await expect.poll(order).toEqual([sermons[1].title, sermons[2].title]);
+  const [first, second, third] = [...seriesSermons].reverse().map(titleOf);
+  await expect.poll(() => seriesOrder(page)).toEqual([first, second, third]);
+  await moveFirstRowDown(page);
+  await expect.poll(() => seriesOrder(page)).toEqual([second, first, third]);
   await finished.set(
     job('continuity-reorder', {
       kind: 'series.publish',
@@ -183,7 +291,7 @@ test('a finished job keeps an order that has not been saved', async ({ page }) =
   );
   try {
     await page.waitForTimeout(2000);
-    expect(await order()).toEqual([sermons[1].title, sermons[2].title]);
+    expect(await seriesOrder(page)).toEqual([second, first, third]);
     await expect(page.getByRole('button', { name: 'Save Order' })).toBeVisible();
   } finally {
     await finished.delete();

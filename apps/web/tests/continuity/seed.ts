@@ -12,6 +12,12 @@ export const accounts = {
     displayName: 'Beta Publisher',
     role: 'publisher',
   },
+  uploader: {
+    uid: 'continuity-uploader',
+    email: 'uploader@continuity.test',
+    displayName: 'Gamma Uploader',
+    role: 'uploader',
+  },
 } as const;
 export type Account = keyof typeof accounts;
 
@@ -19,13 +25,18 @@ const HOUR = 3_600_000;
 const START = Date.now();
 /** Rows whose publishing job is older than the shared 100-job window, so each card looks its own up. */
 const inReview = [0, 1, 3];
-export const sermons = Array.from({ length: 30 }, (_, index) => ({
+const COUNT = 30;
+export const sermons = Array.from({ length: COUNT }, (_, index) => ({
   id: `continuity-sermon-${String(index).padStart(2, '0')}`,
   title: `Continuity Homily ${index + 1}`,
   at: START - index * 9 * HOUR,
-  uploaderId: index % 2 ? accounts.publisher.uid : accounts.admin.uid,
+  uploaderId: (index === COUNT - 1 ? accounts.uploader : index % 2 ? accounts.publisher : accounts.admin).uid as string,
 }));
 export const seriesIds = Array.from({ length: 6 }, (_, index) => `continuity-series-${index}`);
+/** Published to Subsplash, unlike the others. Its remote answer comes from the `remote` fixture. */
+export const linkedSeriesId = seriesIds[2];
+/** Positions count from the bottom, so the last sermon is shown first. */
+export const seriesSermons = [1, 2, 4].map((index) => sermons[index].id);
 
 export function admin() {
   for (const host of [process.env.FIRESTORE_EMULATOR_HOST, process.env.FIREBASE_AUTH_EMULATOR_HOST])
@@ -130,19 +141,22 @@ export default async function seed() {
       name: `Continuity Series ${index + 1}`,
       subtitle: 'Synthetic series',
       images: [image(`wide-${index}`, 'wide')],
-      itemCount: 2,
+      itemCount: seriesSermons.length,
       publishedItemCount: 0,
+      ...(id === linkedSeriesId ? { subsplashId: 'continuity-remote' } : {}),
       status: 'draft',
       ownerId: accounts.admin.uid,
       createdAt: Timestamp.fromMillis(START - index * HOUR),
       updatedAt: Timestamp.fromMillis(START - index * HOUR),
     });
-    for (const position of [1, 2])
-      batch.set(db.doc(`series/${id}/seriesItems/${sermons[position].id}`), {
-        position,
+    seriesSermons.forEach((sermonId, position) =>
+      batch.set(db.doc(`series/${id}/seriesItems/${sermonId}`), {
+        position: position + 1,
         addedAt: Timestamp.fromMillis(START),
-        publishedToSubsplash: false,
-      });
+        publishedToSubsplash: id === linkedSeriesId,
+        ...(id === linkedSeriesId ? { sermonSubsplashId: `media-${sermonId}` } : {}),
+      })
+    );
   });
   await batch.commit();
 }

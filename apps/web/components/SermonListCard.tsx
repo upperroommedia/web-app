@@ -450,12 +450,13 @@ const SermonListCard: FunctionComponent<Props> = ({
     (isProcessed && canPublish && !isProcessing
       ? publicationStatus(currentSermon, publishingJob(jobs, currentSermon), jobStateStale)
       : undefined);
+  // Below the text rather than under it, so that it takes no height of its own on a phone.
+  const statusBar = { height: 2, borderRadius: 1, position: 'absolute', left: 0, right: 0, bottom: -3 };
   const publicationLine = publication && (
     <Box role="status" aria-live="polite" sx={{ position: 'relative', minWidth: 0, width: '100%' }}>
       <Typography
         component="div"
         title={publication.detail}
-        noWrap={isMobile}
         sx={{
           fontSize: isMobile ? '0.72rem' : '0.81rem',
           fontWeight: 600,
@@ -471,18 +472,21 @@ const SermonListCard: FunctionComponent<Props> = ({
         }}
       >
         {publication.label}
-        {!deletion && !jobStateStale && subsplashTotal > 0
+        {/* A phone has one line, and the count is on the lists chip above. Here it goes with
+          statuses about lists or needing review. */}
+        {!deletion &&
+        !jobStateStale &&
+        subsplashTotal > 0 &&
+        (!isMobile || publication.warning || publication.label.includes('lists'))
           ? ' · ' + subsplashUploaded + '/' + subsplashTotal + ' lists'
           : ''}
       </Typography>
-      {publication.busy && (
-        <LinearProgress
-          aria-label={publication.label}
-          sx={{ height: 2, borderRadius: 1, position: 'absolute', left: 0, right: 0, bottom: -3 }}
-        />
-      )}
+      {publication.busy && <LinearProgress aria-label={publication.label} sx={statusBar} />}
     </Box>
   );
+  const processingText = `${processingStageLabel === 'Queued' ? 'Audio queued' : processingStageLabel}${
+    processingProgress !== undefined ? ` ${Math.round(processingProgress)}%` : ''
+  }`;
   const processingBar = showProcessingBar && (
     <LinearProgress
       aria-label={processingStageLabel}
@@ -493,7 +497,8 @@ const SermonListCard: FunctionComponent<Props> = ({
         width: '100%',
         borderRadius: 1,
         overflow: 'hidden',
-        mt: 0.5,
+        mt: isMobile ? 0 : 0.5,
+        ...(isMobile && canPublish ? statusBar : undefined),
         bgcolor: alpha(theme.palette.warning.main, 0.15),
         '& .MuiLinearProgress-bar': { bgcolor: 'warning.main' },
       }}
@@ -748,9 +753,7 @@ const SermonListCard: FunctionComponent<Props> = ({
   const renderProcessingChip = () =>
     isProcessing || isSourceStopped ? (
       <Chip
-        label={`${processingStageLabel === 'Queued' ? 'Audio queued' : processingStageLabel}${
-          processingProgress !== undefined ? ` ${Math.round(processingProgress)}%` : ''
-        }`}
+        label={processingText}
         size="small"
         color="warning"
         variant="outlined"
@@ -902,7 +905,8 @@ const SermonListCard: FunctionComponent<Props> = ({
               sx={{
                 display: 'flex',
                 flexDirection: 'column',
-                gap: 0.45,
+                // The most that keeps a row with a status line within its 82px.
+                gap: 0.25,
                 flex: 1,
                 minWidth: 0,
                 justifyContent: 'space-between',
@@ -943,25 +947,32 @@ const SermonListCard: FunctionComponent<Props> = ({
                   gap: 0.5,
                   minWidth: 0,
                   // The series tag arrives after the row; keep its height out of the layout.
-                  height: 14,
+                  [!canPublish && publicationLine ? 'minHeight' : 'height']: '0.875rem',
                 }}
               >
-                <Typography
-                  color="text.secondary"
-                  noWrap
-                  sx={{
-                    lineHeight: 1.2,
-                    fontSize: '0.55rem',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    minWidth: 0,
-                    flex: 1,
-                  }}
-                >
-                  {currentSermon.speakers?.map((speaker) => speaker.name).join(', ') || 'Unknown Speaker'}
-                </Typography>
-                {isProcessed ? renderSeriesTag(true) : null}
+                {/* Without a reserved status line, a deletion takes the speaker's place. */}
+                {!canPublish && publicationLine ? (
+                  publicationLine
+                ) : (
+                  <>
+                    <Typography
+                      color="text.secondary"
+                      noWrap
+                      sx={{
+                        lineHeight: 1.2,
+                        fontSize: '0.55rem',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        minWidth: 0,
+                        flex: 1,
+                      }}
+                    >
+                      {currentSermon.speakers?.map((speaker) => speaker.name).join(', ') || 'Unknown Speaker'}
+                    </Typography>
+                    {isProcessed ? renderSeriesTag(true) : null}
+                  </>
+                )}
               </Box>
 
               <Box
@@ -969,9 +980,7 @@ const SermonListCard: FunctionComponent<Props> = ({
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
-                  columnGap: 0.5,
-                  rowGap: 0.25,
-                  flexWrap: 'wrap',
+                  gap: 0.5,
                   minWidth: 0,
                 }}
               >
@@ -1002,20 +1011,44 @@ const SermonListCard: FunctionComponent<Props> = ({
                   sx={{ minWidth: 0, maxWidth: '100%', flexShrink: 1 }}
                 >
                   {renderPendingChip()}
-                  {renderProcessingChip()}
+                  {!canPublish && renderProcessingChip()}
                   {renderErrorIndicator()}
                 </Stack>
 
                 {isProcessed && canPublish ? (
-                  <Stack direction="row" spacing={0.35} alignItems="center" sx={{ flexShrink: 0 }}>
+                  // Both read "Publishing…" at times. On the narrowest phones they shorten; the
+                  // status line below names the destinations in full.
+                  <Stack
+                    direction="row"
+                    spacing={0.35}
+                    alignItems="center"
+                    sx={{ minWidth: 0, '& .MuiChip-root': { minWidth: 0 } }}
+                  >
                     {renderSoundCloudStatus()}
                     {renderSubsplashStatus()}
                   </Stack>
                 ) : null}
               </Box>
-              {processingBar}
-              {publicationLine ||
-                (canPublish && !processingBar && <Box aria-hidden="true" sx={{ height: '0.972rem', flexShrink: 0 }} />)}
+              {canPublish ? (
+                // Reserves one line. There is no hover here to reveal a cut-off status, so a
+                // longer one wraps and makes its own row taller.
+                <Box sx={{ position: 'relative', minHeight: '0.972rem', flexShrink: 0, minWidth: 0 }}>
+                  {publicationLine || (
+                    <>
+                      {(isProcessing || isSourceStopped) && (
+                        <Typography
+                          sx={{ fontSize: '0.72rem', fontWeight: 600, lineHeight: 1.35, color: 'warning.main' }}
+                        >
+                          {processingText}
+                        </Typography>
+                      )}
+                      {processingBar}
+                    </>
+                  )}
+                </Box>
+              ) : (
+                processingBar
+              )}
             </Box>
           ) : (
             <Box

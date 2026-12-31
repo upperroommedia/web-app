@@ -1,6 +1,6 @@
 import { expect, test as base, type Page } from '@playwright/test';
 import { recordFrames } from './frames';
-import { PASSWORD, PROJECT, type Account, accounts, sermons } from './seed';
+import { PASSWORD, PROJECT, type Account, accounts, linkedSeriesId, seriesSermons, sermons } from './seed';
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const headers = {
@@ -41,18 +41,37 @@ class Search {
   /** How long the next search keys live. */
   keyLifetime = 300_000;
   denied = false;
+  /** No longer in the index. */
+  removed = new Set<string>();
+  /** Search keys cannot be renewed. */
+  unreachable = false;
+  /** Search answers wait for this. */
+  hold: Promise<void> = Promise.resolve();
 }
 
-export const test = base.extend<{ search: Search }>({
-  storageState: async ({}, provide) => {
-    const { name, value } = await session('admin');
+/** What Subsplash holds for the linked series, and what this page asked to change. */
+class Remote {
+  /** Shown order, first row first. */
+  order = [...seriesSermons].reverse();
+  hold: Promise<void> = Promise.resolve();
+  submitted: Array<{ kind: string; payload: { input: Record<string, unknown> } }> = [];
+  get hash() {
+    return this.order.map((id) => `media-${id}:published`).join('|');
+  }
+}
+
+export const test = base.extend<{ account: Account; remote: Remote; search: Search }>({
+  account: ['admin', { option: true }],
+  storageState: async ({ account }, provide) => {
+    const { name, value } = await session(account);
     await provide({
       cookies: [],
       origins: [{ origin: 'http://127.0.0.1:3004', localStorage: [{ name, value }] }],
     });
   },
+  remote: async ({}, provide) => provide(new Remote()),
   search: [
-    async ({ context, page }, provide) => {
+    async ({ context, page, remote }, provide) => {
       const search = new Search();
       await context.route(`http://127.0.0.1:5001/${PROJECT}/**`, async (route) => {
         const name = new URL(route.request().url()).pathname.split('/').pop();
@@ -63,10 +82,45 @@ export const test = base.extend<{ search: Search }>({
           if (search.denied)
             return respond(403, { error: { status: 'PERMISSION_DENIED', message: 'Not allowed to search' } });
           const token = route.request().headers().authorization?.split('.')[1] ?? '';
+          if (search.unreachable) return respond(503, { error: { status: 'UNAVAILABLE', message: 'Unavailable' } });
           const { user_id: uid } = JSON.parse(Buffer.from(token, 'base64url').toString() || '{}');
           return respond(200, {
             result: { apiKey: uid, sharedApiKey: uid, expiresAt: Date.now() + search.keyLifetime },
           });
+        }
+        if (name === 'getseriesremotestate') {
+          await remote.hold;
+          const remoteItems = remote.order.map((id, index) => ({
+            mediaItemId: `media-${id}`,
+            logicalPosition: index + 1,
+            remoteStatus: 'published',
+            title: sermons.find((sermon) => sermon.id === id)?.title,
+            matchedSermonId: id,
+            matchedSeriesItemId: id,
+            isTrackedInFirebase: true,
+            publishedToSubsplashInFirebase: true,
+            isSubsplashOnlyPlaceholder: false,
+            canReorder: true,
+            canUnpublish: true,
+            canRemoveLocally: true,
+          }));
+          return respond(200, {
+            result: {
+              firestoreSeriesId: linkedSeriesId,
+              subsplashSeriesId: 'continuity-remote',
+              remoteMembershipHash: remote.hash,
+              mediaItemMembershipHash: [...remote.order].sort().join('|'),
+              totalRemoteItems: remoteItems.length,
+              trackedFirebaseItems: remoteItems.length,
+              remoteOnlyItemCount: 0,
+              canReorder: true,
+              remoteItems,
+            },
+          });
+        }
+        if (name?.toLowerCase() === 'submitdurablejob') {
+          remote.submitted.push(route.request().postDataJSON().data);
+          return respond(200, { result: { jobId: 'continuity-own-order', projectId: PROJECT, generation: 1 } });
         }
         if (name === 'getusersbyids') return respond(200, { result: { status: 'success', data: [] } });
         if (name === 'getProviderSandboxStatus')
@@ -78,10 +132,13 @@ export const test = base.extend<{ search: Search }>({
       await context.route(/^https:\/\/continuity(-dsn|-\d)\.algolia/, async (route) => {
         if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
         await wait(80);
+        await search.hold;
         const key =
           route.request().headers()['x-algolia-api-key'] ??
           new URL(route.request().url()).searchParams.get('x-algolia-api-key');
-        const own = sermons.filter(({ uploaderId }) => key === accounts.admin.uid || uploaderId === key);
+        const own = sermons.filter(
+          ({ id, uploaderId }) => (key === accounts.admin.uid || uploaderId === key) && !search.removed.has(id)
+        );
         const { requests } = route.request().postDataJSON() as { requests: Array<Record<string, unknown>> };
         await route.fulfill({
           headers,
@@ -118,7 +175,7 @@ export const test = base.extend<{ search: Search }>({
 });
 export { expect };
 
-const setHidden = (page: Page, hidden: boolean) =>
+export const setHidden = (page: Page, hidden: boolean) =>
   page.evaluate((value) => {
     (window as unknown as { __hidden: boolean }).__hidden = value;
     document.dispatchEvent(new Event('visibilitychange'));
@@ -143,4 +200,22 @@ export async function openSermons(page: Page) {
   await expect(page.locator('[data-sermon-id] img').first()).toBeVisible();
   await expect(page.getByText('List publishing needs review').first()).toBeVisible();
   await page.waitForTimeout(800);
+}
+
+export const titleOf = (id: string) => sermons.find((sermon) => sermon.id === id)!.title;
+/** Titles in the open series, top first. Each row renders its title for both layouts. */
+export const seriesOrder = async (page: Page) => [
+  ...new Set(
+    await page
+      .locator('main')
+      .getByText(/^Continuity Homily \d+$/)
+      .allTextContents()
+  ),
+];
+export async function moveFirstRowDown(page: Page) {
+  await page.locator('main [aria-roledescription="sortable"]:visible').first().focus();
+  for (const key of ['Space', 'ArrowDown', 'Space']) {
+    await page.keyboard.press(key);
+    await page.waitForTimeout(300);
+  }
 }
