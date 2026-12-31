@@ -13,7 +13,7 @@ import { imageVariantPath, imageVariantUrl, isPublicImagePath } from '@upperroom
 // through the Firebase endpoint, with no token.
 const bucket = 'urm-app-images';
 const host = (process.env.FIREBASE_STORAGE_EMULATOR_HOST ?? '127.0.0.1:19199').replace(/^https?:\/\//, '');
-const variant = imageVariantPath('speaker-images/cover-wide.jpeg', 1700000000000, 640);
+const variant = imageVariantPath('2b4cd964-68fa-4b79-bb02-8e85c0de3045', 1700000000000, 640);
 const variantDirectory = variant.slice(0, variant.lastIndexOf('/') + 1);
 const privatePaths = [
   'durable-image-sources/owner/request/source',
@@ -45,7 +45,9 @@ beforeAll(async () => {
   await environment.clearFirestore();
   await environment.withSecurityRulesDisabled(async (context) => {
     for (const path of [variant, 'speaker-images/cover-wide.jpeg', ...privatePaths])
-      await storage(context).ref(path).put(new Uint8Array([1, 2, 3]), { contentType: 'image/webp' });
+      await storage(context)
+        .ref(path)
+        .put(new Uint8Array([1, 2, 3]), { contentType: 'image/webp' });
   });
 });
 afterAll(async () => {
@@ -75,7 +77,12 @@ test('no client can create, replace, relabel or delete a variant, even while leg
   for (const client of clients) {
     const files = storage(client);
     const bytes = new Uint8Array([9]);
-    await assertFails(files.ref(variantDirectory + '320.webp').put(bytes, { contentType: 'image/webp' }).then());
+    await assertFails(
+      files
+        .ref(variantDirectory + '320.webp')
+        .put(bytes, { contentType: 'image/webp' })
+        .then()
+    );
     await assertFails(files.ref(variant).put(bytes, { contentType: 'image/webp' }).then());
     await assertFails(files.ref(variant).updateMetadata({ cacheControl: 'no-store' }));
     await assertFails(files.ref(variant).delete());
