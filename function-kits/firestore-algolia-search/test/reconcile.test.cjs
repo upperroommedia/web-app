@@ -5,6 +5,7 @@ const Module = require('node:module');
 const test = require('node:test');
 const { reconcile } = require('../lib/reconcile.js');
 const { RecordRejected } = require('../lib/records.js');
+const { converge } = require('../lib/sync.js');
 const { explore, sample } = require('./reconcile-simulation.cjs');
 
 const doc = (id, version = 1) => ({ id, exists: version !== undefined, updateTime: version && { version, isEqual: other => other?.version === version } });
@@ -96,6 +97,30 @@ test('sampled orders converge with several documents, changes and crashes', asyn
   }, 4000);
   assert.deepEqual(report.stale, []);
 });
+
+// ---- Both live paths at once --------------------------------------------
+/** The queued path's write order, around the real converge(). Its per-document lock is left out, so
+ * these runs overlap more freely than real ones can. */
+const queued = ([id], io) => converge(
+  async () => (await io.read([id]))[0],
+  async snapshot => {
+    const body = snapshot.exists ? await io.extract(snapshot) : { objectID: id };
+    await io.waitPublished(await io.write([{ action: snapshot.exists ? 'addObject' : 'deleteObject', body }]));
+  },
+);
+/** Every way to give up to four runs, retries included, to one path or the other. */
+const mixtures = Array.from({ length: 16 }, (_, bits) => (ids, io) => ((bits >> ((io.run - 1) % 4)) & 1 ? queued : reconcile)(ids, io));
+const createThenDelete = { initial: {}, changes: [['set', 'a'], ['delete', 'a']] };
+const recreate = { initial: { a: 1 }, changes: [['delete', 'a'], ['set', 'a']] };
+for (const [name, scenario] of Object.entries({ 'two updates': update, 'an update then a delete': remove, 'a create then a delete': createThenDelete, 'a delete then a create': recreate }))
+  for (const [failures, options] of Object.entries({ 'any write order': { order: 'any' }, 'one crash, retried on either path': { order: 'fifo', crashes: 1 } }))
+    test(`queued and direct runs mixed in every way converge: ${name}, ${failures}`, async () => {
+      for (const mixed of mixtures) {
+        const report = await explore(mixed, { ...scenario, ...options });
+        assert(report.complete, `stopped after ${report.states} states`);
+        assert.deepEqual(report.stale, []);
+      }
+    });
 
 /** Load the compiled routine with one step taken out, to prove the simulation notices. */
 function without(find, replacement) {

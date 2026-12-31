@@ -72,13 +72,13 @@ test('duplicate delivery admits one durable job and increments the entity once',
   assert.equal(outbox.dispatch.taskQueue, 'urm-orchestration');
   assert.equal(JSON.stringify(outbox).includes('old-id'), false, 'history gets references only');
 });
-test('backfill dispatch uses bounded reference argument and no source credentials', async () => {
+test('a request without a document cannot start a rebuild', async () => {
   const db = memoryDb();
-  await enqueueSearchIntent(db, { projectId: 'project', instanceId: 'images', requestId: 'backfill-1' });
-  const [outbox] = [...db.records].filter(([key]) => key.startsWith('durableJobOutbox/')).map(([, value]) => value);
-  assert.equal(outbox.dispatch.workflowType, 'SearchBackfill');
-  assert.equal(outbox.dispatch.taskQueue, 'urm-orchestration');
-  assert.deepEqual(outbox.dispatch.startArgs, { ref: outbox.dispatch.ref });
+  await assert.rejects(
+    enqueueSearchIntent(db, { projectId: 'project', instanceId: 'images', requestId: 'backfill-1' }),
+    /document path is missing/
+  );
+  assert.equal(db.records.size, 1);
 });
 test('paused, missing and legacy-owned controls reject fresh Temporal admission atomically', async () => {
   for (const control of [
@@ -94,7 +94,7 @@ test('paused, missing and legacy-owned controls reject fresh Temporal admission 
     const db = memoryDb();
     if (control) db.records.set('_control/temporalRelease', control);
     else db.records.delete('_control/temporalRelease');
-    await assert.rejects(enqueueSearchIntent(db, { projectId: 'project', instanceId: 'images', requestId: 'fresh' }));
+    await assert.rejects(enqueueSearchIntent(db, { projectId: 'project', instanceId: 'images', requestId: 'fresh', documentPath: 'images/one' }));
     assert.equal(
       [...db.records.keys()].some((key) => key.startsWith('durableJobs/')),
       false
@@ -103,7 +103,7 @@ test('paused, missing and legacy-owned controls reject fresh Temporal admission 
 });
 test('duplicate admitted event remains readable during a release pause', async () => {
   const db = memoryDb(),
-    input = { projectId: 'project', instanceId: 'images', requestId: 'accepted' };
+    input = { projectId: 'project', instanceId: 'images', requestId: 'accepted', documentPath: 'images/one' };
   await enqueueSearchIntent(db, input);
   const control = db.records.get('_control/temporalRelease');
   control.admission = 'paused';
@@ -175,19 +175,12 @@ test('burst of staging sermon writes reuses one queued sync, then fences the run
   assert.equal(jobs().length,2);
   const active = jobs()[1];
   active.state = 'succeeded';
-  const instance = require('../lib/staging-search.json').instances.find(row => row.instanceId === input.instanceId);
-  const hash = value => require('node:crypto').createHash('sha256').update(JSON.stringify(value)).digest('hex');
-  const id = input.documentPath.split('/')[1];
-  db.records.set('_algoliaSyncLocks/'+active.entity.id, {lastObjectId:id, confirmedSearchSave:{
-    schemaVersion:1, confirmedForJobId:active.jobId, objectId:id,
-    targetDigest:hash([input.projectId,input.appId,instance.indexName,input.instanceId,input.documentPath,
-      instance.collectionPath,instance.fields.join(','),'','',instance.recordPolicy]),
-    recordDigest:hash({objectID:id,path:input.documentPath,title:'new edit'}),
-  }});
-  await admit(11,'new edit',{searchPending:false});
-  assert.equal(jobs().length,2);
-  await admit(12,'new edit',{status:{audioStatus:'PROCESSED'}});
+  // The index now holds something newer than this receipt, written in direct mode. After a return
+  // to queued mode the same content must be indexed again, even though the receipt matches it.
+  db.records.set('_algoliaSyncLocks/'+active.entity.id, {lastObjectId:'current-document', confirmedSearchSave:{confirmedForJobId:active.jobId}});
+  await admit(11,'new edit');
   assert.equal(jobs().length,3);
+  jobs()[2].state = 'succeeded';
   db.records.delete(input.documentPath);
   await enqueueSearchIntent(db,{...input,requestId:'deleted',previousObjectId:'current-document'});
   assert.equal(jobs().length,4);

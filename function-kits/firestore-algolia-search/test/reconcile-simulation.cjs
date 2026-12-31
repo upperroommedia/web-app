@@ -38,6 +38,7 @@ async function play(reconcile, scenario, choose) {
     });
     run.timedOut = operations => { late.push(post(operations)); };
     const io = {
+      run: runs,
       read: list => turn('read', () => list.map(id => snapshot(id, docs.get(id)))),
       extract: async doc => ({ objectID: doc.id, version: doc.version }),
       write: operations => {

@@ -1,16 +1,6 @@
 import { createHash } from 'node:crypto';
-import { extract } from './records';
 import stagingSearch from './staging-search.json';
 import type { Firestore } from 'firebase-admin/firestore';
-
-// Wire-compatible with the worker's confirmed Algolia task receipt.
-function canonical(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-    .map(([key, child]) => [key, canonical(child)]));
-}
-const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
 
 export const temporalSearchEnabled = () => process.env.TASK_ORCHESTRATOR_SEARCH === 'temporal';
 export async function assertLegacySearchOwnership(
@@ -36,7 +26,7 @@ export async function enqueueSearchIntent(
     projectId: string;
     instanceId: string;
     requestId: string;
-    documentPath?: string;
+    documentPath: string;
     previousObjectId?: string;
     /** Authored only by the Firestore document event handler, never task/HTTP input. */
     documentEventContinuation?: boolean;
@@ -45,7 +35,8 @@ export async function enqueueSearchIntent(
 ): Promise<void> {
   if (!input.projectId || !input.instanceId)
     throw new Error('Search Temporal project/instance configuration is missing');
-  const kind = input.documentPath ? 'search.sync' : 'search.backfill';
+  if (!input.documentPath) throw new Error('Search document path is missing');
+  const kind = 'search.sync';
   const jobId = createHash('sha256')
     .update(JSON.stringify([input.projectId, input.instanceId, input.requestId, kind]))
     .digest('hex');
@@ -53,7 +44,7 @@ export async function enqueueSearchIntent(
   const entity = {
     type: 'maintenance',
     id: createHash('sha256')
-      .update(`${input.instanceId}:${input.documentPath ?? 'backfill'}`)
+      .update(`${input.instanceId}:${input.documentPath}`)
       .digest('hex'),
   };
   const entityKey = createHash('sha256')
@@ -75,11 +66,11 @@ export async function enqueueSearchIntent(
     )
       throw new Error('Search Temporal release ownership is unavailable');
     const instance = stagingSearch.instances.find(row => row.instanceId === input.instanceId);
-    const documentSegments = input.documentPath?.split('/');
+    const documentSegments = input.documentPath.split('/');
     const pausedDocumentContinuation = input.documentEventContinuation === true &&
       input.projectId === stagingSearch.projectId && input.appId === stagingSearch.appId &&
       (control.projectId === undefined || control.projectId === stagingSearch.projectId) &&
-      instance !== undefined && documentSegments?.length === 2 &&
+      instance !== undefined && documentSegments.length === 2 &&
       documentSegments[0] === instance.collectionPath && !!documentSegments[1] &&
       !['.', '..'].includes(documentSegments[1]) &&
       ['open', 'paused'].includes(control.admission) && ['open', 'paused'].includes(domain.admission);
@@ -92,8 +83,8 @@ export async function enqueueSearchIntent(
     const latest = entitySnapshot.data();
     let previousObjectId = input.previousObjectId;
     if (pausedDocumentContinuation && instance?.instanceId === 'sermons-index' &&
-        !instance.altObjectId && !instance.transformFunction && input.documentPath &&
-        (!previousObjectId || previousObjectId === documentSegments?.[1])) {
+        !instance.altObjectId && !instance.transformFunction &&
+        (!previousObjectId || previousObjectId === documentSegments[1])) {
       const source = await tx.get(db.doc(input.documentPath));
       if (!source.exists) {
         // A delayed create event after deletion must still remove the object.
@@ -103,22 +94,8 @@ export async function enqueueSearchIntent(
         if (active?.projectId === input.projectId && active.kind === kind && active.jobId === latest.activeJobId &&
             active.entity?.id === entity.id && active.generation === latest.generation) {
           if (active.state === 'queued') return;
-          // Admission-time data can differ from what the worker actually read.
-          // Only skip completed work on an exact, settled provider receipt.
-          if (active.state === 'succeeded') {
-            const lock = (await tx.get(db.collection('_algoliaSyncLocks').doc(entity.id))).data();
-            const saved = lock?.confirmedSearchSave;
-            const fields = instance.fields.join(',');
-            const target = digest([input.projectId, input.appId, instance.indexName, input.instanceId,
-              input.documentPath, instance.collectionPath, fields, '', '', instance.recordPolicy]);
-            if (!lock?.owner && !lock?.pendingAlgoliaTask && !lock?.pendingObjectId &&
-                lock?.lastObjectId === source.id && saved?.schemaVersion === 1 &&
-                saved.confirmedForJobId === active.jobId && saved.targetDigest === target &&
-                saved.objectId === source.id && saved.recordDigest === digest(await extract(source, {
-                  fields, projectId: input.projectId, location: stagingSearch.location,
-                  altObjectId: '', transformFunction: '',
-                }))) return;
-          }
+          // A finished sync is never reused: in direct mode the index can change without a job,
+          // so an old receipt does not say what the index holds now.
         }
       }
     }
@@ -127,15 +104,14 @@ export async function enqueueSearchIntent(
     const workflowId = `search:${input.projectId}:${jobId}`;
     const payload = {
       instanceId: input.instanceId,
-      ...(input.documentPath ? { documentPath: input.documentPath } : {}),
+      documentPath: input.documentPath,
       ...(previousObjectId ? { previousObjectId } : {}),
     };
     const dispatch = {
-      workflowType: input.documentPath ? 'SearchDocument' : 'SearchBackfill',
+      workflowType: 'SearchDocument',
       workflowId,
       taskQueue: 'urm-orchestration',
       ref,
-      ...(!input.documentPath ? { startArgs: { ref } } : {}),
     };
     tx.create(job, {
       ...ref,
