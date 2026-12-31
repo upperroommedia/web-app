@@ -16,6 +16,7 @@
     "test:frontend:unit": "pnpm exec jest utils --config jest.config.js",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
+    "test:continuity": "firebase emulators:exec --project demo-temporal-ci --only auth,firestore,database,storage --config ../../firebase.test.json \"playwright test --config playwright.continuity.config.ts\"",
     "lint:ci": "pnpm run style:lint",
     "style:all": "tsc -p tsconfig.json && pnpm run style:lint && pnpm run style:prettier",
     "style:lint": "eslint .",
