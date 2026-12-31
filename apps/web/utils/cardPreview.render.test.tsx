@@ -44,6 +44,8 @@ const firstPaint = (source = src, image = id) =>
 const reads = async (count: number) => {
   while (getDoc.mock.calls.length < count) await new Promise(setImmediate);
 };
+// No staging release covers.
+Object.assign(globalThis, { document: { querySelector: () => null } });
 let now: jest.SpyInstance;
 let time = 1_000_000;
 
@@ -102,15 +104,63 @@ test('a read that finishes after a user change stays with the user who made it',
   expect(firstPaint()).toBe('');
 });
 
+const denied = () => Object.assign(new Error('denied'), { code: 'permission-denied' });
+
 test('a later visit shows the known preview while it is checked again, and drops it if access is refused', async () => {
   await loadCardPreview(src, id);
   time += 61_000;
   let refuse!: (error: Error) => void;
   getDoc.mockReturnValue(new Promise((_, reject) => (refuse = reject)));
-  const recheck = loadCardPreview(src, id).catch(() => undefined);
+  const recheck = loadCardPreview(src, id);
   await reads(2);
   expect(firstPaint()).toContain('PREVIEW');
-  refuse(new Error('permission-denied'));
-  await recheck;
+  refuse(denied());
+  expect((await recheck).url).toBeUndefined();
   expect(firstPaint()).toBe('');
+});
+
+// The original's link carries a token, so handing it to an <img> is enough to fetch it.
+test('nobody signed in means no request for the private original', async () => {
+  auth.currentUser = null;
+  expect(await loadCardPreview(src, id)).toEqual({ url: undefined, user: null });
+  expect(getDoc).not.toHaveBeenCalled();
+});
+
+test.each(['permission-denied', 'unauthenticated'])(
+  'a read refused with %s never falls back to the original',
+  async (code) => {
+    getDoc.mockRejectedValue(Object.assign(new Error(code), { code }));
+    expect((await loadCardPreview(src, id)).url).toBeUndefined();
+  }
+);
+
+test.each([
+  ['the preview is missing', () => getDoc.mockResolvedValue({ data: () => undefined })],
+  ['the network fails', () => getDoc.mockRejectedValue(Object.assign(new Error('offline'), { code: 'unavailable' }))],
+])('a signed-in viewer still gets the original when %s', async (_name, fail) => {
+  fail();
+  expect((await loadCardPreview(src, id)).url).toBe(src);
+});
+
+test.each([null, { uid: 'second' }])(
+  'signing out or switching user while a read fails gives no original (%j)',
+  async (next) => {
+    let fail!: (error: Error) => void;
+    getDoc.mockReturnValue(new Promise((_, reject) => (fail = reject)));
+    const loading = loadCardPreview(src, id);
+    await reads(1);
+    auth.currentUser = next;
+    fail(Object.assign(new Error('offline'), { code: 'unavailable' }));
+    expect((await loading).url).toBeUndefined();
+  }
+);
+
+test('signing out while a read finds no preview gives no original', async () => {
+  let finish!: (value: unknown) => void;
+  getDoc.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+  const loading = loadCardPreview(src, id);
+  await reads(1);
+  auth.currentUser = null;
+  finish({ data: () => undefined });
+  expect((await loading).url).toBeUndefined();
 });

@@ -10,29 +10,38 @@ const LIMIT = 48; // Two list pages.
 const entryKey = (src: string, id: string) => JSON.stringify([id, src]);
 let session: { readonly currentUser: object | null } | undefined;
 
-/** Returns the sign-in that read it too: the user can change while it loads. */
-export async function loadCardPreview(src: string, id?: string): Promise<{ url: string; user?: object | null }> {
-  if (!id) return { url: await preview(src) };
+const refused = (error: unknown) =>
+  ['permission-denied', 'unauthenticated'].includes(String((error as { code?: unknown })?.code));
+
+/**
+ * What a private cover may show, and the sign-in that read it. The original's
+ * link carries a token, so an <img> would fetch it for anyone. Offer it only when
+ * the preview is missing or unreachable and that same user is still signed in.
+ */
+export async function loadCardPreview(src: string, id: string): Promise<{ url?: string; user: object | null }> {
   session ??= (await import('../firebase/auth')).default;
-  const user = session.currentUser;
-  if (!user) return { url: src, user };
+  const auth = session;
+  const user = auth.currentUser;
+  if (!user) return { url: undefined, user };
   const entries = recent.get(user) ?? new Map<string, Entry>();
   recent.set(user, entries);
   const key = entryKey(src, id);
-  const old = entries.get(key);
-  if (old && old.expires > Date.now()) return { url: await old.url, user };
-  if (!old && entries.size >= LIMIT) entries.delete(entries.keys().next().value!);
-  // Keep showing the known preview while it is read again.
-  const entry: Entry = { url: preview(src, id), expires: Date.now() + 60000, resolved: old?.resolved };
-  entries.delete(key);
-  entries.set(key, entry);
+  let entry = entries.get(key);
+  if (!entry || entry.expires <= Date.now()) {
+    if (!entry && entries.size >= LIMIT) entries.delete(entries.keys().next().value!);
+    // Keep showing the known preview while it is read again.
+    entry = { url: preview(src, id), expires: Date.now() + 60000, resolved: entry?.resolved };
+    entries.delete(key);
+    entries.set(key, entry);
+  }
+  let url: string | undefined;
   try {
-    entry.resolved = await entry.url;
-    return { url: entry.resolved, user };
+    url = entry.resolved = await entry.url;
   } catch (error) {
     if (entries.get(key) === entry) entries.delete(key);
-    throw error;
+    url = refused(error) ? undefined : src;
   }
+  return { url: auth.currentUser === user ? url : undefined, user };
 }
 
 async function preview(src: string, id?: string): Promise<string> {
@@ -61,17 +70,21 @@ const hasReleaseCovers = () =>
 // remote src first can race the digest and wake the resize service. Any other
 // cover is already known, so return it for the first render instead of a frame later.
 export function useCardCover(src?: string, previewId?: string) {
-  const [image, setImage] = useState<{ original: string; previewId?: string; user?: object | null; url: string }>();
+  const [image, setImage] = useState<{ original: string; previewId?: string; user?: object | null; url?: string }>();
   const lookup = Boolean(src && (previewId || hasReleaseCovers()));
   const user = previewId ? session?.currentUser : undefined;
   useEffect(() => {
     if (!src || !lookup) return;
     let live = true;
-    void loadCardPreview(src, previewId)
-      .catch(() => ({ url: src, user: previewId ? session?.currentUser : undefined }))
-      .then((loaded) => {
-        if (live) setImage({ original: src, previewId, ...loaded });
-      });
+    const load = previewId
+      ? loadCardPreview(src, previewId).catch(() => undefined)
+      : preview(src).then(
+          (url) => ({ url }),
+          () => ({ url: src })
+        );
+    void load.then((loaded) => {
+      if (live && loaded) setImage({ original: src, previewId, ...loaded });
+    });
     return () => {
       live = false;
     };
