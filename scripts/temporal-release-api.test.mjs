@@ -51,3 +51,20 @@ test('existing read-only callers retain response and fixed HTTP error semantics'
   assert.deepEqual(await api('https://controlled.invalid'), { native: 'metadata' });
   await assert.rejects(api('https://controlled.invalid', 'PATCH', {}), (e) => e.status === 409);
 });
+
+test('Hosting requests charge the reviewed project, never the CLI default or a different origin', async () => {
+  const projects = [];
+  const api = createReleaseApi({
+    hostingProject: 'urm-app',
+    getAccessToken: async () => 'test',
+    request: async (_, init) => {
+      projects.push(init.headers['X-Goog-User-Project']);
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  await api('https://firebasehosting.googleapis.com/v1beta1/sites/urm-app/releases');
+  await api('https://firebasehosting.googleapis.com/v1beta1/sites/urm-app/releases', 'POST', {});
+  await api('https://firebasehosting.googleapis.com.example.org/');
+  await api('https://run.googleapis.com/v2/projects/urm-app');
+  assert.deepEqual(projects, ['urm-app', 'urm-app', undefined, undefined]);
+});

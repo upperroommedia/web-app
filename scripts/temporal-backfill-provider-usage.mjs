@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { indexProviderPage, supportsProviderPage } from './temporal-provider-page.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
@@ -76,7 +77,11 @@ export async function backfillProviderUsage(options, deps) {
     let cursor = groupIndex === progress.groupIndex ? progress.cursor ?? undefined : undefined;
     do {
       const page = await deps.page(group, cursor, 100);
-      for (const doc of page.documents) {
+      if (options.apply && deps.indexPage && supportsProviderPage(group)) {
+        assertProviderBackfillControl(await deps.readControl(), options, proof);
+        edgeCount += await deps.indexPage(page.documents, epoch);
+        documentCount += page.documents.length;
+      } else for (const doc of page.documents) {
         assertProviderBackfillControl(await deps.readControl(), options, proof);
         if (options.apply) edgeCount += await deps.indexDocument(doc, epoch);
         else edgeCount += await deps.inspectDocument(doc);
@@ -442,7 +447,8 @@ export function orphanProviderAcknowledgementUsageSource(doc, receipt, review, p
     path: `providerBindings/${childId}/${bindingId}`,
   };
 }
-async function firebaseDependencies(options) {
+async function firebaseDependencies(options, runtimeRoot = root) {
+  const root = runtimeRoot;
   if (Object.keys(process.env).some((key) => /EMULATOR/.test(key) && process.env[key]))
     throw fail('PROVIDER_BACKFILL_EMULATOR_FORBIDDEN');
   const require = createRequire(resolve(root, 'package.json'));
@@ -639,6 +645,11 @@ async function firebaseDependencies(options) {
         ? Number(source.decision !== 'cleanup_verified')
         : extractProviderResources(options.projectId, source.path, source.data).length;
     },
+    indexPage: (documents, epoch) => indexProviderPage({
+      db, frozen, marker, documents, epoch, projectId: options.projectId,
+      extract: extractProviderResources, resourceKey: providerResourceKey, edgeKey: providerEdgeKey,
+      collection: PROVIDER_USAGE_COLLECTION,
+    }),
     indexDocument: (doc, epoch) =>
       db.runTransaction(async (tx) => {
         await frozen(tx);
@@ -759,11 +770,19 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     );
   else
     try {
-      const options = parseProviderBackfillArgs(process.argv.slice(2));
+      const pinned = process.argv[2] === '--pinned-runtime';
+      const options = parseProviderBackfillArgs(process.argv.slice(pinned ? 3 : 2));
+      const runtime = pinned ? process.cwd() : root;
+      if (pinned) {
+        const previous = await readFile(resolve(runtime, 'scripts/temporal-backfill-provider-usage.mjs'));
+        if (options.projectId !== 'urm-app' || createHash('sha256').update(previous).digest('hex') !==
+            'b34103d5782cb492f1c1ae05d68832ee79a5265a481446b2d367ee7bcfe34d32')
+          throw fail('PROVIDER_BACKFILL_RUNTIME_CHANGED');
+      }
       options.drainProof = JSON.parse(await readFile(options.drainProofPath, 'utf8'));
-      console.log(JSON.stringify(await backfillProviderUsage(options, await firebaseDependencies(options))));
+      console.log(JSON.stringify(await backfillProviderUsage(options, await firebaseDependencies(options, runtime))));
     } catch (error) {
-      console.error(error.code?.startsWith('PROVIDER_BACKFILL_') ? error.code : 'PROVIDER_BACKFILL_FAILED');
+      console.error(typeof error.code === 'string' && error.code.startsWith('PROVIDER_BACKFILL_') ? error.code : 'PROVIDER_BACKFILL_FAILED');
       process.exitCode = 1;
     }
 }

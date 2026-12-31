@@ -2,7 +2,7 @@
  * An optional source-owned beforeSend fence runs AFTER credential acquisition,
  * immediately before HTTP. JSON descriptors cannot supply this function.
  */
-export function createReleaseApi({ getAccessToken, request = globalThis.fetch }) {
+export function createReleaseApi({ getAccessToken, hostingProject, request = globalThis.fetch }) {
   if (typeof getAccessToken !== 'function' || typeof request !== 'function')
     throw new Error('RELEASE_API_TRANSPORT_REQUIRED');
   return async (url, method = 'GET', body, beforeSend) => {
@@ -13,7 +13,12 @@ export function createReleaseApi({ getAccessToken, request = globalThis.fetch })
     const response = await request(url, {
       method,
       redirect: 'error',
-      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        ...(hostingProject && url.startsWith('https://firebasehosting.googleapis.com/')
+          ? { 'X-Goog-User-Project': hostingProject } : {}),
+      },
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(60_000),
     });

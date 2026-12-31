@@ -104,3 +104,12 @@ test('sermons use upload time after relevance for consistent default pagination'
   assert.deepEqual(sermons.customRanking, ['desc(createdAtMillis)']);
   assert.ok(sermons.attributesToRetrieve.includes('createdAtMillis'));
 });
+
+test('noninteractive production kit deployment has an explicit staging-only parameter for every index', () => {
+  assert.equal(STAGING_SEARCH_INSTANCES.length, 5);
+  for (const { instanceId } of STAGING_SEARCH_INSTANCES) {
+    const file = new URL(`../function-kits/firestore-algolia-search/config-${instanceId}/.env.urm-app`, import.meta.url);
+    const flags = readFileSync(file, 'utf8').split(/\r?\n/).filter(line => /^STAGING_TEMPORAL_SEARCH_ONLY=/.test(line));
+    assert.deepEqual(flags, ['STAGING_TEMPORAL_SEARCH_ONLY=false']);
+  }
+});

@@ -421,7 +421,7 @@ await runWithCleanup(
           throw new Error('STAGING_MEDIA_SUCCESSOR_ARGUMENT_REQUIRED ' + flag);
         return value;
       }
-      const api = createReleaseApi({ getAccessToken: () => resources.credential.getAccessToken()
+      const api = createReleaseApi({ hostingProject: config.projectId, getAccessToken: () => resources.credential.getAccessToken()
         .then(({ access_token }) => access_token) });
       await verifyReleaseResourceIdentity(resourceBinding, api);
       if (action === 'observe-staging-media-supersession') {
@@ -566,7 +566,7 @@ await runWithCleanup(
               !verified.subject || verified.email !== operatorPrincipal.email)
             throw new Error('EXACT_STAGING_MEDIA_OPERATOR_TOKEN_REQUIRED');
         }
-        const api = createReleaseApi({ getAccessToken: stagingDiagnosticToken ? () => stagingDiagnosticToken : token });
+        const api = createReleaseApi({ hostingProject: config.projectId, getAccessToken: stagingDiagnosticToken ? () => stagingDiagnosticToken : token });
         const appApi = (path, method, body, beforeSend) =>
           api(`https://firebaseapphosting.googleapis.com/v1beta/${path}`, method, body, beforeSend);
         async function settleOperation(operation) {
@@ -899,7 +899,7 @@ await runWithCleanup(
         }
         async function verifyUiCommit(checkpoint, { requireFrozen = false } = {}) {
           if(requestHosting){
-            const live=await requestController.verifyClassicHosting({api,config,receipt:requestSetup.classic,requireDomain:requireFrozen});
+            const live=await requestController.verifyClassicHosting({api,config,receipt:requestSetup.classic,requireDomain:requireFrozen,expectedRelease:checkpoint.uiRollout,operationId:checkpoint.hostingOperationId});
             const traffic=await appApi(parent+'/traffic');
             if(live.uiBuild!==checkpoint.uiBuild||live.uiRollout!==checkpoint.uiRollout||traffic.rolloutPolicy?.disabled!==true||
               proofDigest(traffic.current)!==proofDigest(checkpoint.savedUiTraffic)) throw new Error('REQUEST_HOSTING_DRIFT');
@@ -1558,7 +1558,14 @@ await runWithCleanup(
                 execFileSync(
                   process.execPath,
                   [
-                    releaseScript(binding, 'temporal-backfill-provider-usage.mjs'),
+                    // The initial production runtime predates batched indexing. Pin
+                    // its exact source and use the audited operator tool with the
+                    // original runtime's extraction code and Firebase dependencies.
+                    ...(requestHosting && config.projectId === 'urm-app' &&
+                      binding.runtimePins['scripts/temporal-backfill-provider-usage.mjs'] ===
+                        'b34103d5782cb492f1c1ae05d68832ee79a5265a481446b2d367ee7bcfe34d32'
+                      ? [resolve(binding.operatorRoot, 'scripts/temporal-backfill-provider-usage.mjs'), '--pinned-runtime']
+                      : [releaseScript(binding, 'temporal-backfill-provider-usage.mjs')]),
                     '--project',
                     config.projectId,
                     '--release',
@@ -2751,7 +2758,7 @@ await runWithCleanup(
             await verifyYouTubeActivation(control, state);
             if(requestHosting){
               const classic=await publishRequestUi(requestSetup.classic.previousVersion,requestSetup.classic);
-              await transition(control.revision,'ui-ready',{...classic,uiVerifiedAt:Date.now()});
+              await transition(control.revision,'ui-ready',{...classic,hostingOperationId:operationId,uiVerifiedAt:Date.now()});
               cloudIdentityPending=false;
               return;
             }
@@ -2914,7 +2921,7 @@ await runWithCleanup(
             if(requestHosting){
               if(state.rollbackUiBuild!==requestSetup.classic.maintenance.version)throw new Error('REQUEST_ROLLBACK_REQUIRED');
               const live=await publishRequestUi(state.rollbackUiBuild,requestSetup.classic);
-              await transition(control.revision,'ui-ready',{...live,reviewedUiRestoredAt:Date.now(),rollbackUiBuild:null});
+              await transition(control.revision,'ui-ready',{...live,hostingOperationId:operationId,reviewedUiRestoredAt:Date.now(),rollbackUiBuild:null});
               cloudIdentityPending=false;
               return;
             }

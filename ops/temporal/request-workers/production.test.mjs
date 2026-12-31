@@ -91,6 +91,10 @@ test('production deadlines use the bound dispatcher, only live collections and i
       workers.map((x) => [x.body.labels['urm-role'], 'https://' + x.id + '-example-uc.a.run.app'])
     );
     const routes = router(urls);
+    for (const trigger of [routes.trigger, routes.uploadTrigger, ...routes.dispatchTriggers]) {
+      assert.ok(trigger.name.startsWith('projects/urm-app/locations/nam5/triggers/'));
+      assert.equal(trigger.destination.cloudRun.region, 'us-central1');
+    }
     const job = dispatcher.body.template.containers[0].env.find(
       (x) => x.name === 'TEMPORAL_DISPATCH_RECONCILE_JOB'
     ).value;
