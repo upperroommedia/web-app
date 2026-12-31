@@ -80,7 +80,7 @@ export function plansFromRunning({ api, projectId, releaseId, source = program('
       roles.map(async (role) => {
         const live = await api(area(projectId) + 'urm-http-' + role + '-' + from.slice(0, 12));
         const template = JSON.parse(JSON.stringify(live.template));
-        delete template.revision;
+        for (const key of ['revision', 'client', 'clientVersion']) delete template[key];
         const [c] = template.containers;
         const env = Object.fromEntries(c.env.map((e) => [e.name, e.value]));
         assert.equal(env.TEMPORAL_BUILD_ID, from, 'The running ' + role + ' service has another build');

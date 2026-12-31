@@ -87,7 +87,9 @@ export function memoryFirestore() {
   };
 }
 
-export async function createWorld({ db = memoryFirestore() } = {}) {
+/** @param real A rehearsal passes its two real builds, a real Temporal service and a real clock. */
+export async function createWorld({ db = memoryFirestore(), real } = {}) {
+  const [first, builds] = real ? [real.builds[0], real.builds] : [A, [A, B, C]];
   const world = {
     db,
     time: 1_800_000_000_000,
@@ -107,6 +109,7 @@ export async function createWorld({ db = memoryFirestore() } = {}) {
   // ---- one counter for every outside write
   let dead = 0;
   world.restart = () => dead++;
+  const now = () => (real ? Date.now() : world.time);
   const step = async (life, label, write) => {
     if (life !== dead) throw new Error('process is gone');
     const crash = ++world.count === world.crashAt;
@@ -254,22 +257,22 @@ export async function createWorld({ db = memoryFirestore() } = {}) {
     }
   };
   // ---- the first production build, as the first cutover left it
-  const input = inputFor(A, imageOf(A));
+  const input = inputFor(first, imageOf(first));
   const planned = prepare(input);
   const { createHash } = await import('node:crypto');
   const candidate = {
-    projectId, releaseId, buildId: A, image: imageOf(A), phase: 'disabled-verified',
+    projectId, releaseId, buildId: first, image: imageOf(first), phase: 'disabled-verified',
     workers: planned.workers.map((w) => ({
       role: w.body.labels['urm-role'], name: area + w.id, uri: uriOf(w.id),
       planDigest: createHash('sha256').update(JSON.stringify(w.body)).digest('hex'),
     })),
   };
-  const serving = planServingRevisions(input, candidate, { phase: 'registered-unrouted', buildId: A, queues: roles.map((r) => 'urm-' + r) });
+  const serving = planServingRevisions(input, candidate, { phase: 'registered-unrouted', buildId: first, queues: roles.map((r) => 'urm-' + r) });
   for (const { id, template } of serving) {
     deploy(id, { template, scaling: { maxInstanceCount: 1 }, labels: {} }, id + '-serve-first');
     delete world.services.get(id).template.revision;
   }
-  for (const role of roles) {
+  for (const role of real ? [] : roles) {
     world.registerVersion(role, A);
     Object.assign(world.deployments.get(deploymentName(role, 'production')), { current: A, modifier: 'request-handoff-first' });
   }
@@ -278,13 +281,13 @@ export async function createWorld({ db = memoryFirestore() } = {}) {
     releaseId, revision: 14, admission: 'open',
     domains: Object.fromEntries(['accounts', 'bundles', 'emails', 'images', 'media', 'publishing', 'search'].map((d) => [d, { ...open }])),
   };
-  world.state = { releaseId, controlRevision: 14, phase: 'complete', compatibilityCommit: A };
+  world.state = { releaseId, controlRevision: 14, phase: 'complete', compatibilityCommit: first };
   await db.doc('_control/temporalRelease').set(world.control);
   await db.doc('_control/temporalReleaseState').set(world.state);
 
-  world.router = () => Object.fromEntries(world.services.get('urm-http-router-' + A.slice(0, 12)).template.containers[0].env.map((e) => [e.name, e.value]));
+  world.router = () => Object.fromEntries(world.services.get('urm-http-router-' + first.slice(0, 12)).template.containers[0].env.map((e) => [e.name, e.value]));
   world.dispatcher = () => {
-    const c = world.services.get('urm-dispatch-' + A.slice(0, 20)).template.containers[0];
+    const c = world.services.get('urm-dispatch-' + first.slice(0, 20)).template.containers[0];
     return { image: c.image, ...Object.fromEntries(c.env.map((e) => [e.name, e.value])) };
   };
   world.routes = () => Object.fromEntries(roles.map((r) => [r, world.deployments.get(deploymentName(r, 'production')).current]));
@@ -306,20 +309,22 @@ export async function createWorld({ db = memoryFirestore() } = {}) {
     return createSuccession({
       db: counted, projectId, releaseId, plansFor, holder,
       api: apiFor(life),
-      temporal: { namespace: 'default', service: temporalFor(life) },
+      temporal: { namespace: 'default', service: real?.service ?? temporalFor(life) },
       routerAccount: accounts.router.email,
       routerProgram: 'router-program',
       probe: async () => {},
       wake: async (uri) => {
         const [, role, build] = /urm-http-([a-z]+)-([a-f0-9]{12})-/.exec(uri);
         await step(life, 'wake ' + role, async () => {
-          const generation = await world.generation(build.slice(0, 1).repeat(40));
+          const full = builds.find((b) => b.startsWith(build));
+          const generation = await world.generation(full);
           assert(['registering', 'serving'].includes(generation.phase), 'the worker gate refuses');
-          world.registerVersion(role, build.slice(0, 1).repeat(40));
+          await (real?.register ?? world.registerVersion)(role, full);
         });
       },
-      now: () => world.time,
+      now,
       sleep: async (ms) => {
+        if (real) return void (await new Promise((done) => setTimeout(done, ms)));
         world.time += ms;
         world.onSleep?.(ms);
       },
@@ -329,6 +334,6 @@ export async function createWorld({ db = memoryFirestore() } = {}) {
   world.contracts = (from, to, backward = { workflowTypes: [], activities: [] }, removedWorkflowTypes = []) => [
     { schemaVersion: 1, from, to, digest: 'd'.repeat(64), backward, removedWorkflowTypes },
   ];
-  world.anchors = { router: A, dispatcher: A };
+  world.anchors = { router: first, dispatcher: first };
   return world;
 }

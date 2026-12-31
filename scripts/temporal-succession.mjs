@@ -351,10 +351,11 @@ export function createSuccession({
         need(s.latestCreatedRevision === target, 'SERVICE_DRIFT', id);
       }
       if (!ready(s)) {
-        // Usually the media disk quota, until an old instance leaves. The previous
+        // Usually the media disk quota, until an idle instance leaves after about 15
+        // minutes. The attempts together outlast that. The previous
         // ready revision keeps all traffic meanwhile.
         log('revision ' + name + ' did not become ready: ' + (s.terminalCondition?.message ?? 'no reason given'));
-        await sleep(60_000);
+        await sleep(180_000);
         await renew(operationId, options);
         continue;
       }
