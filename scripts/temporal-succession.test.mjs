@@ -269,6 +269,59 @@ test('a rollback also resumes after a crash at every outside write', async () =>
   });
   assert(points > 40);
 });
+test('an interrupted way back can itself be turned round, wherever the switch and the way back stopped', async () => {
+  const crash = async (world, at, run) => {
+    Object.assign(world, { count: 0, crashAt: at });
+    const crashed = await run().then(() => false, (e) => /^CRASH|process is gone/.test(e.message) || assert.fail(e.stack));
+    world.crashAt = undefined;
+    world.time += 6 * 60_000;
+    return crashed;
+  };
+  let points = 0;
+  // Every fifth write of the switch, and every third write of the return.
+  for (let first = 1; ; first += 5) {
+    let stopped = true;
+    for (let second = 1; ; second += 3) {
+      const world = await createWorld();
+      await deploy(world, { stop: 'switchOver' });
+      stopped = await crash(world, first, () => deploy(world));
+      if (stopped && (await world.controller().planReturn(A).catch((e) => e.code)) === 'NOTHING_MOVED') break;
+      if ((await world.fleet()).operation?.phase === 'ready') break;
+      const interrupted = await crash(world, second, () => world.controller().rollback({ operationId: op2, to: A }));
+      if (!interrupted) break;
+      if ((await world.fleet()).operation?.id !== op2) continue;
+      points++;
+      await world.controller().rollback({ operationId: randomUUID(), to: B });
+      await deployed(world);
+    }
+    if (!stopped) break;
+  }
+  assert(points > 40, String(points));
+});
+test('a retirement that cannot go on can be abandoned until something is deleted', async () => {
+  const setup = async (world) => {
+    await drained(world);
+    world.routerFails = 5;
+    await assert.rejects(world.controller().retire({ operationId: op2, build: A }), code('ROUTER_NOT_WORKING'));
+    world.time += 6 * 60_000;
+    await assert.rejects(world.controller().rollback({ operationId: randomUUID(), to: A }), code('OPERATION_ACTIVE'));
+  };
+  const command = async (world) => {
+    if ((await world.fleet()).operation) await world.controller().abandon();
+  };
+  assert((await everyCrash(setup, command, deployed)) > 5);
+  const world = await createWorld();
+  await drained(world);
+  const phases = async () => (await world.fleet()).operation?.phase;
+  for (let at = 1; (await phases()) !== 'deleting'; at++) {
+    world.crashAt = world.count + at;
+    await world.controller().retire({ operationId: op2, build: A }).catch(() => {});
+    world.time += 6 * 60_000;
+    world.drain(A);
+  }
+  world.crashAt = undefined;
+  await assert.rejects(world.controller().abandon(), code('WRONG_PHASE'));
+});
 test('after a rollback the same build can take over again', async () => {
   const world = await createWorld();
   await deploy(world);

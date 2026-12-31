@@ -251,7 +251,8 @@ and finally moves the dispatcher.
 
 As long as no route has moved, use `abandon --apply`, also when `switch` has
 started. It gives the router back exactly the program and variables it had, and
-deletes only the new services. `rollback` then answers `NOTHING_MOVED`.
+deletes only the new services. That commit cannot be deployed again; use a new
+one. Until then `rollback` answers `NOTHING_MOVED`.
 
 After a route has moved, `abandon` answers `WRONG_PHASE`. Use
 `plan-rollback --build <old commit>` and then
@@ -283,7 +284,8 @@ node scripts/temporal-worker-succession.mjs retire --config c.json --build <comm
 
 It stops the wakes, waits until no worker of that build polls, checks again, and
 only then deletes the six services. If work appeared in between, it restores the
-wakes and deletes nothing. After it, this build cannot be used again.
+wakes and deletes nothing. `abandon --apply` does the same for a retirement that
+has not yet deleted anything. After it, this build cannot be used again.
 
 ### Pause and other release commands
 

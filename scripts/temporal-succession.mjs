@@ -799,7 +799,7 @@ export function createSuccession({
     const fleet = checkFleet(await readFleet());
     const op = fleet.operation;
     const switching = op && ['switching', 'returning'].includes(op.phase);
-    need(!op || switching, 'OPERATION_ACTIVE', 'abandon the deployment instead; no route has moved');
+    need(!op || switching, 'OPERATION_ACTIVE', op?.kind === 'retire' ? 'repeat retire, or abandon it' : 'abandon the deployment instead; no route has moved');
     if (op?.kind === 'deploy') {
       const sent = await Promise.all(routeJournals(op).map((ref) => ref.get()));
       need(sent.some((d) => d.exists), 'NOTHING_MOVED', 'use abandon, or repeat switch');
@@ -897,6 +897,13 @@ export function createSuccession({
    * and gives the router back exactly what it had. */
   async function abandon() {
     let op = await hold(anyTime);
+    if (op.kind === 'retire') {
+      // Nothing is deleted yet. Without this, a retirement that cannot go on blocks every other command.
+      need(['unwatching', 'rewatching'].includes(op.phase), 'WRONG_PHASE', 'services may be gone; repeat retire');
+      if (op.phase === 'unwatching') op = await patch(op.id, anyTime, { phase: 'rewatching', reasons: ['abandoned'] });
+      await rewatch(op);
+      return void (await verifyFleet());
+    }
     need(op.kind === 'deploy', 'WRONG_PHASE', op.kind + ' is ' + op.phase);
     if (op.phase !== 'abandoning')
       op = await owned(op.id, anyTime, async (tx, fleet, current) => {
@@ -950,6 +957,15 @@ export function createSuccession({
     }
   }
 
+  async function rewatch(op) {
+    const fleet = await readFleet();
+    await reviseRouter(op, anyTime, fleet, 'rewatch', { active: fleet.activeBuild, draining: fleet.draining, image: fleet.router.image });
+    await confirmRouter(fleet, op);
+    await owned(op.id, anyTime, async (tx, current) => {
+      const { operation, ...rest } = current;
+      tx.set(fleetRef, rest);
+    });
+  }
   /** The explicit last step. After it, rollback to this build is no longer possible. */
   async function retire({ operationId, build }) {
     assert(UUID.test(operationId) && BUILD.test(build));
@@ -1006,12 +1022,7 @@ export function createSuccession({
       } else op = await patch(op.id, anyTime, { phase: 'deleting' });
     }
     if (op.phase === 'rewatching') {
-      await reviseRouter(op, anyTime, fleet, 'rewatch', { active: fleet.activeBuild, draining: fleet.draining, image: fleet.router.image });
-      await confirmRouter(fleet, op);
-      await owned(op.id, anyTime, async (tx, current) => {
-        const { operation, ...rest } = current;
-        tx.set(fleetRef, rest);
-      });
+      await rewatch(op);
       refuse('BUILD_STILL_NEEDED', op.reasons.join('; '));
     }
     await owned(op.id, anyTime, async (tx) => {
