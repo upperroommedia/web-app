@@ -14,6 +14,7 @@ export const recoveryRuntimeParts = {
     'node --test --test-name-pattern=dedicated.emulator ../scripts/temporal-staging-media-successor.test.mjs',
     'node ../scripts/tests/temporal-release-runtime.firestore.test.mjs',
     'node ../scripts/tests/temporal-preparation-checkpoint.firestore.test.mjs',
+    'node --test ../scripts/tests/temporal-succession.firestore.test.mjs',
     'node ../scripts/integration/temporal-compute-isolation.native.mjs',
     'node ../scripts/integration/temporal-controls-bootstrap.native.mjs',
     'node ../scripts/integration/temporal-controls-promotion.native.mjs',

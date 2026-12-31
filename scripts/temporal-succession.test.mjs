@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { assertNoSuccession, FLEET, generationPath, roles } from './temporal-succession.mjs';
 import { A, B, C, createWorld, firstRouterProgram, imageOf, memoryFirestore, newRouterProgram, releaseId, seconds } from './tests/temporal-succession-fixture.mjs';
@@ -596,6 +597,7 @@ test('new services admit only the router, and a policy or template from someone 
     other.beforeSend = (method, url) => method === 'GET' && other.services.has(id) && change(other, url);
     await assert.rejects(deploy(other), expected);
     assert.deepEqual(other.routes(), all(A));
+    return (await other.fleet()).operation.phase;
   };
   await during((w) => (w.policies.get(id).bindings ??= [{ role: 'roles/run.invoker', members: ['user:someone'] }]), code('FOREIGN_POLICY'));
   // Cloud Run serves something else than what was sent.
@@ -603,10 +605,12 @@ test('new services admit only the router, and a policy or template from someone 
     const live = url.includes('-serve-') && [...w.revisions.entries()].find(([name]) => name.includes(id + '-serve-'))?.[1];
     if (live) live.containers[0].env.push({ name: 'EXTRA', value: '1' });
   }, /./);
-  // Someone opens a service while its revision starts.
-  await during((w, url) => {
+  // Someone opens a service while its revision starts. It stops before the build
+  // gets any permission to work.
+  const phase = await during((w, url) => {
     if (url.includes('/revisions/' + id + '-serve-')) w.policies.get(id).bindings.push({ role: 'roles/run.invoker', members: ['allUsers'] });
   }, code('PUBLIC_SERVICE'));
+  assert.equal(phase, 'prepared');
 });
 test('the router runs the image of the newer build, whichever way work moves', async () => {
   const world = await createWorld();
@@ -777,6 +781,24 @@ test('the release controller may pause during a succession but not start another
     assert.throws(() => assertNoSuccession(fleet, action), code('WORKER_SUCCESSION_ACTIVE'));
   assertNoSuccession(undefined, 'open');
   assertNoSuccession({ activeBuild: B }, 'open');
+});
+test('the release controller really makes that check, after it has taken its own lock', async () => {
+  const source = readFileSync(new URL('temporal-release.mjs', import.meta.url), 'utf8');
+  const from = source.indexOf('operationAcquired = true;');
+  const to = source.indexOf("if (action === 'prepare-cloud-run-dispatch-diagnostic'", from);
+  assert(from > source.indexOf('lockRef.create(') && to > from);
+  // The controller needs a cloud account to run whole, so this runs its own lines.
+  const AsyncFunction = (async () => {}).constructor;
+  const lines = new AsyncFunction('requestHosting', 'succession', 'firestore', 'action', 'let operationAcquired;' + source.slice(from, to));
+  const run = (fleet, action) => {
+    const db = memoryFirestore();
+    if (fleet) db.docs.set(FLEET, fleet);
+    return lines(true, { FLEET, assertNoSuccession }, db, action);
+  };
+  const busy = { operation: { kind: 'deploy', id: op1 } };
+  await assert.rejects(run(busy, 'open'), code('WORKER_SUCCESSION_ACTIVE'));
+  await run(busy, 'pause');
+  await run(undefined, 'open');
 });
 test('an unverified or foreign service, route or version is never used', async () => {
   const id = 'urm-http-email-' + B.slice(0, 12);

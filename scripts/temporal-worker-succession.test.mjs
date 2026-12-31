@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { prepare } from '../ops/temporal/request-workers/production.mjs';
 import { releasePrograms } from './temporal-request-activation.mjs';
 import { verifyRequestWorkers } from './temporal-release-request-services.mjs';
@@ -33,6 +38,23 @@ test('the configuration names one exact image, project and set of builds', () =>
     { unknown: 1 },
   ])
     assert.throws(() => validateConfig({ ...good, ...change }), JSON.stringify(change));
+});
+test('a command that creates a build runs only from the exact checkout of that build', (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'succession-command-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const config = join(folder, 'c.json');
+  const trees = { [A]: folder };
+  writeFileSync(config, JSON.stringify({ projectId: 'urm-app-staging', releaseId, to: B, image: imageOf(B).replace('urm-app', 'urm-app-staging'), anchors: { router: A, dispatcher: A }, trees }));
+  // Only git can be found, and no account: nothing here can reach a cloud service.
+  const bin = join(folder, 'bin');
+  mkdirSync(bin);
+  symlinkSync(execFileSync('which', ['git'], { encoding: 'utf8' }).trim(), join(bin, 'git'));
+  for (const command of Object.keys(commands).filter((name) => commands[name][1])) {
+    const args = [command, '--config', config, ...(commands[command][0] ? ['--apply'] : []), ...(command === 'begin' ? ['--operation', operation] : [])];
+    const { status, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL('temporal-worker-succession.mjs', import.meta.url)), ...args], { encoding: 'utf8', env: { PATH: bin, HOME: folder } });
+    assert.equal(status, 1);
+    assert.match(stderr, /The source tree is not the commit of build b{40}/, command);
+  }
 });
 test('a staging plan changes only the build of the service that is running', async () => {
   const world = await createWorld();
