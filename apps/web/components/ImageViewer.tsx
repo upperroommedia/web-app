@@ -111,6 +111,7 @@ const ImageViewer = (props: propsType) => {
                   >
                     <Image
                       src={image.downloadLink}
+                      image={image}
                       alt={image.name}
                       loading={shouldPrioritizeImage ? 'eager' : 'lazy'}
                       fetchPriority={shouldPrioritizeImage ? 'high' : undefined}

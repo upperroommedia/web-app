@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import type { ImageType } from '../types/Image';
+import Image from './Image';
 
 // Only share in-flight and recent reads within one Firebase sign-in.
 const recent = new WeakMap<object, Map<string, { expires: number; url: Promise<string> }>>();
@@ -67,18 +69,22 @@ export function useCardCover(src?: string, previewId?: string) {
   return image && image.original === src ? image.url : undefined;
 }
 
-export default function SermonCover({ src, previewId }: { src: string; previewId?: string }) {
-  const url = useCardCover(src, previewId);
-  const [failed, setFailed] = useState<string>();
-  if (!url) return null;
+/** Every upload since the durable image flow has a stored preview, whatever a search record kept. */
+export const cardPreviewId = (image?: Pick<ImageType, 'id' | 'downloadLink' | 'cardPreview'>): string | undefined =>
+  image &&
+  /^[a-f0-9]{64}$/.test(image.id) &&
+  (image.cardPreview || /durable-image-sources(?:%2F|\/)/i.test(image.downloadLink))
+    ? image.id
+    : undefined;
+
+export default function SermonCover({ src, image, size }: { src: string; image?: ImageType; size: number }) {
   return (
-    <img
+    <Image
       alt=""
-      loading="lazy"
-      decoding="async"
-      src={failed === url ? src : url}
+      src={src}
+      image={image}
+      sizes={size + 'px'}
       style={{ display: 'block', objectFit: 'cover', width: '100%', height: '100%' }}
-      onError={() => setFailed(url)}
     />
   );
 }
