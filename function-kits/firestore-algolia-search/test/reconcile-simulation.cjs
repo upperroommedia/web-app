@@ -18,9 +18,9 @@ async function play(reconcile, scenario, choose) {
   let clock = 100, crashes = scenario.crashes ?? 0, timeouts = scenario.timeouts ?? 0, runs = 0, nextTask = 0;
   const changes = [...(scenario.changes ?? [])];
 
-  function start(ids) {
+  function start(ids, job = {}) {
     // What a run does next depends only on its IDs and the answers it has had, so `seen` is its state.
-    const run = { name: `run${++runs}`, ids, seen: [] };
+    const run = { name: `run${++runs}`, ids, seen: [], job };
     const turn = (label, act, ready = () => true) => new Promise(resolve =>
       turns.push({ run, label: `${run.name} ${label}`, ready, act: () => {
         const answer = act();
@@ -39,6 +39,7 @@ async function play(reconcile, scenario, choose) {
     run.timedOut = operations => { late.push(post(operations)); };
     const io = {
       run: runs,
+      job, // What a queued job has saved, and so still knows on its next attempt.
       read: list => turn('read', () => list.map(id => snapshot(id, docs.get(id)))),
       extract: async doc => ({ objectID: doc.id, version: doc.version }),
       write: operations => {
@@ -48,7 +49,7 @@ async function play(reconcile, scenario, choose) {
       waitPublished: task => turn('published', () => {}, () => accepted.find(write => write.task === task).applied),
     };
     // Every failure is retried with the same IDs. That is the caller's half of the contract.
-    reconcile(ids, io).catch(() => start(ids));
+    reconcile(ids, io).catch(() => start(ids, job));
   }
   const stale = () => [...new Set([...docs.keys(), ...index.keys()])].filter(id => docs.get(id) !== index.get(id));
 
@@ -66,10 +67,10 @@ async function play(reconcile, scenario, choose) {
     for (const turn of turns) {
       const leave = () => turns.splice(turns.indexOf(turn), 1);
       if (turn.ready()) enabled.push([turn.label, () => { leave(); turn.act(); }]);
-      if (crashes) enabled.push([`crash at ${turn.label}`, () => { crashes--; notes.crashedAt.push(turn.label); leave(); start(turn.run.ids); }]);
+      if (crashes) enabled.push([`crash at ${turn.label}`, () => { crashes--; notes.crashedAt.push(turn.label); leave(); start(turn.run.ids, turn.run.job); }]);
       if (timeouts && turn.label.endsWith(' write')) enabled.push([`timeout at ${turn.label}`, () => {
         // No answer. The request may still be on its way, so it can land at any later time.
-        timeouts--; leave(); turn.run.timedOut(turn.run.operations); start(turn.run.ids);
+        timeouts--; leave(); turn.run.timedOut(turn.run.operations); start(turn.run.ids, turn.run.job);
       }]);
     }
     const waiting = accepted.filter(write => !write.applied);
@@ -83,7 +84,7 @@ async function play(reconcile, scenario, choose) {
     const pick = choose(enabled.map(([name]) => name), () => JSON.stringify([
       [...docs].sort(), [...index].sort(), changes.length, crashes, timeouts, notes, staleWithoutLate,
       waiting.map(write => [write.run, write.operations]), late.map(write => write.operations),
-      turns.map(turn => [turn.label, turn.ready(), turn.run.ids, turn.run.seen]).sort((a, b) => a[0] < b[0] ? -1 : 1),
+      turns.map(turn => [turn.label, turn.ready(), turn.run.ids, turn.run.seen, turn.run.job]).sort((a, b) => a[0] < b[0] ? -1 : 1),
     ]));
     if (pick < 0) return;
     const [label, act] = enabled[pick];

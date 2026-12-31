@@ -5,7 +5,7 @@ const Module = require('node:module');
 const test = require('node:test');
 const { reconcile } = require('../lib/reconcile.js');
 const { RecordRejected } = require('../lib/records.js');
-const { converge } = require('../lib/sync.js');
+const { syncQueued } = require('../lib/sync.js');
 const { explore, sample } = require('./reconcile-simulation.cjs');
 
 const doc = (id, version = 1) => ({ id, exists: version !== undefined, updateTime: version && { version, isEqual: other => other?.version === version } });
@@ -99,43 +99,74 @@ test('sampled orders converge with several documents, changes and crashes', asyn
 });
 
 // ---- Both live paths at once --------------------------------------------
-/** The queued path's write order, around the real converge(). Its per-document lock is left out, so
- * these runs overlap more freely than real ones can. */
-const queued = ([id], io) => converge(
-  async () => (await io.read([id]))[0],
-  async snapshot => {
-    const body = snapshot.exists ? await io.extract(snapshot) : { objectID: id };
-    await io.waitPublished(await io.write([{ action: snapshot.exists ? 'addObject' : 'deleteObject', body }]));
+/** The worker's own syncQueued() with its I/O. Like the worker, a job skips saving a version that it
+ * has already confirmed, also on a later attempt. Its per-document lock is left out, so these runs
+ * overlap more freely than real ones can. */
+const queuedWith = sync => ([id], io) => sync({
+  read: async () => (await io.read([id]))[0],
+  objectId: snapshot => snapshot.id,
+  knownIds: () => [id],
+  remove: async () => {
+    await io.waitPublished(await io.write([{ action: 'deleteObject', body: { objectID: id } }]));
+    delete io.job.confirmed;
   },
-);
+  save: async (_, snapshot) => {
+    if (io.job.confirmed === snapshot.version) return;
+    await io.waitPublished(await io.write([{ action: 'addObject', body: await io.extract(snapshot) }]));
+    io.job.confirmed = snapshot.version;
+  },
+});
+const queued = queuedWith(syncQueued);
 /** Every way to give up to four runs, retries included, to one path or the other. */
-const mixtures = Array.from({ length: 16 }, (_, bits) => (ids, io) => ((bits >> ((io.run - 1) % 4)) & 1 ? queued : reconcile)(ids, io));
+const mixturesOf = queued => Array.from({ length: 16 }, (_, bits) => (ids, io) => ((bits >> ((io.run - 1) % 4)) & 1 ? queued : reconcile)(ids, io));
 const createThenDelete = { initial: {}, changes: [['set', 'a'], ['delete', 'a']] };
+const deleteAgain = { initial: { a: 1 }, changes: [['delete', 'a'], ['set', 'a'], ['delete', 'a']] };
 const recreate = { initial: { a: 1 }, changes: [['delete', 'a'], ['set', 'a']] };
 for (const [name, scenario] of Object.entries({ 'two updates': update, 'an update then a delete': remove, 'a create then a delete': createThenDelete, 'a delete then a create': recreate }))
   for (const [failures, options] of Object.entries({ 'any write order': { order: 'any' }, 'one crash, retried on either path': { order: 'fifo', crashes: 1 } }))
     test(`queued and direct runs mixed in every way converge: ${name}, ${failures}`, async () => {
-      for (const mixed of mixtures) {
+      for (const mixed of mixturesOf(queued)) {
         const report = await explore(mixed, { ...scenario, ...options });
         assert(report.complete, `stopped after ${report.states} states`);
         assert.deepEqual(report.stale, []);
       }
     });
 
+test('queued and direct runs mixed in every way converge: deleted, recreated and deleted again', async () => {
+  for (const mixed of mixturesOf(queued)) {
+    const report = await explore(mixed, { ...deleteAgain, order: 'any' });
+    assert(report.complete, `stopped after ${report.states} states`);
+    assert.deepEqual(report.stale, []);
+    // With a crash, trying every order also finds nothing (limit 2e6), but takes two minutes.
+    assert.deepEqual((await sample(mixed, { ...deleteAgain, order: 'fifo', crashes: 1 }, 1000)).stale, []);
+  }
+});
+
 /** Load the compiled routine with one step taken out, to prove the simulation notices. */
-function without(find, replacement) {
-  const file = require.resolve('../lib/reconcile.js'), source = readFileSync(file, 'utf8');
+function without(find, replacement, name = 'reconcile') {
+  const file = require.resolve(name === 'reconcile' ? '../lib/reconcile.js' : '../lib/sync.js'), source = readFileSync(file, 'utf8');
   assert.equal(source.split(find).length, 2, `Expected exactly one "${find}"`);
   const loaded = new Module(file);
   loaded.filename = file;
   loaded.paths = module.paths;
   loaded._compile(source.replace(find, replacement), file);
-  return loaded.exports.reconcile;
+  return loaded.exports[name];
 }
 test('without the second read, an older write can win', async () => {
   const broken = without('const current = await io.read(pending)', 'const current = snapshots');
   for (const scenario of [update, remove, rebuildDuringDelete])
     assert((await explore(broken, { ...scenario, order: 'fifo' })).stale.length > 0);
+});
+test('a queued run that trusts its own earlier removal can leave a deleted record behind', async () => {
+  const broken = without('await io.remove(known, snapshot)',
+    '{ if (!(io.removed ??= new Set()).has(known)) await io.remove(known, snapshot); io.removed.add(known); }', 'syncQueued');
+  let stale = 0;
+  for (const mixed of mixturesOf(queuedWith(broken))) stale += (await explore(mixed, { ...deleteAgain, order: 'fifo' })).stale.length;
+  assert(stale > 0);
+});
+test('without the second read, a queued run can win with an older write', async () => {
+  const broken = without('const current = await read()', 'const current = snapshot', 'syncQueued');
+  assert((await explore(queuedWith(broken), { ...remove, order: 'fifo' })).stale.length > 0);
 });
 test('without waiting for "published", an older write can win', async () => {
   const broken = without('await io.waitPublished(task)', 'void task');

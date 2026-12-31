@@ -38,6 +38,21 @@ function fixture() {
     get: (key: string) => (key === 'title' ? source?.title : undefined),
     updateTime: source ? Timestamp.fromMillis(version) : undefined,
   });
+  // Rows left by failed direct runs, by row ID. A row's version changes whenever it is written.
+  const failures = new Map<string, number>();
+  const failureRow = (id: string) => {
+    const read = failures.get(id);
+    return {
+      exists: read !== undefined,
+      updateTime: read,
+      ref: {
+        delete: async ({ lastUpdateTime }: { lastUpdateTime: number }) => {
+          if (failures.get(id) !== lastUpdateTime) throw Object.assign(new Error('changed'), { code: 9 });
+          failures.delete(id);
+        },
+      },
+    };
+  };
   const reference = (path: string) => ({
     path,
     get: async () => (path === 'sermons/a' ? snapshot() : { data: () => locks.get(path) }),
@@ -48,6 +63,8 @@ function fixture() {
     collection: (path: string) =>
       path === '_algoliaSyncLocks'
         ? { doc: (id: string) => reference(`${path}/${id}`) }
+        : path === '_searchSyncFailures'
+        ? { doc: (id: string) => ({ failure: id }) }
         : {
             orderBy() {
               return this;
@@ -57,6 +74,7 @@ function fixture() {
             },
             get: getPage,
           },
+    getAll: async (...rows: { failure: string }[]) => rows.map((row) => failureRow(row.failure)),
     runTransaction: async (run: (tx: unknown) => Promise<unknown>) => {
       const writes: Array<{ path: string; patch: Record<string, unknown> }> = [];
       const result = await run({
@@ -104,6 +122,7 @@ function fixture() {
     session,
     locks,
     provider,
+    failures,
     cancellation,
     context,
     lockPath,
@@ -301,4 +320,42 @@ test('backfill parent reports running and real retry attempts without adding wor
   await f.activity().searchBackfillPage(ref);
   expect(f.deps.project).toHaveBeenLastCalledWith(ref, { state: 'retrying' });
   expect(createSearchProviderSession).not.toHaveBeenCalled();
+});
+
+test('a change made while Algolia was still working is indexed before the job succeeds', async () => {
+  const f = fixture();
+  f.session.waitPublished.mockImplementationOnce(async () => f.change({ title: 'Edited meanwhile' }));
+  await f.activity().syncSearchDocument(ref);
+  expect(f.provider.get('a')).toMatchObject({ title: 'Edited meanwhile' });
+  expect(f.session.client.saveObjects).toHaveBeenCalledTimes(2);
+});
+test('deleted, recreated and deleted again during one run leaves no record', async () => {
+  const f = fixture();
+  f.provider.set('a', { objectID: 'a' });
+  (f.deps.loadIntent as jest.Mock).mockResolvedValue({
+    payload: { instanceId: 'sermons-index', documentPath: 'sermons/a', previousObjectId: 'a' },
+  });
+  f.change(undefined);
+  f.session.waitPublished.mockImplementationOnce(async () => f.change({ title: 'Back' }));
+  f.session.waitPublished.mockImplementationOnce(async () => f.change(undefined));
+  await f.activity().syncSearchDocument(ref);
+  expect(f.session.client.saveObjects).toHaveBeenCalledTimes(1);
+  expect([...f.provider.keys()]).toEqual([]);
+});
+test('a queued run clears the failure row that a direct run left for its document', async () => {
+  const f = fixture();
+  f.failures.set('sermons-index:a', 1).set('sermons-index:b', 1).set('lists-index:a', 1);
+  f.session.waitPublished.mockRejectedValueOnce(new SearchProviderError('SearchCompletionPending'));
+  await expect(f.activity().syncSearchDocument(ref)).rejects.toBeInstanceOf(ApplicationFailure);
+  expect(f.failures.size).toBe(3);
+  await f.activity().syncSearchDocument(ref);
+  expect([...f.failures.keys()]).toEqual(['sermons-index:b', 'lists-index:a']);
+});
+test('a failure recorded while a queued run was working is kept', async () => {
+  const f = fixture();
+  f.failures.set('sermons-index:a', 1);
+  f.session.waitPublished.mockImplementationOnce(async () => void f.failures.set('sermons-index:a', 2));
+  await f.activity().syncSearchDocument(ref);
+  expect(f.failures.get('sermons-index:a')).toBe(2);
+  expect(f.deps.project).toHaveBeenLastCalledWith(ref, { state: 'succeeded' });
 });

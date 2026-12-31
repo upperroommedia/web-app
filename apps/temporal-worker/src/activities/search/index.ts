@@ -15,7 +15,8 @@ import {
   type ConfirmedSearchSave,
 } from './checkpoint';
 import type { DurableJobRef } from '../../../../../packages/contracts/temporal';
-import { converge } from '../../../../../function-kits/firestore-algolia-search/src/sync';
+import { syncQueued } from '../../../../../function-kits/firestore-algolia-search/src/sync';
+import { clearFailures, openFailures } from '../../../../../function-kits/firestore-algolia-search/src/failures';
 import {
   extract,
   objectId,
@@ -137,7 +138,6 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
           cancellation: Context.current().cancellationSignal,
         });
         const activeSession = session;
-        const deleted = new Set<string>();
         const settle = async (receipt: SearchTaskReceipt) => {
           await authorizeSearch(ref);
           await activeSession.waitPublished(config.indexName, receipt.taskID);
@@ -166,7 +166,6 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
             }
             return next;
           });
-          if (receipt.action === 'deleteObject') deleted.add(receipt.objectId);
         };
         await deps.project(ref, { state: Context.current().info.attempt > 1 ? 'retrying' : 'running' });
         const pending = readSearchTask(state.pendingAlgoliaTask, targetDigest);
@@ -217,33 +216,38 @@ export function createSearchActivities(deps: SearchDependencies): SearchActiviti
           });
           await settle(receipt);
         };
-        await converge(
-          () => deps.firestore.doc(intent.documentPath!).get(),
-          async (snapshot) => {
+        // Rows that direct runs left for this document. Read first, so newer failures are kept.
+        const documentId = intent.documentPath.split('/').at(-1)!;
+        const failures = await openFailures(deps.firestore, intent.instanceId, [documentId]);
+        await syncQueued({
+          read: () => {
             activeSession.check();
+            return deps.firestore.doc(intent.documentPath!).get();
+          },
+          objectId: (snapshot) => objectId(snapshot, config.altObjectId),
+          knownIds: () =>
+            [state.lastObjectId, state.pendingObjectId, intent.previousObjectId].map((id) => {
+              if (id === undefined || id === null) return undefined;
+              if (typeof id !== 'string' || !id) throw new SearchProviderError('SearchLockIdentityInvalid', true);
+              return id;
+            }),
+          remove: (id, snapshot) => write('deleteObject', id, sourceVersion(snapshot)),
+          save: async (id, snapshot) => {
             const version = sourceVersion(snapshot);
-            const currentId = snapshot.exists ? objectId(snapshot, config.altObjectId) : undefined;
-            for (const oldId of new Set([state.lastObjectId, state.pendingObjectId, intent.previousObjectId])) {
-              if (oldId !== undefined && oldId !== null && (typeof oldId !== 'string' || !oldId))
-                throw new SearchProviderError('SearchLockIdentityInvalid', true);
-              if (typeof oldId === 'string' && oldId !== currentId && !deleted.has(oldId))
-                await write('deleteObject', oldId, version);
-            }
-            if (snapshot.exists) {
-              const record = await extract(snapshot, config);
-              const confirmed = readConfirmedSearchSave(state.confirmedSearchSave, targetDigest);
-              if (
-                !confirmed ||
-                confirmed.confirmedForJobId !== ref.jobId ||
-                confirmed.objectId !== currentId ||
-                confirmed.sourceVersion !== version ||
-                confirmed.recordDigest !== searchDigest(record)
-              )
-                await write('addObject', currentId!, version, record);
-            }
-            await mutateOwned(() => ({ lastObjectId: currentId ?? null, pendingObjectId: null }));
-          }
-        );
+            const record = await extract(snapshot, config);
+            const confirmed = readConfirmedSearchSave(state.confirmedSearchSave, targetDigest);
+            if (
+              !confirmed ||
+              confirmed.confirmedForJobId !== ref.jobId ||
+              confirmed.objectId !== id ||
+              confirmed.sourceVersion !== version ||
+              confirmed.recordDigest !== searchDigest(record)
+            )
+              await write('addObject', id, version, record);
+          },
+          settled: async (id) => mutateOwned(() => ({ lastObjectId: id ?? null, pendingObjectId: null })),
+        });
+        await clearFailures(failures);
         activeSession.check();
         await deps.project(ref, { state: 'succeeded' });
       } catch (error) {
