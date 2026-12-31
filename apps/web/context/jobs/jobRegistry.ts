@@ -74,9 +74,10 @@ export class JobRegistry {
         entry.listeners.forEach((notify) => notify());
       });
     };
+    const hidden = () => globalThis.document?.visibilityState === 'hidden';
     const check = () => {
       checking = true;
-      if (asked) return;
+      if (asked || hidden()) return;
       asked = true;
       ask()
         .then(answered, () => undefined) // Asked again on the next tick.
@@ -84,7 +85,7 @@ export class JobRegistry {
     };
     const timer = setInterval(() => {
       // Ticks, not clock time, for the same reason as below.
-      if (globalThis.document?.visibilityState === 'hidden') return;
+      if (hidden()) return;
       if (!checking) {
         if (++quiet >= QUIET_SECONDS) check();
         return;
@@ -104,7 +105,7 @@ export class JobRegistry {
       check();
     };
     const onVisible = () => {
-      if (document.visibilityState === 'visible') onChange();
+      if (!hidden()) onChange();
     };
     globalThis.window?.addEventListener('online', onChange);
     globalThis.window?.addEventListener('offline', onChange);

@@ -284,6 +284,8 @@ describe('shared durable job observations', () => {
       const ask = jest.fn().mockResolvedValue(undefined);
       await watched(ask);
       await seconds(600);
+      network.dispatchEvent(new Event('online'));
+      await seconds(1);
       expect(ask).not.toHaveBeenCalled();
       page.visibilityState = 'visible';
       page.dispatchEvent(new Event('visibilitychange'));
