@@ -138,7 +138,7 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
     if (world.revisions.has(full)) throw status(409);
     const template = clone(body.template);
     template.revision = revision;
-    const broken = (world.failStart.get(revision.split('-serve-')[0]) ?? 0) > 0;
+    const broken = (world.failStart.get(id) ?? 0) > 0;
     if (broken) world.failStart.set(id, world.failStart.get(id) - 1);
     world.revisions.set(full, { ...clone(body.template), name: full, uid: randomUUID(), conditions: [{ type: 'Ready', state: broken ? 'CONDITION_FAILED' : 'CONDITION_SUCCEEDED' }] });
     const s = {

@@ -812,6 +812,40 @@ test('a media revision that cannot start is retried without touching the serving
   assert.match(world.services.get('urm-http-media-' + B.slice(0, 12)).latestReadyRevision, /-serve-11111111-r3$/);
   assert(world.log.some((l) => /ephemeral disk/.test(l)));
 });
+test('an operation that ran out of attempts goes on when it is repeated, whichever step it was', async () => {
+  const router = 'urm-http-router-' + A.slice(0, 12);
+  // Seven failures: more than one command survives.
+  const second = async (world, service, command) => {
+    world.failStart.set(service, 7);
+    await assert.rejects(command(), code('REVISION_NOT_READY'));
+    world.time += 6 * 60_000;
+    world.drain(A);
+    await command();
+    assert.equal(world.failStart.get(service), 0);
+  };
+  const world = await createWorld();
+  await deploy(world, { stop: 'register' });
+  await second(world, 'urm-http-media-' + B.slice(0, 12), () => world.controller().register());
+  world.time += 6 * 60_000;
+  world.failStart.set(router, 6);
+  await assert.rejects(world.controller().switchOver(), code('REVISION_NOT_READY'));
+  world.time += 6 * 60_000;
+  await second(world, router, () => world.controller().abandon());
+  assert.equal((await world.controller().verifyFleet()).activeBuild, A);
+  await findsWork(world, [A]);
+
+  const other = await createWorld();
+  await drained(other);
+  other.failStart.set(router, 6);
+  await assert.rejects(other.controller().retire({ operationId: op2, build: A }), code('REVISION_NOT_READY'));
+  other.time += 6 * 60_000;
+  await second(other, router, () => other.controller().abandon());
+  await findsWork(other, [A, B]);
+  other.drain(A);
+  const again = randomUUID();
+  await second(other, router, () => other.controller().retire({ operationId: again, build: A }));
+  assert.deepEqual((await other.fleet()).retired, [A]);
+});
 test('rollback names the runs that would wait, and acts only after they are acknowledged', async () => {
   const world = await createWorld();
   const backward = { workflowTypes: ['SearchRebuild'], activities: [{ queue: 'urm-search', name: 'listSearchDocuments', reason: 'removed' }] };

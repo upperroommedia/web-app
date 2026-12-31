@@ -290,8 +290,8 @@ need its answer before they move a route, delete a service or report success.
 `ROUTER_NOT_WORKING` means that waiting work would not be found. Read the
 router's log, then repeat the command, or go back as described here.
 `REVISION_NOT_READY` means that Cloud Run could not start a revision in six
-attempts, and repeating the command cannot help. Use `abandon`, or `rollback` with
-a new identifier when a route has moved. Then start again.
+attempts. The earlier revision keeps serving. Repeat the same command, whichever
+it was: it makes six more attempts under new names.
 
 ### Retire the old build
 

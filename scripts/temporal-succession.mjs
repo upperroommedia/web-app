@@ -366,7 +366,8 @@ export function createSuccession({
     );
   }
   /** Put one exact template live under a name this operation owns. Cloud Run refuses
-   * a second revision with the same name, so sending again cannot create another. */
+   * a second revision with the same name, so sending again cannot create another.
+   * A repeated command goes on with new names, so a lack of quota never ends an operation. */
   async function revise(operationId, options, id, tag, build) {
     const key = 'revision-' + id + '-' + tag;
     const start = await settle(operationId, options, id);
@@ -375,18 +376,25 @@ export function createSuccession({
     const entry =
       plan ??
       (await journal(operationId, options, key, { id, uid: start.uid, prior: start.latestCreatedRevision, previous: withoutRevision(start.template), template }));
-    const names = Array.from({ length: MAX_REVISIONS }, (_, i) =>
-      [id, tag, operationId.slice(0, 8), ...(i ? ['r' + (i + 1)] : [])].join('-')
-    );
+    const first = [id, tag, operationId.slice(0, 8)].join('-');
+    const nameAt = (i) => first + (i ? '-r' + (i + 1) : '');
     const path = area + id + '/revisions/';
-    for (const [index, name] of names.entries()) {
-      const target = path + name;
+    // This operation may have got further before a crash. Anything else is foreign.
+    const reached = (s) => {
+      if (s.latestCreatedRevision === entry.prior) return -1;
+      const name = last(s.latestCreatedRevision);
+      const i = name === first ? 0 : name.startsWith(first + '-r') ? Number(name.slice(first.length + 2)) - 1 : NaN;
+      need(Number.isSafeInteger(i) && path + nameAt(i) === s.latestCreatedRevision, 'SERVICE_DRIFT', id);
+      return i;
+    };
+    let index = Math.max(0, reached(await settle(operationId, options, id)));
+    for (const end = index + MAX_REVISIONS; index < end; index++) {
+      const name = nameAt(index),
+        target = path + name;
       let s = await settle(operationId, options, id);
       need(s.uid === entry.uid, 'SERVICE_REPLACED', id);
       if (s.latestCreatedRevision !== target) {
-        // This operation may have got further before a crash. Anything else is foreign.
-        if (names.indexOf(last(s.latestCreatedRevision)) > index) continue;
-        need([entry.prior, ...names.slice(0, index).map((n) => path + n)].includes(s.latestCreatedRevision), 'SERVICE_DRIFT', id);
+        need(reached(s) < index, 'SERVICE_DRIFT', id);
         private_(s, await api(base + area + id + ':getIamPolicy'));
         await renew(operationId, options);
         try {
@@ -417,7 +425,7 @@ export function createSuccession({
       private_(s, await api(base + area + id + ':getIamPolicy'));
       return { id, uid: s.uid, uri: s.uri, revision: name, revisionUid: live.uid, account: s.template.serviceAccount };
     }
-    refuse('REVISION_NOT_READY', id);
+    refuse('REVISION_NOT_READY', id + ': repeat the command to try again');
   }
   /** The services of a serving build are exactly the ones its generation names. */
   async function verifyBuild(build) {
@@ -793,7 +801,9 @@ export function createSuccession({
     // A build that never finished its own switch has no recorded dispatcher yet.
     const dispatcher = fleet.dispatchers[op.to] ?? { build: op.to, image: target.image };
     const moveDispatcher = () => reviseDispatcher(op, anyTime, fleet, 'dispatch', dispatcher.build, dispatcher.image);
-    // Going back, stop starting work that only the newer build understands first.
+    // Going back, the dispatcher returns first. This does not hold work back: every
+    // dispatcher starts whatever was accepted, also a type that the old build lacks.
+    // Such a run waits, and `planReturn` lists it when the routes go forward again.
     if (op.older) await moveDispatcher();
     const draining = stillRunning(op, fleet);
     await reviseRouter(op, anyTime, fleet, 'route', { active: op.to, draining, image });
