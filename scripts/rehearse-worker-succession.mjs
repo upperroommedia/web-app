@@ -9,7 +9,7 @@
 //     "node ../scripts/rehearse-worker-succession.mjs <tree of A> <A> <B>"
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { deploymentName, roles } from './temporal-succession.mjs';
@@ -19,7 +19,10 @@ import { createWorld, imageOf, projectId } from './tests/temporal-succession-fix
 const [treeA, A, B] = process.argv.slice(2);
 assert([A, B].every((v) => /^[a-f0-9]{40}$/.test(v)) && A !== B, 'Name the tree of A, then both builds');
 assert.match(process.env.FIRESTORE_EMULATOR_HOST ?? '', /^(127\.0\.0\.1|localhost):\d+$/);
-const trees = { [A]: treeA, [B]: fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '') };
+const treeB = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '');
+// Two more builds with the code of B. One switch to each of them fails.
+const [D, E] = [randomBytes(20).toString('hex'), randomBytes(20).toString('hex')];
+const trees = { [A]: treeA, [B]: treeB, [D]: treeB, [E]: treeB };
 process.env.GCLOUD_PROJECT = process.env.FIREBASE_PROJECT_ID = projectId;
 const require = createRequire(import.meta.url);
 const { openTree } = require('./tests/succession-rehearsal/tree.cjs');
@@ -111,19 +114,20 @@ try {
     const { conflictToken } = await service.describeWorkerDeployment({ namespace: 'default', deploymentName: name });
     await service.setWorkerDeploymentCurrentVersion({ namespace: 'default', deploymentName: name, buildId: A, identity: 'first', conflictToken });
   }
-  const world = await createWorld({ db, real: { builds: [A, B], service, register: registered } });
+  const world = await createWorld({ db, real: { builds: [A, B, D, E], service, register: registered } });
   await db.doc('_control/temporalRelease').set({ ...world.control, schemaVersion: 1, updatedAt: Date.now() });
   await db.doc('_control/temporalProviderUsage').set({ schemaVersion: 1, projectId, epoch: 'rehearsal', status: 'ready', releaseId: world.control.releaseId, controlRevision: 14 });
   // Cloud Run: a service of a build that the router watches has an instance.
-  // Another one keeps the instance it was woken with for a few seconds.
+  // Another one keeps the instance it was woken with for a few seconds. So do
+  // the two failed builds, which nothing ever sends work to.
   keeper = setInterval(() => {
     const watched = workerBuilds(world.router()).builds;
-    for (const build of [A, B])
+    for (const build of [A, B, D, E])
       for (const role of roles) {
         const exists = world.services.has('urm-http-' + role + '-' + build.slice(0, 12));
         const host = hosts.get(role + ' ' + build);
-        if (exists && watched.includes(build) && !host) start(role, build);
-        if (host && !host.stopping && (!exists || !watched.includes(build)) && Date.now() - host.since > 12_000) {
+        if (exists && [A, B].includes(build) && watched.includes(build) && !host) start(role, build);
+        if (host && !host.stopping && (!exists || !watched.includes(build) || [D, E].includes(build)) && Date.now() - host.since > 12_000) {
           host.stopping = true;
           host.child.send('stop');
         }
@@ -169,19 +173,49 @@ try {
     say('process stopped at outside write ' + world.count + ': ' + (world.writes.at(-1) ?? ''));
     world.crashAt = undefined;
   };
-  const operation = randomUUID();
   const time = async (label, run) => {
     const at = Date.now();
     await run();
     say(label + ' took ' + ((Date.now() - at) / 1000).toFixed(1) + 's');
   };
+
+  // ---- two switches that fail before the real one
+  const failing = async (build, role) => {
+    await control().begin({ operationId: randomUUID(), to: build, image: imageOf(build), anchors: world.anchors, contracts: world.contracts(A, build, backward) });
+    await control().prepare();
+    await control().register();
+    world.crashOn = new RegExp('^route urm-worker-' + role);
+    await assert.rejects(control().switchOver(), /CRASH/);
+    world.crashOn = undefined;
+  };
+  const router = () => JSON.stringify(world.services.get('urm-http-router-' + A.slice(0, 12)).template.containers[0]);
+  const original = router();
+  await failing(E, 'email');
+  assert.notEqual(router(), original);
+  await assert.rejects(control().planReturn(A), /NOTHING_MOVED/);
+  await time('abandon a switch that moved nothing', () => control().abandon());
+  assert.equal(router(), original);
+  assert.equal(world.has(E), 0);
+  await failing(D, 'media');
+  await assert.rejects(control().abandon(), /WRONG_PHASE/);
+  await time('roll back a switch that moved three roles', () => control().rollback({ operationId: randomUUID(), to: A }));
+  assert.deepEqual((await control().readFleet()).routed[D], ['email', 'images', 'search']);
+  assert.equal(await buildOf(stuck), A);
+  say('reasons to keep it: ' + JSON.stringify((await control().assess(D)).reasons));
+  await until('Temporal and the record agree that it can go', async () => (await control().assess(D)).eligible, 300_000);
+  await time('retire a build that never had every route', () => control().retire({ operationId: randomUUID(), build: D }));
+  assert.equal(world.has(D), 0);
+
+  const operation = randomUUID();
   await time('begin', () => control().begin({ operationId: operation, to: B, image: imageOf(B), anchors: world.anchors, contracts: world.contracts(A, B, backward) }));
   await crashIn(4, (c) => c.prepare());
   await time('prepare', () => control().prepare());
   await crashIn(9, (c) => c.register());
   await time('register', () => control().register());
   assert.equal(await buildOf(stuck), A);
-  await crashIn(14, (c) => c.switchOver());
+  world.crashOn = /^route urm-worker-search/;
+  await assert.rejects(control().switchOver(), /CRASH/);
+  world.crashOn = undefined;
   say('routes after the crash: ' + JSON.stringify(Object.fromEntries(Object.entries((await control().status()).routes).map(([r, b]) => [r, b === B ? 'B' : 'A']))));
   await time('switch', () => control().switchOver());
   const switched = Date.now();
@@ -192,7 +226,9 @@ try {
   // ---- back to A before anyone approves
   let plan = await control().planReturn(A);
   say('plan-rollback: ' + JSON.stringify(plan));
-  await time('rollback', () => control().rollback({ operationId: randomUUID(), to: A, acknowledged: plan.waiting.length ? plan.digest : undefined }));
+  assert.deepEqual(plan.repairs.map((x) => [x.workflowId, x.state]), [[stuck.workflowId, 'waiting for approval']]);
+  await assert.rejects(control().rollback({ operationId: randomUUID(), to: A }), /RUNS_WOULD_WAIT/);
+  await time('rollback', () => control().rollback({ operationId: randomUUID(), to: A, acknowledged: plan.digest }));
   say('after the rollback the stuck run is on ' + ((await buildOf(stuck)) === B ? 'B, waiting for its review, and B still runs' : 'A'));
   // ---- the approval arrives after the rollback: the run repairs one list on B, moves to A, which refuses the second
   await until('B still serves', has((e) => e.buildId === B.slice(0, 8)));
@@ -212,7 +248,9 @@ try {
   assert(partly.title === 'Before' ? !partly.moreSermonsRef && !partly.subtitle : partly.title === 'After' && partly.moreSermonsRef === stuck.leftover, 'a list was half written');
 
   // ---- forward again; the repair finishes on B
-  await time('return to B', () => control().rollback({ operationId: randomUUID(), to: B }));
+  plan = await control().planReturn(B);
+  say('plan to return to B: ' + JSON.stringify(plan));
+  await time('return to B', () => control().rollback({ operationId: randomUUID(), to: B, acknowledged: plan.acknowledge ? plan.digest : undefined }));
   await until('the repair is ready for approval again, or finished', async () => (await settled()) || ((await onBuild(stuck, B)()) && (await covers(stuck))), 700_000);
   if (!(await settled())) {
     const j = await read('durableJobs/' + stuck.ref.jobId);
@@ -237,7 +275,7 @@ try {
   assert.equal(world.has(A), 0);
   assert.equal([...hosts.values()].filter((h) => h.build === A).length, 0);
   const fleet = await control().verifyFleet();
-  assert.deepEqual([fleet.activeBuild, fleet.draining, fleet.retired], [B, [], [A]]);
+  assert.deepEqual([fleet.activeBuild, fleet.draining, fleet.retired], [B, [], [E, D, A]]);
   const fresh = await launch(await jobs.stuckPublish(tools[B], people, { changes: 2 }));
   await until('a new run starts on B', onBuild(fresh, B));
   await until('and gets its certificate', () => covers(fresh));
