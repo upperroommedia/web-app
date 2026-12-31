@@ -71,9 +71,9 @@ export function memoryFirestore() {
     collection: (name) => ({
       where: (field, op, value) => ({
         get: async () => {
-          assert.equal(op, '!=');
+          assert(['!=', '=='].includes(op));
           const found = [...docs.keys()].filter((p) => p.startsWith(name + '/')).map(snap);
-          return { docs: found.filter((d) => d.get(field) !== undefined && d.get(field) !== value) };
+          return { docs: found.filter((d) => d.get(field) !== undefined && (d.get(field) === value) === (op === '==')) };
         },
       }),
     }),
@@ -117,7 +117,7 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
   const now = () => (real ? Date.now() : world.time);
   const step = async (life, label, write) => {
     if (life !== dead) throw new Error('process is gone');
-    const crash = ++world.count === world.crashAt;
+    const crash = ++world.count === world.crashAt || Boolean(world.crashOn?.test(label));
     if (crash && !world.crashAfter) {
       dead++;
       throw new Error('CRASH before ' + label);
@@ -155,6 +155,8 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
     return s;
   }
   const apiFor = (life) => async (url, method = 'GET', body, beforeSend) => {
+    // A slow process can lose its lease between its last read and its next request.
+    world.beforeSend?.(method, url);
     if (beforeSend) await beforeSend();
     const path = url.replace('https://run.googleapis.com/v2/', '');
     const [name, query = ''] = path.split('?');
@@ -206,7 +208,12 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
         workerDeploymentInfo: {
           name,
           lastModifierIdentity: d.modifier,
-          routingConfig: d.current ? { currentDeploymentVersion: { deploymentName: name, buildId: d.current } } : {},
+          // Some queues can still use the previous route for a moment.
+          routingConfigUpdateState: d.settling > 0 && d.settling-- ? 1 : 2,
+          routingConfig: {
+            ...(d.current && { currentDeploymentVersion: { deploymentName: name, buildId: d.current } }),
+            ...(d.ramping && { rampingDeploymentVersion: { deploymentName: name, buildId: d.ramping } }),
+          },
         },
       };
     },
@@ -219,41 +226,59 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
           deploymentVersion: v,
           taskQueueInfos: types(d.role).map((type) => ({ name: 'urm-' + d.role, type })),
           // Like the real server, which leaves lastDeactivationTime empty.
-          routingChangedTime: known.left && seconds(known.left),
+          status: known.status ?? (d.current === v.buildId ? 2 : known.left ? (known.drainage?.status === 2 ? 5 : 4) : 1),
+          routingChangedTime: d.current === v.buildId ? seconds(world.time) : known.left && seconds(known.left),
           drainageInfo: known.drainage,
         },
-        versionTaskQueues: types(d.role).map((type) => ({ name: 'urm-' + d.role, type, stats: { approximateBacklogCount: known.backlog } })),
+        versionTaskQueues: (known.unreported ? [] : types(d.role)).map((type) => ({ name: 'urm-' + d.role, type, stats: { approximateBacklogCount: known.backlog } })),
       };
     },
     async setWorkerDeploymentCurrentVersion(request) {
       return step(life, 'route ' + request.deploymentName + ' ' + request.buildId.slice(0, 1), async () => {
         const d = world.deployments.get(request.deploymentName);
+        world.onRoute?.();
         if (Buffer.from(request.conflictToken).toString() !== d.token) throw Object.assign(new Error('conflict'), { code: 9 });
         if (!d.versions.has(request.buildId)) throw missing();
         const left = d.versions.get(d.current);
         if (left) Object.assign(left, { left: world.time, drainage: { status: 1, lastChangedTime: seconds(world.time), lastCheckedTime: seconds(world.time) } });
         Object.assign(d.versions.get(request.buildId), { left: undefined, drainage: undefined });
-        Object.assign(d, { current: request.buildId, token: 'r' + token++, modifier: request.identity });
+        Object.assign(d, { current: request.buildId, token: 'r' + token++, modifier: request.identity, settling: world.settling });
       });
     },
-    async listWorkflowExecutions() {
-      return { executions: world.runs.map((r) => ({ execution: { workflowId: r.workflowId, runId: 'r' } })) };
+    async listWorkflowExecutions({ nextPageToken }) {
+      // One run on each page.
+      const at = Number(nextPageToken ?? 0);
+      return { nextPageToken: at + 1 < world.runs.length ? Buffer.from(String(at + 1)) : undefined, executions: world.runs.slice(at, at + 1).map((r) => ({ execution: { workflowId: r.workflowId, runId: r.listedAs ?? 'r' } })) };
     },
     async describeWorkflowExecution({ execution }) {
       const r = world.runs.find((x) => x.workflowId === execution.workflowId);
       if (!r) throw missing();
       return {
         workflowExecutionInfo: {
-          status: 1,
+          // The list still names the run before its last continue-as-new.
+          status: r.listedAs && execution.runId ? 6 : 1,
           type: { name: r.type },
-          versioningInfo: { deploymentVersion: { deploymentName: 'urm-worker-production', buildId: r.build } },
+          versioningInfo: {
+            deploymentVersion: { deploymentName: 'urm-worker-production', buildId: r.build },
+            versionTransition: r.moving && { deploymentVersion: { buildId: r.moving } },
+            versioningOverride: r.override && { pinned: { version: { buildId: r.override } } },
+          },
         },
         pendingActivities: r.activities ?? [],
       };
     },
+    /** One signalled run: its next workflow task and one activity wait for a worker. */
+    async getWorkflowExecutionHistory({ nextPageToken }) {
+      if (nextPageToken) return { history: { events: [] } };
+      const activity = { activityId: '1', taskQueue: { name: 'urm-controls' } };
+      return {
+        nextPageToken: Buffer.from('more'),
+        history: { events: [{ eventId: 1, workflowTaskScheduledEventAttributes: {} }, { eventId: 2, activityTaskScheduledEventAttributes: activity }] },
+      };
+    },
     async describeTaskQueue({ taskQueue, apiMode }) {
-      const idle = { stats: { approximateBacklogCount: 0 } };
-      if (apiMode) return { versionsInfo: { '': { typesInfo: { 1: idle, 2: idle } } } };
+      const waiting = { stats: { approximateBacklogCount: world.youtubeBacklog ?? 0 } };
+      if (apiMode) return { versionsInfo: { '': { typesInfo: { 1: waiting, 2: waiting } } } };
       return { pollers: (world.pollers.get(taskQueue.name) ?? []).map(({ build, at }) => ({ lastAccessTime: seconds(at), deploymentOptions: { buildId: build } })) };
     },
   });
@@ -296,12 +321,12 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
   const routerService = () => world.services.get('urm-http-router-' + first.slice(0, 12));
   routerService().template.containers[0].args[1] = firstRouterProgram;
   /** One request to the router that is live now, answered by its real program. */
-  world.callRouter = async () => {
+  world.callRouter = async (request) => {
     const service = real
       ? new Proxy(real.service, { get: (target, name) => (request) => target[name]({ ...request, namespace: 'default' }) })
       : temporalFor(dead);
     if (world.routerFails > 0) return world.routerFails--, { status: 503, tasks: [] };
-    return callRouter({ container: routerService().template.containers[0], account: accounts.router.email, service });
+    return callRouter({ container: routerService().template.containers[0], account: accounts.router.email, service, ...request });
   };
   world.router = () => Object.fromEntries(world.services.get('urm-http-router-' + first.slice(0, 12)).template.containers[0].env.map((e) => [e.name, e.value]));
   world.dispatcher = () => {

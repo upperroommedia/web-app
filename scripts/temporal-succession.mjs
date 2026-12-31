@@ -10,6 +10,9 @@
 // - Every external write is journaled first and fenced by an etag, a revision
 //   name or a conflict token. Running a step again completes it.
 // - Temporal keeps every domain. Nothing here can return work to the old writers.
+// - What to do next follows from the running system, not from how far a record
+//   says an earlier process came. Each change writes a complete state: the router
+//   always gets its program, image and variables together.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { handoffRequestWorkerRoutes, verifyRequestWorkers } from './temporal-release-request-services.mjs';
@@ -44,6 +47,13 @@ const last = (name) => name.split('/').at(-1);
 const millis = (t) => (t ? Number(t.seconds ?? 0) * 1000 + Math.floor(Number(t.nanos ?? 0) / 1e6) : 0);
 export const deploymentName = (role, environment) =>
   'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + environment;
+const handoffIdentity = (operationId) => 'request-handoff-' + operationId;
+/** Temporal has never sent this version any work. Every field must say so. */
+const neverRouted = (v) =>
+  v.status === 1 &&
+  !v.drainageInfo &&
+  !v.rampPercentage &&
+  ['routingChangedTime', 'currentSinceTime', 'rampingSinceTime', 'lastCurrentTime', 'firstActivationTime', 'lastDeactivationTime'].every((k) => !millis(v[k]));
 const queueTypes = (role) => (['orchestration', 'media'].includes(role) ? [1, 2] : [2]);
 
 /** The release this succession extends. An emergency pause may stay in force while
@@ -178,6 +188,7 @@ export function createSuccession({
     const r = info.routingConfig;
     return {
       current: r.currentDeploymentVersion?.deploymentName === name ? r.currentDeploymentVersion.buildId : null,
+      modifier: info.lastModifierIdentity || null,
       ramping: r.rampingDeploymentVersion?.buildId || r.rampingVersion || null,
     };
   }
@@ -192,6 +203,21 @@ export function createSuccession({
     });
     need(v?.deploymentVersion?.buildId === build, 'VERSION_UNCONFIRMED', role);
     return { ...v, stats: versionTaskQueues ?? [] };
+  }
+  /** The roles whose work has ever gone to this build, whoever sent it there. */
+  async function everRouted(build) {
+    const found = await Promise.all(
+      roles.map(async (role) => {
+        try {
+          return !neverRouted(await version(role, build));
+        } catch (e) {
+          // It was never registered, so no route can have named it.
+          if (e.code === 5) return false;
+          throw e;
+        }
+      })
+    );
+    return roles.filter((_, i) => found[i]);
   }
   async function registered(role, build) {
     const v = await version(role, build);
@@ -246,6 +272,7 @@ export function createSuccession({
   async function assess(build) {
     const reasons = [];
     const observedAt = now();
+    const recorded = (await readFleet())?.routed?.[build];
     const attempt = async (label, work) => {
       try {
         await work();
@@ -273,7 +300,12 @@ export function createSuccession({
         const left = Math.max(millis(v.routingChangedTime), millis(v.lastDeactivationTime)),
           changed = millis(drainage?.lastChangedTime),
           checked = millis(drainage?.lastCheckedTime);
-        if (!drainage || ![1, 2].includes(drainage.status)) reasons.push(role + ' drainage status is unknown');
+        // A switch that stopped half-way leaves roles that never sent it anything.
+        // Temporal has no drain to report for them. That is only believed when this
+        // procedure recorded the same, after everything it had sent was settled.
+        if (recorded && !recorded.includes(role) && neverRouted(v)) {
+          if (await polls(role, build)) reasons.push(role + ' is still polling');
+        } else if (!drainage || ![1, 2].includes(drainage.status)) reasons.push(role + ' drainage status is unknown');
         else if (drainage.status !== 2) reasons.push(role + ' is still draining');
         // The verdict must belong to this drain, not to an earlier one that
         // ended when the build became current again.
@@ -286,15 +318,16 @@ export function createSuccession({
     return { build, observedAt, eligible: reasons.length === 0, reasons };
   }
   /** Its services stop polling about 12 seconds after their last wake. */
+  async function polls(role, build) {
+    for (const taskQueueType of queueTypes(role)) {
+      const { pollers } = await service.describeTaskQueue({ namespace, taskQueue: { name: 'urm-' + role }, taskQueueType });
+      if ((pollers ?? []).some((p) => p.deploymentOptions?.buildId === build && millis(p.lastAccessTime) > now() - POLLER_QUIET_MS)) return true;
+    }
+    return false;
+  }
   async function polling(build) {
-    const active = [];
-    for (const role of roles)
-      for (const taskQueueType of queueTypes(role)) {
-        const { pollers } = await service.describeTaskQueue({ namespace, taskQueue: { name: 'urm-' + role }, taskQueueType });
-        if ((pollers ?? []).some((p) => p.deploymentOptions?.buildId === build && millis(p.lastAccessTime) > now() - POLLER_QUIET_MS))
-          active.push(role);
-      }
-    return [...new Set(active)];
+    const active = await Promise.all(roles.map((role) => polls(role, build)));
+    return roles.filter((_, i) => active[i]);
   }
 
   // ---- Cloud Run -----------------------------------------------------------
@@ -417,8 +450,8 @@ export function createSuccession({
     for (const [name, value] of Object.entries(values)) if (value !== undefined) container.env.push({ name, value });
   };
   const envOf = (c) => Object.fromEntries(c.env.map((e) => [e.name, e.value]));
-  /** The first router program ignores or rejects the names of further builds.
-   * A production router then answers no recovery check at all. */
+  /** The first router program ignores or rejects the names of further builds. A
+   * production router then answers no recovery check, or cannot wake the build. */
   const understands = ({ args, env }) => {
     const e = envOf({ env });
     if (args?.[1]?.includes('REQUEST_ROUTER_BUILD_RETIRED')) return true;
@@ -435,7 +468,7 @@ export function createSuccession({
   const routerId = (fleet) => 'urm-http-router-' + short(fleet.anchors.router);
   const dispatcherId = (fleet) => 'urm-dispatch-' + fleet.anchors.dispatcher.slice(0, 20);
   /** One build takes new work. The rest are only watched until they finish theirs. */
-  function reviseRouter(op, options, fleet, tag, { active, draining, image, replace = false }) {
+  function reviseRouter(op, options, fleet, tag, { active, draining, image }) {
     const watched = [active, ...draining];
     return revise(op.id, options, routerId(fleet), tag, (s) => {
       const template = plain(s.template);
@@ -447,11 +480,10 @@ export function createSuccession({
         REQUEST_DRAIN_BUILD: draining.length ? draining.join(',') : undefined,
         REQUEST_ROUTER_BUILD_RETIRED: watched.includes(fleet.anchors.router) ? undefined : 'true',
       });
-      // Never assume that an earlier step has installed a program for these values.
-      if (replace || !understands(c)) {
-        c.image = image;
-        c.args = ['-e', routerProgram];
-      }
+      // Always the program that belongs to these values. Nothing here relies on
+      // an earlier step having installed it.
+      c.image = image;
+      c.args = ['-e', routerProgram];
       return template;
     });
   }
@@ -555,6 +587,8 @@ export function createSuccession({
     activeBuild: seen.activeBuild,
     draining: seen.draining,
     retired: [],
+    // Which roles ever sent work to a build. No entry means unknown, so all of them.
+    routed: { [seen.activeBuild]: roles },
     router: seen.router,
     // Returning to a build must also return the exact dispatcher it ran with.
     dispatchers: { [seen.activeBuild]: { build: seen.dispatcherBuild, image: seen.dispatcherImage } },
@@ -747,23 +781,34 @@ export function createSuccession({
   }
   const stillRunning = (op, fleet) =>
     [...new Set([op.from, fleet.activeBuild, ...fleet.draining])].filter((b) => b !== op.to);
-  async function complete(op, dispatcher) {
-    const router = await confirmRouter(await readFleet(), op);
-    await owned(op.id, anyTime, async (tx, fleet) => {
-      const { operation, ...rest } = fleet;
-      const dispatchers = { ...fleet.dispatchers, [op.to]: dispatcher };
-      tx.set(fleetRef, { ...rest, activeBuild: op.to, draining: stillRunning(op, fleet), router, dispatchers, changedAt: now() });
+  /** The one way that new work moves to another build: a switch, a rollback and a
+   * return after a rollback. Each step sets a complete state, so none of them
+   * depends on how far an earlier operation came. */
+  async function moveTo(op) {
+    const fleet = await readFleet();
+    const target = await verifyBuild(op.to);
+    // The router's image always comes from the newer of the two builds.
+    const image = op.older ? (await generationRef(op.from).get()).get('image') : target.image;
+    // A build that never finished its own switch has no recorded dispatcher yet.
+    const dispatcher = fleet.dispatchers[op.to] ?? { build: op.to, image: target.image };
+    const moveDispatcher = () => reviseDispatcher(op, anyTime, fleet, 'dispatch', dispatcher.build, dispatcher.image);
+    // Going back, stop starting work that only the newer build understands first.
+    if (op.older) await moveDispatcher();
+    const draining = stillRunning(op, fleet);
+    await reviseRouter(op, anyTime, fleet, 'route', { active: op.to, draining, image });
+    // It watches both builds and answers before any route changes, in either direction.
+    await confirmRouter(fleet, op);
+    await moveRoutes(op, Boolean(op.older));
+    if (!op.older) await moveDispatcher();
+    const router = await confirmRouter(fleet, op);
+    await owned(op.id, anyTime, async (tx, current) => {
+      const { operation, ...rest } = current;
+      const dispatchers = { ...current.dispatchers, [op.to]: dispatcher };
+      const routed = { ...current.routed, [op.to]: roles };
+      tx.set(fleetRef, { ...rest, activeBuild: op.to, draining, routed, router, dispatchers, changedAt: now() });
     });
     log(short(op.to) + ' takes new work; ' + short(op.from) + ' is draining');
-  }
-  /** Watch both builds, move new work, then let the dispatcher start the newest kinds of work. */
-  async function advance(op, fleet, dispatcher, { image, replace }) {
-    await reviseRouter(op, anyTime, fleet, 'route', { active: op.to, draining: stillRunning(op, fleet), image, replace });
-    // Until here `abandon` can still undo everything.
-    await confirmRouter(fleet, op);
-    await moveRoutes(op, false);
-    await reviseDispatcher(op, anyTime, fleet, 'dispatch', dispatcher.build, dispatcher.image);
-    await complete(op, dispatcher);
+    await verifyFleet();
   }
   /** A type that the new build no longer has must have nothing left to finish. */
   async function typesInUse(types) {
@@ -782,8 +827,6 @@ export function createSuccession({
   async function switchOver() {
     let op = await hold(anyTime);
     need(op.kind === 'deploy' && ['ready', 'switching'].includes(op.phase), 'WRONG_PHASE', op.kind + ' is ' + op.phase);
-    const fleet = await readFleet();
-    await verifyBuild(op.to);
     if (op.phase === 'ready') {
       await verifyBuild(op.from);
       const live = await routes();
@@ -791,25 +834,21 @@ export function createSuccession({
       await assertTypesUnused(op.contracts);
       op = await patch(op.id, anyTime, { phase: 'switching' });
     }
-    await advance(op, fleet, { build: op.to, image: op.image }, { image: op.image, replace: true });
-    await verifyFleet();
+    await moveTo(op);
   }
 
-  /** Written before each route change is sent, so none of these means that none moved. */
-  const routeJournals = (op) => roles.map((role) => db.doc(journalPath(op.id, 'route-' + role)));
   /** What would wait if new work returned to `to`. Reads only. */
   async function planReturn(to) {
     const fleet = checkFleet(await readFleet());
     const op = fleet.operation;
     const switching = op && ['switching', 'returning'].includes(op.phase);
     need(!op || switching, 'OPERATION_ACTIVE', op?.kind === 'retire' ? 'repeat retire, or abandon it' : 'abandon the deployment instead; no route has moved');
-    if (op?.kind === 'deploy') {
-      const sent = await Promise.all(routeJournals(op).map((ref) => ref.get()));
-      need(sent.some((d) => d.exists), 'NOTHING_MOVED', 'use abandon, or repeat switch');
-    }
+    if (op?.kind === 'deploy') need((await everRouted(op.to)).length, 'NOTHING_MOVED', 'use abandon, or repeat switch');
     const from = switching ? (op.to === to ? op.from : op.to) : fleet.activeBuild;
     need(from !== to && BUILD.test(to), 'NOTHING_TO_RETURN');
-    need([fleet.activeBuild, ...fleet.draining].includes(to) || (switching && [op.from, op.to].includes(to)), 'BUILD_NOT_RUNNING', to);
+    // Half-moved routes name only these two builds. A third one has to wait until they agree.
+    if (switching) need([op.from, op.to].includes(to), 'OPERATION_ACTIVE', 'first go to ' + op.from + ' or ' + op.to);
+    else need(fleet.draining.includes(to), 'BUILD_NOT_RUNNING', to);
     const [source, target] = await Promise.all([from, to].map(async (b) => (await generationRef(b).get()).data()));
     // The comparison made at deployment covers both directions of this one pair.
     const contract = source?.contracts?.find((c) => c.from === to);
@@ -840,6 +879,23 @@ export function createSuccession({
       await renew(op.id, anyTime);
     }
   }
+  /** Settle what the interrupted operations did, once nothing of theirs can arrive any
+   * more. The last writer of each route shows it. Only this lets a role that
+   * never sent a build any work be told apart from one that nobody knows about. */
+  async function recordRouted(op) {
+    if (!op.settles?.length) return op;
+    const live = await routes();
+    return owned(op.id, anyTime, async (tx, fleet, current) => {
+      const routed = { ...fleet.routed };
+      for (const { id, to } of current.settles) {
+        const moved = roles.filter((role) => live[role].modifier === handoffIdentity(id));
+        routed[to] = roles.filter((role) => routed[to]?.includes(role) || moved.includes(role));
+      }
+      const next = { ...current, settles: [], lease: { holder, expiresAt: now() + LEASE_MS } };
+      tx.update(fleetRef, { routed, operation: next });
+      return next;
+    });
+  }
   /** Return new work to a build that is still running. The newer one keeps finishing its runs. */
   async function rollback({ operationId, to, acknowledged }) {
     assert(UUID.test(operationId));
@@ -869,6 +925,7 @@ export function createSuccession({
           startedAt: now(),
           settleAfter,
           supersedes: fleet.operation?.id ?? null,
+          settles: fleet.operation ? [...(fleet.operation.settles ?? []), { id: fleet.operation.id, to: fleet.operation.to }] : [],
           lease: { holder, expiresAt: now() + LEASE_MS },
         };
         claimed();
@@ -878,22 +935,8 @@ export function createSuccession({
     } else op = await hold(anyTime);
     need(op.kind === 'return' && op.phase === 'returning', 'WRONG_PHASE', op.phase);
     await settleBefore(op);
-    const fleet = await readFleet();
-    const { image } = await verifyBuild(op.to);
-    // The router's program always comes from the newer of the two builds.
-    const newer = op.older ? (await generationRef(op.from).get()).get('image') : image;
-    // A build that never finished its own switch has no recorded dispatcher yet.
-    const dispatcher = fleet.dispatchers[op.to] ?? { build: op.to, image };
-    if (!op.older) {
-      await advance(op, fleet, dispatcher, { image: newer });
-      return verifyFleet();
-    }
-    // Stop starting work that only the newer build understands, then move back.
-    await reviseDispatcher(op, anyTime, fleet, 'dispatch', dispatcher.build, dispatcher.image);
-    await moveRoutes(op, true);
-    await reviseRouter(op, anyTime, fleet, 'route', { active: op.to, draining: stillRunning(op, fleet), image: newer });
-    await complete(op, dispatcher);
-    await verifyFleet();
+    op = await recordRouted(op);
+    await moveTo(op);
   }
 
   /** Give up before any route has moved. Removes only what this operation created,
@@ -908,17 +951,22 @@ export function createSuccession({
       return void (await verifyFleet());
     }
     need(op.kind === 'deploy', 'WRONG_PHASE', op.kind + ' is ' + op.phase);
-    if (op.phase !== 'abandoning')
-      op = await owned(op.id, anyTime, async (tx, fleet, current) => {
-        const sent = await tx.getAll(...routeJournals(current));
-        need(!sent.some((d) => d.exists), 'WRONG_PHASE', 'a route may have moved; use rollback');
-        const next = { ...current, phase: 'abandoning', settleAfter: now() + IN_FLIGHT_MS };
-        tx.update(fleetRef, { operation: next });
-        return next;
-      });
-    const live = await routes();
-    need(roles.every((r) => live[r].current === op.from && !live[r].ramping), 'ROUTES_NOT_UNIFORM');
+    // Ask Temporal, not the journal: an intention to move a route is not a move.
+    const untouched = async () => {
+      need(!(await everRouted(op.to)).length, 'WRONG_PHASE', 'a route has moved; use rollback');
+      const live = await routes();
+      need(roles.every((r) => live[r].current === op.from && !live[r].ramping), 'ROUTES_NOT_UNIFORM');
+    };
+    if (op.phase !== 'abandoning') {
+      await untouched();
+      op = await patch(op.id, anyTime, { phase: 'abandoning', settleAfter: now() + IN_FLIGHT_MS });
+    }
     await settleBefore(op);
+    await untouched().catch(async (e) => {
+      // A route change that was already on its way. Everything is still there to go back with.
+      if (e.code === 'WRONG_PHASE') await patch(op.id, anyTime, { phase: 'switching' });
+      throw e;
+    });
     const fleet = await readFleet();
     const id = routerId(fleet);
     const changed = await readJournal(op.id, 'revision-' + id + '-route');
@@ -963,10 +1011,10 @@ export function createSuccession({
   async function rewatch(op) {
     const fleet = await readFleet();
     await reviseRouter(op, anyTime, fleet, 'rewatch', { active: fleet.activeBuild, draining: fleet.draining, image: fleet.router.image });
-    await confirmRouter(fleet, op);
+    const router = await confirmRouter(fleet, op);
     await owned(op.id, anyTime, async (tx, current) => {
       const { operation, ...rest } = current;
-      tx.set(fleetRef, rest);
+      tx.set(fleetRef, { ...rest, router });
     });
   }
   /** The explicit last step. After it, rollback to this build is no longer possible. */
@@ -1035,10 +1083,11 @@ export function createSuccession({
       if (saved.get('phase') !== 'retired') tx.set(ref, { ...saved.data(), phase: 'retired', retiredAt: now() });
     });
     const generation = (await generationRef(build).get()).data();
+    const router = await confirmRouter(fleet, op);
     await remove(op, build, (s, role) => last(s.latestReadyRevision) === generation.workers[role].revision);
     await owned(op.id, anyTime, async (tx, current) => {
       const { operation, ...rest } = current;
-      tx.set(fleetRef, { ...rest, draining: current.draining.filter((b) => b !== build), retired: [...current.retired, build] });
+      tx.set(fleetRef, { ...rest, router, draining: current.draining.filter((b) => b !== build), retired: [...current.retired, build] });
     });
     log('retired ' + short(build));
     await verifyFleet();
