@@ -138,13 +138,7 @@ The generated file is disposable. Predeploy compiles kit source, and each isolat
 
 The five production instances are `images-index`, `lists-index`, `sermons-index`, `speakers-index`, and `users-index`. Their replacement live and backfill handlers retain the existing collection/index names and write-key secret references. Check each kit's logs for completed backfill, compare representative Firestore records with Algolia, and verify real search before retiring its old extension. A successful function deploy alone does not establish a successful backfill.
 
-To retry backfill after correcting a failure:
-
-```bash
-pnpm exec firebase functions:lifecycle:run afterFirstDeploy sermons-index --project urm-app --config firebase.kits.json
-```
-
-Use the relevant instance ID for each index. Backfills and live writes share transaction leases, reread current source state, and wait for Algolia tasks; indexing failures are retried rather than silently discarded. The private `_algoliaSyncLocks` collection must remain inaccessible to clients. Firestore reads/metadata writes, Cloud Tasks, and Algolia consume their normal service quotas.
+Deploying never rebuilds an index; only an operator does. Live writes and rebuilds read the current source and wait for Algolia, and failed indexing is retried rather than silently discarded. The private `_algoliaSyncLocks` and `_searchSyncFailures` collections must remain inaccessible to clients. See `function-kits/firestore-algolia-search/README.md` for how changes reach the index and how to find documents that failed.
 
 ### Email delivery
 
