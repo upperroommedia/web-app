@@ -1,6 +1,7 @@
 import type { DurableJobRef } from '@upperroom/contracts/temporal';
 import type { Firestore } from 'firebase-admin/firestore';
 import {
+  assertListDestinationPlanCurrent,
   assertMutationResourcePlanCurrent,
   buildEntityMutationResourcePlan,
   buildPublishingMutationResourcePlan,
@@ -88,9 +89,17 @@ test('a copied sermon status or clock can settle without changing an acknowledge
   const mirrored = { ...item, status: { ...item.status, subsplash: 'UPLOADED' } };
   records.set(path, mirrored);
   await expect(assertMutationResourcePlanCurrent(plan, rebuild)).resolves.toBeUndefined();
+  // SoundCloud, audio processing and the sermon's own publish all report here.
+  records.set(path, {
+    ...mirrored,
+    status: { subsplash: 'UPLOADED', audioStatus: 'ERROR', soundCloud: 'UPLOADED', message: 'Working' },
+    soundCloudTrackId: 'track',
+    numberOfListsUploadedTo: 3,
+    durationSeconds: 60,
+  });
+  await expect(assertMutationResourcePlanCurrent(plan, rebuild)).resolves.toBeUndefined();
   await expect(assertMutationResourcePlanCurrent(previous, whole)).rejects.toThrow(drift);
   for (const patch of [
-    { status: { ...mirrored.status, audioStatus: 'ERROR' } },
     { status: { ...mirrored.status, subsplash: 'ERROR' } },
     { uploadStatus: { ...item.uploadStatus, status: 'NOT_UPLOADED' } },
     { position: 2 },
@@ -107,6 +116,69 @@ test('a copied sermon status or clock can settle without changing an acknowledge
   records.set(path, item);
   records.set('lists/root', { ...base['lists/root'], editedAtMillis: 11 });
   await expect(assertMutationResourcePlanCurrent(plan, rebuild)).rejects.toThrow(drift);
+});
+describe('a plan checked after its lists are held', () => {
+  const row = 'lists/root/listItems/other';
+  const initial = {
+    ...base,
+    [row]: { id: 'other', subsplashId: 'other', position: 1, uploadStatus: { status: 'UPLOADED', listItemId: 'row' } },
+  };
+  async function check(change: (records: Map<string, Record<string, unknown>>, read: number) => void) {
+    const { reader, records } = fixture(initial);
+    let reads = 0;
+    const build = () =>
+      buildPublishingListDestinationPlan({
+        reader,
+        ref,
+        intent,
+        listId: 'root',
+        rootId: 'root',
+        mediaId: 'media-s',
+        remoteId: 'list-root',
+        operation: 'destination',
+      });
+    const plan = await build();
+    const result = assertListDestinationPlanCurrent(plan, () => {
+      change(records, ++reads);
+      return build();
+    });
+    return result.then(
+      () => ({ outcome: 'current', reads }),
+      (error: Error) => ({ outcome: error.message, reads })
+    );
+  }
+  const merge = (records: Map<string, Record<string, unknown>>, path: string, data: Record<string, unknown>) =>
+    records.set(path, { ...records.get(path), ...data });
+
+  test('is refreshed when only unrelated details changed', async () => {
+    expect(await check((r) => merge(r, 'lists/root', { updatedAtMillis: 5, count: 9 }))).toEqual({
+      outcome: 'current',
+      reads: 2,
+    });
+    expect(await check((r) => merge(r, row, { title: 'Edited' }))).toEqual({ outcome: 'current', reads: 2 });
+  });
+  test('stops after three refreshes of a list that keeps changing', async () => {
+    expect(await check((r, read) => merge(r, 'lists/root', { updatedAtMillis: read }))).toEqual({
+      outcome: 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT',
+      reads: 4,
+    });
+  });
+  test.each<[string, (records: Map<string, Record<string, unknown>>) => void]>([
+    ['a row added', (r) => r.set('lists/root/listItems/new', { id: 'new', subsplashId: 'new' })],
+    ['a row removed', (r) => r.delete(row)],
+    ['a new order', (r) => merge(r, row, { position: 2 })],
+    ['another media item', (r) => merge(r, row, { subsplashId: 'another' })],
+    ['another Subsplash row', (r) => merge(r, row, { uploadStatus: { status: 'UPLOADED', listItemId: 'changed' } })],
+    ['an unpublished row', (r) => merge(r, row, { uploadStatus: { status: 'NOT_UPLOADED' } })],
+    ['another page', (r) => merge(r, row, { physicalPlacement: { firestoreListId: 'page' } })],
+    ['a list moved at Subsplash', (r) => merge(r, 'lists/page', { overflowBehavior: 'REMOVEOLDEST' })],
+    [
+      'the sermon already in the list',
+      (r) => merge(r, 'sermons/s/sermonLists/root', { uploadStatus: { status: 'UPLOADED' } }),
+    ],
+  ])('stops at once for %s', async (_name, change) => {
+    expect(await check(change)).toEqual({ outcome: 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT', reads: 1 });
+  });
 });
 test('a destination owns every page and ignores sibling membership commits during revalidation', async () => {
   const { reader, records } = fixture(base);

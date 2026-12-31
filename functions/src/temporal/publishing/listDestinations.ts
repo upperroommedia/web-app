@@ -16,7 +16,8 @@ import {
   prepareProviderMutationPlanCommit,
   runPublishingListDestination,
 } from './durableOperationContext';
-import { buildPublishingListDestinationPlan, assertMutationResourcePlanCurrent } from './mutationResourcePlan';
+import { buildPublishingListDestinationPlan, assertListDestinationPlanCurrent } from './mutationResourcePlan';
+import { isTransientGrpcError } from './operationErrors';
 import {
   ForeignProviderMutationLockError,
   PROVIDER_MUTATION_SESSIONS,
@@ -261,8 +262,10 @@ export async function publishListDestinations({
                     await timePublishing('tx.openList', () => beginProviderMutationPlan(plan));
                     acquired = true;
                     try {
-                      await timePublishing('list.revalidate', () => assertMutationResourcePlanCurrent(plan, rebuild));
-                    } catch {
+                      await timePublishing('list.revalidate', () => assertListDestinationPlanCurrent(plan, rebuild));
+                    } catch (error) {
+                      // Nothing was sent. A retry reopens this session and checks again.
+                      if (isTransientGrpcError(error)) throw error;
                       await abortProviderMutationPlan({ operation });
                       acquired = false;
                       throw failure('PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT');

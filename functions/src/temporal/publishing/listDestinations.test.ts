@@ -26,7 +26,7 @@ jest.mock('../../locks/withSubsplashLocks', () => ({ withSubsplashLocks: jest.fn
 jest.mock('../../subsplashUtils', () => ({ authenticateSubsplash: async () => 'token' }));
 jest.mock('./mutationResourcePlan', () => ({
   buildPublishingListDestinationPlan: jest.fn(),
-  assertMutationResourcePlanCurrent: jest.fn(async (_plan, rebuild) => rebuild()),
+  assertListDestinationPlanCurrent: jest.fn(async (_plan, rebuild) => rebuild()),
 }));
 
 const ref = { projectId: 'urm-app-staging', jobId: 'job' };
@@ -124,6 +124,7 @@ test('sibling ownership, committed projections and original unknown requests sur
     operation,
     resources: [{ provider: 'subsplash', account: 'app:9XTSHD', resourceType: 'list', resourceId: remoteId }],
     graphFingerprint: 'hash',
+    structureFingerprint: 'hash',
     canonicalPaths: [],
   }));
   jest.mocked(addPublishingListDestination).mockImplementation(async (remoteId) => {
