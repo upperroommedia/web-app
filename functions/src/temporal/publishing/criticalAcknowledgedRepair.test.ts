@@ -5,6 +5,7 @@ import {
   validateVerification,
   validateWrite,
   reduceVerificationPrograms,
+  reduceCanonicalPrograms,
   verifyAcknowledgedProviderObservations,
   readFrozenSubsplashMetadata,
   prepareAcknowledgedProjectionPlan,
@@ -423,6 +424,15 @@ describe('original acknowledgement backed critical projection', () => {
     replay.commit();
     expect(f.writes).toHaveLength(0);
     expect(f.rows.get(manifestPath)?.pageCount).toBe(pageCount);
+  });
+  // The in-memory fixture accepts undefined values, but Firestore does not.
+  test('combining two updates of one document leaves no undefined field for Firestore to reject', () => {
+    const update = (count: number) => ({ path: 'lists/root', expectedFields: {}, patch: { count } });
+    const [updated] = reduceCanonicalPrograms([update(1), update(2)]);
+    expect(updated.write).toMatchObject({ patch: { count: 2 } });
+    expect(Object.values(updated.write)).not.toContain(undefined);
+    const [created] = reduceCanonicalPrograms([{ ...update(1), mode: 'set', expectedExists: false }, update(2)]);
+    expect(created.write).toMatchObject({ mode: 'set', patch: { count: 2 } });
   });
   test('Date and public SDK Timestamp hash identically after Firestore serialization', () => {
     const date = new Date('2026-10-12T10:30:00.123Z');
