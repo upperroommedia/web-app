@@ -1482,7 +1482,8 @@ export function reduceCanonicalPrograms(
     programs.set(value.path, {
       write: {
         ...value,
-        mode: prior.write.mode === 'set' ? 'set' : value.mode,
+        // An update has no mode. Firestore rejects a field that is present but undefined.
+        ...(prior.write.mode === 'set' ? { mode: 'set' as const } : {}),
         patch,
         deleteFields: [...deleted],
         listRowBindings: [...bindings.values()],
