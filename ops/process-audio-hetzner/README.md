@@ -393,7 +393,7 @@ Operational observability defaults:
 
 ## Deploying Cloud Run process-audio
 
-Cloud Run still exists and is still deployed for the non-YouTube path.
+Cloud Run still exists. A merge does not deploy it: both workflows are started by hand.
 
 Primary workflow/scripts:
 

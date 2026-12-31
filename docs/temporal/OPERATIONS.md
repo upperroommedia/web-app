@@ -145,7 +145,7 @@ The UI remains private; use an authenticated operator VPN plus a temporary `kube
 
 ## CI operations
 
-`temporal-platform-validation.yml` runs the platform contracts, pinned chart render and official database/backup CRD validation without credentials. `temporal-platform-deploy.yml` is manual, runs on the appropriate private self-hosted runner, uses a protected `temporal-staging`/`temporal-production` environment, and never cancels an in-flight mutation. Configure `TEMPORAL_PLATFORM_CONFIG_JSON` and `TEMPORAL_PEER_PLATFORM_CONFIG_JSON` as environment secrets, the reviewed restore report at its referenced runner path, kubectl/Helm 4.3 and a narrowly scoped operator identity. Protect production with required reviewers and approved main-branch deployment rules. No remote environment exists until these explicit infrastructure inputs are configured.
+The `platform` job of `temporal-application-validation.yml` runs the platform contracts, pinned chart render and official database/backup CRD validation without credentials. `temporal-platform-deploy.yml` is manual, runs on the appropriate private self-hosted runner, uses a protected `temporal-staging`/`temporal-production` environment, and never cancels an in-flight mutation. Configure `TEMPORAL_PLATFORM_CONFIG_JSON` and `TEMPORAL_PEER_PLATFORM_CONFIG_JSON` as environment secrets, the reviewed restore report at its referenced runner path, kubectl/Helm 4.3 and a narrowly scoped operator identity. Protect production with required reviewers and approved main-branch deployment rules. No remote environment exists until these explicit infrastructure inputs are configured.
 
 ## Media scratch capacity
 
@@ -167,7 +167,7 @@ Each release live-worker check runs a private provider-aware canary from the act
 
 ## Deterministic application cutover
 
-App Hosting normally rolls `main` or `staging` independently of Functions deployment. A new durable-only UI cannot safely be merged while ownership flags still point to legacy handlers. Conversely, transferring ownership while old browsers can write legacy canonical documents creates lost or duplicate work. Use the explicit checkpoint controller; it never silently submits Cloud Tasks when Temporal admission is unavailable.
+App Hosting rollouts are independent of Functions deployment and stay switched off. A new durable-only UI cannot safely be merged while ownership flags still point to legacy handlers. Conversely, transferring ownership while old browsers can write legacy canonical documents creates lost or duplicate work. Use the explicit checkpoint controller; it never silently submits Cloud Tasks when Temporal admission is unavailable.
 
 Before merging the new UI commit, copy `ops/temporal/release.example.json` to a private reviewed descriptor, fill the immutable backend/UI commit IDs, release UUID, exact environment and evidence paths. Keep this descriptor unchanged for the release. `initial-cutover` requires legacy ownership; future releases use `durable-upgrade`. Stage deliberately excludes search until its replacement Algolia credentials are ready. Production includes search. Run `node scripts/temporal-release.mjs plan --release /secure/release.json` for an offline plan. Every live operation below additionally requires `--apply`. No operation in this change has been run against a remote application.
 

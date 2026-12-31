@@ -27,8 +27,7 @@ Current implementation details:
 
 The following workflows create Sentry releases and deploy records when `SENTRY_AUTH_TOKEN` is configured as a GitHub repository secret:
 
-- [staging-selective-deploy.yml](/Users/yasaad/Projects/upper-room-media/web-app/.github/workflows/staging-selective-deploy.yml)
-- [main-selective-deploy.yml](/Users/yasaad/Projects/upper-room-media/web-app/.github/workflows/main-selective-deploy.yml)
+- [deploy.yml](../.github/workflows/deploy.yml), for staging and production
 - [staging-process-audio-hetzner-deploy.yml](/Users/yasaad/Projects/upper-room-media/web-app/.github/workflows/staging-process-audio-hetzner-deploy.yml)
 - [main-process-audio-hetzner-deploy.yml](/Users/yasaad/Projects/upper-room-media/web-app/.github/workflows/main-process-audio-hetzner-deploy.yml)
 

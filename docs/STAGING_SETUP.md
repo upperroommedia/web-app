@@ -1,6 +1,6 @@
 # Staging Infrastructure Setup
 
-This repository is now configured for staging-first promotions and selective Firebase backend deploys. The staging domain uses classic Firebase Hosting. See [Web builds and Hosting](WEB_HOSTING.md). Complete these one-time external setup steps before the first staging deployment.
+Every push to `main` deploys what changed to staging. See [Releases](RELEASES.md). The staging domain uses classic Firebase Hosting. See [Web builds and Hosting](WEB_HOSTING.md). Complete these one-time external setup steps before the first staging deployment.
 
 ## Publishing simulation
 
@@ -148,21 +148,15 @@ readiness and admission opening; pausing remains available if the role is missin
 Allow IAM changes to propagate, then verify a real authenticated source upload.
 Keep job ownership, reservation size and immutable-source rules enforced.
 
-## 5. Configure GitHub OIDC for staging deploy workflow
+## 5. Configure GitHub OIDC for staging deployments
 
-Create a Workload Identity Provider and service account with Firebase deploy permissions, then add these repository secrets:
-
-- `GCP_WORKLOAD_IDENTITY_PROVIDER`
-- `GCP_SERVICE_ACCOUNT_EMAIL`
+`deploy.yml` names the workload identity provider and the service account directly. Google should accept them only from `deploy-staging.yml` on `main`, in the `staging` environment.
 
 ## 6. Validate the pipeline
 
-1. Open a PR from any feature branch into `staging` and confirm `staging-selective-deploy` passes.
-2. Merge into `staging` and confirm selective deploy executes.
-3. For web changes, confirm `staging-classic-hosting` deploys only the staging Hosting site.
-4. Verify the public custom domain serves the same Vite shell as `urm-app-staging.web.app` and that the admin status API rejects anonymous calls.
-5. Open PR `staging -> main` and confirm `main-from-staging` passes.
-6. Open PR `feature -> main` and confirm `main-from-staging` fails.
+1. Merge a pull request into `main` and confirm that `deploy-staging` deploys only the parts it changed.
+2. Verify the public custom domain serves the same Vite shell as `urm-app-staging.web.app` and that the admin status API rejects anonymous calls.
+3. Start **Release to production**, read the plan and reject it.
 
 ## 7. Vercel parity
 

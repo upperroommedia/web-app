@@ -32,12 +32,12 @@ The service-account JSON must belong to a principal that can:
 - read and write `processAudioQueues/youtube/browserFallback/profileLease` in RTDB
 - upload fallback artifacts to the configured Firebase Storage bucket
 
-## Branch-Based GitHub Actions
+## GitHub Actions
 
-`staging-process-audio-deploy.yml` and `main-process-audio-deploy.yml` can deploy the Cloudflare browser-fallback automatically when all of the following are true:
+`staging-process-audio-deploy.yml` and `main-process-audio-deploy.yml` are started by hand. They deploy the Cloudflare browser-fallback when all of the following are true:
 
 - `apps/browser-fallback-cloudflare`, `apps/browser-fallback`, `wrangler.browser-fallback.jsonc`, or the deploy scripts changed
-- `STAGING_BROWSER_FALLBACK_SERVICE_URL` or `PRODUCTION_BROWSER_FALLBACK_SERVICE_URL` already points at the stable Cloudflare hostname for that branch
+- `STAGING_BROWSER_FALLBACK_SERVICE_URL` or `PRODUCTION_BROWSER_FALLBACK_SERVICE_URL` already points at the stable Cloudflare hostname for that environment
 - `CLOUDFLARE_API_TOKEN` is configured in the GitHub repo secrets
 - the matching Firebase project contains `BROWSER_FALLBACK_FIREBASE_SERVICE_ACCOUNT_JSON` and `BROWSER_FALLBACK_SHARED_SECRET` in Secret Manager
 - the matching GitHub OIDC secrets are configured for the branch:

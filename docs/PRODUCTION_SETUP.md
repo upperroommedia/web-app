@@ -1,6 +1,6 @@
 # Production Infrastructure Setup
 
-Complete these one-time external setup steps before the first production deployment from `main`.
+Complete these one-time external setup steps before the first production deployment. [Releases](RELEASES.md) describes each release after that.
 
 See [Moses audio operations](../ops/process-audio-moses-guest/README.md) before deploying media or changing the downloader and provider relay hostnames.
 
@@ -62,18 +62,13 @@ Notes:
 - App Hosting secrets do not automatically flow into Cloud Functions.
 - GitHub Actions release automation also needs repository secret `SENTRY_AUTH_TOKEN`; see [docs/SENTRY_SETUP.md](/Users/yasaad/Projects/upper-room-media/web-app/docs/SENTRY_SETUP.md).
 
-## 4. Configure GitHub OIDC for production backend deploys
+## 4. Configure GitHub OIDC for production releases
 
-The `main-selective-deploy` workflow uses the same repository secrets as staging:
-
-- `GCP_WORKLOAD_IDENTITY_PROVIDER`
-- `GCP_SERVICE_ACCOUNT_EMAIL`
-
-That service account must have deploy access to `urm-app`.
+`deploy.yml` names the workload identity provider and the service account directly. Google accepts them only from `release-production.yml` on `main`, in the `temporal-production` environment. That environment needs a required reviewer and allows only the `main` branch.
 
 ## 5. First-deploy readiness checklist
 
-Before merging `staging` into `main`, confirm:
+Before the first release, confirm:
 
 1. `web-prod` exists and points at `apps/web`.
 2. `web-prod` live branch is `main`.
@@ -82,15 +77,13 @@ Before merging `staging` into `main`, confirm:
 5. `WEB_APP_SENTRY_DSN` also exists in `urm-app`.
 6. Each App Hosting secret is granted to `web-prod`.
 7. The required Functions secrets, including `FUNCTIONS_SENTRY_DSN`, exist in `urm-app`.
-8. Automatic App Hosting rollouts are enabled for `web-prod`.
+8. Automatic App Hosting rollouts are off for `web-prod`. The web app is released to classic Hosting.
 
 ## 6. Validate the pipeline
 
-1. Merge `staging` into `main`.
-2. Confirm Firebase Console creates a production App Hosting rollout from the `main` branch.
-3. Confirm the production backend uses `apps/web/apphosting.prod.yaml`.
-4. Confirm `main-selective-deploy` runs for backend changes.
-5. Confirm runtime requests point at `urm-app`, not `urm-app-staging`.
+1. Start **Release to production** on `main` and read the plan.
+2. Approve it and confirm that every changed part names the new commit: `node scripts/release-deploy.mjs status --environment production`.
+3. Confirm runtime requests point at `urm-app`, not `urm-app-staging`.
 
 ## 7. Repair Subsplash series item subtitles
 
@@ -160,7 +153,7 @@ The browser calls the project-specific handler directly for responsive images. L
 
 The production email kit processed completed-record probes with HTTP 204, and SMTP connection/authentication was verified without sending a message. The original email extension is retired. The image secret now targets the kit, the stale backend override is removed, and a rollout of existing `main` commit `a961491de457a346aeb051845a21c8a29294a99c` succeeded. Both the direct and hosted image routes returned WebP at the requested 92 × 30 dimensions; the original production image extension is retired.
 
-All five search kits processed live updates successfully. Backfills for images (2,707), lists (1,458), sermons (3,569), speakers (638), and users (10) completed. Representative Algolia records match Firestore and contain no temporary probe fields. The original search extensions have been retired after this verification. `ext:list --project urm-app` returns no instances; all 12 replacement kit functions are ACTIVE, and no `ext-` functions remain. Staging search remains deliberately excluded. Dependency and source improvements are in the workspace and need normal staging-to-main promotion; the image cutover rollout did not publish these uncommitted changes.
+All five search kits processed live updates successfully. Backfills for images (2,707), lists (1,458), sermons (3,569), speakers (638), and users (10) completed. Representative Algolia records match Firestore and contain no temporary probe fields. The original search extensions have been retired after this verification. `ext:list --project urm-app` returns no instances; all 12 replacement kit functions are ACTIVE, and no `ext-` functions remain. Staging search remains deliberately excluded. Dependency and source improvements are in the workspace and need a normal release; the image cutover rollout did not publish these uncommitted changes.
 
 ### Tooling and verification
 
