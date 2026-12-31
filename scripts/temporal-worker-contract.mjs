@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 
 const require = createRequire(import.meta.url);
@@ -280,6 +280,22 @@ function compare(checker, caller, server) {
   return { checked, ...gaps, opaque };
 }
 
+const isBuilt = (path) => path.endsWith('.d.ts') && !/[/]node_modules[/]/.test(path) && existsSync(path.slice(0, -5) + '.js');
+/** Workspace packages are imported by their build output. Read their sources instead. */
+function sourceHost(options) {
+  const host = ts.createCompilerHost(options);
+  const cache = ts.createModuleResolutionCache(host.getCurrentDirectory(), host.getCanonicalFileName, options);
+  const sourceOf = (path) => [path, path.replace(/[/]lib[/](?!.*[/]lib[/])/, '/src/')].map((p) => p.slice(0, -5) + '.ts').find((p) => existsSync(p));
+  host.resolveModuleNameLiterals = (names, file, redirect) =>
+    names.map((name) => {
+      const found = ts.resolveModuleName(name.text, file, options, host, cache, redirect);
+      const path = found.resolvedModule?.resolvedFileName;
+      const source = path && isBuilt(path) && sourceOf(path);
+      return source ? { ...found, resolvedModule: { ...found.resolvedModule, resolvedFileName: source, extension: '.ts', isExternalLibraryImport: false } } : found;
+    });
+  return host;
+}
+
 /** `forward`: what the old workflows need from the new workers. `backward`: what a
  * run already on the new build would miss if the routes returned to the old one. */
 export function compareWorkerTrees(fromRoot, toRoot) {
@@ -287,10 +303,15 @@ export function compareWorkerTrees(fromRoot, toRoot) {
   const { config, error } = ts.readConfigFile(resolve(roots[1], 'apps/temporal-worker/tsconfig.json'), ts.sys.readFile);
   assert(!error);
   const { options } = ts.convertCompilerOptionsFromJson(config.compilerOptions, resolve(roots[1], 'apps/temporal-worker'));
+  const settings = { ...options, noEmit: true, rootDir: undefined, outDir: undefined };
   const program = ts.createProgram(
     [...new Set(roots)].flatMap((root) => ['workflows/index.ts', 'runtime/activities.ts'].map((p) => resolve(root, worker + p))),
-    { ...options, noEmit: true, rootDir: undefined, outDir: undefined }
+    settings,
+    sourceHost(settings)
   );
+  // Git ignores build output, so `verifyTree` cannot see that it is stale.
+  const built = program.getSourceFiles().find((f) => isBuilt(f.fileName));
+  assert(!built, 'Only build output describes this file, and it may be stale: ' + built?.fileName);
   // An unresolved import silently becomes `any` and would hide a difference.
   const unresolved = program
     .getSemanticDiagnostics()

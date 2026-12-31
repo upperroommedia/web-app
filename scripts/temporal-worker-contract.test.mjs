@@ -170,6 +170,26 @@ test('a field that nothing can compare is named', () => {
 test('an unresolved import is refused instead of being treated as compatible', () => {
   assert.throws(() => forward({ extra: "import type { Missing } from './missing';" }), /Build the workspace packages/);
 });
+test('build output that Git ignores cannot hide a change of its source', () => {
+  const messages = "import type { Shape } from '../../../../packages/p/lib/shape'; const s = defineSignal<[Shape]>('changed');";
+  const pack = (field, source = true) => {
+    const root = tree({ messages });
+    const put = (path, text) => {
+      const file = join(root, 'packages/p', path);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, text);
+    };
+    // The same old output in both trees.
+    put('lib/shape.d.ts', 'export interface Shape { approved?: true }');
+    put('lib/shape.js', '');
+    if (source) put('src/shape.ts', 'export interface Shape { ' + field + '?: true }');
+    return root;
+  };
+  assert.deepEqual(compareWorkerTrees(pack('approved'), pack('approved')).forward.changes, []);
+  const [change] = compareWorkerTrees(pack('approved'), pack('confirmed')).forward.changes;
+  assert.match(change?.name ?? '', /^message:signal:changed:changed:/);
+  assert.throws(() => compareWorkerTrees(pack('approved'), pack('', false)), /may be stale/);
+});
 test('acceptance names one exact difference and can never cover a removed activity', () => {
   const [from, to] = ['a'.repeat(40), 'b'.repeat(40)];
   const check = (forward, accepted) =>
