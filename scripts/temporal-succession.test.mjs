@@ -1,0 +1,451 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import { assertNoSuccession, roles } from './temporal-succession.mjs';
+import { A, B, C, createWorld, imageOf, seconds } from './tests/temporal-succession-fixture.mjs';
+
+const all = (build) => Object.fromEntries(roles.map((r) => [r, build]));
+const code = (value) => (e) => e.code === value || assert.fail('expected ' + value + ', got ' + e.stack);
+const op1 = '11111111-1111-4111-8111-111111111111';
+const op2 = '22222222-2222-4222-8222-222222222222';
+
+/** What an operator does: read the recorded phase and run the matching command. */
+async function deploy(world, { id = op1, to = B, from = A, stop, contracts = world.contracts(from, to) } = {}) {
+  const s = world.controller();
+  const done = async () => {
+    const fleet = await world.fleet();
+    return fleet && !fleet.operation && fleet.activeBuild === to;
+  };
+  if (await done()) return;
+  await s.begin({ operationId: id, to, image: imageOf(to), anchors: world.anchors, contracts });
+  for (const [phases, command] of [
+    [['preparing'], 'prepare'],
+    [['prepared', 'registering'], 'register'],
+    [['ready', 'switching'], 'switchOver'],
+  ]) {
+    if (stop === command) return s.release();
+    const { operation } = await world.fleet();
+    if (operation && phases.includes(operation.phase)) await s[command]();
+  }
+}
+async function retire(world, build, id = randomUUID()) {
+  const fleet = await world.fleet();
+  if (fleet.retired.includes(build)) return;
+  await world.controller().retire({ operationId: id, build });
+}
+/** Repeat one command until it survives a crash at every outside write in turn. */
+async function everyCrash(setup, command, verify) {
+  let points = 0;
+  for (const after of [false, true])
+    for (let at = 1; ; at++) {
+      const world = await createWorld();
+      await setup(world);
+      Object.assign(world, { count: 0, crashAt: at, crashAfter: after });
+      let crashed = false;
+      try {
+        await command(world);
+      } catch (e) {
+        if (!/^CRASH|process is gone/.test(e.message)) throw e;
+        crashed = true;
+      }
+      if (!crashed) break;
+      points++;
+      world.crashAt = undefined;
+      // The dead process still holds its lease until it expires.
+      world.time += 6 * 60_000;
+      try {
+        await command(world);
+        await verify(world);
+      } catch (e) {
+        e.message = `crash ${after ? 'after' : 'before'} write ${at} (${world.writes.slice(0, at).at(-1)}): ${e.message}`;
+        throw e;
+      }
+    }
+  return points;
+}
+async function deployed(world) {
+  assert.deepEqual(world.routes(), all(B));
+  assert.equal(world.has(A), 6);
+  assert.equal(world.has(B), 6);
+  const router = world.router();
+  assert.equal(router.REQUEST_BUILD, A);
+  assert.equal(router.REQUEST_ACTIVE_BUILD, B);
+  assert.equal(router.REQUEST_DRAIN_BUILD, A);
+  const dispatcher = world.dispatcher();
+  assert.equal(dispatcher.TEMPORAL_BUILD_ID, B);
+  assert.equal(dispatcher.image, imageOf(B));
+  assert.equal(dispatcher.TEMPORAL_DISPATCH_SERVICE_BUILD, A);
+  const fleet = await world.fleet();
+  assert.equal(fleet.activeBuild, B);
+  assert.deepEqual(fleet.draining, [A]);
+  assert.equal(fleet.operation, undefined);
+  assert.equal((await world.generation(B)).phase, 'serving');
+  // The release itself is untouched: its compatibility commit is still A.
+  assert.deepEqual((await world.db.doc('_control/temporalRelease').get()).data(), world.control);
+  assert.deepEqual((await world.db.doc('_control/temporalReleaseState').get()).data(), world.state);
+  for (const [id, s] of world.services) {
+    assert(!s.scaling.minInstanceCount && !s.template.scaling?.minInstanceCount, id);
+    assert(!JSON.stringify(world.policies.get(id)).includes('allUsers'));
+  }
+}
+
+test('a second production build is deployed beside the first and takes new work', async () => {
+  const world = await createWorld();
+  await deploy(world);
+  await deployed(world);
+  const moved = world.writes.filter((w) => w.startsWith('route '));
+  assert.deepEqual(moved.map((w) => w.split(' ')[1]), [
+    'urm-worker-email-production',
+    'urm-worker-images-production',
+    'urm-worker-search-production',
+    'urm-worker-media-production',
+    'urm-worker-controls-production',
+    'urm-worker-production',
+  ]);
+  // The router already watches both builds, and the dispatcher changes last.
+  const order = world.writes.filter((w) => /^route|router|dispatch/.test(w));
+  assert.match(order[0], /urm-http-router/);
+  assert.match(order.at(-1), /urm-dispatch/);
+});
+test('a deployment resumes after a crash at every outside write', async () => {
+  const points = await everyCrash(async () => {}, deploy, deployed);
+  assert(points > 200, 'only ' + points + ' crash points');
+});
+test('rollback works from every point of the switch, and keeps the newer build finishing its runs', async () => {
+  // Stop the switch at each write, then return instead of resuming.
+  let points = 0;
+  for (const after of [false, true])
+    for (let at = 1; ; at++) {
+      const world = await createWorld();
+      await deploy(world, { stop: 'switchOver' });
+      Object.assign(world, { count: 0, crashAt: at, crashAfter: after });
+      let crashed = false;
+      await deploy(world).catch((e) => {
+        if (!/^CRASH|process is gone/.test(e.message)) throw e;
+        crashed = true;
+      });
+      if (!crashed) break;
+      world.crashAt = undefined;
+      world.time += 6 * 60_000;
+      const { operation } = await world.fleet();
+      if (operation?.phase === 'ready') {
+        // Nothing has moved: remove the new build instead.
+        await assert.rejects(world.controller().rollback({ operationId: op2, to: A }), code('OPERATION_ACTIVE'));
+        await world.controller().abandon();
+        assert.equal(world.has(B), 0);
+        assert.equal((await world.generation(B)).phase, 'retired');
+      } else {
+        points++;
+        await world.controller().rollback({ operationId: op2, to: A });
+        assert.equal(world.has(B), 6);
+        const fleet = await world.fleet();
+        assert.deepEqual(fleet.draining, [B]);
+        assert.equal(world.router().REQUEST_DRAIN_BUILD, B);
+        assert.equal(world.router().REQUEST_ACTIVE_BUILD, A);
+      }
+      const fleet = await world.fleet();
+      assert.equal(fleet.activeBuild, A);
+      assert.equal(fleet.operation, undefined);
+      assert.deepEqual(world.routes(), all(A));
+      assert.equal(world.dispatcher().image, imageOf(A));
+      assert.equal(world.dispatcher().TEMPORAL_BUILD_ID, A);
+      assert.equal(world.dispatcher().TEMPORAL_DISPATCH_SERVICE_BUILD, undefined);
+      assert.deepEqual((await world.db.doc('_control/temporalRelease').get()).data(), world.control);
+    }
+  assert(points > 30, 'only ' + points + ' rollback points');
+});
+test('a rollback also resumes after a crash at every outside write', async () => {
+  const command = async (world) => {
+    if ((await world.fleet()).activeBuild !== A) await world.controller().rollback({ operationId: op2, to: A });
+  };
+  const points = await everyCrash(deploy, command, async (world) => {
+    assert.deepEqual(world.routes(), all(A));
+    assert.deepEqual((await world.fleet()).draining, [B]);
+  });
+  assert(points > 40);
+});
+test('after a rollback the same build can take over again', async () => {
+  const world = await createWorld();
+  await deploy(world);
+  await world.controller().rollback({ operationId: op2, to: A });
+  await world.controller().rollback({ operationId: randomUUID(), to: B });
+  await deployed(world);
+});
+test('abandoning before the switch removes only the new services, after a crash at every write', async () => {
+  for (const stop of ['prepare', 'register', 'switchOver']) {
+    const setup = (world) => deploy(world, { stop });
+    const command = async (world) => {
+      if ((await world.fleet()).operation) await world.controller().abandon();
+    };
+    await everyCrash(setup, command, async (world) => {
+      assert.equal(world.has(B), 0);
+      assert.equal(world.has(A), 6);
+      assert.deepEqual(world.routes(), all(A));
+      assert.equal(world.router().REQUEST_ACTIVE_BUILD, undefined);
+      assert.deepEqual((await world.fleet()).retired, [B]);
+    });
+  }
+  const world = await createWorld();
+  await deploy(world);
+  await assert.rejects(world.controller().abandon(), code('NO_OPERATION'));
+});
+
+const drained = async (world) => {
+  await deploy(world);
+  world.time += 10 * 60_000;
+  world.drain(A);
+};
+test('the first build is retired only after it is drained, after a crash at every write', async () => {
+  const command = (world) => retire(world, A, op2);
+  const points = await everyCrash(drained, command, async (world) => {
+    assert.equal(world.has(A), 0);
+    assert.equal(world.has(B), 6);
+    const fleet = await world.fleet();
+    assert.deepEqual(fleet.draining, []);
+    assert.deepEqual(fleet.retired, [A]);
+    assert.equal(fleet.operation, undefined);
+    // Its router keeps working under the first build's name.
+    assert.equal(world.router().REQUEST_ROUTER_BUILD_RETIRED, 'true');
+    assert.equal(world.router().REQUEST_DRAIN_BUILD, undefined);
+    assert.equal(world.services.has('urm-http-router-' + A.slice(0, 12)), true);
+  });
+  assert(points > 30);
+});
+test('a build that anything still needs cannot be retired', async () => {
+  const version = (world, role = 'orchestration') =>
+    world.deployments.get('urm-worker-' + (role === 'orchestration' ? '' : role + '-') + 'production').versions.get(A);
+  for (const [name, change, expected] of [
+    ['a pinned run', (w) => w.runs.push({ workflowId: 'stuck', type: 'publishingWorkflow', build: A }), /run stuck .* is pinned/],
+    [
+      'an activity still running',
+      (w) => w.runs.push({ workflowId: 'x', type: 't', build: B, activities: [{ activityType: { name: 'mergeMedia' }, state: 2, lastDeploymentVersion: { buildId: A } }] }),
+      /mergeMedia .* is running on it/,
+    ],
+    [
+      'an activity on an unknown build',
+      (w) => w.runs.push({ workflowId: 'x', type: 't', build: B, activities: [{ activityType: { name: 'mergeMedia' }, state: 2 }] }),
+      /unknown build/,
+    ],
+    ['still draining', (w) => (version(w).drainage.status = 1), /orchestration is still draining/],
+    ['no drainage answer', (w) => (version(w).drainage = undefined), /drainage status is unknown/],
+    ['an unspecified answer', (w) => (version(w, 'media').drainage.status = 0), /media drainage status is unknown/],
+    [
+      'an answer from an earlier drain',
+      (w) => (version(w).drainage = { status: 2, lastChangedTime: seconds(version(w).left - 1000), lastCheckedTime: seconds(w.time) }),
+      /out of date/,
+    ],
+    ['an answer without a check time', (w) => delete version(w).drainage.lastCheckedTime, /out of date/],
+    ['an answer without a drain period', (w) => (version(w).left = undefined), /out of date/],
+    ['queued work', (w) => (version(w).backlog = 1), /queued work/],
+    ['a version Temporal cannot describe', (w) => w.deployments.get('urm-worker-email-production').versions.delete(A), /Role email could not be confirmed/],
+  ]) {
+    const world = await createWorld();
+    await drained(world);
+    change(world);
+    const before = world.writes.filter((w) => w !== 'commit').length;
+    await assert.rejects(retire(world, A), (e) => {
+      assert.equal(e.code, 'BUILD_STILL_NEEDED', name);
+      assert.match(e.message, expected, name);
+      return true;
+    });
+    assert.equal(world.writes.filter((w) => w !== 'commit').length, before, name);
+    assert.equal((await world.fleet()).operation, undefined);
+  }
+  const world = await createWorld();
+  await drained(world);
+  await assert.rejects(retire(world, B), code('BUILD_NOT_DRAINING'));
+});
+test('work that appears during retirement puts the old build back under watch', async () => {
+  const world = await createWorld();
+  await drained(world);
+  const s = world.controller();
+  // It arrives after the first check, once the router has stopped watching.
+  world.onSleep = () => {
+    if (world.router().REQUEST_DRAIN_BUILD === undefined && !world.runs.length)
+      world.runs.push({ workflowId: 'late', type: 'publishingWorkflow', build: A });
+  };
+  await assert.rejects(s.retire({ operationId: op2, build: A }), code('BUILD_STILL_NEEDED'));
+  assert.equal(world.has(A), 6);
+  assert.equal(world.router().REQUEST_DRAIN_BUILD, A);
+  const fleet = await world.fleet();
+  assert.deepEqual(fleet.draining, [A]);
+  assert.equal(fleet.operation, undefined);
+});
+test('a third build works after the first is retired, and never more than three run', async () => {
+  const world = await createWorld();
+  await drained(world);
+  await retire(world, A);
+  await deploy(world, { id: op2, from: B, to: C });
+  assert.deepEqual(world.routes(), all(C));
+  assert.equal(world.router().REQUEST_DRAIN_BUILD, B);
+  assert.equal(world.router().REQUEST_ROUTER_BUILD_RETIRED, 'true');
+  await world.controller().rollback({ operationId: randomUUID(), to: B });
+  assert.equal(world.dispatcher().image, imageOf(B));
+  assert.equal(world.dispatcher().TEMPORAL_DISPATCH_SERVICE_BUILD, A);
+
+  const crowded = await createWorld();
+  await deploy(crowded);
+  const contracts = [...crowded.contracts(A, C), ...crowded.contracts(B, C)];
+  await assert.rejects(deploy(crowded, { id: op2, from: B, to: C }), code('WORKER_CONTRACT_REQUIRED'));
+  await deploy(crowded, { id: op2, from: B, to: C, contracts });
+  assert.deepEqual((await crowded.fleet()).draining, [B, A]);
+  assert.equal(crowded.router().REQUEST_DRAIN_BUILD, B + ',' + A);
+  await assert.rejects(deploy(crowded, { id: randomUUID(), from: C, to: 'd'.repeat(40) }), code('TOO_MANY_DRAINING_BUILDS'));
+});
+test('two controllers never act at once', async () => {
+  const world = await createWorld();
+  await deploy(world, { stop: 'prepare' });
+  const [first, second] = [world.controller(), world.controller()];
+  world.time += 6 * 60_000;
+  await first.prepare();
+  await assert.rejects(second.register(), code('LEASE_HELD'));
+  await assert.rejects(deploy(world, { id: op2, to: C }), code('OPERATION_ACTIVE'));
+  await first.release();
+  await second.register();
+  // The first one has lost the operation and cannot write any more.
+  await assert.rejects(first.switchOver(), code('LEASE_HELD'));
+  // Expiry hands it over; the process that lost it is refused at its next write.
+  world.time += 6 * 60_000;
+  world.onSleep = undefined;
+  await first.switchOver();
+  await assert.rejects(second.switchOver(), code('NO_OPERATION'));
+});
+test('a release operation, a pause or a changed release stops the succession', async () => {
+  const lock = '_control/temporalReleaseOperation';
+  const world = await createWorld();
+  await world.db.doc(lock).set({ operationId: 'x' });
+  await assert.rejects(deploy(world), code('RELEASE_OPERATION_ACTIVE'));
+  world.db.docs.delete(lock);
+  await deploy(world, { stop: 'switchOver' });
+  await world.db.doc(lock).set({ operationId: 'x' });
+  await assert.rejects(world.controller().switchOver(), code('RELEASE_OPERATION_ACTIVE'));
+  assert.deepEqual(world.routes(), all(A));
+  world.db.docs.delete(lock);
+  // An emergency pause must not trap a half-moved system.
+  const paused = structuredClone(world.control);
+  paused.admission = 'paused';
+  for (const d of Object.values(paused.domains)) d.admission = 'paused';
+  await world.db.doc('_control/temporalRelease').set(paused);
+  await world.db.doc('_control/temporalReleaseState').set({ ...world.state, phase: 'paused' });
+  await deploy(world, { stop: undefined }).catch(() => {});
+  world.time += 6 * 60_000;
+  await world.controller().switchOver().catch((e) => assert.equal(e.code, 'NO_OPERATION'));
+  assert.deepEqual(world.routes(), all(B));
+  for (const change of [
+    (c) => (c.domains.search.owner = 'legacy'),
+    (c) => (c.releaseId = randomUUID()),
+    (c) => (c.revision = 15),
+  ]) {
+    const other = await createWorld();
+    const control = structuredClone(other.control);
+    change(control);
+    await other.db.doc('_control/temporalRelease').set(control);
+    await assert.rejects(deploy(other));
+    assert.equal(other.writes.length, 0);
+  }
+});
+test('the release controller may pause during a succession but not start another release', () => {
+  const fleet = { operation: { kind: 'deploy', id: op1 } };
+  for (const action of ['pause', 'resume', 'rollback-ui', 'restore-reviewed-ui']) assertNoSuccession(fleet, action);
+  for (const action of ['open', 'pause-existing', 'workers-ready', undefined])
+    assert.throws(() => assertNoSuccession(fleet, action), code('WORKER_SUCCESSION_ACTIVE'));
+  assertNoSuccession(undefined, 'open');
+  assertNoSuccession({ activeBuild: B }, 'open');
+});
+test('an unverified or foreign service, route or version is never used', async () => {
+  const id = 'urm-http-email-' + B.slice(0, 12);
+  for (const [name, change] of [
+    ['a public service', (w) => w.policies.get(id).bindings.push({ role: 'roles/run.invoker', members: ['allUsers'] })],
+    ['another revision', (w) => (w.services.get(id).latestReadyRevision += 'x')],
+    ['a changed image', (w) => (w.revisions.get(w.services.get(id).latestReadyRevision).containers[0].image = imageOf(C))],
+    ['a reserved instance', (w) => (w.services.get(id).scaling.minInstanceCount = 1)],
+    ['a missing version', (w) => w.deployments.get('urm-worker-email-production').versions.delete(B)],
+    ['a route someone else moved', (w) => (w.deployments.get('urm-worker-email-production').current = B)],
+  ]) {
+    const world = await createWorld();
+    await deploy(world, { stop: 'switchOver' });
+    change(world);
+    const before = world.routes();
+    await assert.rejects(world.controller().switchOver(), undefined, name);
+    assert.deepEqual(world.routes(), before, name);
+  }
+  // A service that already has the name but not this operation's label.
+  const world = await createWorld();
+  await deploy(world, { stop: 'prepare' });
+  const s = structuredClone([...world.services.values()][0]);
+  world.services.set(id, { ...s, labels: {} });
+  world.policies.set(id, { etag: 'x' });
+  await assert.rejects(world.controller().prepare(), code('FOREIGN_SERVICE'));
+});
+test('a media revision that cannot start is retried without touching the serving build', async () => {
+  const world = await createWorld();
+  await deploy(world, { stop: 'register' });
+  world.failStart.set('urm-http-media-' + B.slice(0, 12), 2);
+  await deploy(world);
+  await deployed(world);
+  assert.match(world.services.get('urm-http-media-' + B.slice(0, 12)).latestReadyRevision, /-serve-11111111-r3$/);
+  assert(world.log.some((l) => /ephemeral disk/.test(l)));
+});
+test('rollback names the runs that would wait, and acts only after they are acknowledged', async () => {
+  const world = await createWorld();
+  const backward = { workflowTypes: ['SearchRebuild'], activities: [{ queue: 'urm-search', name: 'listSearchDocuments', reason: 'removed' }] };
+  await deploy(world, { contracts: world.contracts(A, B, backward) });
+  world.runs.push(
+    { workflowId: 'rebuild', type: 'SearchRebuild', build: B },
+    { workflowId: 'publish', type: 'publishingWorkflow', build: B },
+    { workflowId: 'old', type: 'publishingWorkflow', build: A }
+  );
+  await world.db.doc('durableJobOutbox/q').set({ state: 'pending', dispatch: { workflowType: 'SearchRebuild', workflowId: 'queued' } });
+  const plan = await world.controller().planReturn(A);
+  assert.deepEqual(plan.waiting.map((w) => w.workflowId), ['rebuild', 'publish', 'queued']);
+  const args = { operationId: op2, to: A };
+  await assert.rejects(world.controller().rollback(args), code('RUNS_WOULD_WAIT'));
+  await assert.rejects(world.controller().rollback({ ...args, acknowledged: '0'.repeat(64) }), code('RUNS_WOULD_WAIT'));
+  assert.deepEqual(world.routes(), all(B));
+  await world.controller().rollback({ ...args, acknowledged: plan.digest });
+  assert.deepEqual(world.routes(), all(A));
+});
+test('a workflow type can disappear only when nothing uses it', async () => {
+  const setup = async () => {
+    const world = await createWorld();
+    return { world, contracts: world.contracts(A, B, undefined, ['SearchDocument']) };
+  };
+  const open = await setup();
+  open.world.runs.push({ workflowId: 'search:1', type: 'SearchDocument', build: A });
+  await assert.rejects(deploy(open.world, { contracts: open.contracts }), code('WORKFLOW_TYPE_IN_USE'));
+  const accepted = await setup();
+  await accepted.world.db.doc('durableJobOutbox/q').set({ state: 'pending', dispatch: { workflowType: 'SearchDocument', workflowId: 's' } });
+  await assert.rejects(deploy(accepted.world, { contracts: accepted.contracts }), code('WORKFLOW_TYPE_IN_USE'));
+  // It is checked again just before the first route moves.
+  const late = await setup();
+  await deploy(late.world, { contracts: late.contracts, stop: 'switchOver' });
+  late.world.runs.push({ workflowId: 'search:2', type: 'SearchDocument', build: A });
+  await assert.rejects(late.world.controller().switchOver(), code('WORKFLOW_TYPE_IN_USE'));
+  assert.deepEqual(late.world.routes(), all(A));
+});
+test('a route change that arrives late, after a rollback was requested, is still reversed', async () => {
+  const world = await createWorld();
+  await deploy(world, { stop: 'switchOver' });
+  // The process dies with the request to move email sent but not yet applied.
+  let at = 0;
+  for (; !world.writes.some((w) => w.startsWith('route ')) && at < 60; at++) {
+    const probe = await createWorld();
+    await deploy(probe, { stop: 'switchOver' });
+    Object.assign(probe, { count: 0, crashAt: at + 1 });
+    const e = await deploy(probe).catch((x) => x);
+    if (!/^CRASH before route urm-worker-email/.test(e?.message ?? '')) continue;
+    probe.crashAt = undefined;
+    const lease = (await probe.fleet()).operation.lease;
+    await probe.db.doc('_control/requestWorkerFleet').update({ operation: { ...(await probe.fleet()).operation, lease: null } });
+    assert(lease);
+    const email = probe.deployments.get('urm-worker-email-production');
+    probe.onSleep = () => {
+      if (email.current === A && !email.late) Object.assign(email, { late: true, current: B, token: 'late', modifier: 'request-handoff-' + op1 });
+    };
+    await probe.controller().rollback({ operationId: op2, to: A });
+    assert.equal(email.late, true);
+    assert.deepEqual(probe.routes(), all(A));
+    return;
+  }
+  assert.fail('the crash point was not found');
+});

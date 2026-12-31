@@ -1,0 +1,951 @@
+// Replace the request workers behind an open release, one build at a time.
+//
+// The release documents never change: a later build is a separate generation
+// whose parent is the release's compatibility commit. The router, dispatcher,
+// queues, triggers and schedules keep the names they were created with. Each
+// build has only its own six role services.
+//
+// Rules that hold at every step:
+// - One operation at a time, held by one lease, and never beside a release lock.
+// - Every external write is journaled first and fenced by an etag, a revision
+//   name or a conflict token. Running a step again completes it.
+// - Temporal keeps every domain. Nothing here can return work to the old writers.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { handoffRequestWorkerRoutes, verifyRequestWorkers } from './temporal-release-request-services.mjs';
+import { verifyServingTemplate } from './temporal-request-activation.mjs';
+
+export const roles = ['controls', 'email', 'images', 'media', 'orchestration', 'search'];
+export const FLEET = '_control/requestWorkerFleet';
+export const generationPath = (build) => '_control/requestWorkers-' + build;
+export const journalPath = (operationId, key) => '_control/requestWorkerSuccession-' + operationId + '-' + key;
+const domains = ['accounts', 'bundles', 'emails', 'images', 'media', 'publishing', 'search'];
+const base = 'https://run.googleapis.com/v2/';
+const BUILD = /^[a-f0-9]{40}$/;
+const UUID = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const LEASE_MS = 5 * 60_000;
+const REGISTRATION_MS = 30 * 60_000;
+// No sent request outlives this: every Temporal call carries a shorter deadline.
+export const IN_FLIGHT_MS = 60_000;
+export const POLLER_QUIET_MS = 90_000;
+const MAX_REVISIONS = 6;
+const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const refuse = (code, detail) => {
+  throw Object.assign(new Error(detail ? code + ': ' + detail : code), { code });
+};
+const need = (condition, code, detail) => condition || refuse(code, detail);
+const short = (build) => build.slice(0, 12);
+const last = (name) => name.split('/').at(-1);
+const millis = (t) => (t ? Number(t.seconds ?? 0) * 1000 + Math.floor(Number(t.nanos ?? 0) / 1e6) : 0);
+export const deploymentName = (role, environment) =>
+  'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + environment;
+const queueTypes = (role) => (['orchestration', 'media'].includes(role) ? [1, 2] : [2]);
+
+/** The release this succession extends. An emergency pause may stay in force while
+ * routes move or return, but new workers can only register while work is admitted. */
+export function assertRelease({ control, state, lock }, releaseId, { mayBePaused = false } = {}) {
+  need(!lock.exists, 'RELEASE_OPERATION_ACTIVE', 'finish or inspect the other release operation first');
+  const c = control.data(),
+    s = state.data();
+  need(c?.releaseId === releaseId && s?.releaseId === releaseId, 'RELEASE_CHANGED');
+  need(Number.isSafeInteger(c.revision) && c.revision === s.controlRevision, 'RELEASE_CHANGED');
+  need(BUILD.test(s.compatibilityCommit ?? ''), 'RELEASE_CHANGED');
+  need(
+    c.domains &&
+      Object.keys(c.domains).sort().join() === domains.join() &&
+      Object.values(c.domains).every((d) => d.owner === 'temporal'),
+    'TEMPORAL_DOES_NOT_OWN_EVERY_DOMAIN'
+  );
+  const open =
+    c.admission === 'open' && s.phase === 'complete' && Object.values(c.domains).every((d) => d.admission === 'open');
+  const paused = c.admission === 'paused' && s.phase === 'paused';
+  need(open || (mayBePaused && paused), 'RELEASE_NOT_OPEN');
+  return s.compatibilityCommit;
+}
+
+export function createSuccession({
+  db,
+  projectId,
+  releaseId,
+  api,
+  temporal,
+  plansFor,
+  routerAccount,
+  routerProgram,
+  probe,
+  wake,
+  holder,
+  now = Date.now,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  log = () => {},
+}) {
+  const environment = { 'urm-app': 'production', 'urm-app-staging': 'staging' }[projectId];
+  assert(environment && UUID.test(releaseId) && UUID.test(holder));
+  const area = 'projects/' + projectId + '/locations/us-central1/services/';
+  const { service, namespace } = temporal;
+  const refs = ['temporalRelease', 'temporalReleaseState', 'temporalReleaseOperation'].map((k) => db.doc('_control/' + k));
+  const fleetRef = db.doc(FLEET);
+  const generationRef = (build) => db.doc(generationPath(build));
+
+  async function readAll(tx) {
+    const [control, state, lock, fleet] = await tx.getAll(...refs, fleetRef);
+    return { control, state, lock, fleet: fleet.exists ? fleet.data() : undefined };
+  }
+  const readFleet = async () => (await fleetRef.get()).data();
+  function checkFleet(fleet) {
+    need(fleet?.schemaVersion === 1 && fleet.projectId === projectId && fleet.releaseId === releaseId, 'FLEET_CHANGED');
+    return fleet;
+  }
+
+  /** Run inside a transaction that proves this process still controls the operation. */
+  async function owned(operationId, options, change) {
+    return db.runTransaction(async (tx) => {
+      const all = await readAll(tx);
+      assertRelease(all, releaseId, options);
+      const fleet = checkFleet(all.fleet);
+      const op = fleet.operation;
+      need(op?.id === operationId, 'OPERATION_CHANGED');
+      need(op.lease?.holder === holder && op.lease.expiresAt > now(), 'LEASE_LOST', 'another process may hold it');
+      return change(tx, fleet, op);
+    });
+  }
+  const renew = (operationId, options) =>
+    owned(operationId, options, async (tx, fleet, op) => {
+      tx.update(fleetRef, { operation: { ...op, lease: { holder, expiresAt: now() + LEASE_MS } } });
+    });
+  const patch = (operationId, options, fields) =>
+    owned(operationId, options, async (tx, fleet, op) => {
+      const next = { ...op, ...fields, lease: { holder, expiresAt: now() + LEASE_MS } };
+      tx.update(fleetRef, { operation: next });
+      return next;
+    });
+  /** Create once. A later attempt must agree with what was recorded before the write. */
+  async function journal(operationId, options, key, value) {
+    const ref = db.doc(journalPath(operationId, key));
+    return owned(operationId, options, async (tx) => {
+      const saved = await tx.get(ref);
+      if (saved.exists) {
+        const { at, ...rest } = saved.data();
+        need(digest(rest) === digest(plain(value)), 'JOURNAL_CONFLICT', key);
+        return saved.data();
+      }
+      const entry = { ...plain(value), at: now() };
+      tx.create(ref, entry);
+      return entry;
+    });
+  }
+  const readJournal = async (operationId, key) => (await db.doc(journalPath(operationId, key)).get()).data();
+
+  /** Take the lease of the recorded operation, or wait for it to expire. */
+  async function hold(options) {
+    return db.runTransaction(async (tx) => {
+      const all = await readAll(tx);
+      assertRelease(all, releaseId, options);
+      const op = checkFleet(all.fleet).operation;
+      need(op, 'NO_OPERATION', 'nothing is in progress');
+      need(!op.lease || op.lease.holder === holder || op.lease.expiresAt <= now(), 'LEASE_HELD', 'another process holds this operation');
+      const next = { ...op, lease: { holder, expiresAt: now() + LEASE_MS } };
+      tx.update(fleetRef, { operation: next });
+      return next;
+    });
+  }
+  /** Let the next command start at once. An expired or stolen lease is left alone. */
+  async function release() {
+    await db.runTransaction(async (tx) => {
+      const op = (await tx.get(fleetRef)).data()?.operation;
+      if (op?.lease?.holder === holder) tx.update(fleetRef, { operation: { ...op, lease: null } });
+    });
+  }
+
+  // ---- Temporal, read only -------------------------------------------------
+  async function route(role) {
+    const name = deploymentName(role, environment);
+    const { workerDeploymentInfo: info } = await service.describeWorkerDeployment({ namespace, deploymentName: name });
+    const r = info.routingConfig;
+    return {
+      current: r.currentDeploymentVersion?.deploymentName === name ? r.currentDeploymentVersion.buildId : null,
+      ramping: r.rampingDeploymentVersion?.buildId || r.rampingVersion || null,
+    };
+  }
+  async function routes() {
+    return Object.fromEntries(await Promise.all(roles.map(async (role) => [role, await route(role)])));
+  }
+  async function version(role, build) {
+    const { workerDeploymentVersionInfo: v, versionTaskQueues } = await service.describeWorkerDeploymentVersion({
+      namespace,
+      deploymentVersion: { deploymentName: deploymentName(role, environment), buildId: build },
+      reportTaskQueueStats: true,
+    });
+    need(v?.deploymentVersion?.buildId === build, 'VERSION_UNCONFIRMED', role);
+    return { ...v, stats: versionTaskQueues ?? [] };
+  }
+  async function registered(role, build) {
+    const v = await version(role, build);
+    const types = v.taskQueueInfos.map((q) => q.type).sort();
+    return v.taskQueueInfos.every((q) => q.name === 'urm-' + role) && types.join() === queueTypes(role).join();
+  }
+  /** Every open run, described from its own history service rather than visibility alone. */
+  async function openRuns() {
+    const runs = [];
+    let nextPageToken;
+    do {
+      const page = await service.listWorkflowExecutions({
+        namespace,
+        query: 'ExecutionStatus = "Running"',
+        pageSize: 200,
+        nextPageToken,
+      });
+      for (const { execution } of page.executions) {
+        let d;
+        try {
+          d = await service.describeWorkflowExecution({ namespace, execution });
+        } catch (e) {
+          if (e.code === 5) continue;
+          throw e;
+        }
+        const info = d.workflowExecutionInfo;
+        if (info.status !== 1) continue;
+        const v = info.versioningInfo;
+        runs.push({
+          workflowId: execution.workflowId,
+          runId: execution.runId,
+          type: info.type.name,
+          deployment: v?.deploymentVersion?.deploymentName ?? null,
+          build: v?.deploymentVersion?.buildId ?? null,
+          moving: v?.versionTransition?.deploymentVersion?.buildId ?? null,
+          override: v?.versioningOverride?.pinned?.version?.buildId ?? null,
+          activities: (d.pendingActivities ?? []).map((a) => ({
+            type: a.activityType.name,
+            // STARTED or CANCEL_REQUESTED: a worker is executing it now.
+            running: [2, 3].includes(a.state),
+            build: a.lastDeploymentVersion?.buildId ?? null,
+          })),
+        });
+      }
+      nextPageToken = page.nextPageToken?.length ? page.nextPageToken : undefined;
+    } while (nextPageToken);
+    return runs;
+  }
+
+  /** Why a build cannot be retired yet. An empty list is the only permission.
+   * Unknown and out-of-date answers are reasons, exactly like "still draining". */
+  async function assess(build) {
+    const reasons = [];
+    const observedAt = now();
+    const attempt = async (label, work) => {
+      try {
+        await work();
+      } catch (e) {
+        reasons.push(label + ' could not be confirmed (' + (e.code ?? e.name ?? 'error') + ')');
+      }
+    };
+    await attempt('Workflow runs', async () => {
+      for (const run of await openRuns()) {
+        if ([run.build, run.override, run.moving].includes(build)) reasons.push('run ' + run.workflowId + ' (' + run.type + ') is pinned to it');
+        for (const a of run.activities)
+          if (a.running && (a.build === build || !a.build))
+            reasons.push('activity ' + a.type + ' of ' + run.workflowId + (a.build ? ' is running on it' : ' is running on an unknown build'));
+      }
+    });
+    for (const role of roles)
+      await attempt('Role ' + role, async () => {
+        const { current, ramping } = await route(role);
+        if (!current) reasons.push(role + ' has no confirmed current build');
+        if ([current, ramping].includes(build)) reasons.push(role + ' still routes new work to it');
+        const v = await version(role, build);
+        const drainage = v.drainageInfo;
+        const left = millis(v.lastDeactivationTime),
+          changed = millis(drainage?.lastChangedTime),
+          checked = millis(drainage?.lastCheckedTime);
+        if (!drainage || ![1, 2].includes(drainage.status)) reasons.push(role + ' drainage status is unknown');
+        else if (drainage.status !== 2) reasons.push(role + ' is still draining');
+        // The verdict must belong to this drain, not to an earlier one that
+        // ended when the build became current again.
+        else if (!left || changed < left || checked < changed || checked > observedAt + IN_FLIGHT_MS)
+          reasons.push(role + ' drainage status is out of date');
+        const waiting = v.stats.filter((q) => Number(q.stats?.approximateBacklogCount ?? NaN) !== 0);
+        if (v.stats.length !== queueTypes(role).length) reasons.push(role + ' backlog is unknown');
+        else if (waiting.length) reasons.push(role + ' still has queued work');
+      });
+    return { build, observedAt, eligible: reasons.length === 0, reasons };
+  }
+  /** Its services stop polling about 12 seconds after their last wake. */
+  async function polling(build) {
+    const active = [];
+    for (const role of roles)
+      for (const taskQueueType of queueTypes(role)) {
+        const { pollers } = await service.describeTaskQueue({ namespace, taskQueue: { name: 'urm-' + role }, taskQueueType });
+        if ((pollers ?? []).some((p) => p.deploymentOptions?.buildId === build && millis(p.lastAccessTime) > now() - POLLER_QUIET_MS))
+          active.push(role);
+      }
+    return [...new Set(active)];
+  }
+
+  // ---- Cloud Run -----------------------------------------------------------
+  const get = async (id) => {
+    try {
+      return await api(base + area + id);
+    } catch (e) {
+      if (e.status === 404) return undefined;
+      throw e;
+    }
+  };
+  const settled = (s) => !s.reconciling && s.observedGeneration === s.generation;
+  const ready = (s) =>
+    settled(s) && s.terminalCondition?.state === 'CONDITION_SUCCEEDED' && s.latestReadyRevision === s.latestCreatedRevision;
+  async function settle(operationId, options, id) {
+    for (let i = 0; i < 150; i++) {
+      const s = await get(id);
+      need(s, 'SERVICE_MISSING', id);
+      if (settled(s)) return s;
+      await sleep(2000);
+      if (i % 30 === 29) await renew(operationId, options);
+    }
+    refuse('SERVICE_NOT_SETTLED', id);
+  }
+  function private_(s, policy) {
+    need(
+      s.name.startsWith(area) && s.uid && s.etag && !s.invokerIamDisabled && !s.scaling?.minInstanceCount && !s.scaling?.manualInstanceCount,
+      'SERVICE_DRIFT',
+      last(s.name)
+    );
+    need(
+      !(policy.bindings ?? []).some((b) => b.members.some((m) => ['allUsers', 'allAuthenticatedUsers'].includes(m))),
+      'PUBLIC_SERVICE',
+      last(s.name)
+    );
+  }
+  /** Put one exact template live under a name this operation owns. Cloud Run refuses
+   * a second revision with the same name, so sending again cannot create another. */
+  async function revise(operationId, options, id, tag, build) {
+    const key = 'revision-' + id + '-' + tag;
+    const start = await settle(operationId, options, id);
+    const plan = await readJournal(operationId, key);
+    const template = plan ? plan.template : plain(build(start));
+    const entry = plan ?? (await journal(operationId, options, key, { id, uid: start.uid, prior: start.latestCreatedRevision, template }));
+    const names = Array.from({ length: MAX_REVISIONS }, (_, i) =>
+      [id, tag, operationId.slice(0, 8), ...(i ? ['r' + (i + 1)] : [])].join('-')
+    );
+    const path = area + id + '/revisions/';
+    for (const [index, name] of names.entries()) {
+      const target = path + name;
+      let s = await settle(operationId, options, id);
+      need(s.uid === entry.uid, 'SERVICE_REPLACED', id);
+      if (s.latestCreatedRevision !== target) {
+        // This operation may have got further before a crash. Anything else is foreign.
+        if (names.indexOf(last(s.latestCreatedRevision)) > index) continue;
+        need([entry.prior, ...names.slice(0, index).map((n) => path + n)].includes(s.latestCreatedRevision), 'SERVICE_DRIFT', id);
+        private_(s, await api(base + area + id + ':getIamPolicy'));
+        await renew(operationId, options);
+        try {
+          await api(base + area + id + '?updateMask=template', 'PATCH', { etag: s.etag, template: { ...entry.template, revision: name } }, () =>
+            renew(operationId, options)
+          );
+        } catch (e) {
+          // 409 is an etag that moved or a name that exists. Look, never guess.
+          if (e.status !== 409) throw e;
+        }
+        s = await settle(operationId, options, id);
+        need(s.latestCreatedRevision === target, 'SERVICE_DRIFT', id);
+      }
+      if (!ready(s)) {
+        // Usually the media disk quota, until an old instance leaves. The previous
+        // ready revision keeps all traffic meanwhile.
+        log('revision ' + name + ' did not become ready: ' + (s.terminalCondition?.message ?? 'no reason given'));
+        await sleep(60_000);
+        await renew(operationId, options);
+        continue;
+      }
+      const [traffic] = s.trafficStatuses ?? [];
+      need(s.trafficStatuses?.length === 1 && traffic.percent === 100 && !traffic.tag && traffic.revision === name, 'SERVICE_DRIFT', id);
+      const live = await api(base + target);
+      need(live.uid, 'SERVICE_DRIFT', id);
+      for (const actual of [s.template, live]) verifyServingTemplate(actual, entry.template);
+      private_(s, await api(base + area + id + ':getIamPolicy'));
+      return { id, uid: s.uid, uri: s.uri, revision: name, revisionUid: live.uid, account: s.template.serviceAccount };
+    }
+    refuse('REVISION_NOT_READY', id);
+  }
+  /** The services of a serving build are exactly the ones its generation names. */
+  async function verifyBuild(build) {
+    const generation = (await generationRef(build).get()).data();
+    need(generation?.phase === 'serving' && generation.buildId === build && generation.releaseId === releaseId, 'BUILD_NOT_SERVING', build);
+    await Promise.all(
+      roles.map(async (role) => {
+        const id = 'urm-http-' + role + '-' + short(build),
+          pin = generation.workers[role],
+          s = await get(id);
+        need(s && ready(s) && last(s.latestReadyRevision) === pin.revision, 'SERVICE_DRIFT', id);
+        const live = await api(base + s.latestReadyRevision);
+        const env = Object.fromEntries(live.containers[0].env.map((e) => [e.name, e.value]));
+        need(
+          live.uid === pin.revisionUid &&
+            live.serviceAccount === pin.account &&
+            live.containers[0].image === generation.image &&
+            env.TEMPORAL_BUILD_ID === build &&
+            env.REQUEST_ENABLED === 'true',
+          'SERVICE_DRIFT',
+          id
+        );
+        private_(s, await api(base + area + id + ':getIamPolicy'));
+        need(await registered(role, build), 'VERSION_UNCONFIRMED', role);
+      })
+    );
+    return generation;
+  }
+  const setEnv = (container, values) => {
+    container.env = container.env.filter((e) => !Object.hasOwn(values, e.name));
+    for (const [name, value] of Object.entries(values)) if (value !== undefined) container.env.push({ name, value });
+  };
+  const routerId = (fleet) => 'urm-http-router-' + short(fleet.anchors.router);
+  const dispatcherId = (fleet) => 'urm-dispatch-' + fleet.anchors.dispatcher.slice(0, 20);
+  /** One build takes new work. The rest are only watched until they finish theirs. */
+  function reviseRouter(op, options, fleet, tag, { active, draining, image }) {
+    const watched = [active, ...draining];
+    return revise(op.id, options, routerId(fleet), tag, (s) => {
+      const template = plain(s.template);
+      delete template.revision;
+      const c = template.containers[0];
+      need(c.env.find((e) => e.name === 'REQUEST_BUILD')?.value === fleet.anchors.router, 'ROUTER_DRIFT');
+      setEnv(c, {
+        REQUEST_ACTIVE_BUILD: active,
+        REQUEST_DRAIN_BUILD: draining.length ? draining.join(',') : undefined,
+        REQUEST_ROUTER_BUILD_RETIRED: watched.includes(fleet.anchors.router) ? undefined : 'true',
+      });
+      if (image) {
+        c.image = image;
+        c.args = ['-e', routerProgram];
+      }
+      return template;
+    });
+  }
+  function reviseDispatcher(op, options, fleet, tag, build, image) {
+    return revise(op.id, options, dispatcherId(fleet), tag, (s) => {
+      const template = plain(s.template);
+      delete template.revision;
+      const c = template.containers[0];
+      c.image = image;
+      const own = build === fleet.anchors.dispatcher;
+      setEnv(c, { TEMPORAL_BUILD_ID: build, TEMPORAL_DISPATCH_SERVICE_BUILD: own ? undefined : fleet.anchors.dispatcher });
+      return template;
+    });
+  }
+
+  // ---- Steps ---------------------------------------------------------------
+  /** Read the running system once and record it. It must already be unambiguous. */
+  async function observeFleet(anchors) {
+    for (const id of [anchors.router, anchors.dispatcher]) assert.match(id, BUILD);
+    const live = await routes();
+    const builds = new Set(roles.map((role) => live[role].current));
+    need(builds.size === 1 && !builds.has(null) && roles.every((r) => !live[r].ramping), 'ROUTES_NOT_UNIFORM');
+    const [activeBuild] = builds;
+    const fleet = { anchors };
+    const [router, dispatcher] = await Promise.all([get(routerId(fleet)), get(dispatcherId(fleet))]);
+    need(router && dispatcher && ready(router) && ready(dispatcher), 'ANCHOR_MISSING');
+    const envOf = (s) => Object.fromEntries(s.template.containers[0].env.map((e) => [e.name, e.value]));
+    const r = envOf(router),
+      d = envOf(dispatcher);
+    need(r.REQUEST_BUILD === anchors.router && r.REQUEST_ENABLED !== 'false', 'ROUTER_DRIFT');
+    need((r.REQUEST_ACTIVE_BUILD || r.REQUEST_BUILD) === activeBuild, 'ROUTER_AND_ROUTES_DISAGREE');
+    need(d.TEMPORAL_DISPATCH_ADMISSION === 'enabled' && BUILD.test(d.TEMPORAL_BUILD_ID), 'DISPATCHER_DRIFT');
+    const named = (r.REQUEST_DRAIN_BUILD ?? '').split(',').filter(Boolean);
+    const draining = named.filter((b) => b !== activeBuild);
+    const workers = {};
+    for (const role of roles) {
+      const s = await get('urm-http-' + role + '-' + short(activeBuild));
+      need(s && ready(s), 'SERVICE_DRIFT', role);
+      const live_ = await api(base + s.latestReadyRevision);
+      const env = Object.fromEntries(live_.containers[0].env.map((e) => [e.name, e.value]));
+      need(env.TEMPORAL_BUILD_ID === activeBuild && env.REQUEST_ENABLED === 'true' && env.REQUEST_RELEASE_ID === releaseId, 'SERVICE_DRIFT', role);
+      need(await registered(role, activeBuild), 'VERSION_UNCONFIRMED', role);
+      workers[role] = binding(role, { revision: last(s.latestReadyRevision), revisionUid: live_.uid, account: live_.serviceAccount });
+      workers[role].image = live_.containers[0].image;
+    }
+    const images = new Set(roles.map((role) => workers[role].image));
+    need(images.size === 1, 'SERVICE_DRIFT', 'images differ');
+    for (const role of roles) delete workers[role].image;
+    const [image] = images;
+    return { activeBuild, draining, image, dispatcherImage: dispatcher.template.containers[0].image, dispatcherBuild: d.TEMPORAL_BUILD_ID, workers };
+  }
+  const binding = (role, { revision, revisionUid, account }) => ({
+    revision,
+    revisionUid,
+    account,
+    queue: 'urm-' + role,
+    deploymentName: deploymentName(role, environment),
+  });
+
+  /** Record the intention to deploy. `contracts` holds one receipt for each build still running. */
+  async function begin({ operationId, to, image, anchors, contracts }) {
+    assert(UUID.test(operationId) && BUILD.test(to));
+    assert.match(image, new RegExp('^us-central1-docker[.]pkg[.]dev/' + projectId + '/urm-temporal/worker@sha256:[a-f0-9]{64}$'));
+    const existing = await readFleet();
+    if (existing?.operation?.id === operationId) return hold();
+    const seen = existing ? undefined : await observeFleet(anchors);
+    if (existing) need(digest(existing.anchors) === digest(plain(anchors)), 'ANCHOR_CHANGED');
+    await assertTypesUnused(contracts);
+    const recorded = await db.runTransaction(async (tx) => {
+      const all = await readAll(tx);
+      const parentBuild = assertRelease(all, releaseId);
+      need(Boolean(all.fleet) === Boolean(existing), 'FLEET_CHANGED');
+      const fleet = all.fleet
+        ? checkFleet(all.fleet)
+        : { schemaVersion: 1, projectId, releaseId, anchors, activeBuild: seen.activeBuild, draining: seen.draining, retired: [] };
+      need(!fleet.operation, 'OPERATION_ACTIVE', fleet.operation?.id);
+      need(![fleet.activeBuild, ...fleet.draining].includes(to), 'BUILD_ALREADY_RUNNING', 'use rollback to return to it');
+      need(!fleet.retired.includes(to), 'BUILD_RETIRED', 'deploy a new commit instead');
+      need(fleet.draining.length < 2, 'TOO_MANY_DRAINING_BUILDS', 'retire one of ' + fleet.draining.map(short).join(', '));
+      for (const from of [fleet.activeBuild, ...fleet.draining]) {
+        const c = contracts.find((x) => x.from === from && x.to === to);
+        need(c?.schemaVersion === 1 && /^[a-f0-9]{64}$/.test(c.digest), 'WORKER_CONTRACT_REQUIRED', from);
+      }
+      const active = await tx.get(generationRef(fleet.activeBuild));
+      const target = await tx.get(generationRef(to));
+      need(!target.exists, 'BUILD_ALREADY_RECORDED', to);
+      if (!active.exists) {
+        // The first build of a release predates this record.
+        need(seen && seen.activeBuild === fleet.activeBuild, 'BUILD_NOT_SERVING', fleet.activeBuild);
+        tx.create(active.ref, {
+          schemaVersion: 1,
+          projectId,
+          releaseId,
+          parentBuild,
+          buildId: seen.activeBuild,
+          image: seen.image,
+          operationId,
+          phase: 'serving',
+          adopted: true,
+          workers: seen.workers,
+        });
+      }
+      if (seen) need(seen.dispatcherBuild === fleet.activeBuild || environment === 'staging', 'DISPATCHER_DRIFT');
+      const operation = {
+        id: operationId,
+        kind: 'deploy',
+        phase: 'preparing',
+        from: fleet.activeBuild,
+        to,
+        image,
+        startedAt: now(),
+        lease: { holder, expiresAt: now() + LEASE_MS },
+        contracts: contracts.map(({ from, digest: d, backward, removedWorkflowTypes = [] }) => ({
+          from,
+          digest: d,
+          backward,
+          removedWorkflowTypes,
+        })),
+      };
+      // Returning to a build must also return the exact dispatcher it ran with.
+      const dispatchers = seen
+        ? { [seen.activeBuild]: { build: seen.dispatcherBuild, image: seen.dispatcherImage } }
+        : fleet.dispatchers;
+      const next = { ...fleet, dispatchers, operation };
+      if (all.fleet) tx.set(fleetRef, next);
+      else tx.create(fleetRef, next);
+      return operation;
+    });
+    log('recorded ' + short(recorded.from) + ' -> ' + short(to));
+    return recorded;
+  }
+
+  async function deploying(phases) {
+    const op = await hold({ mayBePaused: false });
+    need(op.kind === 'deploy' && phases.includes(op.phase), 'WRONG_PHASE', op.kind + ' is ' + op.phase);
+    return op;
+  }
+  /** Create the six services with polling off, private to the router. */
+  async function prepare() {
+    const op = await deploying(['preparing', 'prepared']);
+    if (op.phase === 'prepared') return op;
+    const plans = await plansFor({ buildId: op.to, image: op.image, from: op.from });
+    assert.deepEqual(plans.map((p) => p.body.labels['urm-role']).sort(), roles);
+    for (const { id, body } of plans) {
+      const role = body.labels['urm-role'];
+      assert.equal(id, 'urm-http-' + role + '-' + short(op.to));
+      const labels = { ...body.labels, 'urm-succession': op.id };
+      const entry = await journal(op.id, {}, 'service-' + role, { id, plan: digest(body) });
+      assert.equal(entry.plan, digest(body));
+      let s = await get(id);
+      if (!s) {
+        try {
+          await api(base + area.slice(0, -1) + '?serviceId=' + id, 'POST', { ...body, labels }, () => renew(op.id, {}));
+        } catch (e) {
+          if (e.status !== 409) throw e;
+        }
+      }
+      s = await settle(op.id, {}, id);
+      need(s.labels?.['urm-succession'] === op.id, 'FOREIGN_SERVICE', id);
+      if (!ready(s)) await revise(op.id, {}, id, 'prepare', () => body.template);
+      const members = [
+        ['roles/run.invoker', 'serviceAccount:' + routerAccount],
+        ['roles/run.viewer', 'serviceAccount:' + body.template.serviceAccount],
+      ];
+      const policy = await api(base + area + id + ':getIamPolicy');
+      const wanted = members.map(([name, member]) => ({ role: name, members: [member] }));
+      const same = digest([...(policy.bindings ?? [])].sort((a, b) => a.role.localeCompare(b.role))) === digest(wanted);
+      if (!same) {
+        // A new service starts empty. Never edit a policy someone else has written.
+        need(!policy.bindings?.length, 'FOREIGN_POLICY', id);
+        await api(base + area + id + ':setIamPolicy', 'POST', { policy: { etag: policy.etag, bindings: wanted } }, () => renew(op.id, {}));
+      }
+      log('prepared ' + id);
+    }
+    const receipt = await verifyRequestWorkers({ projectId, buildId: op.to, image: op.image, releaseId, plans, api, probe });
+    await journal(op.id, {}, 'candidate', {
+      workers: receipt.workers.map(({ role, name, uri, uid, planDigest }) => ({ role, name, uri, uid, planDigest })),
+    });
+    return patch(op.id, {}, { phase: 'prepared' });
+  }
+
+  /** Let the new build introduce itself to Temporal. No route names it yet. */
+  async function register() {
+    const op = await deploying(['prepared', 'registering', 'ready']);
+    if (op.phase === 'ready') return op;
+    const candidate = await readJournal(op.id, 'candidate');
+    const plans = await plansFor({ buildId: op.to, image: op.image, from: op.from });
+    const workers = {};
+    for (const { id, body } of plans) {
+      const role = body.labels['urm-role'];
+      const pin = candidate.workers.find((w) => w.role === role);
+      const template = plain(body.template);
+      template.containers[0].env.find((e) => e.name === 'REQUEST_ENABLED').value = 'true';
+      const live = await revise(op.id, {}, id, 'serve', () => template);
+      need(live.uid === pin.uid && live.uri === pin.uri, 'SERVICE_REPLACED', id);
+      workers[role] = binding(role, live);
+    }
+    await owned(op.id, {}, async (tx, fleet, current) => {
+      const ref = generationRef(op.to);
+      const [saved, state] = await tx.getAll(ref, refs[1]);
+      const record = {
+        schemaVersion: 1,
+        projectId,
+        releaseId,
+        parentBuild: state.data().compatibilityCommit,
+        buildId: op.to,
+        image: op.image,
+        operationId: op.id,
+        phase: 'registering',
+        expiresAt: now() + REGISTRATION_MS,
+        workers,
+        contracts: op.contracts,
+      };
+      if (saved.exists) need(saved.get('operationId') === op.id && saved.get('phase') === 'registering', 'BUILD_ALREADY_RECORDED');
+      tx.set(ref, record);
+      tx.update(fleetRef, { operation: { ...current, phase: 'registering', lease: { holder, expiresAt: now() + LEASE_MS } } });
+    });
+    for (const { role, uri } of candidate.workers) {
+      await renew(op.id, {});
+      await probe(uri);
+      for (let i = 0; ; i++) {
+        await wake(uri);
+        const known = await registered(role, op.to).catch((e) => {
+          if (e.code === 5) return false;
+          throw e;
+        });
+        if (known) break;
+        need(i < 5, 'REGISTRATION_INCOMPLETE', role);
+        await sleep(5000);
+      }
+      log('registered ' + role);
+    }
+    await owned(op.id, {}, async (tx, fleet, current) => {
+      const ref = generationRef(op.to);
+      const saved = (await tx.get(ref)).data();
+      need(saved.phase === 'registering' && saved.operationId === op.id, 'BUILD_ALREADY_RECORDED');
+      const { expiresAt, ...rest } = saved;
+      tx.set(ref, { ...rest, phase: 'serving' });
+      tx.update(fleetRef, { operation: { ...current, phase: 'ready', lease: { holder, expiresAt: now() + LEASE_MS } } });
+    });
+    return (await readFleet()).operation;
+  }
+
+  const anyTime = { mayBePaused: true };
+  async function moveRoutes(op, reverse) {
+    await handoffRequestWorkerRoutes({
+      environment,
+      namespace,
+      service,
+      operationId: op.id,
+      from: op.from,
+      to: op.to,
+      reverse,
+      guard: () => renew(op.id, anyTime),
+      journal: (role, v) => journal(op.id, anyTime, 'route-' + role, v),
+      readAttempt: (role) => readJournal(op.id, 'route-' + role),
+      wait: sleep,
+    });
+  }
+  const stillRunning = (op, fleet) =>
+    [...new Set([op.from, fleet.activeBuild, ...fleet.draining])].filter((b) => b !== op.to);
+  async function complete(op, dispatcher) {
+    await owned(op.id, anyTime, async (tx, fleet) => {
+      const { operation, ...rest } = fleet;
+      const dispatchers = { ...fleet.dispatchers, [op.to]: dispatcher };
+      tx.set(fleetRef, { ...rest, activeBuild: op.to, draining: stillRunning(op, fleet), dispatchers, changedAt: now() });
+    });
+    log(short(op.to) + ' takes new work; ' + short(op.from) + ' is draining');
+  }
+  /** Watch both builds, move new work, then let the dispatcher start the newest kinds of work. */
+  async function advance(op, fleet, dispatcher, image) {
+    await reviseRouter(op, anyTime, fleet, 'route', { active: op.to, draining: stillRunning(op, fleet), image });
+    await moveRoutes(op, false);
+    await reviseDispatcher(op, anyTime, fleet, 'dispatch', dispatcher.build, dispatcher.image);
+    await complete(op, dispatcher);
+  }
+  /** A type that the new build no longer has must have nothing left to finish. */
+  async function typesInUse(types) {
+    if (!types.length) return [];
+    const open = (await openRuns()).filter((r) => types.includes(r.type)).map(({ workflowId, type }) => ({ workflowId, type, reason: 'open' }));
+    const outbox = await db.collection('durableJobOutbox').where('state', '!=', 'dispatched').get();
+    const accepted = outbox.docs
+      .filter((d) => types.includes(d.get('dispatch.workflowType')))
+      .map((d) => ({ workflowId: d.get('dispatch.workflowId'), type: d.get('dispatch.workflowType'), reason: 'accepted but not started' }));
+    return [...open, ...accepted];
+  }
+  async function assertTypesUnused(contracts) {
+    const used = await typesInUse([...new Set(contracts.flatMap((c) => c.removedWorkflowTypes ?? []))]);
+    need(!used.length, 'WORKFLOW_TYPE_IN_USE', used.map((u) => u.type + ' ' + u.workflowId).join(', '));
+  }
+  async function switchOver() {
+    let op = await hold(anyTime);
+    need(op.kind === 'deploy' && ['ready', 'switching'].includes(op.phase), 'WRONG_PHASE', op.kind + ' is ' + op.phase);
+    const fleet = await readFleet();
+    await verifyBuild(op.to);
+    if (op.phase === 'ready') {
+      await verifyBuild(op.from);
+      const live = await routes();
+      need(roles.every((r) => live[r].current === op.from && !live[r].ramping), 'ROUTES_NOT_UNIFORM');
+      await assertTypesUnused(op.contracts);
+      op = await patch(op.id, anyTime, { phase: 'switching' });
+    }
+    await advance(op, fleet, { build: op.to, image: op.image }, op.image);
+  }
+
+  /** What would wait if new work returned to `to`. Reads only. */
+  async function planReturn(to) {
+    const fleet = checkFleet(await readFleet());
+    const op = fleet.operation;
+    const switching = op && ['switching', 'returning'].includes(op.phase);
+    need(!op || switching, 'OPERATION_ACTIVE', 'abandon the deployment instead; no route has moved');
+    const from = switching ? (op.to === to ? op.from : op.to) : fleet.activeBuild;
+    need(from !== to && BUILD.test(to), 'NOTHING_TO_RETURN');
+    need([fleet.activeBuild, ...fleet.draining].includes(to) || (switching && [op.from, op.to].includes(to)), 'BUILD_NOT_RUNNING', to);
+    const [source, target] = await Promise.all([from, to].map(async (b) => (await generationRef(b).get()).data()));
+    // The comparison made at deployment covers both directions of this one pair.
+    const contract = source?.contracts?.find((c) => c.from === to);
+    const forwards = target?.contracts?.some((c) => c.from === from);
+    need(contract || forwards, 'WORKER_CONTRACT_REQUIRED', 'these two builds were never compared');
+    const gaps = contract ? contract.backward : { workflowTypes: [], activities: [] };
+    const waiting = [];
+    const pinned = [];
+    for (const run of await openRuns()) {
+      if (run.build !== from) continue;
+      pinned.push({ workflowId: run.workflowId, type: run.type });
+      if (gaps.workflowTypes.includes(run.type))
+        waiting.push({ workflowId: run.workflowId, type: run.type, reason: 'the old build does not have this workflow' });
+      else if (gaps.activities.length)
+        waiting.push({
+          workflowId: run.workflowId,
+          type: run.type,
+          reason: 'waits if it reaches ' + gaps.activities.map((a) => a.name).join(', '),
+        });
+    }
+    // Accepted work of a type that only the newer build has must not start on the old one.
+    waiting.push(...(await typesInUse(gaps.workflowTypes)).filter((u) => u.reason !== 'open'));
+    return { from, to, older: Boolean(contract), pinned, waiting, digest: digest([from, to, waiting.map((w) => w.workflowId).sort()]) };
+  }
+  /** Return new work to a build that is still running. The newer one keeps finishing its runs. */
+  async function rollback({ operationId, to, acknowledged }) {
+    assert(UUID.test(operationId));
+    const before = checkFleet(await readFleet());
+    let op = before.operation;
+    if (op?.id !== operationId) {
+      const plan = await planReturn(to);
+      need(!plan.waiting.length || acknowledged === plan.digest, 'RUNS_WOULD_WAIT', plan.waiting.map((w) => w.workflowId).join(', '));
+      await verifyBuild(to);
+      // A route change that was sent but never answered could still arrive.
+      let settleAfter = 0;
+      if (op) {
+        const live = await routes();
+        for (const role of roles) {
+          const sent = await readJournal(op.id, 'route-' + role);
+          if (sent && live[role].current !== op.to) settleAfter = Math.max(settleAfter, sent.at + IN_FLIGHT_MS);
+        }
+      }
+      op = await db.runTransaction(async (tx) => {
+        const all = await readAll(tx);
+        assertRelease(all, releaseId, anyTime);
+        const fleet = checkFleet(all.fleet);
+        need(digest(fleet.operation?.id ?? null) === digest(before.operation?.id ?? null) && fleet.activeBuild === before.activeBuild, 'FLEET_CHANGED');
+        const held = fleet.operation?.lease;
+        need(!held || held.holder === holder || held.expiresAt <= now(), 'LEASE_HELD', 'another process holds this operation');
+        const next = {
+          id: operationId,
+          kind: 'return',
+          phase: 'returning',
+          from: plan.from,
+          to,
+          older: plan.older,
+          startedAt: now(),
+          settleAfter,
+          supersedes: fleet.operation?.id ?? null,
+          lease: { holder, expiresAt: now() + LEASE_MS },
+        };
+        tx.update(fleetRef, { operation: next });
+        return next;
+      });
+    } else op = await hold(anyTime);
+    need(op.kind === 'return' && op.phase === 'returning', 'WRONG_PHASE', op.phase);
+    while (now() < op.settleAfter) {
+      await sleep(Math.min(5000, op.settleAfter - now()));
+      await renew(op.id, anyTime);
+    }
+    const fleet = await readFleet();
+    const { image } = await verifyBuild(op.to);
+    // A build that never finished its own switch has no recorded dispatcher yet.
+    const dispatcher = fleet.dispatchers[op.to] ?? { build: op.to, image };
+    if (!op.older) return advance(op, fleet, dispatcher);
+    // Stop starting work that only the newer build understands, then move back.
+    // The router keeps its newer program, which watches both builds.
+    await reviseDispatcher(op, anyTime, fleet, 'dispatch', dispatcher.build, dispatcher.image);
+    await moveRoutes(op, true);
+    await reviseRouter(op, anyTime, fleet, 'route', { active: op.to, draining: stillRunning(op, fleet), image: undefined });
+    await complete(op, dispatcher);
+  }
+
+  /** Give up before any route has moved. Removes only what this operation created. */
+  async function abandon() {
+    const op = await hold(anyTime);
+    need(op.kind === 'deploy' && !['switching'].includes(op.phase), 'WRONG_PHASE', 'routes may have moved; use rollback');
+    const live = await routes();
+    need(roles.every((r) => live[r].current !== op.to && !live[r].ramping), 'ROUTES_NOT_UNIFORM');
+    if (op.phase !== 'abandoning') {
+      await owned(op.id, anyTime, async (tx, fleet, current) => {
+        const ref = generationRef(op.to);
+        const saved = await tx.get(ref);
+        // Refuses every further poll before the services go away.
+        if (saved.exists) tx.set(ref, { ...saved.data(), phase: 'retired', retiredAt: now() });
+        tx.update(fleetRef, { operation: { ...current, phase: 'abandoning' } });
+      });
+    }
+    await remove(op, op.to, (s) => s.labels?.['urm-succession'] === op.id);
+    await owned(op.id, anyTime, async (tx, fleet) => {
+      const { operation, ...rest } = fleet;
+      tx.set(fleetRef, { ...rest, retired: [...new Set([...fleet.retired, op.to])] });
+    });
+  }
+  async function remove(op, build, mine) {
+    for (const role of roles) {
+      const id = 'urm-http-' + role + '-' + short(build);
+      const s = await get(id);
+      if (!s) continue;
+      const env = Object.fromEntries(s.template.containers[0].env.map((e) => [e.name, e.value]));
+      need(env.TEMPORAL_BUILD_ID === build && mine(s, role), 'FOREIGN_SERVICE', id);
+      await journal(op.id, anyTime, 'delete-' + role, { id, uid: s.uid });
+      try {
+        await api(base + area + id + '?etag=' + encodeURIComponent(s.etag), 'DELETE', undefined, () => renew(op.id, anyTime));
+      } catch (e) {
+        if (e.status !== 404) throw e;
+      }
+      for (let i = 0; await get(id); i++) {
+        need(i < 60, 'SERVICE_NOT_DELETED', id);
+        await sleep(2000);
+      }
+      log('deleted ' + id);
+    }
+  }
+
+  /** The explicit last step. After it, rollback to this build is no longer possible. */
+  async function retire({ operationId, build }) {
+    assert(UUID.test(operationId) && BUILD.test(build));
+    let fleet = checkFleet(await readFleet());
+    let op = fleet.operation;
+    if (op?.id !== operationId) {
+      need(!op, 'OPERATION_ACTIVE', op?.id);
+      need(fleet.draining.includes(build), 'BUILD_NOT_DRAINING', build);
+      const check = await assess(build);
+      need(check.eligible, 'BUILD_STILL_NEEDED', check.reasons.join('; '));
+      op = await db.runTransaction(async (tx) => {
+        const all = await readAll(tx);
+        assertRelease(all, releaseId, anyTime);
+        const current = checkFleet(all.fleet);
+        need(!current.operation && current.draining.includes(build), 'FLEET_CHANGED');
+        const next = {
+          id: operationId,
+          kind: 'retire',
+          phase: 'unwatching',
+          from: build,
+          to: current.activeBuild,
+          startedAt: now(),
+          lease: { holder, expiresAt: now() + LEASE_MS },
+        };
+        tx.update(fleetRef, { operation: next });
+        return next;
+      });
+    } else op = await hold(anyTime);
+    need(op.kind === 'retire' && op.from === build, 'WRONG_PHASE', op.kind);
+    fleet = await readFleet();
+    const others = fleet.draining.filter((b) => b !== build);
+    if (op.phase === 'unwatching') {
+      await reviseRouter(op, anyTime, fleet, 'route', { active: fleet.activeBuild, draining: others });
+      // Let a wake that was already sent arrive and finish before looking again.
+      await sleep(30_000);
+      for (let i = 0; ; i++) {
+        const active = await polling(build);
+        if (!active.length) break;
+        need(i < 40, 'BUILD_STILL_POLLING', active.join(', '));
+        await sleep(15_000);
+        await renew(op.id, anyTime);
+      }
+      const again = await assess(build);
+      if (!again.eligible) {
+        // Something still needs it. Watch it again and leave everything running.
+        await patch(op.id, anyTime, { phase: 'rewatching', reasons: again.reasons });
+        op = (await readFleet()).operation;
+      } else op = await patch(op.id, anyTime, { phase: 'deleting' });
+    }
+    if (op.phase === 'rewatching') {
+      await reviseRouter(op, anyTime, fleet, 'rewatch', { active: fleet.activeBuild, draining: fleet.draining });
+      await owned(op.id, anyTime, async (tx, current) => {
+        const { operation, ...rest } = current;
+        tx.set(fleetRef, rest);
+      });
+      refuse('BUILD_STILL_NEEDED', op.reasons.join('; '));
+    }
+    await owned(op.id, anyTime, async (tx) => {
+      const ref = generationRef(build);
+      const saved = await tx.get(ref);
+      need(saved.exists, 'BUILD_ALREADY_RECORDED', build);
+      if (saved.get('phase') !== 'retired') tx.set(ref, { ...saved.data(), phase: 'retired', retiredAt: now() });
+    });
+    const generation = (await generationRef(build).get()).data();
+    await remove(op, build, (s, role) => last(s.latestReadyRevision) === generation.workers[role].revision);
+    await owned(op.id, anyTime, async (tx, current) => {
+      const { operation, ...rest } = current;
+      tx.set(fleetRef, { ...rest, draining: current.draining.filter((b) => b !== build), retired: [...current.retired, build] });
+    });
+    log('retired ' + short(build));
+  }
+
+  async function status() {
+    const fleet = await readFleet();
+    const live = await routes();
+    const runs = await openRuns();
+    const builds = fleet ? [fleet.activeBuild, ...fleet.draining] : [...new Set(Object.values(live).map((r) => r.current))];
+    return {
+      fleet: fleet ?? null,
+      routes: Object.fromEntries(roles.map((r) => [r, live[r].current])),
+      runs: runs.map(({ workflowId, type, build, activities }) => ({ workflowId, type, build, activities })),
+      retirement: await Promise.all(builds.filter((b) => b !== live.orchestration.current).map(assess)),
+    };
+  }
+  return { begin, prepare, register, switchOver, planReturn, rollback, abandon, retire, assess, polling, status, release, verifyBuild, observeFleet, openRuns, readFleet };
+}
+
+/** For the release controller, after it has taken its own lock. It may still pause,
+ * resume or restore the interface during a succession, but nothing else. */
+export function assertNoSuccession(fleet, action) {
+  if (!fleet?.operation || ['pause', 'resume', 'rollback-ui', 'restore-reviewed-ui'].includes(action)) return;
+  refuse('WORKER_SUCCESSION_ACTIVE', fleet.operation.kind + ' ' + fleet.operation.id);
+}

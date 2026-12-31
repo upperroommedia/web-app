@@ -94,7 +94,7 @@ test('incompatible inputs and results are refused', () => {
 test('an unresolved import is refused instead of being treated as compatible', () => {
   assert.throws(() => forward({ extra: "import type { Missing } from './missing';" }), /Build the workspace packages/);
 });
-test('acceptance names one exact difference and can never cover a removal', () => {
+test('acceptance names one exact difference and can never cover a removed activity', () => {
   const [from, to] = ['a'.repeat(40), 'b'.repeat(40)];
   const check = (forward, accepted) =>
     checkWorkerContract({
@@ -106,11 +106,12 @@ test('acceptance names one exact difference and can never cover a removal', () =
   assert.throws(() => check(changed), /WORKER_CONTRACT_INCOMPATIBLE/);
   assert.match(check(changed, [gap]).digest, /^[a-f0-9]{64}$/);
   assert.throws(() => check({}, [gap]), /no longer exists/);
-  for (const [value, name] of [
-    [{ activities: [{ queue: 'urm-search', name: 'sync', reason: 'removed' }] }, 'activity:urm-search/sync:removed'],
-    [{ workflowTypes: ['SearchDocument'] }, 'workflow:SearchDocument:removed'],
-  ])
-    assert.throws(() => check(value, [name]), /WORKER_CONTRACT_INCOMPATIBLE/);
+  const removed = { activities: [{ queue: 'urm-search', name: 'sync', reason: 'removed' }] };
+  assert.throws(() => check(removed, ['activity:urm-search/sync:removed']), /WORKER_CONTRACT_INCOMPATIBLE/);
+  // The controller must still prove that nothing uses a removed workflow type.
+  assert.throws(() => check({ workflowTypes: ['SearchDocument'] }), /WORKER_CONTRACT_INCOMPATIBLE/);
+  const named = check({ workflowTypes: ['SearchDocument'] }, ['workflow:SearchDocument:removed']);
+  assert.deepEqual(named.removedWorkflowTypes, ['SearchDocument']);
 });
 test('the comparison is bound to the exact, unmodified commits', () => {
   const id = 'a'.repeat(40);

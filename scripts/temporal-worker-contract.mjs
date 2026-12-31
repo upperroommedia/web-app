@@ -181,15 +181,27 @@ export function checkWorkerContract({ from, to, fromRoot, toRoot, accepted = [],
     ...forward.workflowTypes.map((name) => 'workflow:' + name + ':removed'),
     ...forward.activities.map((a) => 'activity:' + a.queue + '/' + a.name + ':' + a.reason),
   ];
-  // A removal strands a waiting run, so it can never be waved through. Retire
-  // the build that needs it first, or keep the name registered.
-  const refused = open.filter((gap) => gap.endsWith(':removed') || !accepted.includes(gap));
+  // A removed activity strands a waiting run, so it can never be waved through:
+  // stop calling it, retire the builds that still do, then remove it. A removed
+  // workflow type can be named, and the controller then proves that no open run
+  // or accepted work uses it.
+  const refused = open.filter(
+    (gap) => (gap.startsWith('activity:') && gap.endsWith(':removed')) || !accepted.includes(gap)
+  );
   if (refused.length)
     throw Object.assign(new Error('WORKER_CONTRACT_INCOMPATIBLE\n' + refused.join('\n')), {
       code: 'WORKER_CONTRACT_INCOMPATIBLE',
       gaps: refused,
     });
   assert.deepEqual([...accepted].sort(), [...open].sort(), 'An accepted contract difference no longer exists');
-  const receipt = { schemaVersion: 1, from, to, checked: forward.checked, accepted: [...accepted].sort(), backward };
+  const receipt = {
+    schemaVersion: 1,
+    from,
+    to,
+    checked: forward.checked,
+    accepted: [...accepted].sort(),
+    removedWorkflowTypes: forward.workflowTypes,
+    backward,
+  };
   return { ...receipt, digest: createHash('sha256').update(JSON.stringify(receipt)).digest('hex') };
 }
