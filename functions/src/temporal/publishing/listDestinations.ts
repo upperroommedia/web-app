@@ -33,6 +33,19 @@ import {
   prioritizedDestinationRoots,
   ListDestinationCapacityError,
 } from './listDestinationAuthority';
+/** A task that itself needs review will not release the list on its own, so name it. */
+async function heldByAnotherTask(db: Firestore, sessionId?: string) {
+  const busy = failure('PUBLISHING_LIST_RESOURCE_BUSY', sessionId);
+  try {
+    const owner = sessionId && (await db.collection(PROVIDER_MUTATION_SESSIONS).doc(sessionId).get());
+    const jobId = owner && owner.get('scope.jobId');
+    if (typeof jobId !== 'string') return busy;
+    const job = await db.collection('durableJobs').doc(jobId).get();
+    return job.get('state') === 'needs_attention' ? Object.assign(busy, { details: { blockingJobId: jobId } }) : busy;
+  } catch {
+    return busy;
+  }
+}
 class RetainedDestinationError extends Error {
   constructor(readonly original: unknown) {
     super('A list destination still occupies its durable slot', { cause: original });
@@ -116,6 +129,7 @@ export async function runListDestinationGroups<T extends Destination>(
       ) ??
         ordered.find((e) => e instanceof RetainedDestinationError) ??
         ordered.find((e) => !codes(e).includes('PUBLISHING_LIST_RESOURCE_BUSY')) ??
+        ordered.find((e) => (e as { details?: { blockingJobId?: string } })?.details?.blockingJobId) ??
         ordered[0]
     );
   }
@@ -423,7 +437,7 @@ export async function publishListDestinations({
               if (enteredAt === undefined) recordPublishingTime('list.acquireLease', lockStart, false, ref.jobId);
               if (acquired) throw new RetainedDestinationError(error);
               if (error instanceof ForeignProviderMutationLockError)
-                throw failure('PUBLISHING_LIST_RESOURCE_BUSY', error.mutationSessionId);
+                throw await heldByAnotherTask(db, error.mutationSessionId);
               if ((error as { details?: { code?: string } })?.details?.code === SUBSPLASH_LOCK_BUSY_CODE)
                 throw busy(error);
               throw error;

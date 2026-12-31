@@ -278,7 +278,13 @@ async function executePublishingWorkflow(
             : 'PUBLISHING_RETRY_EXHAUSTED';
         status = { state: 'failed', step, code: exhausted };
         if (exhausted === 'PUBLISHING_LIST_RESOURCE_REVIEW_REQUIRED')
-          await attention.projectPublishingAttention(ref, step, exhausted, undefined, result.mutationSessionId);
+          await attention.projectPublishingAttention(
+            ref,
+            step,
+            exhausted,
+            result.blockingJobId,
+            result.mutationSessionId
+          );
         else await attention.projectPublishingAttention(ref, step, exhausted, result.blockingJobId);
       }
       // An authenticated control action must reconcile receipt ambiguity or
