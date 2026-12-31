@@ -2,25 +2,35 @@ import { useEffect, useState } from 'react';
 import type { ImageType } from '../types/Image';
 import Image from './Image';
 
-// Only share in-flight and recent reads within one Firebase sign-in.
-const recent = new WeakMap<object, Map<string, { expires: number; url: Promise<string> }>>();
-async function cachedPreview(src: string, id?: string) {
-  if (!id) return preview(src);
-  const { default: auth } = await import('../firebase/auth');
-  const user = auth.currentUser;
-  if (!user) return src;
-  const entries = recent.get(user) ?? new Map<string, { expires: number; url: Promise<string> }>();
+// Only share in-flight and recent reads within one Firebase sign-in. Firebase
+// makes a new user object for each sign-in, so nothing here outlives it.
+type Entry = { expires: number; url: Promise<string>; resolved?: string };
+const recent = new WeakMap<object, Map<string, Entry>>();
+const LIMIT = 48; // Two list pages.
+const entryKey = (src: string, id: string) => JSON.stringify([id, src]);
+let session: { readonly currentUser: object | null } | undefined;
+
+/** Returns the sign-in that read it too: the user can change while it loads. */
+export async function loadCardPreview(src: string, id?: string): Promise<{ url: string; user?: object | null }> {
+  if (!id) return { url: await preview(src) };
+  session ??= (await import('../firebase/auth')).default;
+  const user = session.currentUser;
+  if (!user) return { url: src, user };
+  const entries = recent.get(user) ?? new Map<string, Entry>();
   recent.set(user, entries);
-  const key = JSON.stringify([id, src]);
+  const key = entryKey(src, id);
   const old = entries.get(key);
-  if (old && old.expires > Date.now()) return old.url;
-  if (entries.size >= 24) entries.delete(entries.keys().next().value!);
-  const url = preview(src, id);
-  entries.set(key, { url, expires: Date.now() + 60000 });
+  if (old && old.expires > Date.now()) return { url: await old.url, user };
+  if (!old && entries.size >= LIMIT) entries.delete(entries.keys().next().value!);
+  // Keep showing the known preview while it is read again.
+  const entry: Entry = { url: preview(src, id), expires: Date.now() + 60000, resolved: old?.resolved };
+  entries.delete(key);
+  entries.set(key, entry);
   try {
-    return await url;
+    entry.resolved = await entry.url;
+    return { url: entry.resolved, user };
   } catch (error) {
-    if (entries.get(key)?.url === url) entries.delete(key);
+    if (entries.get(key) === entry) entries.delete(key);
     throw error;
   }
 }
@@ -51,22 +61,25 @@ const hasReleaseCovers = () =>
 // remote src first can race the digest and wake the resize service. Any other
 // cover is already known, so return it for the first render instead of a frame later.
 export function useCardCover(src?: string, previewId?: string) {
-  const [image, setImage] = useState<{ original: string; url: string }>();
+  const [image, setImage] = useState<{ original: string; previewId?: string; user?: object | null; url: string }>();
   const lookup = Boolean(src && (previewId || hasReleaseCovers()));
+  const user = previewId ? session?.currentUser : undefined;
   useEffect(() => {
     if (!src || !lookup) return;
     let live = true;
-    void cachedPreview(src, previewId)
-      .catch(() => src)
-      .then((url) => {
-        if (live) setImage({ original: src, url });
+    void loadCardPreview(src, previewId)
+      .catch(() => ({ url: src, user: previewId ? session?.currentUser : undefined }))
+      .then((loaded) => {
+        if (live) setImage({ original: src, previewId, ...loaded });
       });
     return () => {
       live = false;
     };
-  }, [src, previewId, lookup]);
+  }, [src, previewId, lookup, user]);
   if (!lookup) return src || undefined;
-  return image && image.original === src ? image.url : undefined;
+  if (image && image.original === src && image.previewId === previewId && image.user === user) return image.url;
+  // Going back to a list: this sign-in has already read the preview.
+  return user && previewId && src ? recent.get(user)?.get(entryKey(src, previewId))?.resolved : undefined;
 }
 
 /** Every upload since the durable image flow has a stored preview, whatever a search record kept. */
