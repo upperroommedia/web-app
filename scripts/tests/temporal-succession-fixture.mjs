@@ -213,7 +213,8 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
         workerDeploymentVersionInfo: {
           deploymentVersion: v,
           taskQueueInfos: types(d.role).map((type) => ({ name: 'urm-' + d.role, type })),
-          lastDeactivationTime: known.left && seconds(known.left),
+          // Like the real server, which leaves lastDeactivationTime empty.
+          routingChangedTime: known.left && seconds(known.left),
           drainageInfo: known.drainage,
         },
         versionTaskQueues: types(d.role).map((type) => ({ name: 'urm-' + d.role, type, stats: { approximateBacklogCount: known.backlog } })),

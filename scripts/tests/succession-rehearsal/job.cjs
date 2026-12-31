@@ -102,8 +102,8 @@ exports.stuckPublish = async (tree, people, { changes }) => {
     ...ref, generation: intent.generation, workflowId: job.workflowId, reasonCode: 'PUBLISHING_ASSOCIATION_CRITICAL',
   });
   await db.doc('durableJobs/' + ref.jobId).update({
-    state: 'needs_attention', actions: [], revision: job.revision + 1,
-    attention: { kind: 'remote_drift', message: 'Synthetic', resolutionKind: 'critical_repair' },
+    state: 'needs_attention', actions: [], revision: job.revision + 1, steps: [{ id: 'lists', label: 'lists', state: 'waiting', attempt: 1 }],
+    attention: { kind: 'remote_drift', message: 'Synthetic' },
   });
   return { ref, workflowId: job.workflowId, listIds, sessions, sends: () => sends, leftover };
 };

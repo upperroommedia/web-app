@@ -256,7 +256,9 @@ export function createSuccession({
         if ([current, ramping].includes(build)) reasons.push(role + ' still routes new work to it');
         const v = await version(role, build);
         const drainage = v.drainageInfo;
-        const left = millis(v.lastDeactivationTime),
+        // The build has no route here, so its last routing change is when it lost
+        // one. The server leaves lastDeactivationTime empty in some versions.
+        const left = Math.max(millis(v.routingChangedTime), millis(v.lastDeactivationTime)),
           changed = millis(drainage?.lastChangedTime),
           checked = millis(drainage?.lastCheckedTime);
         if (!drainage || ![1, 2].includes(drainage.status)) reasons.push(role + ' drainage status is unknown');

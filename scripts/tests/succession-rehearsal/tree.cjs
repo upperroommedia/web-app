@@ -20,6 +20,7 @@ exports.openTree = (root) => {
     if (method === 'POST' && url.pathname.includes('token')) return answer({ access_token: 'synthetic' });
     sent.push(method + ' ' + url.pathname);
     if (method === 'GET' && id) return answer({ id, app_key: '9XTSHD', title: 'After', subtitle: 'Kept' });
+    if (method === 'GET' && url.pathname === '/builder/v1/list-rows') return answer({ total: 0, _embedded: { 'list-rows': [] } });
     throw new Error('Unexpected provider request ' + method + ' ' + url);
   };
   for (const load of [functions, worker]) {

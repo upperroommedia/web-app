@@ -6,6 +6,27 @@ const tree = openTree(root);
 const { NativeConnection, Worker, Runtime, DefaultLogger } = tree.worker('@temporalio/worker');
 const { Client, Connection } = tree.worker('@temporalio/client');
 
+// Workers hide the reason of a failure from Temporal. Report it here, then hide it again.
+const safe = tree.built('runtime/safe-activities.js');
+const hide = safe.safeActivities;
+safe.safeActivities = (activities, ...rest) =>
+  hide(
+    Object.fromEntries(
+      Object.entries(activities).map(([name, run]) => [
+        name,
+        async (...args) => {
+          try {
+            return await run(...args);
+          } catch (e) {
+            process.send?.({ activity: name, buildId, reason: String(e.message ?? e).slice(0, 300), code: e.code, at: String(e.stack).split('\n').slice(1, 4).join(' ') });
+            throw e;
+          }
+        },
+      ])
+    ),
+    ...rest
+  );
+
 async function main() {
   Runtime.install({ logger: new DefaultLogger('ERROR') });
   const connection = await NativeConnection.connect({ address });

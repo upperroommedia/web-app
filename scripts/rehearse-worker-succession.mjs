@@ -43,7 +43,7 @@ async function until(label, check, ms = 120_000) {
     } catch (e) {
       last = e.message;
     }
-    if (Date.now() - start > ms) throw new Error(label + ': ' + last + '\n' + events.slice(-25).map((e) => JSON.stringify(e)).join('\n'));
+    if (Date.now() - start > ms) throw new Error(label + ': ' + last + '\n' + events.slice(-12).map((e) => JSON.stringify(e).slice(0, 400)).join('\n'));
   }
 }
 const env = await TestWorkflowEnvironment.createLocal({
@@ -61,12 +61,21 @@ assert.match(address, /^(localhost|127[.]0[.]0[.]1):[0-9]+$/);
 const service = env.client.workflowService;
 const hosts = new Map();
 const events = [];
+const seen = new Set();
 let hold;
 function start(role, build) {
   const child = fork(fileURLToPath(new URL('./tests/succession-rehearsal/host.cjs', import.meta.url)), [trees[build], build, role, address, projectId], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
   const host = { child, role, build, since: Date.now() };
   hosts.set(role + ' ' + build, host);
-  child.on('message', (m) => m.activity && events.push({ at: Date.now() - began, role, ...m, buildId: m.buildId.slice(0, 8) }));
+  child.on('message', (m) => {
+    if (!m.activity) return;
+    events.push({ role, ...m, ms: Date.now() - began, buildId: m.buildId.slice(0, 8) });
+    const key = [m.activity, build, m.reason].join();
+    if (m.reason && !seen.has(key)) {
+      seen.add(key);
+      say('  ' + m.activity + ' on ' + (build === A ? 'A' : 'B') + ' failed: ' + m.reason.split('\n')[0].slice(0, 200) + ' ' + (m.code ?? '') + ' ' + m.at.replaceAll(trees[build], '').trim().slice(0, 300));
+    }
+  });
   child.on('exit', (code) => {
     host.exited = true;
     if (hosts.get(role + ' ' + build) === host) hosts.delete(role + ' ' + build);
@@ -142,16 +151,17 @@ try {
   const has = (test) => () => events.some(test);
 
   const stuck = await launch(await jobs.stuckPublish(tools[A], people, { changes: 2 }));
-  await until('A cannot compile the stuck publish', has((e) => e.activity === 'compilePublishingCriticalRepairEvidence' && e.failed));
-  const reason = events.find((e) => e.failed);
-  say('reason on A: ' + reason.failed.split('\n')[0].slice(0, 160));
+  await until('A cannot compile the stuck publish', has((e) => e.activity === 'compilePublishingCriticalRepairEvidence' && e.reason));
+  const reason = events.find((e) => e.activity === 'compilePublishingCriticalRepairEvidence' && e.reason);
+  say('reason on A: ' + reason.reason.split('\n')[0].slice(0, 160));
   assert.equal(await buildOf(stuck), A);
   assert(!(await covers(stuck)));
 
   const { forward, backward } = compareWorkerTrees(trees[A], trees[B]);
   say('contract A to B: ' + JSON.stringify(forward) + ', B to A: ' + JSON.stringify(backward));
   // One holder: a new process may take the lease over without the five minute wait.
-  const control = () => world.controller('rehearsal');
+  const operator = randomUUID();
+  const control = () => world.controller(operator);
   const crashIn = async (after, run) => {
     world.crashAt = world.count + after;
     world.crashAfter = after % 2 === 0;
@@ -187,23 +197,16 @@ try {
   // ---- the approval arrives after the rollback: the run repairs one list on B, moves to A, which refuses the second
   await until('B still serves', has((e) => e.buildId === B.slice(0, 8)));
   await jobs.approve(tools[B], people, stuck.ref);
-  const outbox = async () => {
-    for (const d of (await db.collection('durableJobOutbox').where('state', '==', 'pending').get()).docs) {
-      const v = d.data();
-      if (!v.workflowId && !v.dispatch) continue;
-      const signal = v.signal ?? v.dispatch?.signal;
-      if (signal) await env.client.workflow.getHandle(v.workflowId ?? v.dispatch.workflowId).signal(signal.name, ...[].concat(signal.args ?? []));
-      await d.ref.update({ state: 'dispatched' });
-      say('delivered ' + (signal?.name ?? v.action));
-    }
-  };
+  const { OutboxDispatcher } = tools[B].built('runtime/dispatcher.js');
+  const dispatcher = new OutboxDispatcher({ db: jobs.setup(tools[B]).db, client: env.client, projectId });
+  const outbox = () => dispatcher.tick();
   await outbox();
   await until('the first list is repaired', async () => (await list(stuck, 0)).title === 'After', 180_000);
   say('second list now: ' + (await list(stuck, 1)).title + ', run on ' + ((await buildOf(stuck)) === B ? 'B' : 'A'));
   const settled = async () => ['cancelled', 'succeeded', 'failed'].includes((await read('durableJobs/' + stuck.ref.jobId)).state);
   await until('the run moved to A, or finished', async () => (await buildOf(stuck)) === A || settled(), 400_000);
-  await until('A tried the second list, or the job finished', async () => (await settled()) || events.some((e) => e.activity === 'repairPublishingCritical' && e.buildId === A.slice(0, 8) && (e.failed || e.code || e.state)), 400_000);
-  say('repair attempts: ' + JSON.stringify(events.filter((e) => e.activity === 'repairPublishingCritical' && (e.failed || e.state))));
+  await until('A tried the second list, or the job finished', async () => (await settled()) || events.some((e) => e.activity === 'repairPublishingCritical' && e.buildId === A.slice(0, 8) && (e.reason || e.state)), 400_000);
+  say('repair attempts: ' + JSON.stringify(events.filter((e) => e.activity === 'repairPublishingCritical' && (e.reason || e.state)).map((e) => [e.buildId === B.slice(0, 8) ? 'B' : 'A', e.state ?? e.reason, e.code])));
   const partly = await list(stuck, 1);
   say('second list after A: ' + JSON.stringify(partly));
   assert(partly.title === 'Before' ? !partly.moreSermonsRef && !partly.subtitle : partly.title === 'After' && partly.moreSermonsRef === stuck.leftover, 'a list was half written');
@@ -238,11 +241,16 @@ try {
   const fresh = await launch(await jobs.stuckPublish(tools[B], people, { changes: 2 }));
   await until('a new run starts on B', onBuild(fresh, B));
   await until('and gets its certificate', () => covers(fresh));
+  // The expected production path: one approval, no rollback.
+  await jobs.approve(tools[B], people, fresh.ref);
+  await outbox();
+  await until('one approval finishes it', async () => ['cancelled', 'succeeded', 'failed'].includes((await read('durableJobs/' + fresh.ref.jobId)).state), 700_000);
+  for (const i of [0, 1]) assert.equal((await list(fresh, i)).title, 'After');
+  for (const id of fresh.sessions) assert.equal((await read('temporalProviderMutationSessions/' + id)).state, 'committed');
   await admin.auth().deleteUsers(Object.values(people));
   console.log('PASSED');
 } catch (e) {
   console.error(e);
-  console.log(events.slice(-30).map((x) => JSON.stringify(x)).join('\n'));
   process.exitCode = 1;
 } finally {
   closing = true;

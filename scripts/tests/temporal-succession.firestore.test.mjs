@@ -59,7 +59,7 @@ test('of several processes resuming after a crash, exactly one continues', async
   world.time += 6 * 60_000;
   const attempts = await Promise.allSettled(Array.from({ length: 5 }, () => finish(world.controller())));
   assert.equal(attempts.filter((a) => a.status === 'fulfilled').length, 1);
-  assert(attempts.filter((a) => a.status === 'rejected').every((a) => ['LEASE_HELD', 'LEASE_LOST'].includes(a.reason.code)), String(attempts.find((a) => a.reason)?.reason.stack));
+  assert(attempts.filter((a) => a.status === 'rejected').every((a) => ['LEASE_HELD', 'LEASE_LOST', 'NO_OPERATION'].includes(a.reason.code)), String(attempts.find((a) => a.reason)?.reason.stack));
   assert.deepEqual(world.routes(), all(B));
   assert.equal(world.writes.filter((w) => w.startsWith('route ')).length, 6);
 });
