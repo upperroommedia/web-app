@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { Page } from '@playwright/test';
 import { expect, moveFirstRowDown, openSermons, seriesOrder, setHidden, test, titleOf } from './fixture';
-import { emptyGaps, frames, restartFrames } from './frames';
+import { emptyGaps, frames, restartFrames, rowChanges } from './frames';
 import { type Account, accounts, admin, job, linkedSeriesId, PROJECT, seriesIds, seriesSermons, sermons } from './seed';
 
 // What stays on screen must not outlive its meaning. One phone and one desktop engine are enough.
@@ -220,20 +220,34 @@ test.describe('a new search', () => {
         const original = (await targetRef.get()).data()!;
         const row = page.locator(`main [data-sermon-id="${target.id}"]`);
         try {
+          await page.clock.install();
           await page.goto('/admin/sermons');
           await expect(row).toBeVisible();
           await page.waitForTimeout(800);
           search.hold = results.wait;
+          // The earlier rows stay for a second. A slow machine must not use it up before the row is gone.
+          await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
           await page.getByRole('searchbox').first().fill('homily');
-          await page.waitForTimeout(200);
+          await page.clock.runFor(200);
+          await expect(row).toBeVisible();
           // The answer has other rows, so their documents are read again.
           search.removed.add(target.id);
           await (change ? targetRef.update(change) : targetRef.delete());
-          await expect(row).toHaveCount(0, { timeout: 700 });
-          await restartFrames(page);
+          await expect(async () => {
+            await page.clock.runFor(5);
+            await expect(row).toHaveCount(0, { timeout: 1 });
+          }).toPass({ intervals: [100], timeout: 15_000 });
+          expect(await rows(page).count(), 'the other earlier rows were still shown').toBeGreaterThan(1);
+          await page.clock.resume();
           results.release();
           await page.waitForTimeout(2500);
-          expect((await frames(page)).filter((frame) => frame.rows.some(({ id }) => id === target.id))).toEqual([]);
+          // It was listed once, left once and never came back, and no frame painted after that shows it.
+          const changed = await rowChanges(page, target.id);
+          expect(changed.map(({ present }) => present)).toEqual([true, false]);
+          const [, { at: gone }] = changed;
+          const later = (await frames(page)).filter(({ at }) => at > gone);
+          expect(later.length).toBeGreaterThan(0);
+          expect(later.filter((frame) => frame.rows.some(({ id }) => id === target.id))).toEqual([]);
         } finally {
           results.release();
           await targetRef.set(original);

@@ -23,6 +23,16 @@ export interface Frame {
   background: string;
 }
 
+export interface ListChange {
+  at: number;
+  rows: number;
+  /** False while the rows are in the page but hidden. */
+  shown: boolean;
+  placeholders: number;
+  added: string[];
+  removed: string[];
+}
+
 /** Runs in the page. Records the visible list once per animation frame, when it changed. */
 function record() {
   const frames: Frame[] = [];
@@ -91,6 +101,30 @@ function record() {
     if (content) listed = true;
     else if (listed) gaps.push(Math.round(performance.now()));
   }).observe(document, { childList: true, subtree: true });
+
+  const list: ListChange[] = [];
+  Object.assign(window, { __list: list });
+  let ids: string[] = [];
+  let state = '';
+  new MutationObserver(() => {
+    const rows = [...document.querySelectorAll('main [data-sermon-id]')];
+    const next = rows.map((row) => row.getAttribute('data-sermon-id')!);
+    const shown = rows.length > 0 && rows[0].checkVisibility();
+    const placeholders = document.querySelectorAll('main .MuiCard-root .MuiSkeleton-root').length;
+    const key = JSON.stringify([next, shown, placeholders > 0]);
+    if (key === state) return;
+    list.push({
+      at: Math.round(performance.now()),
+      rows: next.length,
+      shown,
+      placeholders,
+      added: next.filter((id) => !ids.includes(id)),
+      removed: ids.filter((id) => !next.includes(id)),
+    });
+    state = key;
+    ids = next;
+    // React hides rows with an inline style when something inside them is still loading.
+  }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] });
 }
 
 /** Times at which a list that had placeholders or rows held neither. */
@@ -99,12 +133,22 @@ export const emptyGaps = (page: Page) =>
 export const recordFrames = (page: Page) => page.addInitScript(record);
 export const frames = (page: Page) =>
   page.evaluate(() => (window as unknown as { __frames: Frame[] }).__frames.slice());
-/** Drops earlier frames and keeps the current one as the starting point. */
+/** Drops earlier frames and keeps the current one as the starting point. A busy machine can paint
+ * long after the page changed, so wait until what is there now has been recorded. */
 export const restartFrames = (page: Page) =>
-  page.evaluate(() => {
+  page.evaluate(async () => {
+    for (let painted = 0; painted < 2; painted++) await new Promise((resolve) => requestAnimationFrame(resolve));
     const all = (window as unknown as { __frames: Frame[] }).__frames;
     all.splice(0, all.length - 1);
   });
+/** Every change to the listed rows since the page loaded, painted or not. */
+export const listChanges = (page: Page) =>
+  page.evaluate(() => (window as unknown as { __list: ListChange[] }).__list.slice());
+/** Each time this row entered or left the page. */
+export const rowChanges = async (page: Page, id: string) =>
+  (await listChanges(page)).flatMap(({ at, added, removed }) =>
+    added.includes(id) || removed.includes(id) ? [{ at, present: added.includes(id) }] : []
+  );
 /** The rows of one frame without positions, for "nothing was replaced" comparisons. */
 export const shown = ({ rows }: Frame) =>
   rows.map(({ id, node, image, height, status }) => ({ id, node, image, height, status }));
