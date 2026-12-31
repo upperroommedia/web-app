@@ -21,6 +21,17 @@ Parts go in this order: rules and indexes, Functions, kits, search, web app. The
 
 Because rules go first, a rule that takes access away can break the web app that is still live. Release the code that no longer needs the access first, and the stricter rule afterwards.
 
+### Functions that appear, disappear or start to retry
+
+Before the first part takes the deployment lock, the run builds each Functions codebase and kit that it will deploy. It then compares the functions in the source with the live ones, as the Firebase CLI would. The run summary and the production plan list every function that is new, deleted or newly retried after a failure. The same comparison runs again just before each part.
+
+The Firebase CLI refuses such changes in a workflow unless it gets `--force`, which approves everything at once, deletions included. The run therefore passes `--force` only for a new retry or a reviewed deletion. It stops before anything is submitted, and without leaving a lock, when:
+
+- a live function is missing from the source and is not on the `retired` list in [`scripts/release-functions.mjs`](../scripts/release-functions.mjs). Add it there in the pull request that removes the function;
+- a function asks for minimum instances, moves to another generation or has settings that cannot be read;
+- the Google permissions of a kit change, or it needs an API that is off. An administrator then deploys that kit once;
+- on production, the change is not one that the approved plan showed.
+
 ### Search
 
 The search kit goes out with the rest, on staging and on production, when all of this is true. Otherwise a staging run leaves it, says why, and continues with the other parts. On production, the [release rule](#which-versions-may-go-out) decides whether the release can go out without it.
@@ -75,6 +86,8 @@ After a release made outside this pipeline, such as a worker succession, update 
 ## Go back
 
 Start **Release to production** with the older commit and **allow rollback**. Functions, the email and image kits and the web app can go back, in reverse order. Rules, indexes, search and workers cannot: revert the change on `main` and release that commit. Workers have their own `rollback` command.
+
+Going back also stops if it would delete a function that was added since, because the older commit does not list that function as retired. Revert the change on `main` instead, and list the function there.
 
 Only commits that were deployed to staging by this pipeline can be released again. To undo only the web app quickly, use the release history in the Firebase Hosting console. The next plan recognises the version that it restored.
 

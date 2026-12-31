@@ -296,6 +296,8 @@ export function planRelease({ target, live, staging, repo, attempted, allowRollb
 }
 
 /** Newer code calls older rules when going back, so the browser moves first. */
+/** The live functions of every part, by codebase, for the release record. */
+export const liveFunctions = (live) => Object.assign({}, ...parts.map((p) => live[p.id]?.functions ?? {}));
 export const deploymentOrder = (plan) => {
   const deploy = plan.filter((p) => p.action === 'deploy');
   return deploy.some((p) => p.backwards) ? deploy.reverse() : deploy;

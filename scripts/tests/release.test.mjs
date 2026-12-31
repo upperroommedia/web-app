@@ -7,9 +7,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { cleanCheckout, commandsFor, deploy } from '../release-deploy.mjs';
+import { compareFunctions, compareInventories, discoverFunctions, inventory, needsForce } from '../release-functions.mjs';
 import { functionsCommit, google, hostingCommit, readLive, recordedCommit, settleLock, workersCommit } from '../release-live.mjs';
 import { deploymentOrder, parts, planParts, planRelease, releaseEnvironment, repository } from '../release-parts.mjs';
-import { promote, recordJob, stateDigest, summary, writeRecord } from '../release-promote.mjs';
+import { functionList, promote, recordJob, stateDigest, summary, writeRecord } from '../release-promote.mjs';
 import { record } from '../release-record.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -56,6 +57,7 @@ function running(environment, live, { fail = () => false } = {}) {
       return deploy({
         environment, commit: target, repo: f.repo, clean: () => {}, log: () => {},
         read: async () => structuredClone(live),
+        inspect: async () => ({ added: [], removed: [], retried: [], refusals: [] }),
         run: (command) => {
           // Only the last command of a part deploys it. The ones before prepare files.
           const text = command.join('\n');
@@ -378,6 +380,179 @@ test('going back needs permission, and is refused for rules, search and workers'
   assert.match(mixed.refusals.join(), /Functions: core.*Allow a rollback/);
 });
 
+/** A codebase as the Firebase CLI finds it in the source, and as Google lists it. */
+const source = (functions, more = {}) => ({ endpoints: Object.fromEntries(Object.entries(functions).map(([name, e]) => [name, { platform: 'gcfv2', region: ['REGION_TBD'], ...e }])), ...more });
+const deployed = (codebase, name, { retry = false, region = 'us-central1', labels = {}, ...more } = {}) => ({
+  name: `projects/p/locations/${region}/functions/${name}`, state: 'ACTIVE', environment: 'GEN_2',
+  labels: { 'deployment-tool': 'cli-firebase', 'firebase-functions-codebase': codebase, ...labels },
+  ...(retry ? { eventTrigger: { retryPolicy: 'RETRY_POLICY_RETRY' } } : {}), ...more,
+});
+const retry = { eventTrigger: { retry: true } };
+
+/** Deploys Functions parts against a Firebase CLI that behaves as in a workflow: without --force
+ * it refuses new retries and deletions, and the guard then keeps the lock. */
+function firebaseWorld(t, { environment = staging, id = 'functions-core', want, functions, list, expected }) {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  const { codebases: [codebase] } = parts.find((p) => p.id === id);
+  const folder = { 'functions-core': 'functions-core', 'functions-media': 'functions-media', 'functions-image': 'functions-image', search: 'function-kits/firestore-algolia-search' }[id];
+  const b = f.merge('change', folder + '/src/a.ts');
+  // The kit goes out only after the workers that it needs.
+  const live = everywhere(a, { workers: { commit: b } });
+  const world = { lock: false, forced: [], ran: 0, functions };
+  const current = () => compareFunctions({ want: { [codebase]: want }, functions: world.functions, list });
+  world.start = () =>
+    deploy({
+      environment, commit: b, repo: f.repo, clean() {}, log() {}, read: async () => structuredClone(live),
+      expected: expected && { commit: a, live: flat(a, { workers: b }), staging: flat(b), functions: expected },
+      inspect: async () => (world.beforeCheck?.(), current()),
+      run: (command) => {
+        if (!command.includes('--materialize-function-env')) return 0;
+        world.ran++;
+        const forced = command.includes('--force');
+        const { removed, retried } = current();
+        if (!forced && (removed.length || retried.length)) return (world.lock = true), 1;
+        world.forced.push(forced);
+        live[id] = { commit: b };
+        return 0;
+      },
+    });
+  return world;
+}
+
+test('#415: the first retried trigger in a codebase is deployed with --force and leaves no lock', async (t) => {
+  const want = source({ savelist: {}, listonupdate: retry, providersessiononsettle: retry });
+  const functions = [deployed('core', 'savelist'), deployed('core', 'listonupdate', { retry: true })];
+  const world = firebaseWorld(t, { want, functions });
+  const result = await world.start();
+  assert.deepEqual([result.failure, world.lock, world.forced], [undefined, false, [true]]);
+  const [core] = result.plan.filter((p) => p.functions);
+  assert.deepEqual(core.functions, { added: ['providersessiononsettle'], removed: [], retried: ['providersessiononsettle'], refusals: [] });
+  assert.match(functionList(result.plan), /- Functions: core, new: providersessiononsettle\n- Functions: core, newly retried after a failure: providersessiononsettle/);
+  // An existing function that gets its first retry policy is the same case.
+  const existing = firebaseWorld(t, { want: source({ savelist: retry }), functions: [deployed('core', 'savelist')] });
+  assert.equal((await existing.start()).failure, undefined);
+  assert.deepEqual(existing.forced, [true]);
+});
+
+test('--force is left out when nothing needs it, also for media and the kits', async (t) => {
+  for (const id of ['functions-core', 'functions-media', 'functions-image', 'search']) {
+    const [codebase] = parts.find((p) => p.id === id).codebases;
+    const world = firebaseWorld(t, { id, want: source({ one: retry, fresh: {} }), functions: [deployed(codebase, 'one', { retry: true })] });
+    assert.equal((await world.start()).failure, undefined);
+    assert.deepEqual([world.lock, world.forced], [false, [false]], id);
+  }
+  for (const id of [...allFunctions, 'kits', 'search']) assert(!commandsFor(id, production, 'a'.repeat(40)).flat().includes('--force'), id);
+});
+
+test('an unexpected deletion stops the release before anything is submitted', async (t) => {
+  for (const id of ['functions-core', 'functions-media', 'search']) {
+    const [codebase] = parts.find((p) => p.id === id).codebases;
+    const functions = [deployed(codebase, 'one'), deployed(codebase, 'forgotten')];
+    // Also when a new retry needs --force, which would have deleted it silently.
+    for (const want of [source({ one: {} }), source({ one: {}, two: retry })]) {
+      const world = firebaseWorld(t, { id, want, functions });
+      await assert.rejects(world.start(), /Nothing was deployed\.\n.*forgotten is live but not in the source/);
+      assert.deepEqual([world.ran, world.lock], [0, false]);
+      // Retired in another codebase, or under another name, is not enough.
+      const other = firebaseWorld(t, { id, want, functions, list: [{ codebase: 'other', name: 'forgotten' }, { codebase, name: 'forgot' }] });
+      await assert.rejects(other.start(), /forgotten is live/);
+      const reviewed = firebaseWorld(t, { id, want, functions, list: [{ codebase, name: 'forgotten' }] });
+      assert.equal((await reviewed.start()).failure, undefined);
+      assert.deepEqual([reviewed.lock, reviewed.forced], [false, [true]]);
+    }
+  }
+});
+
+test('functions that change after the check stop that part without a lock', async (t) => {
+  const world = firebaseWorld(t, { want: source({ one: {}, two: retry }), functions: [deployed('core', 'one')] });
+  let checks = 0;
+  world.beforeCheck = () => ++checks === 2 && world.functions.push(deployed('core', 'appeared'));
+  assert.match((await world.start()).failure, /changed after they were checked/);
+  assert.deepEqual([world.ran, world.lock], [0, false]);
+});
+
+test('production gets only the function changes that the approved plan showed', async (t) => {
+  const world = (expected) => firebaseWorld(t, { environment: production, want: source({ one: {}, two: retry }), functions: [deployed('core', 'one')], expected });
+  const approved = { added: ['two'], removed: [], retried: ['two'] };
+  const seen = world({ 'functions-core': approved });
+  assert.equal((await seen.start()).failure, undefined);
+  assert.deepEqual(seen.forced, [true]);
+  for (const expected of [{}, { 'functions-core': { ...approved, retried: [] } }, { 'functions-media': approved }]) {
+    const unseen = world(expected);
+    await assert.rejects(unseen.start(), /two would be newly retried, which the approved plan did not show/);
+    assert.deepEqual([unseen.ran, unseen.lock], [0, false]);
+  }
+});
+
+test('whatever else --force would approve silently is refused', () => {
+  const check = (endpoint, live, more) => compareFunctions({ want: { core: source({ one: endpoint }, more) }, functions: live ? [live] : [], parameter: (_, name) => ({ PLACE: 'europe-west1' })[name] });
+  const refused = (...options) => check(...options).refusals.join();
+  assert.equal(refused({}, deployed('core', 'one')), '');
+  assert.match(refused({ minInstances: 1 }, deployed('core', 'one')), /minimum instances/);
+  assert.match(refused({}, deployed('core', 'one', { environment: 'GEN_1' })), /another generation/);
+  assert.match(refused({ platform: 'gcfv1' }), /cannot be read/);
+  assert.match(refused({ eventTrigger: { retry: '{{ params.RETRY }}' } }), /cannot be read/);
+  assert.match(refused({ region: '{{ params.UNKNOWN }}' }), /cannot be read/);
+  // The label that the Firebase CLI puts on the functions of a kit names its roles.
+  const roles = ['roles/datastore.user', 'roles/eventarc.eventReceiver', 'roles/run.invoker'];
+  const kit = deployed('core', 'one', { labels: { 'firebase-declarative-security-etag': 'tyao-811538z3ifftg1c_on-8m2q3l81' } });
+  assert.equal(refused({}, kit, { requiredRoles: roles }), '');
+  assert.match(refused({}, kit, { requiredRoles: [...roles, 'roles/owner'] }), /Google permissions of core change/);
+  assert.match(refused({}, kit), /Google permissions/);
+  assert.match(refused({}, deployed('core', 'one'), { requiredRoles: roles }), /Google permissions/);
+  // Moving to another region deletes the function in the old one.
+  const moved = check({ region: '{{ params.PLACE }}' }, deployed('core', 'one'));
+  assert.deepEqual([moved.added, moved.removed, moved.refusals.length], [['one'], ['one'], 1]);
+  // Functions of other codebases, and those that Firebase did not deploy, are never deleted.
+  const others = [deployed('core', 'one'), deployed('media', 'theirs'), deployed('core', 'manual', { labels: { 'deployment-tool': 'console' } })];
+  assert.equal(needsForce(compareFunctions({ want: { core: source({ one: {} }) }, functions: others })), false);
+});
+
+test('the source is built and read by the Firebase CLI, and must contain the expected codebases', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'discover-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const folder of ['scripts', 'bin', 'functions-core']) mkdirSync(join(cwd, folder));
+  cpSync(join(root, 'scripts/create-kit-deploy-config.mjs'), join(cwd, 'scripts/create-kit-deploy-config.mjs'));
+  const entry = (codebase) => ({ codebase, source: 'functions-' + codebase, predeploy: ['echo "$RESOURCE_DIR" > built'] });
+  writeFileSync(join(cwd, 'firebase.json'), JSON.stringify({ functions: [entry('core'), entry('media')] }));
+  writeFileSync(join(cwd, 'functions-core/.env.urm-app'), 'PLACE=europe-west1\n');
+  const answer = (codebase) =>
+    writeFileSync(join(cwd, 'bin/pnpm'), `#!/bin/sh\n[ "$FIREBASE_CLI_EXPERIMENTS" = internaltesting ] && [ -s built ] && echo "$*" > asked && cp firebase.legacy.json used.json && echo '${JSON.stringify({ status: 'success', result: { [codebase]: source({ one: {} }, { params: [{ name: 'OTHER', default: 'x' }] }) } })}'\n`, { mode: 0o755 });
+  const read = () => discoverFunctions({ id: 'functions-core', project: 'urm-app', cwd, env: { PATH: join(cwd, 'bin') + ':' + process.env.PATH } });
+  answer('core');
+  const { want, parameter } = read();
+  assert.deepEqual(Object.keys(want.core.endpoints), ['one']);
+  assert.deepEqual([parameter('core', 'PLACE'), parameter('core', 'OTHER'), parameter('core', 'NONE')], ['europe-west1', 'x', undefined]);
+  assert.equal(readFileSync(join(cwd, 'asked'), 'utf8').trim(), 'exec firebase internaltesting:functions:discover --project urm-app --config firebase.legacy.json --json');
+  // Only the codebase in question is built and read.
+  assert.deepEqual(JSON.parse(readFileSync(join(cwd, 'used.json'))).functions.map((e) => e.codebase), ['core']);
+  assert.equal(readFileSync(join(cwd, 'built'), 'utf8').trim(), join(cwd, 'functions-core'));
+  answer('other');
+  assert.throws(read, /does not contain exactly core/);
+});
+
+test('the production plan lists function changes from the records, and refuses what it cannot see', async (t) => {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  const b = f.merge('change', 'functions-core/src/a.ts');
+  const planned = (before, after) =>
+    promote({ api: gate(f, { staging: [{ commit: b, live: flat(b), functions: after }], production: { commit: a, live: flat(a), functions: before } }), repo: f.repo });
+  const core = (members) => listed({ core: members });
+  const result = await planned(core({ one: false, two: false }), core({ one: false, two: true, three: true }));
+  assert.deepEqual([result.refusals, result.expected.functions], [[], { 'functions-core': { added: ['three'], removed: [], retried: ['two', 'three'] } }]);
+  assert.match(summary(result), /### Functions\n\n- Functions: core, new: three\n- Functions: core, newly retried after a failure: two, three\n/);
+  const gone = await planned(core({ one: false, old: false }), core({ one: false }));
+  assert.match(gone.refusals.join(), /Functions: core: old is live but not in the source of core/);
+  assert.match(summary(gone), /\*\*deleted\*\*: old/);
+  assert.match((await planned({}, core({ one: false }))).refusals.join(), /production record does not list the functions of core/);
+  assert.deepEqual(compareInventories('functions-core', { core: { old: true } }, { core: {} }, [{ codebase: 'core', name: 'old' }]).refusals, []);
+  // A record is data: names that are not function names are dropped.
+  const odd = await planned(core({ one: false, '<img src=x>': true }), core({ one: false }));
+  assert.deepEqual(odd.expected.functions['functions-core'], { added: [], removed: [], retried: [] });
+  assert.deepEqual(inventory([deployed('core', 'b', { retry: true }), deployed('core', 'a'), deployed('media', 'c')], ['core']), { core: { a: false, b: true } });
+});
+
 test('each part starts without the generated files of the one before', (t) => {
   const f = fixture(t);
   writeFileSync(join(f.cwd, '.gitignore'), 'firebase.kits.json\nfirebase.legacy.json\nnode_modules\n');
@@ -555,14 +730,16 @@ test('staging removes a failed run\'s lock only when nothing can still be runnin
 });
 
 /** GitHub as the gate sees it. */
+/** One function in every codebase, as a release record lists them. */
+const listed = (changes = {}) => ({ ...Object.fromEntries(parts.flatMap((p) => p.codebases ?? []).map((c) => [c, { [c + '-one']: false }])), ...changes });
 function gate(f, { staging: records, production: last, validated = () => true, run = {}, jobs }) {
-  const payload = (r, i, creator) => ({ id: i, creator: { id: creator, login: 'x' }, created_at: 'now', payload: { commit: r.commit, run: String(100 + i), live: r.live } });
+  const payload = (r, i, creator) => ({ id: i, creator: { id: creator, login: 'x' }, created_at: 'now', payload: { commit: r.commit, run: String(100 + i), live: r.live, functions: r.functions ?? listed() } });
   return async (path) => {
     if (path.startsWith('deployments?') && path.includes('environment=staging')) return records.map((r, i) => payload(r, i, r.creator ?? 41898282));
     if (path.startsWith('deployments?')) return last ? [payload(last, 9, 1)] : [];
     if (path.includes('/workflows/')) { const sha = path.match(/head_sha=(\w+)/)[1]; return { workflow_runs: [{ head_sha: sha, conclusion: validated(sha) ? 'success' : 'failure' }] }; }
     const record = records[Number(path.match(/runs\/(\d+)/)[1]) - 100];
-    if (path.includes('/jobs')) return { jobs: jobs ?? [{ name: 'Staging / ' + recordJob('staging', record.commit, record.signed ?? record.live), conclusion: 'success' }] };
+    if (path.includes('/jobs')) return { jobs: jobs ?? [{ name: 'Staging / ' + recordJob('staging', record.commit, record.signed ?? record.live, record.signedFunctions ?? record.functions ?? listed()), conclusion: 'success' }] };
     return { path: '.github/workflows/deploy-staging.yml', head_branch: 'main', event: 'push', head_repository: { full_name: 'upperroommedia/web-app' }, ...run };
   };
 }
@@ -599,7 +776,8 @@ test('only a commit that staging ran and that passed validation can be promoted'
   await assert.rejects(pick({ staging: [{ ...good, creator: 7 }] }), /not written by the staging workflow/);
   // A record whose contents are not the ones that the workflow run signed.
   await assert.rejects(pick({ staging: [{ ...good, signed: flat(f.c408) }] }), /did not write this record/);
-  await assert.rejects(pick({ staging: [good], jobs: [{ name: 'Staging / ' + recordJob('staging', f.c408, good.live), conclusion: 'success' }] }), /did not finish it/);
+  await assert.rejects(pick({ staging: [{ ...good, functions: listed({ core: {} }), signedFunctions: listed() }] }), /did not write this record/);
+  await assert.rejects(pick({ staging: [good], jobs: [{ name: 'Staging / ' + recordJob('staging', f.c408, good.live, listed()), conclusion: 'success' }] }), /did not finish it/);
   f.git('checkout', '-q', '-b', 'feature');
   f.git('commit', '-q', '--allow-empty', '-m', 'unmerged');
   const unmerged = f.git('rev-parse', 'HEAD');
@@ -613,7 +791,7 @@ test('the plan shows what changes, what is left alone, and treats commit titles 
   const b = f.merge('b', 'scripts/deploy-process-audio.sh');
   const result = await promote({ api: gate(f, { staging: [{ commit: b, live: flat(b) }], production: { commit: a, live: flat(a) } }), repo: f.repo });
   assert.deepEqual([result.commit, result.changes, result.refusals, result.commits.length], [b, true, [], 2]);
-  assert.deepEqual(result.expected, { commit: a, live: flat(a), staging: flat(b) });
+  assert.deepEqual(result.expected, { commit: a, live: flat(a), staging: flat(b), functions: {} });
   const text = summary(result);
   assert.match(text, /\| Web app \| .* \| Deploy \|/);
   assert.match(text, /Cloud Run process-audio: left as it is.*1 files changed/);
@@ -629,10 +807,11 @@ test('the plan shows what changes, what is left alone, and treats commit titles 
 test('a record names the commit, the run and every part', async () => {
   const sent = [], commit = 'a'.repeat(40);
   const api = async (path, body) => (sent.push([path, body]), { id: 3 });
-  await writeRecord({ environment: staging, commit, live: flat(commit), run: '7', succeeded: true, api });
+  await writeRecord({ environment: staging, commit, live: flat(commit), functions: listed(), run: '7', succeeded: true, api });
   assert.deepEqual([sent[0][1].ref, sent[0][1].environment, sent[0][1].payload.run], [commit, 'staging', '7']);
   assert.equal(sent[1][1].state, 'success');
-  await assert.rejects(writeRecord({ environment: staging, commit, live: { web: commit }, run: '7', api }), /did not report/);
+  await assert.rejects(writeRecord({ environment: staging, commit, live: { web: commit }, functions: listed(), run: '7', api }), /did not report/);
+  await assert.rejects(writeRecord({ environment: staging, commit, live: flat(commit), run: '7', api }), /did not report/);
 });
 
 test('production is reachable only from the release workflow on main, after approval', () => {

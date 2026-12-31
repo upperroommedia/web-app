@@ -2,6 +2,7 @@
 // Rules have no such mark, so their deployment writes one (release-record.mjs).
 import { execFileSync } from 'node:child_process';
 import { searchDeploymentBlocker } from './temporal-staging-search-env.mjs';
+import { inventory } from './release-functions.mjs';
 import { COMMIT, parts } from './release-parts.mjs';
 
 export const RECORDS = '_control/deployedParts';
@@ -72,6 +73,7 @@ export function google({ project, token = accessToken(), request = fetch }) {
       call(documents + path + '?currentDocument.updateTime=' + encodeURIComponent(updateTime), { method: 'DELETE' }),
     functions: () => pages(functions + 'functions', 'functions'),
     unfinishedOperations: () => pages(functions + 'operations?filter=' + encodeURIComponent('done=false'), 'operations'),
+    apiEnabled: async (name) => (await call(`https://serviceusage.googleapis.com/v1/projects/${project}/services/${name}`)).state === 'ENABLED',
     service: (id) => call(`https://run.googleapis.com/v2/projects/${project}/locations/${region}/services/${id}`, { missing: true }),
     hostingReleases: async (site) =>
       (await call(`https://firebasehosting.googleapis.com/v1beta1/sites/${site}/releases?pageSize=100`)).releases ?? [],
@@ -148,8 +150,8 @@ export async function readLive(environment, api) {
   const searchBlocked = complete ? searchDeploymentBlocker(control) : 'a controlled release is not complete';
   return Object.fromEntries(
     parts.map((p) => {
-      if (p.id === 'search') return [p.id, { ...functionsCommit(functions, p.codebases), blocked: searchBlocked }];
-      if (p.codebases) return [p.id, functionsCommit(functions, p.codebases)];
+      if (p.id === 'search') return [p.id, { ...functionsCommit(functions, p.codebases), functions: inventory(functions, p.codebases), blocked: searchBlocked }];
+      if (p.codebases) return [p.id, { ...functionsCommit(functions, p.codebases), functions: inventory(functions, p.codebases) }];
       if (p.id === 'web') return [p.id, hostingCommit(releases, state)];
       if (p.id === 'workers') return [p.id, workersCommit({ project: environment.project, control, state, fleet, router })];
       return [p.id, recordedCommit(records?.[p.id])];

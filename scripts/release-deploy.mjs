@@ -8,10 +8,11 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { compareFunctions, discoverFunctions, needsForce, unseen } from './release-functions.mjs';
 import { github } from './release-github.mjs';
 import { google, readLive, settleLock } from './release-live.mjs';
-import { deploymentOrder, liveCommits, planParts, planRelease, releaseEnvironment, repository } from './release-parts.mjs';
-import { planTable, stateDigest, writeRecord } from './release-promote.mjs';
+import { deploymentOrder, liveCommits, liveFunctions, part, planParts, planRelease, releaseEnvironment, repository } from './release-parts.mjs';
+import { functionList, planTable, stateDigest, writeRecord } from './release-promote.mjs';
 
 const guard = (environment, ...rest) => ['node', 'scripts/temporal-deploy-guard.mjs', '--project', environment.project, ...rest];
 const firebase = (environment, config, only, ...flags) => [
@@ -19,17 +20,16 @@ const firebase = (environment, config, only, ...flags) => [
   ...(config ? ['--config', config] : []), '--only', only, '--non-interactive', ...flags,
 ];
 
-/** The commands for one part. The guard reads the arguments after `--` to decide whether the
+/** The commands for one part. `force` only after the functions were compared. The guard reads the arguments after `--` to decide whether the
  * running workers support them, so each Firebase target stays visible there. */
-export function commandsFor(id, environment, commit) {
+export function commandsFor(id, environment, commit, { force = false } = {}) {
   const recorded = (...command) =>
     guard(environment, '--', 'node', 'scripts/release-record.mjs', environment.name, id, commit, '--', ...command);
-  const functions = (config, only, ...flags) =>
-    guard(environment, '--materialize-function-env', '--', ...firebase(environment, config, only, ...flags));
-  const codebase = (name, ...flags) => [
+  const flags = force ? ['--force'] : [];
+  const codebase = (name) => [
     ['node', 'scripts/materialize-catalog-for-firebase.mjs'],
     ['node', 'scripts/create-kit-deploy-config.mjs', '--legacy'],
-    functions('firebase.legacy.json', 'functions:' + name, ...flags),
+    guard(environment, '--materialize-function-env', '--', ...firebase(environment, 'firebase.legacy.json', 'functions:' + name, ...flags)),
   ];
   const kits = (selection) => [
     ['node', 'scripts/create-kit-deploy-config.mjs', '--install', selection],
@@ -37,7 +37,7 @@ export function commandsFor(id, environment, commit) {
       environment,
       // Staging keeps search out of broad deployments unless the command asks for it.
       ...(selection === '--only-search' && environment.name === 'staging' ? ['--include-staging-search'] : []),
-      '--materialize-function-env', '--', ...firebase(environment, 'firebase.kits.json', 'functions', '--force')
+      '--materialize-function-env', '--', ...firebase(environment, 'firebase.kits.json', 'functions', ...flags)
     ),
   ];
   const commands = {
@@ -51,7 +51,7 @@ export function commandsFor(id, environment, commit) {
       ),
     ],
     'functions-core': () => codebase('core'),
-    'functions-media': () => codebase('media', '--force'),
+    'functions-media': () => codebase('media'),
     'functions-image': () => codebase('image'),
     'functions-integrations': () => codebase('integrations'),
     kits: () => kits('--without-search'),
@@ -79,7 +79,7 @@ export function cleanCheckout(repo, cwd, commit) {
 }
 
 export async function deploy({
-  environment, commit, repo, read, settle = async () => {}, run, clean, expected, force = false,
+  environment, commit, repo, read, inspect, settle = async () => {}, run, clean, expected, force = false,
   allowRollback = false, log = console.log, onPlan = () => {},
 }) {
   const production = environment.name === 'production';
@@ -93,14 +93,30 @@ export async function deploy({
   const { plan, refusals } = production
     ? planRelease({ target: commit, live: before, staging: expected.staging, repo, attempted: expected.commit, allowRollback })
     : { plan: planParts({ environment, target: commit, live: before, repo, force }), refusals: [] };
-  onPlan(plan);
+  try {
+    // Before the first part takes the deployment lock, so a refusal leaves nothing behind.
+    if (!refusals.length)
+      for (const p of deploymentOrder(plan).filter((q) => part(q.id).codebases)) {
+        p.functions = await inspect(p.id);
+        const unknown = production ? unseen(p.functions, expected.functions?.[p.id]) : [];
+        refusals.push(...[...p.functions.refusals, ...unknown].map((text) => `${p.name}: ${text}.`));
+      }
+  } finally {
+    onPlan(plan);
+  }
   if (refusals.length) throw new Error('Nothing was deployed.\n' + refusals.join('\n'));
   const done = [];
   let failure;
   for (const p of deploymentOrder(plan)) {
+    // Earlier parts take a while. What --force approves must still be what was checked.
+    const changes = p.functions && (await inspect(p.id));
+    if (changes && JSON.stringify(changes) !== JSON.stringify(p.functions)) {
+      failure = `${p.name}: the live functions changed after they were checked. It and the parts after it were not started.`;
+      break;
+    }
     log(`::group::${p.name}`);
     clean();
-    const failed = commandsFor(p.id, environment, commit).find((command) => run(command) !== 0);
+    const failed = commandsFor(p.id, environment, commit, { force: Boolean(changes) && needsForce(changes) }).find((command) => run(command) !== 0);
     log('::endgroup::');
     if (failed) {
       failure = `${p.name} failed. Parts after it were not started.`;
@@ -115,7 +131,7 @@ export async function deploy({
     const behind = planParts({ environment, target: commit, live: after, repo }).filter((p) => planned.has(p.id) && p.action !== 'none');
     if (behind.length) failure = 'Still not live after the deployment: ' + behind.map((p) => `${p.name} (${p.reason})`).join(', ');
   }
-  return { plan, done, failure, live: liveCommits(after) };
+  return { plan, done, failure, live: liveCommits(after), functions: liveFunctions(after) };
 }
 
 function parse(argv) {
@@ -145,7 +161,7 @@ async function main() {
     if (options.record) {
       const commits = liveCommits(live);
       const token = execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim();
-      await writeRecord({ environment, commit: commits['functions-core'], live: commits, run: '', succeeded: true, api: github({ token }) });
+      await writeRecord({ environment, commit: commits['functions-core'], live: commits, functions: liveFunctions(live), run: '', succeeded: true, api: github({ token }) });
     }
     return;
   }
@@ -153,18 +169,29 @@ async function main() {
   const repo = repository();
   const write = (file, text) => file && appendFileSync(file, text);
   const childEnvironment = { ...process.env, GITHUB_SHA: commit, STORAGE_BUCKET: environment.bucket };
+  const found = new Map();
+  const inspect = async (id) => {
+    if (!found.has(id)) {
+      cleanCheckout(repo, process.cwd(), commit);
+      found.set(id, discoverFunctions({ id, project: environment.project, env: childEnvironment }));
+    }
+    const changes = compareFunctions({ ...found.get(id), functions: await api.functions() });
+    for (const name of new Set(Object.values(found.get(id).want).flatMap((build) => (build.requiredAPIs ?? []).map((a) => a.api))))
+      if (!(await api.apiEnabled(name))) changes.refusals.push(`it needs ${name}, which is not enabled in this project`);
+    return changes;
+  };
   const result = await deploy({
     ...options,
-    environment, commit, repo, read,
+    environment, commit, repo, read, inspect,
     expected: expected ? JSON.parse(expected) : undefined,
     settle: () => settleLock({ environment, api, github: github() }),
     clean: () => cleanCheckout(repo, process.cwd(), commit),
     run: ([file, ...args]) => spawnSync(file, args, { stdio: 'inherit', env: childEnvironment }).status ?? 1,
-    onPlan: (plan) => write(process.env.GITHUB_STEP_SUMMARY, `## ${environment.name}: ${commit.slice(0, 8)}\n\n${planTable(plan)}\n`),
+    onPlan: (plan) => write(process.env.GITHUB_STEP_SUMMARY, `## ${environment.name}: ${commit.slice(0, 8)}\n\n${planTable(plan)}\n${functionList(plan)}`),
   });
   write(
     process.env.GITHUB_OUTPUT,
-    `live=${JSON.stringify(result.live)}\nstate=${stateDigest(result.live)}\nfunctions=${result.done.some((id) => id.startsWith('functions-'))}\nweb=${result.done.includes('web')}\n`
+    `live=${JSON.stringify({ live: result.live, functions: result.functions })}\nstate=${stateDigest(result.live, result.functions)}\nfunctions=${result.done.some((id) => id.startsWith('functions-'))}\nweb=${result.done.includes('web')}\n`
   );
   for (const p of result.plan.filter((q) => ['held', 'waiting'].includes(q.action)))
     console.log(`::warning title=${p.name} stay behind::${p.action === 'held' ? 'They are released separately' : 'Waiting: ' + p.reason}. Releases that need the newer version are refused.`);
