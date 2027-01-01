@@ -17,7 +17,7 @@ export function preparationIdentityEmail(platform, role, kind) {
   return kind === 'runner' ? binding.runnerServiceAccount : binding.invokerServiceAccount;
 }
 /** Dispatch is a service, not a polling worker or a new task queue role. */
-export function renderPreparationWorkload(platform, role, settings) {
+export function renderPreparationWorkload(platform, role, settings, existing) {
   validateCloudRunReleasePlatform(platform);
   if (role === 'dispatch') {
     if (!settings || Object.keys(settings).sort().join(',') !== 'apiKeyVersion,runtimeSecrets' ||
@@ -25,7 +25,7 @@ export function renderPreparationWorkload(platform, role, settings) {
       !Array.isArray(settings.runtimeSecrets) || settings.runtimeSecrets.length) fail();
     return { type: 'service', runner: platform.dispatch.runnerServiceAccount,
       body: renderServerlessDispatchService({ projectId: platform.firebaseProjectId, region: platform.cloudRegion,
-        buildId: platform.workerBuildId, image: platform.workerImage, ...dispatchIdentityOptions(platform), apiKeyVersion: settings.apiKeyVersion }, 'disabled') };
+        buildId: platform.workerBuildId, image: platform.workerImage, ...dispatchIdentityOptions(platform), apiKeyVersion: settings.apiKeyVersion }, 'disabled', undefined, existing) };
   }
   const binding = platform.roleBindings.find(binding => binding.role === role);
   if (!binding) fail();
