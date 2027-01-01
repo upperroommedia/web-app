@@ -59,8 +59,13 @@ export function createDomainAttentionProjection(
   id: string,
   result: DomainStepResult
 ): DurableJobPatch {
-  const temporary = isRetryingDomainStep(result.code);
-  const listDependency = result.code === 'PUBLISHING_LIST_RESOURCE_REVIEW_REQUIRED' && id === 'lists';
+  // A busy list names its holder only when that task needs review. Show it now
+  // rather than after an hour of retries, which continue in the background.
+  const listDependency =
+    id === 'lists' &&
+    (result.code === 'PUBLISHING_LIST_RESOURCE_REVIEW_REQUIRED' ||
+      (result.code === 'PUBLISHING_LIST_RESOURCE_BUSY' && result.blockingJobId !== undefined));
+  const temporary = isRetryingDomainStep(result.code) && !listDependency;
   const listDependencyMessage = 'Another publishing task still holds these lists. Review that task before continuing.';
   const blockedByJob =
     result.blockingJobId && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(result.blockingJobId)
@@ -165,6 +170,8 @@ export function createDomainAttentionProjection(
     };
   return {
     state: temporary ? 'retrying' : 'needs_attention',
+    // The task holding the list no longer needs review.
+    ...(temporary && job.attention?.kind === 'provider_dependency' ? { attention: undefined } : {}),
     actions:
       mutableUnresolved || sourceFrozen
         ? []

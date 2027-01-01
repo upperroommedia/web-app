@@ -101,9 +101,7 @@ Module._load = function (name, ...args) {
   if (name === 'algoliasearch') return { algoliasearch: () => client };
   if (name === 'firebase-admin/firestore') return { ...firestore, getFirestore: () => db };
   if (name === 'firebase-admin/functions')
-    return {
-      getFunctions: () => ({ taskQueue: (name) => ({ enqueue: async (data) => enqueued.push({ name, data }) }) }),
-    };
+    return { getFunctions: () => ({ taskQueue: () => ({ enqueue: async (data) => enqueued.push(data) }) }) };
   return originalLoad.call(this, name, ...args);
 };
 const kit = require('../lib/index');
@@ -229,69 +227,28 @@ test('contended lease still retries if the owner never releases', async (t) => {
   assert.deepEqual(locks.get(id), lease);
   assert.equal(records.size, 0);
 });
-test('full indexing paginates by ID even when the cursor document has been deleted', async () => {
-  reset();
-  for (let id = 0; id < 26; id++) docs.set(`sermons/${String(id).padStart(2, '0')}`, { title: `Sermon ${id}` });
-  await kit.executeFullIndexOperation.run({ data: {} });
-  assert.equal(records.size, 25);
-  assert.deepEqual(enqueued[0], {
-    name: 'locations/us-central1/functions/executeFullIndexOperation',
-    data: { docId: '24', successCount: 25 },
-  });
-  docs.delete('sermons/24');
-  await kit.executeFullIndexOperation.run({ data: enqueued[0].data });
-  assert.equal(records.get('25').title, 'Sermon 25');
-});
-test('full indexing does not hide failed records or advance cursor on failure', async () => {
-  reset();
-  docs.set('sermons/a', { title: 'Title' });
-  failWrite = true;
-  await assert.rejects(kit.executeFullIndexOperation.run({ data: {} }), /retry required/);
-  assert.equal(enqueued.length, 0);
-});
-test('declared lifecycle task bodies satisfy the real HTTP task wrapper protocol', async () => {
+test('no deployment and no leftover task can start a rebuild', async () => {
   const { declaredLifecycleHooks } = require('firebase-functions/lifecycle');
-  const previous = process.env.FUNCTIONS_EMULATOR;
-  process.env.FUNCTIONS_EMULATOR = 'true'; // Bypass token validation only; exercise real body decoding.
+  assert.deepEqual(Object.values(declaredLifecycleHooks).filter(Boolean), []);
+  const saved = process.env.TASK_ORCHESTRATOR_SEARCH;
   try {
-    for (const name of ['afterFirstDeploy', 'afterRedeploy']) {
-      reset();
-      docs.set('sermons/a', { title: 'Lifecycle record' });
-      const task = declaredLifecycleHooks[name].task;
-      assert.equal(task.function, 'executeFullIndexOperation');
-      const headers = { 'content-type': 'application/json' };
-      const request = {
-        method: 'POST',
-        body: structuredClone(task.body),
-        headers,
-        header: (name) => headers[name.toLowerCase()],
-        get: (name) => headers[name.toLowerCase()],
-      };
-      let status, responseBody;
-      const response = {
-        status(value) {
-          status = value;
-          return this;
-        },
-        end() {},
-        send(body) {
-          responseBody = body;
-        },
-      };
-      await kit.executeFullIndexOperation(request, response);
-      assert.equal(status, 204, JSON.stringify(responseBody));
-      assert.equal(records.get('a').title, 'Lifecycle record');
-    }
+    for (const owner of ['legacy', 'temporal'])
+      for (const mode of ['queued', 'direct'])
+        for (const data of [{}, { docId: '24', successCount: 25 }]) {
+          reset();
+          Object.assign(process.env, { TASK_ORCHESTRATOR_SEARCH: owner, DOCUMENT_SYNC_MODE: mode });
+          docs.set('sermons/a', { title: 'Title' });
+          await kit.executeFullIndexOperation.run({ id: 'task', data });
+          assert.deepEqual([records.size, locks.size, enqueued.length], [0, 0, 0]);
+        }
   } finally {
-    if (previous === undefined) delete process.env.FUNCTIONS_EMULATOR;
-    else process.env.FUNCTIONS_EMULATOR = previous;
+    delete process.env.DOCUMENT_SYNC_MODE;
+    if (saved === undefined) delete process.env.TASK_ORCHESTRATOR_SEARCH;
+    else process.env.TASK_ORCHESTRATOR_SEARCH = saved;
   }
 });
-test('provider credentials and transport stacks never escape either exported handler boundary', async () => {
-  for (const [operation, invoke] of [
-    ['live-index', () => event(snap('sermons/a', undefined), snap('sermons/a'))],
-    ['full-index', () => kit.executeFullIndexOperation.run({ data: {} })],
-  ]) {
+test('provider credentials and transport stacks never escape the queued handler boundary', async () => {
+  for (const [operation, invoke] of [['live-index', () => event(snap('sermons/a', undefined), snap('sermons/a'))]]) {
     reset();
     docs.set('sermons/a', { title: 'Title' });
     const secret = 'private-algolia-key-regression';
@@ -312,13 +269,102 @@ test('provider credentials and transport stacks never escape either exported han
     assert.deepEqual(loggedErrors[0][1], { operation, errorType: 'Error', status: 503 });
   }
 });
+test('direct mode goes straight to Algolia with no job, lock or release check, and can return to the queue', async (t) => {
+  reset();
+  const saved = { ...process.env };
+  t.after(() => {
+    for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
+    Object.assign(process.env, saved);
+  });
+  const batches = [];
+  client.batch = async ({ batchWriteParams: { requests } }) => {
+    batches.push(requests);
+    return { taskID: 1 };
+  };
+  client.getTask = async () => ({ status: 'published' });
+  db.getAll = async (...refs) => refs.map(() => ({ exists: false }));
+  const collection = db.collection;
+  const touched = [];
+  db.collection = (path) => {
+    touched.push(path);
+    if (path === '_algoliaSyncLocks') return collection(path);
+    return { doc: (id) => ({ get: async () => snap(`${path}/${id}`) }) };
+  };
+  t.after(() => (db.collection = collection));
+  // Neither owner matters: this path has no job to admit, so a release pause cannot hold it.
+  for (const owner of ['temporal', 'legacy']) {
+    Object.assign(process.env, { DOCUMENT_SYNC_MODE: 'direct', TASK_ORCHESTRATOR_SEARCH: owner });
+    docs.set('sermons/a', { title: `Current ${owner}` });
+    await event(snap('sermons/a', { title: 'Old' }), snap('sermons/a', { title: 'Event data is never used' }));
+    assert.deepEqual(batches.pop(), [
+      { action: 'addObject', body: { objectID: 'a', path: 'sermons/a', title: `Current ${owner}` } },
+    ]);
+  }
+  assert.deepEqual([...new Set(touched)].sort(), ['_searchSyncFailures', 'sermons']);
+  process.env.DOCUMENT_SYNC_MODE = 'queued';
+  await event(snap('sermons/a', { title: 'Old' }), snap('sermons/a'));
+  assert.equal(records.get('a').title, 'Current legacy');
+  assert.equal(batches.length, 0);
+  process.env.DOCUMENT_SYNC_MODE = 'Direct';
+  await assert.rejects(event(snap('sermons/a'), snap('sermons/a')), /Unknown DOCUMENT_SYNC_MODE/);
+});
+test('a queued job always knows the object ID, even for a document created since', async (t) => {
+  reset();
+  const saved = process.env.TASK_ORCHESTRATOR_SEARCH;
+  t.after(() =>
+    saved === undefined ? delete process.env.TASK_ORCHESTRATOR_SEARCH : (process.env.TASK_ORCHESTRATOR_SEARCH = saved)
+  );
+  process.env.TASK_ORCHESTRATOR_SEARCH = 'temporal';
+  const created = {};
+  const { collection, doc, runTransaction } = db;
+  t.after(() => Object.assign(db, { collection, doc, runTransaction }));
+  const control = {
+    schemaVersion: 1,
+    revision: 1,
+    admission: 'open',
+    domains: { search: { owner: 'temporal', admission: 'open' } },
+  };
+  db.collection = (name) => ({ doc: (id) => ({ name, id }) });
+  db.doc = (path) => ({ name: path });
+  db.runTransaction = async (run) =>
+    run({
+      get: async ({ name }) => ({
+        exists: false,
+        data: () => (name === '_control/temporalRelease' ? control : undefined),
+      }),
+      create: (ref, data) => (created[ref.name] = data),
+      set: () => {},
+    });
+  await event(snap('sermons/a', undefined), snap('sermons/a', { title: 'New' }));
+  assert.deepEqual(created.durableJobIntents.payload, {
+    instanceId: 'sermons-index',
+    documentPath: 'sermons/a',
+    previousObjectId: 'a',
+  });
+});
+test('capacity settings change only for an index in direct mode', () => {
+  const { execFileSync } = require('node:child_process');
+  const load = (mode) =>
+    JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          '-e',
+          "const e=require('./lib/index').executeIndexOperation.__endpoint;console.log(JSON.stringify([e.timeoutSeconds,e.maxInstances,e.concurrency??null,e.minInstances]))",
+        ],
+        { cwd: `${__dirname}/..`, env: { ...process.env, DOCUMENT_SYNC_MODE: mode }, encoding: 'utf8' }
+      )
+    );
+  assert.deepEqual(load('queued'), [180, 20, null, 0]);
+  assert.deepEqual(load('direct'), [300, 2, 20, 0]);
+});
 test('deployed trigger path preserves CLI-resolved parameter expression', () => {
   const document = kit.executeIndexOperation.__endpoint.eventTrigger.eventFilterPathPatterns.document;
   assert.equal(document.toCEL(), '{{ params.COLLECTION_PATH }}/{documentId}');
   assert.equal(kit.executeIndexOperation.__endpoint.eventTrigger.retry, true);
   assert.deepEqual(kit.executeIndexOperation.__endpoint.secretEnvironmentVariables, [{ key: 'ALGOLIA_API_KEY' }]);
 });
-test('replacement staging live and full ingress refuse legacy ownership before any effects', async () => {
+test('replacement staging live ingress refuses legacy ownership before any effects', async () => {
   reset();
   const saved = { ...process.env };
   try {
@@ -329,7 +375,6 @@ test('replacement staging live and full ingress refuse legacy ownership before a
     process.env.DO_FULL_INDEXING = 'false';
     docs.set('sermons/a', { title: 'Held' });
     await assert.rejects(event(snap('sermons/a', undefined), snap('sermons/a')), /held until Temporal/);
-    await assert.rejects(kit.executeFullIndexOperation.run({ data: {} }), /retry required/);
     assert.equal(records.size, 0);
     assert.equal(locks.size, 0);
     assert.equal(enqueued.length, 0);

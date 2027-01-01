@@ -37,7 +37,7 @@ export async function activateCloudRunDispatchService(options) {
   const config = { projectId: 'urm-app-staging', region: 'us-central1', buildId: platform.workerBuildId,
     image: platform.workerImage, ...dispatchIdentityOptions(platform), apiKeyVersion: settings.apiKeyVersion };
   const desired = renderServerlessDispatchService(config, 'enabled', { audience: authority.original.service.uri,
-    eventSubject: options.eventReceipt.identityState.account.uniqueId, schedulerSubject: options.schedulerReceipt.identityState.account.uniqueId });
+    eventSubject: options.eventReceipt.identityState.account.uniqueId, schedulerSubject: options.schedulerReceipt.identityState.account.uniqueId }, saved?.plan?.desired);
   desired.annotations = { ...authority.original.plan.body.annotations, 'urm.upperroom.media/activation': operationId };
   const plan = { schemaVersion: 1, operationId, releaseId, evidenceDigest, buildId: platform.workerBuildId,
     artifactDirectory, bindings, desired, serviceReceiptSHA256: proofDigest(options.serviceReceipt),
@@ -85,7 +85,7 @@ export async function activateCloudRunDispatchService(options) {
     const { service, revision } = observation, original = authority.original.service;
     if (service.uid !== original.uid || service.uri !== original.uri ||
       BigInt(service.generation) <= BigInt(original.generation) || revision.name === original.revision ||
-      !isDeepStrictEqual(service.annotations, desired.annotations)) fail();
+      service.template.timeout !== desired.template.timeout || !isDeepStrictEqual(service.annotations, desired.annotations)) fail();
     return { name: service.name, uid: service.uid, generation: String(service.generation), etag: service.etag,
       revision: revision.name, revisionUid: revision.uid, uri: service.uri, admission: 'enabled' };
   };

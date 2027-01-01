@@ -25,6 +25,8 @@ import {
   isRetryingDomainStep,
   type DomainStepResult,
 } from './domain-projection';
+import { reportLongRefusal } from './repair-refusals';
+import type { RefusedReads } from '../workflows/publishing/repairWait';
 import type { WorkerWitness } from './worker-witness';
 import type { Client } from '@temporalio/client';
 import { ActivityExecutionContext } from './execution';
@@ -35,6 +37,7 @@ import {
   loadValidatedPublishingCriticalRepairCertificate,
   preparePublishingCriticalRepair,
 } from '../../../../functions/src/temporal/publishing/criticalRepair';
+import { pauseAfterRefusedRead } from '../../../../functions/src/temporal/publishing/repairReadRefusal';
 import { createHash } from 'node:crypto';
 import { Context } from '@temporalio/activity';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
@@ -557,6 +560,9 @@ export function createRuntimeActivities(
     regenerateBundle: { id: 'bundle', label: 'Refresh cached content' },
     uploadImageBytes: { id: 'upload', label: 'Upload image' },
     syncSearchDocument: { id: 'search', label: 'Update search' },
+    listSearchDocuments: { id: 'search', label: 'Update search' },
+    listStaleSearchRecords: { id: 'search', label: 'Update search' },
+    reconcileSearchDocuments: { id: 'search', label: 'Update search' },
     executePublishingEntityActivity: { id: 'entity', label: 'Update publishing' },
     executeReviewedPublishingEntityCreate: { id: 'entity', label: 'Finish reviewed publishing setup' },
     executePublishingMaintenancePage: { id: 'entity', label: 'Maintain publishing' },
@@ -754,7 +760,7 @@ export function createRuntimeActivities(
               validateAccountOperation: accountActivities.validateAccountOperation,
             }
           : {}),
-        repairPublishingCritical: async (ref: DurableJobRef, certificateId: string) => {
+        repairPublishingCritical: async (ref: DurableJobRef, certificateId: string, refused?: RefusedReads) => {
           const simulatorStop = await readSandboxListStopHandoff(
             db,
             ref,
@@ -881,6 +887,10 @@ export function createRuntimeActivities(
                     });
                   });
                 },
+              }).catch((error: unknown) => {
+                const paused = pauseAfterRefusedRead(error);
+                reportLongRefusal(ref.jobId, paused.retryAfterMs, refused);
+                return paused;
               })
             );
           });
@@ -1046,6 +1056,12 @@ export function createRuntimeActivities(
       });
 
       return protect({
+        ...select(search, [
+          'listSearchDocuments',
+          'listStaleSearchRecords',
+          'reconcileSearchDocuments',
+          'finishSearchRebuild',
+        ] as const),
         ...(projectId === 'urm-app-staging'
           ? select(search, ['confirmSearchPage', 'finishSearch', 'finishSearchBackfill'] as const)
           : {}),

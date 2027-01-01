@@ -22,7 +22,8 @@ async function prerequisites(plan, identityReceipt, api, platform) {
 }
 export function preparedDispatchServiceIdentity(observation, plan) {
   const { service, revision } = observation;
-  if (!isDeepStrictEqual(service.annotations, plan.body.annotations)) fail();
+  if (!isDeepStrictEqual(service.annotations, plan.body.annotations) ||
+    service.template.timeout !== plan.body.template.timeout) fail();
   return { name: service.name, uid: service.uid, generation: String(service.generation),
     revision: revision.name, revisionUid: revision.uid, admission: 'disabled', uri: service.uri };
 }
@@ -31,7 +32,7 @@ export function preparedDispatchServiceIdentity(observation, plan) {
  */
 export async function prepareCloudRunDispatchService({ platform, role, settings, operationId, releaseId, evidenceDigest,
   identityReceipt, api, save, saved }) {
-  const workload = renderPreparationWorkload(platform, role, settings);
+  const workload = renderPreparationWorkload(platform, role, settings, saved?.plan?.body);
   if (role !== 'dispatch' || workload.type !== 'service' || !/^[a-f0-9-]{36}$/.test(operationId ?? '') ||
     !/^[a-f0-9-]{36}$/.test(releaseId ?? '') || !/^[a-f0-9]{64}$/.test(evidenceDigest ?? '') ||
     typeof api !== 'function' || typeof save !== 'function') fail();

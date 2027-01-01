@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   pinReleaseCheckouts,
+  includeReviewedStagingSearch,
   releaseScript,
   loadReleaseResourceBinding,
   validateBucketProject,
@@ -378,4 +379,13 @@ test('absolute HTTPS deadline destroys a real request whose response headers arr
     }
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('only matching staging search deployments opt into the staging-only guard', () => {
+  const release = { projectId, domains: ['search'], releaseId: 'one' };
+  const control = { releaseId: 'one' };
+  assert.equal(includeReviewedStagingSearch(release, control), true);
+  assert.equal(includeReviewedStagingSearch(release, { releaseId: 'other' }), false);
+  assert.equal(includeReviewedStagingSearch({ ...release, domains: ['media'] }, control), false);
+  assert.equal(includeReviewedStagingSearch({ ...release, projectId: 'urm-app', domains: ['media', 'search'] }, control), false);
 });

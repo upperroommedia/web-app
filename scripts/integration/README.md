@@ -37,3 +37,15 @@ synthetic fixtures; this suite does not prove live provider settings or worker d
 
 A syntax check or expected refusal outside `emulators:exec` is not an integration
 pass. Record the actual serial emulator execution result separately.
+
+# Search sync Firestore integration
+
+`search-sync.firestore.integration.mjs` runs direct search sync, failure rows, sermon
+acknowledgement and the operator rebuild command against a real Firestore emulator, with
+Algolia replaced by an in-process stand-in. From `web-app`, in the same serial slot:
+
+```sh
+./scripts/with-node22.sh pnpm --dir functions exec firebase emulators:exec \
+  --only firestore --config ../firebase.test.json --project demo-search-sync \
+  "node --test --test-concurrency=1 ../scripts/integration/search-sync.firestore.integration.mjs"
+```

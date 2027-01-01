@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { checkProductionSnapshot } from './temporal-production-preflight.mjs';
 import { planServingRevisions, prepare } from '../ops/temporal/request-workers/production.mjs';
@@ -20,7 +20,16 @@ const roles = ['controls', 'email', 'images', 'media', 'orchestration', 'search'
 const base = 'https://run.googleapis.com/v2/';
 const area = 'projects/urm-app/locations/us-central1/services/';
 const detail = (o) => JSON.parse(JSON.stringify(o));
-export function requestInputs(config, platform, peer, report) {
+// The release keeps running the programs of its compatibility commit, however far
+// this checkout has moved on. Compare it with those, so that a pause or a
+// reopening still works after the programs have changed.
+export function releasePrograms(commit, show = (path) => execFileSync('git', ['show', commit + ':' + path], {
+  cwd: new URL('..', import.meta.url), encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'],
+})) {
+  assert.match(commit, /^[a-f0-9]{40}$/);
+  return Object.fromEntries(['service', 'router'].map((k) => [k, show('ops/temporal/request-workers/' + k + '.cjs')]));
+}
+export function requestInputs(config, platform, peer, report, programs = releasePrograms(config.compatibilityCommit)) {
   assert.equal(config.mode, 'initial-cutover');
   assert.equal(config.projectId, 'urm-app');
   assert.equal(config.environment, 'production');
@@ -63,6 +72,7 @@ export function requestInputs(config, platform, peer, report) {
     buildId: platform.workerBuildId,
     versions,
     accounts: identities,
+    programs,
   };
   const plans = prepare(input);
   for (const plan of plans.workers) {
@@ -249,6 +259,23 @@ export async function ensureRequestWorkers({
     await connection.close();
   }
 }
+/** Read-only check of a release whose workers have been replaced since it opened. */
+export async function verifyWorkerFleet({ firestore, config, api, connect = connectProduction, reconcile }) {
+  const { createSuccession } = await import('./temporal-succession.mjs');
+  const { createTransport, operatorIdentityToken } = await import('./temporal-worker-succession.mjs');
+  const connection = await connect(config.projectId + '.qwejt');
+  try {
+    const refuse = async () => assert.fail('This check cannot change workers');
+    return await createSuccession({
+      db: firestore, projectId: config.projectId, releaseId: config.releaseId, api,
+      temporal: { namespace: config.projectId + '.qwejt', service: connection.workflowService },
+      plansFor: refuse, probe: refuse, wake: refuse, holder: randomUUID(),
+      reconcile: reconcile ?? createTransport({ identityToken: operatorIdentityToken }).reconcile,
+    }).verifyFleet();
+  } finally {
+    await connection.close();
+  }
+}
 async function connectProduction(namespace) {
   const { Connection } = require('@temporalio/client');
   const apiKey = execFileSync(
@@ -268,7 +295,7 @@ async function connectProduction(namespace) {
 
 // A live Hosting release is adopted only after the pinned version was published
 // by the controlled Hosting deploy. Keep App Hosting frozen for DNS rollback.
-export async function verifyClassicHosting({ api, config, receipt, request = fetch, requireDomain = false }) {
+export async function verifyClassicHosting({ api, config, receipt, expectedRelease, operationId, request = fetch, requireDomain = false }) {
   assert.equal(config.projectId, 'urm-app');
   assert.equal(receipt.commit, config.uiCommit);
   assert.match(receipt.version, /^sites\/urm-app\/versions\/[a-zA-Z0-9_-]+$/);
@@ -278,7 +305,13 @@ export async function verifyClassicHosting({ api, config, receipt, request = fet
     const live = (await api(hosting + 'sites/urm-app/releases?pageSize=1')).releases[0];
     assert.equal(live.version?.name, receipt.version);
     assert.equal(live.version.status, 'FINALIZED');
-    assert.equal(live.type, 'DEPLOY');
+    // Hosting labels republishing an existing version ROLLBACK. Bind it to
+    // our journaled operation and exact release, including the second read.
+    if (live.type === 'ROLLBACK') {
+      assert.match(operationId ?? '', /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+      assert.equal(live.name, expectedRelease);
+      assert.equal(live.message, 'Controlled release ' + operationId);
+    } else assert.equal(live.type, 'DEPLOY');
     assert.match(live.name, /^sites\/urm-app\/releases\/[a-zA-Z0-9_-]+$/);
     return live.name;
   };
@@ -378,7 +411,7 @@ export async function publishClassic({ api, guard, save, read, operationId, from
     assert.equal(current.version.name, to.version);
     assert.equal(current.message, message);
     try {
-      const verified = await verifyClassicHosting({ api, config, receipt: to, request });
+      const verified = await verifyClassicHosting({ api, config, receipt: to, request, expectedRelease: current.name, operationId });
       assert.equal(verified.uiRollout, current.name);
       return verified;
     } catch (e) {

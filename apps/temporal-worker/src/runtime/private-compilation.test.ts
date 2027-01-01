@@ -8,6 +8,8 @@ import { ACKNOWLEDGED_REPAIR_CANDIDATES } from '../../../../functions/src/tempor
 jest.mock('../../../../functions/src/temporal/publishing/criticalRepairCompilation', () => ({
   compilePublishingCriticalRepairEvidence: jest.fn(),
 }));
+jest.mock('./observability', () => ({ reportWorkerFailure: jest.fn() }));
+import { reportWorkerFailure } from './observability';
 function setup() {
   const ref = { projectId: 'urm-app', jobId: 'job' },
     writes: string[] = [];
@@ -33,6 +35,26 @@ function setup() {
   return { ref, writes, tx, db, store, activities };
 }
 beforeEach(() => jest.clearAllMocks());
+test('a compilation that stopped advancing is reported about once an hour', async () => {
+  const f = setup();
+  jest.mocked(compilePublishingCriticalRepairEvidence).mockResolvedValue({ state: 'pending' } as never);
+  const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    for (const checks of [undefined, 10, 11, 21, 22])
+      await f.activities.compilePublishingCriticalRepairEvidence(f.ref, checks);
+    expect(error.mock.calls.map(([line]) => JSON.parse(line))).toEqual(
+      [10, 22].map((stalledChecks) => ({
+        event: 'publishing_repair_stalled',
+        severity: 'ERROR',
+        jobId: 'job',
+        stalledChecks,
+      }))
+    );
+    expect(reportWorkerFailure).toHaveBeenCalledTimes(2);
+  } finally {
+    error.mockRestore();
+  }
+});
 test('revoked-actor evidence compiler writes only scoped private candidate pages with SDK fencing', async () => {
   const f = setup();
   jest.mocked(compilePublishingCriticalRepairEvidence).mockImplementation(async (ref, deps) => {

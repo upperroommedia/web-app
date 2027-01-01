@@ -5,6 +5,7 @@ import {
   validateVerification,
   validateWrite,
   reduceVerificationPrograms,
+  reduceCanonicalPrograms,
   verifyAcknowledgedProviderObservations,
   readFrozenSubsplashMetadata,
   prepareAcknowledgedProjectionPlan,
@@ -20,6 +21,8 @@ import {
 import { providerMutationFingerprint, type ProviderMutationSession } from './providerMutationGuard';
 import { compileAcknowledgedRepairCandidatePage } from './acknowledgedRepairCandidate';
 import { runCriticalPublishingRepair } from './durableOperationContext';
+import { deletesRowFromList } from './listRowSoftDeletion';
+import { providerPayloadFingerprint } from './providerReceipts';
 
 const fixtures = new WeakMap<object, { tx: Transaction; flush: () => void; writes: Array<() => void> }>();
 const executionScope = 'certificate:original-source/admin:fresh/sdk:current';
@@ -423,6 +426,15 @@ describe('original acknowledgement backed critical projection', () => {
     replay.commit();
     expect(f.writes).toHaveLength(0);
     expect(f.rows.get(manifestPath)?.pageCount).toBe(pageCount);
+  });
+  // The in-memory fixture accepts undefined values, but Firestore does not.
+  test('combining two updates of one document leaves no undefined field for Firestore to reject', () => {
+    const update = (count: number) => ({ path: 'lists/root', expectedFields: {}, patch: { count } });
+    const [updated] = reduceCanonicalPrograms([update(1), update(2)]);
+    expect(updated.write).toMatchObject({ patch: { count: 2 } });
+    expect(Object.values(updated.write)).not.toContain(undefined);
+    const [created] = reduceCanonicalPrograms([{ ...update(1), mode: 'set', expectedExists: false }, update(2)]);
+    expect(created.write).toMatchObject({ mode: 'set', patch: { count: 2 } });
   });
   test('Date and public SDK Timestamp hash identically after Firestore serialization', () => {
     const date = new Date('2026-10-12T10:30:00.123Z');
@@ -1268,6 +1280,79 @@ describe('original acknowledgement backed critical projection', () => {
     expect(f.rows.get('sermons/sermon')?.subsplashId).toBeUndefined();
     expect(f.rows.get(marker)?.state).toBe('cancelled');
     expect(f.rows.get(marker)?.retiredByJobId).toBe(f.ref.jobId);
+  });
+  describe('a deleted list row', () => {
+    const rowId = 'row',
+      listId = 'list',
+      step = `delete-list-row:${rowId}:${providerPayloadFingerprint({ id: rowId, listId })}`,
+      target = {
+        provider: 'subsplash' as const,
+        account: 'app:9XTSHD',
+        resourceType: 'list-row' as const,
+        resourceId: rowId,
+      },
+      absent = { ...target, state: 'absent' as const },
+      softDeletion = { deletedAt: '2026-12-31T04:58:11Z', sourceListId: listId };
+    const setup = async () => {
+      const f = fixture('list-row', rowId);
+      f.request.step = step;
+      f.request.method = 'DELETE' as any;
+      const frozen = await prepareAcknowledgedProjectionPlan(f.tx, f.session, {
+        requests: [f.request],
+        writes: [{ path: 'sermons/sermon', expectedFields: { title: 'Old title' }, patch: { title: 'Removed' } }],
+        verifications: [{ ...target, expectedState: 'absent', expectedProviderFields: {} }],
+      });
+      frozen.commit();
+      f.flush();
+      f.complete();
+      const prepared = await prepareAcknowledgedRepair(f.tx, f.db, f.ref, f.session.id);
+      return { f, commit: (value: any) => commitAcknowledgedRepair(f.tx, f.db, f.ref, prepared.operation, [value]) };
+    };
+    const proofs = (f: Awaited<ReturnType<typeof setup>>['f']) =>
+      [...f.rows].filter(([path]) => path.includes('/absenceProofs/')).map(([, value]) => value);
+    test('finishes on its own deletion date and records that separately from a 404', async () => {
+      const { f, commit } = await setup();
+      await commit({ ...absent, softDeletion });
+      f.flush();
+      expect(f.rows.get('sermons/sermon')?.title).toBe('Removed');
+      expect(proofs(f)).toEqual([
+        {
+          schemaVersion: 1,
+          ...f.ref,
+          sessionId: f.session.id,
+          projectionDigest: expect.any(String),
+          observationScope: executionScope,
+          target,
+          state: 'absent',
+          httpStatus: 200,
+          proof: 'authenticated_fixed_id_get_list_row_deleted_at',
+          ...softDeletion,
+        },
+      ]);
+    });
+    test('finishes on a 404 as before, without this kind of proof', async () => {
+      const { f, commit } = await setup();
+      await commit(absent);
+      f.flush();
+      expect(f.rows.get('sermons/sermon')?.title).toBe('Removed');
+      expect(proofs(f)).toEqual([]);
+    });
+    test.each([
+      ['still present', { ...absent, state: 'present', body: { id: rowId } }],
+      ['deleted from another list', { ...absent, softDeletion: { ...softDeletion, sourceListId: 'other' } }],
+    ])('stops when the row is %s', async (_name, value) => {
+      const { f, commit } = await setup();
+      await expect(commit(value)).rejects.toMatchObject({ code: 'PUBLISHING_CRITICAL_ACK_PROJECTION_REQUIRED' });
+      expect(f.rows.get('sermons/sermon')?.title).toBe('Old title');
+      expect(proofs(f)).toEqual([]);
+    });
+    test('matches the original steps of ordinary and whole-sermon removals only', () => {
+      expect(deletesRowFromList([step], rowId, listId)).toBe(true);
+      expect(deletesRowFromList([`sermon-delete-row:${listId}:${rowId}`], rowId, listId)).toBe(true);
+      expect(deletesRowFromList([step], 'other', listId)).toBe(false);
+      expect(deletesRowFromList([`sermon-delete-row:other:${rowId}`], rowId, listId)).toBe(false);
+      expect(deletesRowFromList(undefined, rowId, listId)).toBe(false);
+    });
   });
   test('a committed original ACK reuses the original program while ignoring fresh canonical projection inputs', async () => {
     const f = fixture();

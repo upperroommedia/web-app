@@ -391,6 +391,8 @@ test.each([
       running: Promise<void>[] = [];
     let jobId: string | undefined, sessionId: string | undefined;
     let frozenBeforeHttp = false;
+    let refusingReads = false;
+    const refusals: number[] = [];
     let mediaAbsent = false,
       trackAbsent = false;
     let remoteMedia: Record<string, unknown> = {
@@ -604,6 +606,15 @@ test.each([
         const url = String(config.url),
           method = String(config.method).toUpperCase();
         sent.push({ method, url });
+        if (refusingReads && method === 'GET') {
+          // Too busy for the first repair read, then again once a write is committed.
+          const current = await sermon.get();
+          const written = current.get('title') === 'Confirmed title';
+          if (!refusals.length || (written && refusals.length === 1)) {
+            refusals.push(written ? current.updateTime!.toMillis() : 0);
+            throw { response: { status: 429, headers: { 'retry-after': '2' } } };
+          }
+        }
         if (action === 'delete') {
           const parsed = new URL(url);
           if (method === 'GET' && parsed.pathname.startsWith('/builder/v1/lists/'))
@@ -638,7 +649,7 @@ test.each([
             return { status: 200, data: { total: rows.length, _embedded: { 'list-rows': rows } } } as any;
           }
           if (method === 'GET' && parsed.pathname === `/builder/v1/list-rows/${rowId}`) {
-            if (!rowPresent) throw { response: { status: 404 } };
+            // Subsplash still returns a deleted row by ID, marked with its deletion date.
             return {
               status: 200,
               data: {
@@ -646,6 +657,7 @@ test.each([
                 app_key: '9XTSHD',
                 type: 'media-item',
                 method: 'static',
+                ...(rowPresent ? {} : { deleted_at: '2026-12-31T04:58:11Z' }),
                 _embedded: { 'source-list': { id: remotePhysicalId }, 'media-item': { id: mediaId } },
               },
             } as any;
@@ -830,6 +842,7 @@ test.each([
           })
         ).rejects.toMatchObject({ code: 'permission-denied' });
         mockDiagnosticStage = 'admin-command';
+        refusingReads = true;
         await capturePrivateBindings(jobId, 'before-admin-command');
         await commandServerDurableJob(reviewerUid, {
           action: 'resolve',
@@ -856,6 +869,9 @@ test.each([
           actorUid: reviewerUid,
         });
         await awaitJob(jobId, (job) => job.state === 'cancelled');
+        // It carried on by itself both times, without repeating the write it had already committed.
+        expect(refusals).toHaveLength(2);
+        expect((await sermon.get()).updateTime!.toMillis()).toBe(refusals[1]);
       } else {
         await awaitJob(jobId, (job) => job.state === 'succeeded');
       }

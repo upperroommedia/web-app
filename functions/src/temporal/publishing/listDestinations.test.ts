@@ -26,7 +26,7 @@ jest.mock('../../locks/withSubsplashLocks', () => ({ withSubsplashLocks: jest.fn
 jest.mock('../../subsplashUtils', () => ({ authenticateSubsplash: async () => 'token' }));
 jest.mock('./mutationResourcePlan', () => ({
   buildPublishingListDestinationPlan: jest.fn(),
-  assertMutationResourcePlanCurrent: jest.fn(async (_plan, rebuild) => rebuild()),
+  assertListDestinationPlanCurrent: jest.fn(async (_plan, rebuild) => rebuild()),
 }));
 
 const ref = { projectId: 'urm-app-staging', jobId: 'job' };
@@ -124,6 +124,7 @@ test('sibling ownership, committed projections and original unknown requests sur
     operation,
     resources: [{ provider: 'subsplash', account: 'app:9XTSHD', resourceType: 'list', resourceId: remoteId }],
     graphFingerprint: 'hash',
+    structureFingerprint: 'hash',
     canonicalPaths: [],
   }));
   jest.mocked(addPublishingListDestination).mockImplementation(async (remoteId) => {
@@ -263,6 +264,54 @@ test('sibling ownership, committed projections and original unknown requests sur
       .sort()
   ).toEqual(['list:remote-c', 'list:remote-d']);
   expect(writes.slice(4).sort()).toEqual(['remote-c', 'remote-d']);
+});
+
+test('a busy list names the task that holds it only when that task needs review', async () => {
+  let state = 'needs_attention';
+  const session = 'b'.repeat(64);
+  const records: Record<string, Record<string, unknown>> = {
+    'lists/a': { subsplashId: 'remote-a' },
+    [`${PROVIDER_MUTATION_SESSIONS}/${session}`]: { 'scope.jobId': 'holder' },
+  };
+  const doc = (path: string): unknown => ({
+    id: path.split('/').pop(),
+    collection: (key: string) => doc(path + '/' + key),
+    doc: (key: string) => doc(path + '/' + key),
+    get: async () => {
+      const data = path === 'durableJobs/holder' ? { state } : records[path];
+      return { exists: Boolean(data), get: (field: string) => data?.[field], data: () => data };
+    },
+  });
+  jest.mocked(withSubsplashLocks).mockImplementation(async (_keys, run) => run());
+  jest.mocked(addPublishingListDestination).mockClear();
+  const run = () =>
+    runDurablePublishingOperation(
+      ref.jobId,
+      () =>
+        publishListDestinations({
+          db: { collection: doc } as unknown as Firestore,
+          ref,
+          intent: { sermonId: 's', destinations: { listIds: ['a'] } } as PrivatePublishingIntent,
+          mediaId: 'media',
+          destinations: [{ listId: 'a', rootId: 'a', remoteId: 'remote-a' }],
+          authorize: async () => {},
+          commitCurrent: async () => {},
+        }),
+      undefined,
+      {
+        purpose: 'desired',
+        beginProviderMutationPlan: async () => {
+          throw new ForeignProviderMutationLockError('PROVIDER_MUTATION_UNRESOLVED', session);
+        },
+      }
+    );
+  const busy = { code: 'PUBLISHING_LIST_RESOURCE_BUSY', mutationSessionId: session };
+  await expect(run()).rejects.toMatchObject({ ...busy, details: { blockingJobId: 'holder' } });
+  state = 'running';
+  const error = await run().catch((failure) => failure);
+  expect(error).toMatchObject(busy);
+  expect(error.details).toBeUndefined();
+  expect(addPublishingListDestination).not.toHaveBeenCalled();
 });
 
 test('discovery hints are single use, scoped, bounded and never bypass a possible continuation', async () => {

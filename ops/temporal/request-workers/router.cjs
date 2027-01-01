@@ -120,13 +120,47 @@ function routedWakeTask(role, uri, routerBuild, account, now, workerBuild) {
   request.task.name = request.task.name.replace(request.parent, parent);
   request.parent = parent;
   if (!workerBuild || workerBuild === routerBuild || role === 'moses') return request;
-  assert(!production && /^[a-f0-9]{40}$/.test(workerBuild));
+  assert(/^[a-f0-9]{40}$/.test(workerBuild));
   const routed = uri.replace('-' + routerBuild.slice(0, 12) + '-', '-' + workerBuild.slice(0, 12) + '-');
   assert.notEqual(routed, uri);
   const target = wakeTask(role, routed, workerBuild, account, now);
   request.task.httpRequest = target.task.httpRequest;
   request.task.name += '-' + workerBuild.slice(0, 12);
   return request;
+}
+// The router keeps the name and queues of the build it was created with. Later
+// builds are pinned in its own revision: one takes new work, the others only
+// finish theirs. An event can never add a build to this list.
+function workerBuilds(env = process.env) {
+  const active = env.REQUEST_ACTIVE_BUILD || env.REQUEST_BUILD;
+  const builds = [active, ...(env.REQUEST_DRAIN_BUILD || '').split(',').filter(Boolean)];
+  // Keep checking the original build until the release controller retires it.
+  const retired = env.REQUEST_ROUTER_BUILD_RETIRED === 'true';
+  if (retired) assert(!builds.includes(env.REQUEST_BUILD));
+  else if (!builds.includes(env.REQUEST_BUILD)) builds.push(env.REQUEST_BUILD);
+  assert(builds.every((id) => /^[a-f0-9]{40}$/.test(id)) && new Set(builds).size === builds.length);
+  return { active, builds };
+}
+// Temporal sends an activity to the current version of its own deployment, but
+// a workflow task only to the version its run is pinned to. Wake that build.
+// An unknown pin wakes every listed build rather than guessing one.
+function observedWakes(work, active, builds, pinned) {
+  const known = builds.includes(pinned);
+  return builds
+    .map((build) => ({
+      build,
+      work: work.filter((role) => (role === 'orchestration' ? !known || build === pinned : build === active)),
+    }))
+    .filter((w) => w.work.length);
+}
+async function pinnedBuild(connection, workflowId) {
+  const { workflowExecutionInfo: info } = await connection.withDeadline(Date.now() + 5000, () =>
+    connection.workflowService.describeWorkflowExecution({
+      namespace: project + '.qwejt',
+      execution: { workflowId },
+    })
+  );
+  return info?.versioningInfo?.deploymentVersion?.buildId;
 }
 async function wake(work, targets, followId, workerBuild = process.env.REQUEST_ACTIVE_BUILD, delivery) {
   if (!work.length) return;
@@ -190,10 +224,10 @@ function pendingRoles(events) {
   }
   return [...new Set(pending.values())];
 }
-// Search uses persistent, signalled workflows shared by many outbox records.
-// Never replay one shared history per indexed document.
+// Document syncs use persistent, signalled workflows shared by many outbox records.
+// Never replay one shared history per indexed document. A rebuild is a single workflow, so it is followed.
 function needsObservation(kind, queue) {
-  return queue === 'urm-orchestration' && !kind.startsWith('search.') && roles(kind, queue).length > 1;
+  return queue === 'urm-orchestration' && kind !== 'search.sync' && roles(kind, queue).length > 1;
 }
 function followTask(id, targets, buildId, account, delivery) {
   assert(typeof id === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(id));
@@ -305,13 +339,19 @@ async function follow(id, targets) {
     const job = await readDoc('durableJobs', id, access);
     if (!job || !observableStates.has(job.state?.stringValue)) return;
     assert(job.projectId.stringValue === project && job.jobId.stringValue === id);
-    if (job.kind.stringValue.startsWith('search.')) return;
+    if (job.kind.stringValue === 'search.sync') return;
     workflowId = job.workflowId.stringValue;
     assert(workflowId && workflowId.length <= 1024);
   }
   const connection = await connect();
   try {
-    await observe(connection, workflowId, (roles) => wake(roles, targets));
+    const { active, builds } = workerBuilds();
+    await observe(connection, workflowId, async (roles) => {
+      if (builds.length === 1) return wake(roles, targets);
+      const pinned = await pinnedBuild(connection, workflowId).catch(() => undefined);
+      const plan = observedWakes(roles, active, builds, pinned);
+      await Promise.all(plan.map((w) => wake(w.work, targets, undefined, w.build)));
+    });
   } finally {
     await connection.close();
   }
@@ -394,11 +434,16 @@ async function watchDispatch(headers, targets) {
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(id)) return;
     const [job, outbox] = await Promise.all(['durableJobs', 'durableJobOutbox'].map((c) => readDoc(c, id, token)));
     const plan = commandWake(fields, job, outbox, match[2]);
-    if (plan)
+    if (plan) {
+      // The signalled run may be pinned to a build that takes no new work.
+      const { active, builds } = workerBuilds();
+      const pinned = plan.work.filter((role) => ['orchestration', 'media'].includes(role));
       await Promise.all([
-        wake(plan.work, targets, plan.followId, undefined, plan.delivery),
+        wake(plan.work, targets, plan.followId, active, plan.delivery),
+        ...builds.filter((id) => id !== active).map((id) => wake(pinned, targets, undefined, id)),
         scheduleCheck(targets, Date.now() + 20000),
       ]);
+    }
     return;
   }
   const due = dispatchDeadline(match[1], fields, Date.now());
@@ -571,7 +616,7 @@ async function continueChecks(targets, hasBacklog) {
     await connection.close();
   }
 }
-async function reconcile(targets, buildId) {
+async function reconcile(targets, buildId, includeMoses) {
   const namespace = project + '.qwejt';
   const connection = await connect();
   const work = [];
@@ -580,7 +625,7 @@ async function reconcile(targets, buildId) {
     const reports = await Promise.allSettled(
       [...Object.keys(targets), 'moses'].map(async (role) => {
         if (role === 'moses') {
-          if (buildId !== process.env.REQUEST_BUILD) return;
+          if (!includeMoses) return;
           // This queue belongs to the release-gated desktop only. Include
           // timers and activity retries even when Firestore emits no event.
           const q = await connection.withDeadline(Date.now() + 6000, () =>
@@ -655,13 +700,8 @@ if (require.main === module || (!require.main && !module.parent)) {
       }
       if (req.method === 'POST' && req.url === '/reconcile') {
         try {
-          const builds = new Set([process.env.REQUEST_BUILD]);
-          for (const id of [process.env.REQUEST_ACTIVE_BUILD, process.env.REQUEST_DRAIN_BUILD]) {
-            if (!id) continue;
-            assert(!production && /^[a-f0-9]{40}$/.test(id));
-            builds.add(id);
-          }
-          const results = await Promise.allSettled([...builds].map((id) => reconcile(targets, id)));
+          const { active, builds } = workerBuilds();
+          const results = await Promise.allSettled(builds.map((id) => reconcile(targets, id, id === active)));
           assert(results.every((r) => r.status === 'fulfilled'));
           await continueChecks(
             targets,
@@ -686,6 +726,8 @@ if (require.main === module || (!require.main && !module.parent)) {
     .listen(Number(process.env.PORT || 8080));
 }
 module.exports = {
+  workerBuilds,
+  observedWakes,
   commandWake,
   dispatchJob,
   dispatchDeadline,

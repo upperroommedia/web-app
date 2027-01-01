@@ -108,15 +108,25 @@ export async function pulseRequestBootstrap(platform, options, ids, token, post 
     return uri + '/bootstrap';
   });
   const bearer = await token();
+  const deadline = Date.now() + 480000;
   const result = await Promise.allSettled(
     urls.map(async (url) => {
-      const response = await post(url, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + bearer },
-        redirect: 'error',
-        signal: AbortSignal.timeout(480000),
-      });
-      if (response.status !== 204) throw fail('BOOTSTRAP_WAKE_FAILED');
+      // An Eventarc wake can briefly own the batch before the release-only
+      // request arrives. Retry just that endpoint, never admission or job creation.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const response = await post(url, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + bearer },
+          redirect: 'error',
+          signal: AbortSignal.timeout(remaining),
+        });
+        if (response.status === 204) return;
+        if (response.status !== 503 || attempt === 2) break;
+        await new Promise(resolve => setTimeout(resolve, 1500 * (attempt + 1)));
+      }
+      throw fail('BOOTSTRAP_WAKE_FAILED');
     })
   );
   if (result.some((r) => r.status === 'rejected')) throw fail('BOOTSTRAP_WAKE_FAILED');

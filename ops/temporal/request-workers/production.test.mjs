@@ -10,7 +10,7 @@ const input = {
   image: 'us-central1-docker.pkg.dev/urm-app/urm-temporal/worker@sha256:' + '1'.repeat(64),
   releaseId: '00000000-0000-4000-a000-000000000001',
   versions: Object.fromEntries(
-    'SUBSPLASH_EMAIL SUBSPLASH_PASSWORD SOUNDCLOUD_CLIENT_ID SOUNDCLOUD_CLIENT_SECRET ADMIN_BASE_URL RUNTIME_ALERT_RECIPIENTS TEMPORAL_SEARCH_CONFIG DEFAULT_FROM SMTP_CONNECTION_URI firestore-send-email-SMTP_PASSWORD TEMPORAL_WORKER_API_KEY TEMPORAL_EMAIL_EGRESS_DESCRIPTOR'
+    'SUBSPLASH_EMAIL SUBSPLASH_PASSWORD SOUNDCLOUD_CLIENT_ID SOUNDCLOUD_CLIENT_SECRET ADMIN_BASE_URL RUNTIME_ALERT_RECIPIENTS TEMPORAL_SEARCH_CONFIG DEFAULT_FROM SMTP_CONNECTION_URI firestore-send-email-SMTP_PASSWORD TEMPORAL_WORKER_API_KEY TEMPORAL_EMAIL_EGRESS_DESCRIPTOR FUNCTIONS_SENTRY_DSN'
       .split(' ')
       .map((k) => [k, '1'])
   ),
@@ -77,6 +77,34 @@ test('only provider roles mount pinned production credentials', () => {
     assert.throws(() => prepare({ ...input, versions: { ...input.versions, [name]: undefined } }));
 });
 
+test('every new build reports failures, and a release made before that keeps its exact plan', () => {
+  const { FUNCTIONS_SENTRY_DSN: pinned, ...before } = input.versions;
+  const current = prepare({ ...input, versions: { ...before, FUNCTIONS_SENTRY_DSN: '7' } });
+  const of = (body) => body.template.containers[0].env.filter((e) => e.name === 'TEMPORAL_SENTRY_DSN');
+  assert.equal(current.workers.length, 6);
+  for (const { body } of current.workers)
+    assert.deepEqual(of(body), [
+      { name: 'TEMPORAL_SENTRY_DSN', valueSource: { secretKeyRef: { secret: 'FUNCTIONS_SENTRY_DSN', version: '7' } } },
+    ]);
+  // Its account cannot read the secret.
+  assert.deepEqual(of(current.dispatcher.body), []);
+  for (const version of [undefined, 'latest', 7])
+    assert.throws(
+      () => prepare({ ...input, versions: { ...before, FUNCTIONS_SENTRY_DSN: version } }),
+      /FUNCTIONS_SENTRY_DSN/
+    );
+  const service = current.workers[0].body.template.containers[0].args[1];
+  const earlier = prepare({ ...input, versions: before, programs: { service } });
+  const without = structuredClone(current.workers);
+  for (const { body } of without) {
+    const [c] = body.template.containers;
+    c.env = c.env.filter((e) => e.name !== 'TEMPORAL_SENTRY_DSN');
+  }
+  assert.equal(JSON.stringify(earlier.workers), JSON.stringify(without));
+  // A release that had the secret is described with it.
+  assert.equal(prepare({ ...input, programs: { service } }).workers.flatMap((w) => of(w.body)).length, 6);
+});
+
 test('production deadlines use the bound dispatcher, only live collections and isolated queues', () => {
   const req = createRequire(import.meta.url);
   const old = process.env.REQUEST_PROJECT;
@@ -91,6 +119,10 @@ test('production deadlines use the bound dispatcher, only live collections and i
       workers.map((x) => [x.body.labels['urm-role'], 'https://' + x.id + '-example-uc.a.run.app'])
     );
     const routes = router(urls);
+    for (const trigger of [routes.trigger, routes.uploadTrigger, ...routes.dispatchTriggers]) {
+      assert.ok(trigger.name.startsWith('projects/urm-app/locations/nam5/triggers/'));
+      assert.equal(trigger.destination.cloudRun.region, 'us-central1');
+    }
     const job = dispatcher.body.template.containers[0].env.find(
       (x) => x.name === 'TEMPORAL_DISPATCH_RECONCILE_JOB'
     ).value;

@@ -11,10 +11,12 @@ import {
   workflowInfo,
 } from '@temporalio/workflow';
 import type { DurableJobRef, PublishingEvidenceRef } from '@upperroom/contracts/temporal';
+const STALLED_CHECKS = 10;
 export const publishingEvidenceAvailable = defineSignal<[PublishingEvidenceRef]>('publishingEvidenceAvailable');
 const compilation = proxyActivities<{
   compilePublishingCriticalRepairEvidence(
-    ref: DurableJobRef
+    ref: DurableJobRef,
+    stalledChecks?: number
   ): Promise<{ state: 'ready' | 'pending' | 'unavailable'; progressed?: true }>;
 }>({
   taskQueue: 'urm-controls',
@@ -52,27 +54,38 @@ export async function awaitPublishingReview(
   let previous: string | undefined;
   let quietHours = 1;
   let pages = 0;
+  let stalled = 0;
+  // Checks that keep failing or never advance are reported by the next check, and slow down.
+  const isStalled = () => stalled >= STALLED_CHECKS && patched('publishing-review-stalled-v1');
+  const waitAfterStall = async (evidence: number) => {
+    stalled++;
+    if (isStalled()) await condition(() => options.resumed() || options.evidenceVersion() > evidence, '5 minutes');
+    else await sleep('30 seconds');
+  };
   while (!options.resumed()) {
     if (pages >= 100 || workflowInfo().continueAsNewSuggested || workflowInfo().targetWorkerDeploymentVersionChanged)
       return options.rotate();
     const evidence = options.evidenceVersion();
     let result: { state: 'ready' | 'pending' | 'unavailable'; progressed?: true };
     try {
-      result = await compilation.compilePublishingCriticalRepairEvidence(ref);
+      result = await (isStalled()
+        ? compilation.compilePublishingCriticalRepairEvidence(ref, stalled)
+        : compilation.compilePublishingCriticalRepairEvidence(ref));
     } catch (error) {
       if (isCancellation(error)) throw error;
       const cause = (error as { cause?: { type?: string; nonRetryable?: boolean } })?.cause;
-      if (
-        cause?.type !== 'PERMISSION_CHANGED' ||
-        cause.nonRetryable !== true ||
-        !patched('publishing-review-authority-backoff-v1')
-      ) {
-        await sleep('30 seconds');
+      const settled =
+        cause?.nonRetryable === true &&
+        ((cause.type === 'PERMISSION_CHANGED' && patched('publishing-review-authority-backoff-v1')) ||
+          (cause.type === 'OPERATION_INVALID' && patched('publishing-review-invalid-v1')));
+      if (!settled) {
+        await waitAfterStall(evidence);
         pages++;
         continue;
       }
-      // Redelivering the same frozen proof cannot restore authority. Wait for
-      // evidence or explicit resume, retaining the normal missed-signal timer.
+      // Redelivering the same frozen proof cannot restore authority, and refused
+      // data cannot become valid. Wait for evidence or explicit resume, retaining
+      // the normal missed-signal timer.
       // Never retry the mutation or convert this refusal into an approval.
       result = { state: 'unavailable' };
     }
@@ -85,9 +98,11 @@ export async function awaitPublishingReview(
       // next control activity yields to the queue without delaying review for
       // every compiler phase. Failures retain the backoff above; the page bound
       // and continuation preserve finite history.
-      if (result.progressed !== true) await sleep('30 seconds');
+      if (result.progressed !== true) await waitAfterStall(evidence);
+      else stalled = 0;
       continue;
     }
+    stalled = 0;
     // Durable source signals provide the normal wake-up. A sparse fallback repairs
     // a missed historical notification without continuously polling unknown RPCs.
     const changed = () => options.resumed() || options.evidenceVersion() > evidence;

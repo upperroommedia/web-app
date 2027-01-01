@@ -8,6 +8,7 @@ import type { DurableJob, DurableJobRef } from '@upperroom/contracts/temporal';
 import type { createDurableJobStore } from '@upperroom/orchestration/job-store';
 import { ACKNOWLEDGED_REPAIR_CANDIDATES } from '../../../../functions/src/temporal/publishing/acknowledgedRepairCandidate';
 import { compilePublishingCriticalRepairEvidence } from '../../../../functions/src/temporal/publishing/criticalRepairCompilation';
+import { reportWorkerFailure } from './observability';
 import { preparePublishingCriticalRepair } from '../../../../functions/src/temporal/publishing/criticalRepair';
 type Store = Pick<ReturnType<typeof createDurableJobStore>, 'assertCurrentInTransaction' | 'loadJob' | 'project'>;
 const deny = (): never => {
@@ -49,9 +50,17 @@ export function createCriticalRepairCompilationActivities(
 ) {
   return {
     async compilePublishingCriticalRepairEvidence(
-      ref: DurableJobRef
+      ref: DurableJobRef,
+      stalledChecks?: number
     ): Promise<{ state: 'ready' | 'pending' | 'unavailable'; code?: string; progressed?: true }> {
       if (ref.projectId !== projectId) deny();
+      // Checks are five minutes apart once stalled, so this reports about once an hour.
+      if (stalledChecks !== undefined && stalledChecks % 12 === 10) {
+        console.error(
+          JSON.stringify({ event: 'publishing_repair_stalled', severity: 'ERROR', jobId: ref.jobId, stalledChecks })
+        );
+        reportWorkerFailure('PUBLISHING_REPAIR_STALLED');
+      }
       let result;
       try {
         result = await compilePublishingCriticalRepairEvidence(ref, {

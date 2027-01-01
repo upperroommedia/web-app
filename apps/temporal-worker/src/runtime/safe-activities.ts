@@ -1,5 +1,7 @@
 import { Context } from '@temporalio/activity';
 import { ApplicationFailure, CancelledFailure } from '@temporalio/common';
+import { reportWorkerFailure } from './observability';
+import { describeError, isInvalidWriteError } from '../../../../functions/src/temporal/publishing/operationErrors';
 /** SDK shutdown/time-out reasons carry retry semantics, but never provider details. */
 export function safeCancellation(signal: AbortSignal): CancelledFailure {
   const reason = (signal.reason as { message?: unknown } | undefined)?.message;
@@ -8,6 +10,17 @@ export function safeCancellation(signal: AbortSignal): CancelledFailure {
       ? reason
       : 'Operation cancelled'
   );
+}
+/** The sanitized failure hides its cause, so leave one findable line. */
+export function logActivityFailure(
+  activity: string,
+  attempt: number | undefined,
+  { type }: ApplicationFailure,
+  error: unknown
+): void {
+  console.warn(JSON.stringify({ event: 'temporal_activity_failed', activity, attempt, type, ...describeError(error) }));
+  // This is always a defect in our code, never a provider or network problem.
+  if (type === 'OPERATION_INVALID') reportWorkerFailure(type);
 }
 export interface ActivityFailureProjection {
   name: string;
@@ -91,6 +104,8 @@ export function safeActivities<T extends object>(
                     'PUBLISHING_METADATA_DESTINATIONS_CHANGED',
                   ].includes(String(code))
                 ? ApplicationFailure.nonRetryable('Operation is no longer eligible', String(code))
+                : isInvalidWriteError(error)
+                ? ApplicationFailure.nonRetryable('Operation can never succeed as written', 'OPERATION_INVALID')
                 : ApplicationFailure.retryable('Operation is temporarily unavailable', 'ACTIVITY_UNAVAILABLE');
             const policy = context.info?.retryPolicy;
             const automaticRetry = Boolean(
@@ -99,6 +114,7 @@ export function safeActivities<T extends object>(
                 !(policy.nonRetryableErrorTypes ?? []).includes(failure.type!) &&
                 (!policy.maximumAttempts || context.info.attempt < policy.maximumAttempts)
             );
+            if (!automaticRetry) logActivityFailure(name, context.info?.attempt, failure, error);
             // Failure projection is best effort: a Firestore outage must not replace or
             // conceal the original safe Activity failure and its real retry policy.
             try {

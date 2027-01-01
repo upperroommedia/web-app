@@ -38,7 +38,7 @@ function checkBinding(b) {
   if (project === 'urm-app') assert.equal(b.runnerServiceAccount, identities[b.role].email);
   assert(b.runnerServiceAccount.endsWith('@' + project + '.iam.gserviceaccount.com'));
 }
-function worker(plan, releaseId, enabled = false) {
+function worker(plan, releaseId, enabled = false, source = program('service')) {
   const b = plan.binding;
   checkBinding(b);
   const project = b.projectId,
@@ -65,20 +65,22 @@ function worker(plan, releaseId, enabled = false) {
   assert(!c.env.some((e) => /^(REQUEST_|K_|CLOUD_RUN_|GOOGLE_APPLICATION_CREDENTIALS)/.test(e.name)));
   delete c.startupProbe;
   c.command = ['node'];
-  c.args = ['-e', program('service')];
+  c.args = ['-e', source];
   c.env.push({ name: 'REQUEST_RELEASE_ID', value: releaseId }, { name: 'REQUEST_ENABLED', value: String(enabled) });
   Object.assign(c.resources, { cpuIdle: true, startupCpuBoost: true });
   const body = envelope(production ? 'production-request-worker' : 'staging-request-worker', template);
   body.labels['urm-role'] = b.role;
   return { id: 'urm-http-' + b.role + '-' + b.buildId.slice(0, 12), body };
 }
-function router(plans, dispatch, targets) {
+function router(plans, dispatch, targets, source = program('router')) {
   const plan = plans.find((p) => p.binding.role === 'orchestration');
   const b = plan.binding;
   checkBinding(b);
   const project = b.projectId,
     production = project === 'urm-app';
   const parent = location(project);
+  // Firestore events originate in the database location, independently of Cloud Run.
+  const eventParent = production ? 'projects/urm-app/locations/nam5' : parent;
   if (production) {
     assert.equal(dispatch.runnerServiceAccount, identities.router.email);
     assert.equal(dispatch.eventServiceAccount, identities.event.email);
@@ -108,7 +110,7 @@ function router(plans, dispatch, targets) {
         {
           image: b.image,
           command: ['node'],
-          args: ['-e', program('router')],
+          args: ['-e', source],
           env: [
             { name: 'REQUEST_PROJECT', value: project },
             ...(production ? [{ name: 'REQUEST_ENABLED', value: 'false' }] : []),
@@ -129,7 +131,7 @@ function router(plans, dispatch, targets) {
     id,
     body,
     trigger: {
-      name: parent + '/triggers/urm-http-outbox-' + suffix,
+      name: eventParent + '/triggers/urm-http-outbox-' + suffix,
       eventFilters: [
         { attribute: 'document', value: 'durableJobOutbox/*', operator: 'match-path-pattern' },
         { attribute: 'database', value: '(default)' },
@@ -148,7 +150,7 @@ function router(plans, dispatch, targets) {
           : { review: 'temporalSandboxListCommitReviewRequests', settlement: 'temporalSandboxListPartialStopPending' }),
       }).map(([key, collection]) => {
         const watch = structuredClone(this.trigger);
-        watch.name = parent + '/triggers/urm-due-' + key + '-' + suffix;
+        watch.name = eventParent + '/triggers/urm-due-' + key + '-' + suffix;
         watch.eventFilters.find((f) => f.attribute === 'document').value = collection + '/*';
         watch.eventFilters.find((f) => f.attribute === 'type').value = 'google.cloud.firestore.document.v1.written';
         watch.destination.cloudRun.path = '/dispatch-watch';
@@ -157,7 +159,7 @@ function router(plans, dispatch, targets) {
     },
     get uploadTrigger() {
       const upload = structuredClone(this.trigger);
-      upload.name = parent + '/triggers/urm-http-source-' + suffix;
+      upload.name = eventParent + '/triggers/urm-http-source-' + suffix;
       upload.eventFilters.find((f) => f.attribute === 'document').value = 'durableUploadSessions/*';
       return upload;
     },

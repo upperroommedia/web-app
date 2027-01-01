@@ -167,6 +167,17 @@ describe('physical list create replay', () => {
     expect(state.get('sermons/s/sermonLists/l')).toEqual(uploaded);
   });
 
+  it('leaves the published count alone when a draft joins a list on Subsplash', async () => {
+    const { state } = await run({
+      'lists/l': { id: 'l', subsplashId: 'remote-list', count: 180 },
+      'lists/l/listItems/s': {},
+      'lists/l/listItems/older': {},
+      'sermons/s': {},
+    });
+    expect(state.get('lists/l')?.count).toBe(180);
+    expect(state.has('sermons/s/sermonLists/l')).toBe(true);
+  });
+
   it.each(['row', 'sermon'])('delayed create cannot mirror after %s deletion', async (deleted) => {
     const initial: Record<string, Record<string, unknown>> = { 'lists/l': { id: 'l' } };
     if (deleted !== 'row') initial['lists/l/listItems/s'] = {};
