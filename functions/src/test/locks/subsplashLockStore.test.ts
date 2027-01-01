@@ -183,7 +183,11 @@ describe('subsplash lock store', () => {
         const result = await release;
         if (run % 2) expect(result).toContain('ownership mismatch');
         expect((await other.ref(path).get()).val()).toMatchObject({ ownerToken: 'new' });
-        expect(await lockStore.isSubsplashLockActive(lockKey)).toBe(true);
+        // A third job here is refused even while this process still sees the old value. Do not ask
+        // isSubsplashLockActive: it is only a hint, and may answer from that cached value.
+        await expect(
+          lockStore.acquireWithWait(lockKey, { ownerToken: 'rival', waitTimeoutMs: 0 })
+        ).rejects.toMatchObject({ code: 'aborted' });
         seen.off();
       }
     } finally {
