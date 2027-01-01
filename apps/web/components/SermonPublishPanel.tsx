@@ -25,6 +25,7 @@ import StatusChip, {
 } from './PublishDestinationChip';
 import { publicationStatus, publishingJob } from '../utils/sermonActivity';
 import PlainJobStatus from './jobs/PlainJobStatus';
+import ViewInApp from './ViewInApp';
 import { seriesConverter } from '../types/Series';
 import type { SermonList } from '../types/SermonList';
 import type { PublishDestinationState } from '../utils/sermonPublishingUi';
@@ -53,12 +54,14 @@ interface SermonPublishPanelProps {
   onRequestAddToSeries?: () => void;
   initialAdvancedOpen?: boolean;
   showActivityHistory?: boolean;
+  showViewInApp?: boolean;
 }
 
 function SermonPublishPanel({
   sermon,
   initialAdvancedOpen = false,
   showActivityHistory = true,
+  showViewInApp = true,
   onRequestAddToSeries: _onRequestAddToSeries,
 }: SermonPublishPanelProps) {
   const { user } = useAuth();
@@ -407,6 +410,19 @@ function SermonPublishPanel({
           Checking the accepted request’s current status…
         </Typography>
       ) : null}
+
+      {showViewInApp && (
+        <ViewInApp
+          sermon={sermon}
+          seriesPublished={seriesPublished}
+          lists={{
+            published: items.filter((list) => list.uploadStatus?.status === uploadStatus.UPLOADED).length,
+            total: items.length,
+          }}
+          unconfirmed={uncertainLists}
+          checking={listsLoading || stale || Boolean(jobsError || listsError)}
+        />
+      )}
 
       <Stack spacing={1.25}>
         <Box sx={{ borderLeft: 1, borderColor: 'divider', pl: 1.25 }}>

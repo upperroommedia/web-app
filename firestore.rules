@@ -218,6 +218,13 @@ service cloud.firestore {
         && !('automaticPublication' in request.resource.data);
     }
 
+    // App links, for people who can read the sermon. Readers ignore a record that names another Subsplash item.
+    match /sermonLinks/{sermonId} {
+      allow get: if isAdmin()
+        || (canUpload() && get(/databases/$(database)/documents/sermons/$(sermonId)).data.uploaderId == request.auth.uid);
+      allow write: if false;
+    }
+
     // Native operator execution evidence is private, including from browser admins.
     match /temporalMediaStartupCapacity/{document=**} {
       allow read, write: if false;

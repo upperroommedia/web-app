@@ -119,6 +119,24 @@ Use `--series-id=<firestoreSeriesId>` to scope either mode to one series. Apply
 mode re-reads remote title, membership, positions, and subtitles while holding
 the same Subsplash locks as live publishing mutations.
 
+### Save "View in app" links
+
+Sermons published before `sermonLinks` existed have no "View in app" button until this
+one-time backfill runs. Run it after the publishing worker that saves links is live; anything
+an older worker publishes is picked up by running it again.
+
+It writes only `sermonLinks` records, only with `--apply urm-app`, and only while Temporal
+owns publishing. Reads use the credentials above and Application Default Credentials; a new
+Subsplash sign-in stays in the script's memory. Subsplash's library is listed at one page a
+second (about 95 pages). If Subsplash refuses a request, the run stops before writing.
+
+```bash
+SUBSPLASH_EMAIL="$BACKFILL_EMAIL" SUBSPLASH_PASSWORD="$BACKFILL_PASSWORD" \
+  pnpm run backfill:sermon-links --out /tmp/sermon-links
+SUBSPLASH_EMAIL="$BACKFILL_EMAIL" SUBSPLASH_PASSWORD="$BACKFILL_PASSWORD" \
+  pnpm run backfill:sermon-links --out /tmp/sermon-links --apply urm-app
+```
+
 ## 8. Extension-to-function-kit migration
 
 Follow [Firebase's user migration guide](https://firebase.google.com/docs/extensions/users/migrate). The CLI migration was attempted before creating local kits. Algolia and Invertase do not supply a linked kit for the installed extensions, and the official email kit's published 0.0.1 package had an empty entrypoint. Licensed local replacements are registered in `firebase.json`; their READMEs document upstream provenance and migration-specific behavior.

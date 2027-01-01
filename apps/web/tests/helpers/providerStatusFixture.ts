@@ -3,7 +3,7 @@ import type { Page } from '@playwright/test';
 /** Media-only CI fixture. Publishing-status authority is tested separately with the real handler. */
 export async function installMediaProviderStatusFixture(
   page: Page,
-  mode: 'blocked' | 'sandbox' = 'blocked'
+  mode: 'blocked' | 'sandbox' | 'live' = 'blocked'
 ): Promise<void> {
   if (process.env.URM_MEDIA_BROWSER_STATUS_FIXTURE === undefined) return;
   if (
@@ -42,7 +42,9 @@ export async function installMediaProviderStatusFixture(
         headers,
         json: {
           result:
-            mode === 'sandbox'
+            mode === 'live'
+              ? { mode: 'live', ready: true, catalogReady: false, scenarioSelectionAllowed: false }
+              : mode === 'sandbox'
               ? {
                   mode: 'sandbox',
                   ready: true,
