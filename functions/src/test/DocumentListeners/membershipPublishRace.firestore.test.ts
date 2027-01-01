@@ -156,7 +156,8 @@ const enabled =
       await Promise.all([f.settle(session.id), f.listener()]);
       expect(await f.state()).toEqual(published);
     }
-  }, 60000);
+    // Eight contended rounds take about 30 s, and twice that on a slow machine.
+  }, 180000);
 
   it.each(['cleared', 'deleted'])('removes the placement and its index entry together once %s', async (kind) => {
     const f = await fixture();

@@ -99,6 +99,8 @@ jest.mock('../../../../packages/orchestration/src/provider-usage', () => ({
     async (_tx, _db, input) => () => mockEvents.push(`index-settle-${input.resource.provider}`)
   ),
 }));
+// These cases are about tags. Without a per-list format, lists go through addToListDomain above.
+jest.mock('./listDestinationAuthority', () => ({ chooseListDestinationFormat: jest.fn() }));
 jest.mock('./providerReadiness', () => ({ isSubsplashMediaPlayable: jest.fn(async () => true) }));
 jest.mock('./settlePublishingDeletionReceipts', () => ({ settlePublishingDeletionReceipts: jest.fn() }));
 jest.mock('./cancellation', () => ({}));

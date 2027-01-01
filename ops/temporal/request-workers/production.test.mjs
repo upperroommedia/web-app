@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { prepare, planServingRevisions } from './production.mjs';
+import { followNewestKey, prepare, planServingRevisions } from './production.mjs';
 const accounts = createRequire(import.meta.url)('./production-identities.json');
 const input = {
   accounts,
@@ -37,6 +37,18 @@ test('production candidates cannot wake, cross projects or reserve instances', (
   assert.throws(() => prepare({ ...input, accounts: { ...accounts, media: accounts.email } }));
   assert.throws(() => prepare({ ...input, versions: { ...input.versions, TEMPORAL_WORKER_API_KEY: 'latest' } }));
 });
+test('the audio limits fit its scratch disk', () => {
+  const { workers } = prepare(input);
+  const { volumes, containers } = workers.find((x) => x.body.labels['urm-role'] === 'media').body.template;
+  const GiB = 2 ** 30;
+  const limit = (name) => Number(containers[0].env.find((v) => v.name === 'TEMPORAL_MEDIA_' + name).value);
+  assert.equal(volumes.find((v) => v.name === 'scratch').emptyDir.sizeLimit, '10Gi');
+  assert(limit('WORKSPACE_MAX_BYTES') >= limit('MAX_SOURCE_BYTES') + 2 * limit('MAX_OUTPUT_BYTES'));
+  // Leaves room for what the file system keeps for itself.
+  assert(limit('WORKSPACE_MAX_BYTES') + limit('DISK_HEADROOM_BYTES') <= 9 * GiB);
+  // functions/src/temporal/sourceSessions.ts refuses uploads above the same size.
+  assert.equal(limit('MAX_SOURCE_BYTES'), 3 * GiB);
+});
 test('prepared dispatcher cannot poll or dispatch and has no provider secrets', () => {
   const {
     dispatcher: { body, id },
@@ -60,6 +72,16 @@ test('prepared dispatcher cannot poll or dispatch and has no provider secrets', 
   assert(c.resources.cpuIdle);
 });
 
+test('every service follows the newest Temporal key, and no other secret', () => {
+  const { workers, dispatcher, router } = prepare(input);
+  const urls = Object.fromEntries(
+    workers.map(({ id, body }) => [body.labels['urm-role'], 'https://' + id + '-yshbijirxq-uc.a.run.app'])
+  );
+  for (const { body } of [...workers, dispatcher, router(urls)])
+    for (const { secret } of body.template.volumes.filter((v) => v.secret))
+      assert.equal(secret.items[0].version, secret.secret === 'TEMPORAL_WORKER_API_KEY' ? 'latest' : '1');
+  assert.throws(() => followNewestKey({ volumes: [] }), /no single Temporal key/);
+});
 test('only provider roles mount pinned production credentials', () => {
   const { workers, dispatcher } = prepare(input);
   const shared = ['SUBSPLASH_EMAIL', 'SUBSPLASH_PASSWORD'];
@@ -99,6 +121,7 @@ test('every new build reports failures, and a release made before that keeps its
   for (const { body } of without) {
     const [c] = body.template.containers;
     c.env = c.env.filter((e) => e.name !== 'TEMPORAL_SENTRY_DSN');
+    body.template.volumes.find((v) => v.name === 'temporal-api').secret.items[0].version = '1';
   }
   assert.equal(JSON.stringify(earlier.workers), JSON.stringify(without));
   // A release that had the secret is described with it.

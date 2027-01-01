@@ -10,7 +10,7 @@ jest.mock('../context/provider/ProviderEnvironmentContext', () => ({
 }));
 const link = jest.fn();
 jest.mock('../hooks/useSermonLink', () => ({ __esModule: true, default: () => link() }));
-import ViewInApp from '../components/ViewInApp';
+import ViewInApp, { viewInAppAddress } from '../components/ViewInApp';
 
 const href = 'https://subspla.sh/t3cm6f5';
 const live = { status: { mode: 'live', ready: true }, loading: false, error: false };
@@ -63,6 +63,27 @@ describe('View in app', () => {
     expect(link).toMatch(/rel="[^"]*noopener/);
     expect(link).toContain('aria-label="View in app: The Fig Tree"');
     expect(html).toContain('View in app');
+  });
+
+  // The iPhone address was checked by hand: it opens this sermon in the app.
+  const inApp = 'sap/eyJoYW5kbGVyIjoibmF0aXZlU2hlbGwiLCJtb2R1bGVDb21tYW5kIjp7InJvdXRlIjoiL21lZGlhL2QvdDNjbTZmNSJ9fQ==';
+  it.each([
+    ['iPhone', 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)', `sap9xtshd://${inApp}`],
+    [
+      'Android',
+      'Mozilla/5.0 (Linux; Android 16; Pixel 9)',
+      `intent://${inApp}#Intent;scheme=sap9xtshd;S.browser_fallback_url=https%3A%2F%2Fsubspla.sh%2Ft3cm6f5;end`,
+    ],
+  ])('opens the app itself on %s, without leaving an empty tab', (_name, userAgent, address) => {
+    const agent = jest.spyOn(navigator, 'userAgent', 'get').mockReturnValue(userAgent);
+    try {
+      const link = render(published()).match(/<a\b[^>]*>/)![0];
+      expect(link).toContain(`href="${address}"`);
+      expect(link).not.toContain('target');
+    } finally {
+      agent.mockRestore();
+    }
+    expect(viewInAppAddress(href, 'Mozilla/5.0 (Macintosh)')).toBe(href);
   });
 
   it('is hidden while the sermon has no matching link', () => {

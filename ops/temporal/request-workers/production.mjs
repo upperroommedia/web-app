@@ -41,6 +41,17 @@ export const reporting = { TEMPORAL_SENTRY_DSN: 'FUNCTIONS_SENTRY_DSN' };
 // `programs` describes an earlier release with the programs of its own commit.
 // Without it, plans use the programs of this checkout. Only an earlier release may
 // lack the reporting secret, because it was made before its workers reported failures.
+/** The Temporal key expires and is replaced automatically, so every service reads the
+ * newest version. Cloud Run fetches it when the file is opened; nothing is deployed.
+ * Every other secret stays at the exact version that a release was checked with. */
+export function followNewestKey(template) {
+  const mounted = (template.volumes ?? []).filter(
+    (v) => v.secret?.secret?.split('/').at(-1) === 'TEMPORAL_WORKER_API_KEY'
+  );
+  assert(mounted.length === 1 && mounted[0].secret.items.length === 1, 'The service has no single Temporal key');
+  mounted[0].secret.items[0].version = 'latest';
+  return template;
+}
 /** Events that arrive during a batch can share the next one, so the dispatcher takes
  * several requests and has time for two batches. */
 export const dispatcherLimits = { timeout: '60s', maxInstanceRequestConcurrency: 8 };
@@ -85,10 +96,12 @@ export function prepare({ image, buildId, releaseId, versions, accounts, program
       TMPDIR: '/tmp',
       ...(media
         ? {
-            TEMPORAL_MEDIA_MAX_SOURCE_BYTES: String(20 * 2 ** 30),
-            TEMPORAL_MEDIA_MAX_OUTPUT_BYTES: String(20 * 2 ** 30),
-            TEMPORAL_MEDIA_WORKSPACE_MAX_BYTES: String(64 * 2 ** 30),
-            TEMPORAL_MEDIA_DISK_HEADROOM_BYTES: String(16 * 2 ** 30),
+            // The largest upload by January 2027 was 240 MB. These fit the 10 GiB scratch disk below, which lets
+            // the old and new services run side by side during a release. Uploads are refused above the source limit.
+            TEMPORAL_MEDIA_MAX_SOURCE_BYTES: String(3 * 2 ** 30),
+            TEMPORAL_MEDIA_MAX_OUTPUT_BYTES: String(2 * 2 ** 30),
+            TEMPORAL_MEDIA_WORKSPACE_MAX_BYTES: String(7 * 2 ** 30),
+            TEMPORAL_MEDIA_DISK_HEADROOM_BYTES: String(2 ** 30),
           }
         : {}),
       ...(email
@@ -108,9 +121,11 @@ export function prepare({ image, buildId, releaseId, versions, accounts, program
     mount('temporal-api', 'TEMPORAL_WORKER_API_KEY', '/run/temporal-cloud', 'api-key');
     if (email) mount('email-egress', 'TEMPORAL_EMAIL_EGRESS_DESCRIPTOR', '/run/email', 'egress.json');
     if (media) {
-      volumes.push({ name: 'scratch', emptyDir: { medium: 'DISK', sizeLimit: '100Gi' } });
+      volumes.push({ name: 'scratch', emptyDir: { medium: 'DISK', sizeLimit: '10Gi' } });
       volumeMounts.push({ name: 'scratch', mountPath: '/tmp' });
     }
+    // An earlier release keeps the exact plan that it was verified with.
+    if (!programs.service) followNewestKey({ volumes });
     const container = {
       image,
       name: 'worker',

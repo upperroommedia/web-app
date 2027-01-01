@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { prepare } from '../ops/temporal/request-workers/production.mjs';
+import { followNewestKey, prepare } from '../ops/temporal/request-workers/production.mjs';
 import { releasePrograms } from './temporal-request-activation.mjs';
 import { verifyRequestWorkers } from './temporal-release-request-services.mjs';
 import { boundedService, checkSecretAccess, commands, createTransport, parseArguments, plansFromRunning, requireSameAccount, routerAccountOf, validateConfig } from './temporal-worker-succession.mjs';
@@ -84,7 +84,7 @@ test('a staging plan changes only the build of the service that is running', asy
     assert.equal(env.TEMPORAL_BUILD_ID, B);
     assert.equal(env.REQUEST_ENABLED, 'false');
     assert.equal(body.template.serviceAccount, before.serviceAccount);
-    assert.deepEqual(body.template.volumes, before.volumes);
+    assert.deepEqual(body.template.volumes, followNewestKey(before).volumes);
     assert.deepEqual(body.template.containers[0].resources, before.containers[0].resources);
     assert.equal(body.template.containers[0].env.length, before.containers[0].env.length);
   }
@@ -112,7 +112,7 @@ test('secrets that the new workers cannot read are found before anything starts,
   const access = (change = {}) => {
     const api = async (url, method) => {
       calls.push([url, method]);
-      const [, secret, version] = /^https:..secretmanager.googleapis.com.v1.projects.urm-app.secrets.([\w-]+)(?:.versions.(\d+)|:getIamPolicy)$/.exec(url);
+      const [, secret, version] = /^https:..secretmanager.googleapis.com.v1.projects.urm-app.secrets.([\w-]+)(?:.versions.(\d+|latest)|:getIamPolicy)$/.exec(url);
       const changed = secret === 'FUNCTIONS_SENTRY_DSN' ? change : {};
       if (!version) return { bindings: changed.bindings ?? [{ role: accessor, members: everyone }] };
       if (changed.state === 404) throw Object.assign(new Error('404'), { status: 404 });

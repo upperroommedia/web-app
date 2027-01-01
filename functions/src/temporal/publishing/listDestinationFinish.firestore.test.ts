@@ -71,10 +71,10 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
   const fence = async () => {};
   const aborted = () => Object.assign(new Error('contention'), { code: 10 });
 
-  async function fixture() {
+  async function fixture(listCount = 2) {
     const nonce = randomUUID();
     const ref = { projectId, jobId: 'finish-' + nonce };
-    const listIds = ['a-' + nonce, 'b-' + nonce];
+    const listIds = ['a-' + nonce, 'b-' + nonce].slice(0, listCount);
     const mediaId = 'media-' + nonce;
     const batch = db.batch();
     for (const id of listIds) batch.set(db.doc('lists/' + id), { id, name: 'List', subsplashId: 'remote-' + id });
@@ -245,6 +245,14 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
   test('a crash before any request can publish normally', async () => {
     const f = await fixture();
     await expect(f.attempt('before any request')).rejects.toThrow('process died');
+    await f.attempt();
+    await f.expectPublished();
+    expect(f.sends).toEqual(['remove-oldest', 'add-new']);
+  });
+
+  test('a publish to one list finishes after its last commit fails', async () => {
+    const f = await fixture(1);
+    await expect(f.attempt('last commit fails')).rejects.toMatchObject({ code: 10 });
     await f.attempt();
     await f.expectPublished();
     expect(f.sends).toEqual(['remove-oldest', 'add-new']);
