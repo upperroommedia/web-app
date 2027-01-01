@@ -182,9 +182,11 @@ test('each path reaches exactly the parts that use it', (t) => {
     ['packages/contracts/src/a.ts', ['workers', ...allFunctions, 'web']],
     ['pnpm-lock.yaml', ['workers', ...allFunctions, 'web']],
     ['apps/temporal-worker/src/a.ts', ['workers']],
-    ['functions-media/src/temporal/a.ts', ['workers', 'functions-media']],
+    ['functions-media/src/temporal/a.ts', ['workers', ...allFunctions]],
+    ['functions-media/src/a.ts', ['functions-media']],
     ['apps/process-audio/src/a.ts', ['workers']],
-    ['function-kits/firestore-send-email/src/a.ts', ['workers', 'kits']],
+    ['function-kits/firestore-send-email/src/a.ts', ['workers', ...allFunctions, 'kits']],
+    ['function-kits/firestore-send-email/config-firestore-send-email/.env', ['kits']],
     ['function-kits/image-processing-api/source/a.ts', ['kits']],
     ['function-kits/firestore-algolia-search/config-users-index/.env.urm-app-staging', ['search']],
     ['function-kits/firestore-algolia-search/config-users-index/.env.urm-app', []],
@@ -205,14 +207,37 @@ test('each path reaches exactly the parts that use it', (t) => {
   assert.deepEqual(plan.filter((p) => p.action !== 'none').map((p) => p.id), ['search']);
 });
 
-test('every file that the worker compiles counts as a worker change', () => {
-  const listed = execFileSync(process.execPath, [join(root, 'node_modules/typescript/bin/tsc'), '-p', 'apps/temporal-worker/tsconfig.json', '--listFilesOnly'], { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20 });
-  const files = listed.split('\n').filter((f) => f.startsWith(root) && !/\/(node_modules|lib|dist)\//.test(f)).map((f) => f.slice(root.length).replace(/^\//, ''));
-  // Without these the list would be too short to prove anything.
-  for (const start of ['apps/temporal-worker/src/', 'functions/src/temporal/', 'functions-media/src/temporal/', 'packages/'])
-    assert(files.some((f) => f.startsWith(start)), start);
-  const { paths } = parts.find((p) => p.id === 'workers');
-  assert.deepEqual(files.filter((f) => !paths.some((p) => p.test(f))), []);
+test('every source file that a part is built from counts as a change to it', (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'sources-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  // The Functions projects also compile the tests of every codebase, so start from what is deployed.
+  const from = (folder, ...entries) => {
+    const config = join(scratch, folder.replaceAll('/', '-') + '.json');
+    writeFileSync(config, JSON.stringify({ extends: join(root, folder, 'tsconfig.json'), files: entries.map((e) => join(root, folder, e)), include: [] }));
+    return config;
+  };
+  const project = (folder) => join(root, folder, 'tsconfig.json');
+  const builds = [
+    // A part, its project, and files that it reaches only through other source.
+    ['workers', project('apps/temporal-worker'), 'apps/temporal-worker/src/', 'functions/src/temporal/', 'functions-media/src/temporal/', 'packages/'],
+    ['functions-core', from('functions-core', 'src/index.ts', 'src/handlers.ts'), 'functions-media/src/temporal/', 'function-kits/firestore-send-email/src/', 'packages/'],
+    ['functions-media', from('functions-media', 'src/index.ts'), 'functions-media/src/temporal/', 'functions/src/', 'packages/'],
+    ['functions-image', from('functions-image', 'src/index.ts'), 'functions-media/src/temporal/', 'functions/src/', 'packages/'],
+    ['functions-integrations', from('functions-integrations', 'src/index.ts'), 'functions/src/', 'packages/'],
+    ['kits', project('function-kits/firestore-send-email'), 'function-kits/firestore-send-email/src/'],
+    ['kits', project('function-kits/image-processing-api/source'), 'function-kits/image-processing-api/source/src/'],
+    ['search', project('function-kits/firestore-algolia-search'), 'function-kits/firestore-algolia-search/src/'],
+    ['web', project('apps/web'), 'apps/web/main.tsx', 'packages/shared/', 'packages/contracts/'],
+  ];
+  assert.deepEqual(new Set(builds.map(([id]) => id)), new Set(parts.map((p) => p.id).filter((id) => !['firestore', 'database', 'storage'].includes(id))));
+  for (const [id, config, ...reached] of builds) {
+    const listed = execFileSync(process.execPath, [join(root, 'node_modules/typescript/bin/tsc'), '-p', config, '--listFilesOnly'], { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20 });
+    const files = listed.split('\n').filter((f) => f.startsWith(root) && !/\/(node_modules|lib|dist)\//.test(f)).map((f) => f.slice(root.length).replace(/^\//, ''));
+    // Without these the list would be too short to prove anything.
+    for (const start of reached) assert(files.some((f) => f.startsWith(start)), `${id}: ${start}`);
+    const { paths } = parts.find((p) => p.id === id);
+    assert.deepEqual(files.filter((f) => !paths.some((p) => p.test(f))), [], id);
+  }
 });
 
 test('a missing or unknown environment stops everything', () => {

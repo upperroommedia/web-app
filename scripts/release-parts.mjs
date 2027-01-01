@@ -41,7 +41,9 @@ const backendTooling =
 const workspace = /^(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig\.json|turbo\.json)$|^patches\//;
 const packages = /^packages\/(contracts|shared|orchestration)\//;
 const functionSource = /^(functions\/(src\/|package\.json$|tsconfig)|apps\/web\/(firebase|shared|types)\/)/;
-const codebase = (name) => [new RegExp('^functions-' + name + '/'), functionSource, packages, workspace, backendTooling];
+// The shared source in functions/src imports these two, so every codebase contains them.
+const bridged = [/^functions-media\/src\/temporal\//, /^function-kits\/firestore-send-email\/src\//];
+const codebase = (name) => [new RegExp('^functions-' + name + '/'), functionSource, ...bridged, packages, workspace, backendTooling];
 
 /** In the order they are deployed. Rules and indexes only add what new code needs, so they go
  * first. The browser goes last, because it calls everything else. */
