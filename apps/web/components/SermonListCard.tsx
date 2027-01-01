@@ -896,10 +896,7 @@ const SermonListCard: FunctionComponent<Props> = ({
             bgcolor: sermonImage?.averageColorHex || 'action.hover',
           }}
         >
-          <SermonCover
-            previewId={sermonImage?.cardPreview ? sermonImage.id : undefined}
-            src={sermonImage?.downloadLink || '/URM_icon.png'}
-          />
+          <SermonCover image={sermonImage} size={imageSize} src={sermonImage?.downloadLink || '/URM_icon.png'} />
         </Box>
 
         {/* Content Area */}

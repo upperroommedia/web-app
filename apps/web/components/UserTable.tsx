@@ -234,7 +234,6 @@ const UserTable = (props: {
       alt=""
       width={40}
       height={40}
-      unoptimized={!user.photoURL || /^https:\/\/lh[0-9]+\.googleusercontent\.com\//.test(user.photoURL)}
       style={{ borderRadius: '50%', objectFit: 'cover', flexShrink: 0 }}
     />
   );

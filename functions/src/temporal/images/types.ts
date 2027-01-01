@@ -11,6 +11,8 @@ export interface ImageIntent {
   name: string;
   type: 'square' | 'wide' | 'banner';
   remoteId?: string;
+  /** Every date this image has public copies under. The worker cannot list them itself. */
+  variantStamps?: number[];
 }
 
 export function normalizeImageIntent(

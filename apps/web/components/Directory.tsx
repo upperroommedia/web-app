@@ -14,6 +14,7 @@ import ArrowUpward from '@mui/icons-material/ArrowUpward';
 import SearchIcon from '@mui/icons-material/Search';
 import { Order } from '../context/types';
 import Image from './Image';
+import type { ImageType } from '../types/Image';
 
 // Leave room for the permanent navigation drawer as well as the table.
 export const useCompactDirectory = (wide = false) =>
@@ -150,7 +151,7 @@ export function DirectoryRows({
   );
 }
 
-type Artwork = { type: string; downloadLink: string; name?: string };
+type Artwork = Pick<ImageType, 'id' | 'type' | 'downloadLink' | 'dateAddedMillis' | 'cardPreview'>;
 export function DirectoryRow({
   title,
   subtitle,
@@ -188,7 +189,7 @@ export function DirectoryRow({
           }}
         >
           {cover ? (
-            <Image src={cover.downloadLink} width={44} height={44} alt="" objectFit="cover" />
+            <Image src={cover.downloadLink} image={cover} width={44} height={44} alt="" objectFit="cover" />
           ) : (
             title?.trim()[0]?.toUpperCase()
           )}
@@ -262,6 +263,7 @@ export function DirectoryRow({
             <Image
               key={image.type}
               src={image.downloadLink}
+              image={image}
               alt={image.type}
               width={80}
               height={48}

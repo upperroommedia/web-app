@@ -228,7 +228,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
               position: 'relative',
             }}
           >
-            <Image unoptimized src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
+            <Image src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
           </Avatar>
           <Box>
             <Typography
@@ -519,7 +519,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
                   position: 'relative',
                 }}
               >
-                <Image unoptimized src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
+                <Image src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
               </Avatar>
               <Typography
                 variant="h6"
