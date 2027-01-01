@@ -694,7 +694,7 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
         intent.action === 'publish' &&
         !removeIds.length &&
         !removals?.soundcloud &&
-        addIds.length > 1 &&
+        addIds.length > 0 &&
         !membershipMutationScope.getStore()
       ) {
         const destinations = await runDurableTransaction(db(), (tx) =>
