@@ -7,6 +7,9 @@ import type { Sermon } from '@upperroom/shared/types/SermonTypes';
 import { durableEntityKey } from '../../../packages/orchestration/src/job-store';
 import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
 
+/** Matches the audio service's source limit (`TEMPORAL_MEDIA_MAX_SOURCE_BYTES`), so nobody uploads a file it refuses. */
+const MAX_SOURCE_BYTES = 3 * 1024 * 1024 * 1024;
+
 export interface UploadSourcePlan {
   sermon: Sermon;
   payload: Record<string, unknown>;
@@ -260,11 +263,11 @@ export function normalizeUploadSource(
       typeof source!.size !== 'number' ||
       !Number.isSafeInteger(source!.size) ||
       source!.size <= 0 ||
-      source!.size > 20 * 1024 * 1024 * 1024 ||
       typeof source!.lastModified !== 'number' ||
       !Number.isFinite(source!.lastModified)
     )
       invalid('Invalid source file.');
+    if ((source!.size as number) > MAX_SOURCE_BYTES) invalid('This file is larger than 3 GB. Choose a smaller file.');
     if (
       !fingerprint ||
       fingerprint.algorithm !== 'sha256-chunks-v1' ||
