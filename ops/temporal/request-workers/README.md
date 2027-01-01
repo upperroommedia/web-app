@@ -192,6 +192,9 @@ continues as new. The router therefore watches every build that is not retired,
 and wakes the one that a run is pinned to. Two older builds may drain at the
 same time. The next succession is refused until one of them is retired. The first
 record of an environment also takes in every build that its router already watches.
+Such a build may run another image in one role. Its record then names the image of
+each role. It can finish its work and be retired, but work cannot return to it
+(`BUILD_HAS_MIXED_IMAGES`).
 
 ### Before you start
 
@@ -205,7 +208,14 @@ record of an environment also takes in every build that its router already watch
    as the role accounts, invoke the role services, read
    `TEMPORAL_OPERATOR_API_KEY`, and write the control documents. The key needs
    write access to the namespace.
-4. Write the configuration. It holds no secret values.
+4. The router and the dispatcher must send 100% of their traffic to `LATEST`, and
+   not to a named revision. Every command checks this first and otherwise stops
+   with `TRAFFIC_PINNED`, because a new revision would get no requests. Set it with
+   `gcloud run services update-traffic <service> --project=<project> --region=us-central1 --to-latest`.
+   If `latestReadyRevision` is not the one that serves now, this also deploys it.
+   When traffic is pinned in the middle of an operation, set it back and repeat the
+   same command. Nothing else is needed, also after routes have moved.
+5. Write the configuration. It holds no secret values.
 
 ```json
 {

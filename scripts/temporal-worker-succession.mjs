@@ -203,6 +203,7 @@ async function main() {
       case 'check': {
         const fleet = await succession.readFleet();
         const seen = fleet ?? (await succession.observeFleet(config.anchors));
+        await succession.requireTraffic(seen.anchors ?? config.anchors);
         const running = [seen.activeBuild, ...seen.draining];
         show({ running, target: to, contracts: contracts(running, await firstBuild()) });
         break;
