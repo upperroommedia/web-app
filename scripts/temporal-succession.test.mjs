@@ -100,6 +100,11 @@ async function deployed(world) {
   assert.equal(dispatcher.TEMPORAL_BUILD_ID, B);
   assert.equal(dispatcher.image, imageOf(B));
   assert.equal(dispatcher.TEMPORAL_DISPATCH_SERVICE_BUILD, A);
+  // Both anchors started with a fixed version of the Temporal key and now follow it.
+  const anchors = [...world.services].filter(([id]) => /^urm-(http-router|dispatch)-/.test(id));
+  assert.equal(anchors.length, 2);
+  for (const [, service] of anchors)
+    assert.equal(service.template.volumes.find((v) => v.name === 'temporal-api').secret.items[0].version, 'latest');
   const fleet = await world.fleet();
   assert.equal(fleet.activeBuild, B);
   assert.deepEqual(fleet.draining, [A]);

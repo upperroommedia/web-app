@@ -17,7 +17,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { handoffRequestWorkerRoutes, verifyRequestWorkers } from './temporal-release-request-services.mjs';
 import { verifyServingTemplate } from './temporal-request-activation.mjs';
-import { dispatcherLimits } from '../ops/temporal/request-workers/production.mjs';
+import { dispatcherLimits, followNewestKey } from '../ops/temporal/request-workers/production.mjs';
 
 export const roles = ['controls', 'email', 'images', 'media', 'orchestration', 'search'];
 export const FLEET = '_control/requestWorkerFleet';
@@ -533,7 +533,7 @@ export function createSuccession({
       // an earlier step having installed it.
       c.image = image;
       c.args = ['-e', routerProgram];
-      return template;
+      return followNewestKey(template);
     }, undoes);
   }
   /** The only proof that waiting work will be found: the router's own check, on
@@ -565,7 +565,7 @@ export function createSuccession({
       c.image = image;
       const own = build === fleet.anchors.dispatcher;
       setEnv(c, { TEMPORAL_BUILD_ID: build, TEMPORAL_DISPATCH_SERVICE_BUILD: own ? undefined : fleet.anchors.dispatcher });
-      return template;
+      return followNewestKey(template);
     });
   }
 
