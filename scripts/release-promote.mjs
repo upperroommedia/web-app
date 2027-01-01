@@ -18,13 +18,14 @@ const TASK = 'release-record';
 const ACTIONS_BOT = 41898282;
 const VALIDATION = 'temporal-application-validation.yml';
 /** Identifies what a deployment left live, whatever the order of the parts. */
-export function stateDigest(live, functions = {}) {
+export function stateDigest(live, functions = {}, unsettled = {}) {
   const sorted = (map) => Object.entries(map).sort(([a], [b]) => (a < b ? -1 : 1));
-  const state = [parts.map((p) => live[p.id] ?? null), sorted(functions).map(([codebase, members]) => [codebase, sorted(members)])];
+  const state = [parts.map((p) => [live[p.id] ?? null, unsettled[p.id] ?? []]), sorted(functions).map(([codebase, members]) => [codebase, sorted(members)])];
   return createHash('sha256').update(JSON.stringify(state)).digest('hex');
 }
 /** The name of the job that writes a record. Only the run itself decides its job names. */
-export const recordJob = (environment, commit, live, functions) => `Record ${environment} at ${commit} (${stateDigest(live, functions)})`;
+export const recordJob = (environment, commit, live, functions, unsettled) =>
+  `Record ${environment} at ${commit} (${stateDigest(live, functions, unsettled)})`;
 
 // Commit subjects and file names are written by other people. Show them as plain text.
 const plain = (text) =>
@@ -36,7 +37,7 @@ export function planTable(plan) {
   return [
     '| Part | Live now | Action | Why |',
     '| --- | --- | --- | --- |',
-    ...plan.map((p) => `| ${p.name} | ${short(p.live)} | ${actions[p.action]} | ${plain(p.reason)}${p.backwards ? ', going back' : ''} |`),
+    ...plan.map((p) => `| ${p.name} | ${p.commits ? p.commits.map(short).join(' or ') : short(p.live)} | ${actions[p.action]} | ${plain(p.reason)}${p.backwards ? ', going back' : ''} |`),
     '',
   ].join('\n');
 }
@@ -62,7 +63,10 @@ const recordsOf = async (api, environment) =>
     const payload = typeof d.payload === 'string' ? JSON.parse(d.payload || '{}') : d.payload ?? {};
     const commit = COMMIT.test(payload.commit ?? '') ? payload.commit : null;
     const live = Object.fromEntries(Object.entries(payload.live ?? {}).map(([id, c]) => [id, { commit: c }]));
-    return { commit, run: String(payload.run ?? ''), live: liveCommits(live), functions: recordedFunctions(payload.functions), creator: d.creator?.id, by: d.creator?.login, at: d.created_at };
+    const unsettled = Object.fromEntries(
+      parts.map((p) => [p.id, payload.unsettled?.[p.id]]).filter(([, commits]) => Array.isArray(commits) && commits.length && commits.every((c) => COMMIT.test(c)))
+    );
+    return { commit, run: String(payload.run ?? ''), live: liveCommits(live), unsettled, functions: recordedFunctions(payload.functions), creator: d.creator?.id, by: d.creator?.login, at: d.created_at };
   });
 
 /** Why this staging record does not allow a promotion, or undefined. Anyone with push access can
@@ -83,7 +87,7 @@ export async function stagingRefusal({ record, api, repo }) {
   // For a run of a tag, GitHub reports the name of the tag as the branch.
   if (!repo.onMain(run.head_sha)) return 'its staging workflow did not run from main';
   const { jobs } = await api(`actions/runs/${record.run}/jobs?filter=all&per_page=100`);
-  const written = jobs.some((j) => j.name.split(' / ').at(-1) === recordJob('staging', commit, record.live, record.functions) && j.conclusion === 'success');
+  const written = jobs.some((j) => j.name.split(' / ').at(-1) === recordJob('staging', commit, record.live, record.functions, record.unsettled) && j.conclusion === 'success');
   if (!written) return 'the staging workflow did not finish it, or did not write this record';
   const { workflow_runs: runs } = await api(`actions/workflows/${VALIDATION}/runs?head_sha=${commit}&branch=main&event=push&per_page=20`);
   if (!runs.some((r) => r.head_sha === commit && r.conclusion === 'success')) return 'validation has not passed on main';
@@ -119,7 +123,9 @@ export async function promote({ requested = '', allowRollback = false, api, repo
   // For display only. The deployment job compares this with production itself after the approval.
   const [last] = await recordsOf(api, releaseEnvironment('production'));
   if (!last?.commit) throw new Error('Production has no release record. Write the first one as described in docs/RELEASES.md.');
-  const live = Object.fromEntries(parts.map((p) => [p.id, { commit: last.live[p.id] }]));
+  const live = Object.fromEntries(
+    parts.map(({ id }) => [id, last.unsettled[id] ? { commit: null, problem: 'a deployment stopped halfway', commits: last.unsettled[id] } : { commit: last.live[id] }])
+  );
   const decide = (record) => {
     const { plan, refusals } = planRelease({ target: record.commit, live, staging: record.live, repo, attempted: last.commit, allowRollback });
     for (const p of deploymentOrder(plan).filter((q) => part(q.id).codebases)) {
@@ -129,11 +135,11 @@ export async function promote({ requested = '', allowRollback = false, api, repo
     return { plan, refusals };
   };
   const { commit, staging, skipped, plan, refusals } = await choose({ requested, api, repo, decide });
-  const known = [...new Set(plan.map((p) => p.live).filter((c) => c && repo.available(c)))];
+  const known = [...new Set(plan.flatMap((p) => p.commits ?? p.live).filter((c) => c && repo.available(c)))];
   const oldest = known.find((c) => known.every((other) => repo.isAncestor(c, other))) ?? known[0];
   const functions = Object.fromEntries(plan.filter((p) => p.functions).map((p) => [p.id, { added: p.functions.added, removed: p.functions.removed, retried: p.functions.retried }]));
   return {
-    commit, skipped, plan, refusals, expected: { commit: last.commit, live: last.live, staging, functions },
+    commit, skipped, plan, refusals, expected: { commit: last.commit, live: last.live, unsettled: last.unsettled, staging, functions },
     changes: plan.some((p) => p.action === 'deploy'),
     commits: oldest ? repo.commits(oldest, commit) : [],
     removed: oldest ? repo.commits(commit, oldest) : [],
@@ -172,14 +178,14 @@ export function summary(r) {
 }
 
 /** Kept as a GitHub deployment on the exact commit, where it outlives logs and artifacts. */
-export async function writeRecord({ environment, commit, live, functions, run, succeeded, api }) {
+export async function writeRecord({ environment, commit, live, functions, unsettled = {}, run, succeeded, api }) {
   if (!functions || !COMMIT.test(commit) || parts.some((p) => live[p.id] !== null && !COMMIT.test(live[p.id] ?? '')))
     throw new Error('The deployment did not report what is live');
   const deployment = await api('deployments', {
     ref: commit, task: TASK, environment: environment.githubEnvironment, auto_merge: false, required_contexts: [],
     production_environment: environment.name === 'production',
     description: succeeded ? 'Live state after a release' : 'Live state after a release that stopped',
-    payload: { commit, run, live, functions },
+    payload: { commit, run, live, functions, unsettled },
   });
   await api(`deployments/${deployment.id}/statuses`, {
     state: succeeded ? 'success' : 'failure', auto_inactive: false,

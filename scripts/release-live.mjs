@@ -80,19 +80,24 @@ export function google({ project, token = accessToken(), request = fetch }) {
   };
 }
 
-const problem = (text, commit = null) => ({ commit, problem: text });
+/** `commits` are all versions that the part can be running, when that much is certain. */
+const problem = (text, commit = null, commits) => ({ commit, problem: text, ...(commits?.length && commits.every((c) => COMMIT.test(c ?? '')) ? { commits } : {}) });
 
 /** One commit for a set of codebases, or the reason there is none. */
 export function functionsCommit(functions, codebases) {
   const commits = new Set();
+  let failed;
   for (const codebase of codebases) {
     const members = functions.filter((f) => f.labels?.['firebase-functions-codebase'] === codebase);
     if (!members.length) return problem(`no live function belongs to ${codebase}`);
-    const unsettled = members.find((f) => f.state !== 'ACTIVE');
+    // A failed function serves nothing. Any other state can still end in either version.
+    const unsettled = members.find((f) => !['ACTIVE', 'FAILED'].includes(f.state));
     if (unsettled) return problem(`${unsettled.name.split('/').at(-1)} is ${unsettled.state}`);
+    failed ??= members.find((f) => f.state === 'FAILED');
     for (const f of members) commits.add(f.serviceConfig?.environmentVariables?.TEMPORAL_RELEASE_COMMIT);
   }
-  if (commits.size > 1) return problem('its functions run different commits, so a deployment stopped halfway');
+  if (failed) return problem(`${failed.name.split('/').at(-1)} is FAILED`, null, [...commits]);
+  if (commits.size > 1) return problem('its functions run different commits, so a deployment stopped halfway', null, [...commits]);
   const [commit] = commits;
   return COMMIT.test(commit ?? '') ? { commit } : problem('its functions carry no commit');
 }
@@ -130,9 +135,13 @@ export function workersCommit({ project, control, state, fleet, router }) {
   return routed ? { commit: routed } : problem('the worker router does not name its build');
 }
 
+/** Every version that rules can have after the deployments that a record describes. Empty when a
+ * version before them is not known. */
+export const possible = ({ commit, pending, previous } = {}) => (pending && !previous ? [] : [...new Set([...(previous?.split(',') ?? []), pending, commit].filter(Boolean))]);
+
 export function recordedCommit(record) {
   if (!record) return problem('no live commit is recorded');
-  if (record.pending) return problem(`a deployment of ${record.pending.slice(0, 8)} did not finish`);
+  if (record.pending) return problem(`a deployment of ${record.pending.slice(0, 8)} did not finish`, null, possible(record));
   return COMMIT.test(record.commit ?? '') ? { commit: record.commit } : problem('no live commit is recorded');
 }
 

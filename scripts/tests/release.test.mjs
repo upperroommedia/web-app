@@ -612,6 +612,40 @@ test('a production release stops at the first failure and can continue or go bac
   assert.deepEqual([again.done, again.failure], [['functions-media', 'web'], undefined]);
 });
 
+test('a production release that stopped halfway can continue while workers are left out', async (t) => {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  f.merge('newer workers', 'apps/temporal-worker/src/a.ts');
+  const b = f.merge('functions, rules and web', 'functions-core/a.ts', 'firestore.rules', 'apps/web/a.tsx');
+  const staged = flat(b, { workers: a });
+  const halfway = { commit: null, problem: 'a deployment stopped halfway', commits: [a, b] };
+  const either = [a, b].sort();
+  for (const id of ['functions-core', 'firestore']) {
+    const env = running(production, everywhere(a, { firestore: { commit: b }, [id]: halfway }));
+    // The plan is made from the record, and the deployment from production itself.
+    const last = { commit: b, live: flat(a, { firestore: b, [id]: null }), unsettled: { [id]: either } };
+    last.live[id] = null;
+    const plan = await promote({ api: gate(f, { staging: [{ commit: b, live: staged }], production: last }), repo: f.repo });
+    assert.deepEqual(plan.refusals, []);
+    assert.match(summary(plan), new RegExp(`\\| ${either[0].slice(0, 8)} or ${either[1].slice(0, 8)} \\|`));
+    const again = await env.deploy(f, b, { expected: plan.expected });
+    assert.equal(again.failure, undefined);
+    assert(again.done.includes(id) && again.done.includes('web'));
+    // Production moved on since the record: another version joined.
+    env.live[id] = { ...halfway, commits: [a] };
+    await assert.rejects(env.deploy(f, b, { expected: plan.expected }), /changed after this plan/);
+  }
+  // A merge between any of the versions and the new one still counts.
+  const both = f.merge('both', 'functions-core/a.ts', 'apps/temporal-worker/src/a.ts');
+  const mixed = { live: [a, { 'functions-core': { ...halfway, commits: [a, both] }, web: { commit: both }, firestore: { commit: both } }], staging: { workers: a } };
+  assert.match(release(f, both, mixed).refusals.join(), /Functions: core: "both" .* also changed Temporal workers/);
+  // Going back from any of them needs permission.
+  assert.match(release(f, a, { live: [a, { 'functions-core': halfway }] }).refusals.join(), /Functions: core.*Allow a rollback/);
+  // Commits that cannot be read, or an unknown version, prove nothing.
+  for (const commits of [undefined, [a, 'f'.repeat(40)]])
+    assert.match(release(f, b, { live: [a, { 'functions-core': { ...halfway, commits } }], staging: { workers: a } }).refusals.join(), /cannot be shown to be independent/);
+});
+
 test('production deploys nothing when it changed after the plan, or without a plan', async (t) => {
   const f = fixture(t);
   const a = f.merge('a', 'x');
@@ -639,7 +673,12 @@ test('live commits come from the running services', () => {
   const a = 'a'.repeat(40), b = 'b'.repeat(40);
   const fn = (codebase, commit, state = 'ACTIVE') => ({ name: 'p/f-' + codebase, state, labels: { 'firebase-functions-codebase': codebase }, serviceConfig: { environmentVariables: { TEMPORAL_RELEASE_COMMIT: commit } } });
   assert.deepEqual(functionsCommit([fn('core', a), fn('core', a), fn('media', b)], ['core']), { commit: a });
-  assert.match(functionsCommit([fn('core', a), fn('core', b)], ['core']).problem, /stopped halfway/);
+  const halfway = functionsCommit([fn('core', a), fn('core', b)], ['core']);
+  assert.match(halfway.problem, /stopped halfway/);
+  assert.deepEqual([halfway.commit, halfway.commits], [null, [a, b]]);
+  // A failed function serves nothing. One that is still changing can end in either version.
+  assert.deepEqual(functionsCommit([fn('core', a), fn('core', b, 'FAILED')], ['core']).commits, [a, b]);
+  for (const other of [fn('core', b, 'DEPLOYING'), fn('core', undefined)]) assert.equal(functionsCommit([fn('core', a), other], ['core']).commits, undefined);
   assert.match(functionsCommit([fn('core', a, 'DEPLOYING')], ['core']).problem, /DEPLOYING/);
   assert.match(functionsCommit([], ['core']).problem, /no live function/);
 
@@ -705,13 +744,21 @@ test('the approved plan is decided again before anything is deployed', async (t)
 
 test('rules are marked before they change, so half a deployment is never taken for a whole one', async () => {
   const saved = {};
-  const api = { setField: async (path, id, value) => { saved[id] = value; } };
+  const api = { document: async () => saved, setField: async (path, id, value) => { saved[id] = value; } };
   const commit = 'c'.repeat(40);
   assert.equal(await record({ id: 'storage', commit, api, run: () => 1 }), 1);
   assert.match(recordedCommit(saved.storage).problem, /did not finish/);
   assert.equal(await record({ id: 'storage', commit, api, run: () => 0 }), 0);
   assert.deepEqual(recordedCommit(saved.storage), { commit });
   assert.match(recordedCommit(undefined).problem, /no live commit/);
+  // While it is unfinished, every version that can still be live is known. Without a first one, none is.
+  const next = ['d'.repeat(40), 'e'.repeat(40)];
+  for (const commit of next) await record({ id: 'storage', commit, api, run: () => 1 });
+  assert.deepEqual([recordedCommit(saved.storage).commit, recordedCommit(saved.storage).commits], [null, [commit, ...next]]);
+  await record({ id: 'storage', commit: next[1], api, run: () => 0 });
+  assert.deepEqual(recordedCommit(saved.storage), { commit: next[1] });
+  for (const commit of next) await record({ id: 'firestore', commit, api, run: () => 1 });
+  assert.equal(recordedCommit(saved.firestore).commits, undefined);
 });
 
 test('Google requests use the project, follow pages and delete only what was inspected', async () => {
@@ -765,13 +812,13 @@ test('staging removes a failed run\'s lock only when nothing can still be runnin
 /** One function in every codebase, as a release record lists them. */
 const listed = (changes = {}) => ({ ...Object.fromEntries(parts.flatMap((p) => p.codebases ?? []).map((c) => [c, { [c + '-one']: false }])), ...changes });
 function gate(f, { staging: records, production: last, validated = () => true, run = {}, jobs }) {
-  const payload = (r, i, creator) => ({ id: i, creator: { id: creator, login: 'x' }, created_at: 'now', payload: { commit: r.commit, run: String(100 + i), live: r.live, functions: r.functions ?? listed() } });
+  const payload = (r, i, creator) => ({ id: i, creator: { id: creator, login: 'x' }, created_at: 'now', payload: { commit: r.commit, run: String(100 + i), live: r.live, functions: r.functions ?? listed(), unsettled: r.unsettled ?? {} } });
   return async (path) => {
     if (path.startsWith('deployments?') && path.includes('environment=staging')) return records.map((r, i) => payload(r, i, r.creator ?? 41898282));
     if (path.startsWith('deployments?')) return last ? [payload(last, 9, 1)] : [];
     if (path.includes('/workflows/')) { const sha = path.match(/head_sha=(\w+)/)[1]; return { workflow_runs: [{ head_sha: sha, conclusion: validated(sha) ? 'success' : 'failure' }] }; }
     const record = records[Number(path.match(/runs\/(\d+)/)[1]) - 100];
-    if (path.includes('/jobs')) return { jobs: jobs ?? [{ name: 'Staging / ' + recordJob('staging', record.commit, record.signed ?? record.live, record.signedFunctions ?? record.functions ?? listed()), conclusion: 'success' }] };
+    if (path.includes('/jobs')) return { jobs: jobs ?? [{ name: 'Staging / ' + recordJob('staging', record.commit, record.signed ?? record.live, record.signedFunctions ?? record.functions ?? listed(), record.signedUnsettled ?? record.unsettled), conclusion: 'success' }] };
     return { path: '.github/workflows/deploy-staging.yml', head_branch: 'main', event: 'push', head_sha: record.commit, head_repository: { full_name: 'upperroommedia/web-app' }, ...run };
   };
 }
@@ -809,6 +856,7 @@ test('only a commit that staging ran and that passed validation can be promoted'
   // A record whose contents are not the ones that the workflow run signed.
   await assert.rejects(pick({ staging: [{ ...good, signed: flat(f.c408) }] }), /did not write this record/);
   await assert.rejects(pick({ staging: [{ ...good, functions: listed({ core: {} }), signedFunctions: listed() }] }), /did not write this record/);
+  await assert.rejects(pick({ staging: [{ ...good, unsettled: { web: [f.c408] }, signedUnsettled: {} }] }), /did not write this record/);
   await assert.rejects(pick({ staging: [good], jobs: [{ name: 'Staging / ' + recordJob('staging', f.c408, good.live, listed()), conclusion: 'success' }] }), /did not finish it/);
   f.git('checkout', '-q', '-b', 'feature');
   f.git('commit', '-q', '--allow-empty', '-m', 'unmerged');
@@ -855,7 +903,7 @@ test('the plan shows what changes, what is left alone, and treats commit titles 
   const b = f.merge('b', 'scripts/deploy-process-audio.sh');
   const result = await promote({ api: gate(f, { staging: [{ commit: b, live: flat(b) }], production: { commit: a, live: flat(a) } }), repo: f.repo });
   assert.deepEqual([result.commit, result.changes, result.refusals, result.commits.length], [b, true, [], 2]);
-  assert.deepEqual(result.expected, { commit: a, live: flat(a), staging: flat(b), functions: {} });
+  assert.deepEqual(result.expected, { commit: a, live: flat(a), unsettled: {}, staging: flat(b), functions: {} });
   const text = summary(result);
   assert.match(text, /\| Web app \| .* \| Deploy \|/);
   assert.match(text, /Cloud Run process-audio: left as it is.*1 files changed/);

@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { compareFunctions, discoverFunctions, needsForce, unseen } from './release-functions.mjs';
 import { github } from './release-github.mjs';
 import { google, readLive, settleLock } from './release-live.mjs';
-import { deploymentOrder, liveCommits, liveFunctions, part, planParts, planRelease, releaseEnvironment, repository } from './release-parts.mjs';
+import { deploymentOrder, liveCommits, liveFunctions, part, planParts, planRelease, releaseEnvironment, repository, unsettledCommits } from './release-parts.mjs';
 import { functionList, planTable, stateDigest, writeRecord } from './release-promote.mjs';
 
 const guard = (environment, ...rest) => ['node', 'scripts/temporal-deploy-guard.mjs', '--project', environment.project, ...rest];
@@ -64,8 +64,9 @@ export function commandsFor(id, environment, commit, { force = false } = {}) {
 
 /** The plan that was approved must still describe production. */
 export function assertExpected(expected, live) {
+  const unsettled = unsettledCommits(live);
   for (const [id, commit] of Object.entries(liveCommits(live)))
-    if ((expected.live[id] ?? null) !== commit)
+    if ((expected.live[id] ?? null) !== commit || String(expected.unsettled?.[id] ?? '') !== String(unsettled[id] ?? ''))
       throw new Error(`Production changed after this plan was made (${id}). Start a new release to see the current difference.`);
 }
 
@@ -131,7 +132,7 @@ export async function deploy({
     const behind = planParts({ environment, target: commit, live: after, repo }).filter((p) => planned.has(p.id) && p.action !== 'none');
     if (behind.length) failure = 'Still not live after the deployment: ' + behind.map((p) => `${p.name} (${p.reason})`).join(', ');
   }
-  return { plan, done, failure, live: liveCommits(after), functions: liveFunctions(after) };
+  return { plan, done, failure, live: liveCommits(after), functions: liveFunctions(after), unsettled: unsettledCommits(after) };
 }
 
 function parse(argv) {
@@ -159,9 +160,9 @@ async function main() {
     // count only from the workflow: start deploy-staging instead.
     if (options.record && environment.name !== 'production') throw new Error('Start the deploy-staging workflow to record staging');
     if (options.record) {
-      const commits = liveCommits(live);
+      const commits = liveCommits(live), unsettled = unsettledCommits(live);
       const token = execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim();
-      await writeRecord({ environment, commit: commits['functions-core'], live: commits, functions: liveFunctions(live), run: '', succeeded: true, api: github({ token }) });
+      await writeRecord({ environment, commit: commits['functions-core'], live: commits, functions: liveFunctions(live), unsettled, run: '', succeeded: true, api: github({ token }) });
     }
     return;
   }
@@ -191,7 +192,7 @@ async function main() {
   });
   write(
     process.env.GITHUB_OUTPUT,
-    `live=${JSON.stringify({ live: result.live, functions: result.functions })}\nstate=${stateDigest(result.live, result.functions)}\nfunctions=${result.done.some((id) => id.startsWith('functions-'))}\nweb=${result.done.includes('web')}\n`
+    `live=${JSON.stringify({ live: result.live, functions: result.functions, unsettled: result.unsettled })}\nstate=${stateDigest(result.live, result.functions, result.unsettled)}\nfunctions=${result.done.some((id) => id.startsWith('functions-'))}\nweb=${result.done.includes('web')}\n`
   );
   for (const p of result.plan.filter((q) => ['held', 'waiting'].includes(q.action)))
     console.log(`::warning title=${p.name} stay behind::${p.action === 'held' ? 'They are released separately' : 'Waiting: ' + p.reason}. Releases that need the newer version are refused.`);

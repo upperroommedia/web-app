@@ -186,9 +186,18 @@ export function repository(cwd = process.cwd()) {
 export const liveCommits = (live) =>
   Object.fromEntries(parts.map((p) => [p.id, live[p.id] && !live[p.id].problem && COMMIT.test(live[p.id].commit ?? '') ? live[p.id].commit : null]));
 
+/** For parts without one commit: every version that they can be running, if that is known. */
+export const unsettledCommits = (live) =>
+  Object.fromEntries(parts.filter((p) => live[p.id]?.problem && live[p.id].commits).map((p) => [p.id, [...live[p.id].commits].sort()]));
+
 /** The merges between two commits, in either direction, that changed a part. */
 const mergesOf = (environment, definition, repo, from, to) =>
   [...repo.commits(from, to), ...repo.commits(to, from)].filter((c) => relevant(environment, definition, repo.merged(c.commit)).length);
+/** The same for a part that can be running one of several versions. */
+const mergesOfPart = (environment, entry, repo, target) => {
+  const merges = (entry.known ? [entry.live] : entry.commits).flatMap((c) => mergesOf(environment, part(entry.id), repo, c, target));
+  return [...new Map(merges.map((m) => [m.commit, m])).values()];
+};
 const named = (merges) => merges.map((m) => `"${m.subject}" (${m.commit.slice(0, 8)})`).join(', ');
 const searchCode = /search|algolia/i;
 const indexContent = /(^|\/)(staging-search\.json|records\.ts|config-[^/]+\/\.env\.[^/]+)$/;
@@ -197,15 +206,16 @@ const indexContent = /(^|\/)(staging-search\.json|records\.ts|config-[^/]+\/\.en
 function searchWaits({ environment, target, repo, search, workers }) {
   if (!workers.live || !workers.known) return 'the live worker build is not known';
   if (workers.files.some((f) => searchCode.test(f))) return 'it needs a worker build that is not live yet';
-  if (!search.known) return workers.files.length ? 'it may need a worker build that is not live yet' : undefined;
+  if (!search.known && !search.commits) return workers.files.length ? 'it may need a worker build that is not live yet' : undefined;
   const pending = new Set(mergesOf(environment, part('workers'), repo, workers.live, target).map((m) => m.commit));
-  const shared = workers.files.length ? mergesOf(environment, part('search'), repo, search.live, target).filter((m) => pending.has(m.commit)) : [];
+  const shared = workers.files.length ? mergesOfPart(environment, search, repo, target).filter((m) => pending.has(m.commit)) : [];
   return shared.length ? `it needs the worker change in ${named(shared)}` : undefined;
 }
 
 /** Compare what runs in each part with one commit. `live` maps a part to { commit, problem }, and
  * for search also `blocked`. `attempted` is the last commit released there, for parts that cannot
- * name their own. Actions: none, deploy, held (released elsewhere) and waiting. */
+ * name their own. A part that stopped halfway has no commit, but it can list `commits`, all versions
+ * that may be running in it. Actions: none, deploy, held (released elsewhere) and waiting. */
 export function planParts({ environment, target, live, repo, attempted, force = false }) {
   if (!COMMIT.test(target)) throw new Error('A release needs one full commit');
   const plan = parts.map((definition) => {
@@ -216,7 +226,13 @@ export function planParts({ environment, target, live, repo, attempted, force = 
     if (!files) {
       entry.known = false;
       entry.reason = problem ?? (commit ? 'the live commit cannot be read' : 'no live commit is recorded');
-      entry.backwards = Boolean(attempted) && !(repo.available(attempted) && repo.isAncestor(attempted, target));
+      const { commits } = live[definition.id] ?? {};
+      const differences = problem && commits?.length ? commits.map((c) => repo.changed(c, target)) : [undefined];
+      if (differences.every(Boolean)) {
+        entry.commits = commits;
+        entry.files = [...new Set(differences.flatMap((files) => relevant(environment, definition, files)))];
+        entry.backwards = commits.some((c, i) => relevant(environment, definition, differences[i]).length > 0 && !repo.isAncestor(c, target));
+      } else entry.backwards = Boolean(attempted) && !(repo.available(attempted) && repo.isAncestor(attempted, target));
     } else {
       entry.files = relevant(environment, definition, files);
       // Asking for a full redeployment does not make a separately released part out of date.
@@ -282,12 +298,12 @@ export function planRelease({ target, live, staging, repo, attempted, allowRollb
   }
   const left = plan.filter((p) => p.action === 'left');
   for (const p of plan.filter((q) => q.action === 'deploy')) {
-    if (left.length && !p.known) {
+    if (left.length && !p.known && !p.commits) {
       refusals.push(`${p.name}: ${p.reason}, so it cannot be shown to be independent of ${left.map((l) => l.name).join(' and ')}.`);
       continue;
     }
     for (const l of left) {
-      const both = mergesOf(environment, part(p.id), repo, p.live, target).filter((m) => l.left.some((n) => n.commit === m.commit));
+      const both = mergesOfPart(environment, p, repo, target).filter((m) => l.left.some((n) => n.commit === m.commit));
       if (both.length) refusals.push(`${p.name}: ${named(both)} also changed ${l.name}, which staging does not run yet.`);
     }
   }
@@ -300,9 +316,9 @@ export function planRelease({ target, live, staging, repo, attempted, allowRollb
   return { plan, refusals };
 }
 
-/** Newer code calls older rules when going back, so the browser moves first. */
 /** The live functions of every part, by codebase, for the release record. */
 export const liveFunctions = (live) => Object.assign({}, ...parts.map((p) => live[p.id]?.functions ?? {}));
+/** Newer code calls older rules when going back, so the browser moves first. */
 export const deploymentOrder = (plan) => {
   const deploy = plan.filter((p) => p.action === 'deploy');
   return deploy.some((p) => p.backwards) ? deploy.reverse() : deploy;

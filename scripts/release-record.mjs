@@ -5,12 +5,14 @@
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { RECORDS, google } from './release-live.mjs';
+import { RECORDS, google, possible } from './release-live.mjs';
 import { COMMIT, releaseEnvironment } from './release-parts.mjs';
 
 export async function record({ id, commit, api, run, now = () => new Date().toISOString() }) {
-  // Written first: if the command stops halfway, the next release deploys this part again.
-  await api.setField(RECORDS, id, { pending: commit, at: now() });
+  // Written first: if the command stops halfway, the next release deploys this part again. It also
+  // needs every version that can still be live, to see which other parts they depend on.
+  const previous = possible((await api.document(RECORDS))?.[id]).join(',');
+  await api.setField(RECORDS, id, { pending: commit, ...(previous ? { previous } : {}), at: now() });
   const status = run();
   if (status !== 0) return status || 1;
   await api.setField(RECORDS, id, { commit, at: now() });
