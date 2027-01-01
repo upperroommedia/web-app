@@ -1,20 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { checkProductionSnapshot } from './temporal-production-preflight.mjs';
 import { initializeRequestWorkerRoutes, moveRequestWorkerRoutes } from './temporal-release-request-services.mjs';
 const base = 'b'.repeat(40),
   head = 'a'.repeat(40);
-test('the old audio service deploys only when a person starts it and it is switched on', () => {
-  for (const name of ['main-process-audio-deploy']) {
-    const s = readFileSync(new URL('../.github/workflows/' + name + '.yml', import.meta.url), 'utf8');
-    assert.match(
-      s,
-      /detect-changes:\n    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs\/heads\/main' && vars.PRODUCTION_LEGACY_DEPLOY == 'enabled'/
-    );
-  }
-});
 test('initial production routing refuses unknown version state before any mutation', async () => {
   const bad = {
     namespace: 'urm-app.qwejt',

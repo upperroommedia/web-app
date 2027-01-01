@@ -935,7 +935,7 @@ test('the plan shows what changes, what is left alone, and treats commit titles 
   assert.deepEqual(result.expected, { commit: a, live: flat(a), unsettled: {}, staging: flat(b), functions: {} });
   const text = summary(result);
   assert.match(text, /\| Web app \| .* \| Deploy \|/);
-  assert.match(text, /Cloud Run process-audio: left as it is.*1 files changed/);
+  assert.match(text, /Cloud Run process-audio: released by hand.*1 files changed/);
   assert.doesNotMatch(text, /<img|\]\(http|@someone/);
   const nothing = await promote({ api: gate(f, { staging: [{ commit: b, live: flat(b) }], production: { commit: b, live: flat(b) } }), repo: f.repo });
   assert.equal(nothing.changes, false);

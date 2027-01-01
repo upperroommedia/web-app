@@ -25,17 +25,15 @@ Current implementation details:
 
 ## GitHub Actions release tracking
 
-The following workflows create Sentry releases and deploy records when `SENTRY_AUTH_TOKEN` is configured as a GitHub repository secret:
+This workflow creates Sentry releases and deploy records when `SENTRY_AUTH_TOKEN` is configured as a GitHub repository secret:
 
 - [deploy.yml](../.github/workflows/deploy.yml), for staging and production
-- [staging-process-audio-hetzner-deploy.yml](/Users/yasaad/Projects/upper-room-media/web-app/.github/workflows/staging-process-audio-hetzner-deploy.yml)
-- [main-process-audio-hetzner-deploy.yml](/Users/yasaad/Projects/upper-room-media/web-app/.github/workflows/main-process-audio-hetzner-deploy.yml)
 
 Required GitHub secret:
 
 - `SENTRY_AUTH_TOKEN`
 
-The workflows use the official `getsentry/action-release@v3` action with:
+It uses the official `getsentry/action-release@v3` action with:
 
 - `SENTRY_ORG=upper-room-media`
 - `set_commits=auto`

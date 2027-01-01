@@ -110,9 +110,10 @@ test('Hetzner SSH trusts only the independently pinned Ed25519 host key', () => 
   }
 });
 
-test('retired Hetzner deployments stay disabled and the Moses runtime matches the wheel lock', () => {
+test('retired audio workflows stay removed and the Moses runtime matches the wheel lock', () => {
   for (const branch of ['main', 'staging']) {
-    assert.equal(existsSync(join(root, '.github/workflows/' + branch + '-process-audio-hetzner-deploy.yml')), false);
+    for (const service of ['process-audio-hetzner', 'process-audio'])
+      assert.equal(existsSync(join(root, `.github/workflows/${branch}-${service}-deploy.yml`)), false);
   }
   const lock = readFileSync(join(root, 'apps/process-audio/yt-dlp.lock'), 'utf8');
   const version = lock.match(/^yt-dlp==([0-9.]+) /m)[1];
@@ -123,46 +124,6 @@ test('retired Hetzner deployments stay disabled and the Moses runtime matches th
   assert.ok(release.includes('mosesRenderBinding(config,'));
   assert.doesNotMatch(release, /confirmLiveHetznerActivation|hetznerActivationPath/);
 });
-
-for (const branch of ['main', 'staging']) {
-    test(branch + ' audio deploy authenticates and installs before guarding the actual deployment', () => {
-      const workflow = readFileSync(join(root, '.github/workflows/' + branch + '-process-audio-deploy.yml'), 'utf8');
-      const guard =
-        'node scripts/temporal-deploy-guard.mjs --project "$GCP_PROJECT" -- bash scripts/deploy-process-audio';
-      const position = workflow.indexOf(guard);
-      assert.ok(position > workflow.indexOf('google-github-actions/auth@'));
-      assert.ok(
-        position > workflow.indexOf('pnpm install --frozen-lockfile --filter functions --prod --ignore-scripts')
-      );
-      assert.match(workflow, /node-version-file: package\.json/);
-      assert.match(workflow, /uses: pnpm\/action-setup@/);
-      assert.equal(
-        workflow.includes('--release '),
-        false,
-        'automatic audio deploys cannot opt into controlled releases'
-      );
-      assert.equal(
-        (workflow.match(/run: (?:\.\/|bash )scripts\/deploy-process-audio/g) ?? []).length,
-        0,
-        'no direct run bypass'
-      );
-      assert.match(workflow, /^on:\n  workflow_dispatch:/m, 'a merge must not deploy this service');
-      {
-        const pattern = workflow.match(/if contains_path '(\^\(.*packages\/orchestration.*)'/)[1];
-        for (const file of [
-          'packages/orchestration/src/job-store.ts',
-          'patches/test.patch',
-          'scripts/temporal-deploy-guard.mjs',
-        ])
-          assert.equal(
-            execFileSync('bash', ['-c', 'printf "%s\\n" "$1" | grep -Eq "$2"', 'fixture', file, pattern], {
-              stdio: 'pipe',
-            }).length,
-            0
-          );
-      }
-    });
-  }
 
 test('automatic runtime deployment is rejected before creating a lock during every active release phase', async () => {
   for (const phase of [

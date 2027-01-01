@@ -110,7 +110,7 @@ export const unmanaged = [
   {
     name: 'Cloud Run process-audio',
     paths: /^(apps\/process-audio\/|scripts\/deploy-process-audio\.sh$)/,
-    note: 'left as it is. It keeps its own manual workflow',
+    note: 'released by hand, see apps/process-audio/README.md',
   },
   {
     name: 'Audio hosts (Moses, Hetzner) and the browser fallback',
