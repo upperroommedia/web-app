@@ -1,3 +1,4 @@
+import { reloadPage, usePullRefresh } from '../../components/PullToRefresh';
 import { pageWithin, urlPage, urlRows, urlSort, urlText, useTypedSearch, useUrlState } from '../../hooks/useUrlState';
 import { ChangeEvent, useCallback, useDeferredValue, useEffect, useMemo } from 'react';
 import Box from '@mui/material/Box';
@@ -64,6 +65,8 @@ const AdminTopics = () => {
   const handleSort = async (property: keyof Topic, order: Order) => {
     setView({ sort: { field: property, order }, page: 0 });
   };
+
+  usePullRefresh(reloadPage);
 
   const handlePageChange = async (newPage: number) => {
     setView({ page: newPage });

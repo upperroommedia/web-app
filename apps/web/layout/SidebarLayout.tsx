@@ -7,7 +7,8 @@ import { useAdminDebug } from '../context/user/AdminDebugContext';
  * - Role-based navigation (Publishers vs Admins)
  * - Light/Dark mode toggle
  */
-import { useState, useContext, ReactNode, useCallback, memo } from 'react';
+import { useState, useContext, ReactNode, useCallback, useEffect, memo } from 'react';
+import { colors } from '../styles/theme';
 import { useRouter } from '../routing/useRouter';
 import Link from '../routing/Link';
 import Image from '../components/Image';
@@ -131,6 +132,11 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
   const closeDrawer = useCallback(() => {
     setMobileOpen(false);
   }, []);
+
+  // The status bar of a phone continues the app bar.
+  useEffect(() => {
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', colors[displayTheme].background.paper);
+  }, [displayTheme]);
 
   const toggleTheme = useCallback(() => {
     const activeTheme = resolvedTheme ?? currentTheme;

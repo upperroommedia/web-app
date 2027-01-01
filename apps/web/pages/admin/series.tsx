@@ -1,3 +1,4 @@
+import { reloadPage, usePullRefresh } from '../../components/PullToRefresh';
 import { rememberPage, previewPage } from '../../utils/browsePreview';
 import { phase, milestone } from '../../utils/pageTiming';
 import deferred from '../../components/deferred';
@@ -117,6 +118,7 @@ function SeriesDeleteStatus({
 
 const AdminSeriesPage = () => {
   const { user } = useAuth();
+  usePullRefresh(reloadPage);
   const [seriesList, setSeriesList] = useState<Series[]>([]);
   const [ownerById, setOwnerById] = useState<Record<string, AppUser>>({});
   const [loading, setLoading] = useState(true);

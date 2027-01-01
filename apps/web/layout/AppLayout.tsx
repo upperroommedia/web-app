@@ -2,6 +2,7 @@
  * AppLayout - Main wrapper for authenticated pages
  * Handles auth checks and uses the sidebar navigation layout
  */
+import PullToRefresh from '../components/PullToRefresh';
 import ProviderSimulationBanner from '../components/ProviderSimulationBanner';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -15,7 +16,7 @@ import LogoutIcon from '@mui/icons-material/Logout';
 import RequestRoleChange from '../components/RequestUploadPrivalige';
 import UserAvatar from '../components/UserAvatar';
 import SidebarLayout from './SidebarLayout';
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import GuideStage from '../guides/GuideStage';
 import GuideProvider from '../guides/GuideProvider';
 import { GuideButton, GuideInvitation } from '../guides/GuideContext';
@@ -30,6 +31,7 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
     if (!loading && !user) void router.replace(`/login?callbackurl=${encodeURIComponent(router.asPath)}`);
   }, [loading, user, router]);
 
+  const scroller = useRef<HTMLElement>(null);
   if (loading || !user) return <AppLoading />;
 
   const role = user.canUpload() && user.role ? user.role : 'user';
@@ -150,6 +152,7 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
       </>
       <SidebarLayout>
         <Box
+          ref={scroller}
           data-testid="main-content-scroll"
           sx={{
             flex: 1,
@@ -162,6 +165,7 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
             scrollPaddingBottom: MAIN_SCROLL_BOTTOM_INSET,
           }}
         >
+          <PullToRefresh scroller={scroller} />
           <Box
             sx={{
               px: { xs: 2, sm: 3, md: 4 },
