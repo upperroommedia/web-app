@@ -292,6 +292,63 @@ describe('native publishing workflows', () => {
       await Worker.runReplayHistory(replay, history);
     });
   });
+  it.each(['soundcloud', 'lists'])(
+    'freezes the job for review only after the other side settles: %s',
+    async (stops) => {
+      const activities = activityMocks();
+      const trace: string[] = [];
+      let finish: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => (finish = resolve));
+      const refuse = { state: 'blocked', code: 'PUBLISHING_OPERATION_FAILED' } as any;
+      const slow = async () => {
+        trace.push('started');
+        await held;
+        trace.push('finished');
+        return complete();
+      };
+      const [stopping, other] =
+        stops === 'soundcloud'
+          ? [activities.ensurePublishingSoundCloud, activities.applyPublishingLists]
+          : [activities.applyPublishingLists, activities.ensurePublishingSoundCloud];
+      stopping.mockResolvedValueOnce(refuse);
+      other.mockImplementationOnce(slow);
+      activities.compilePublishingCriticalRepairEvidence.mockImplementation(async () => {
+        trace.push('frozen');
+        return { state: 'ready' };
+      });
+      const replay = { workflowsPath: require.resolve('./index') };
+      const worker = await Worker.create({
+        ...replay,
+        connection: environment.nativeConnection,
+        taskQueue: 'urm-orchestration',
+        activities,
+      });
+      const until = async (done: () => boolean) => {
+        const deadline = Date.now() + 10000;
+        while (!done() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(done()).toBe(true);
+      };
+      await withControls(activities, worker, environment, async () => {
+        const handle = await environment.client.workflow.start(publishingWorkflow, {
+          workflowId: 'review-after-' + stops,
+          taskQueue: 'urm-orchestration',
+          args: [ref],
+        });
+        await until(() => stopping.mock.calls.length === 1 && trace.includes('started'));
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        const beforeTheOtherSideSettled = [...trace];
+        finish();
+        expect(beforeTheOtherSideSettled).toEqual(['started']);
+        await until(() => trace.includes('frozen'));
+        expect(trace.slice(0, 3)).toEqual(['started', 'finished', 'frozen']);
+        expect(activities.commitPublishingProjection).not.toHaveBeenCalled();
+        await handle.signal(publishingResume);
+        await expect(handle.result()).resolves.toEqual(complete());
+        expect(stopping).toHaveBeenCalledTimes(2);
+        await Worker.runReplayHistory(replay, await handle.fetchHistory());
+      });
+    }
+  );
   it('does not automatically repeat an ambiguous create and resumes only after signal', async () => {
     const activities = activityMocks();
     activities.ensurePublishingMedia
