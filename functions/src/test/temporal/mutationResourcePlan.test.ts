@@ -211,6 +211,26 @@ test('a destination owns every page and ignores sibling membership commits durin
     assertMutationResourcePlanCurrent(plan, () => buildPublishingListDestinationPlan(options))
   ).rejects.toThrow('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
 });
+test('pages linked in another order change the plan even when the pages stay the same', async () => {
+  const { reader, records } = fixture(base);
+  const link = (id: string, next?: string) =>
+    records.set('lists/' + id, {
+      subsplashId: 'list-' + id,
+      ...(id === 'root' ? {} : { rootListId: 'root' }),
+      ...(next ? { moreSermonsRef: 'list-' + next } : {}),
+    });
+  const options = { reader, ref, intent, listId: 'root', rootId: 'root', mediaId: 'media-s', remoteId: 'list-root' };
+  const build = () => buildPublishingListDestinationPlan({ ...options, operation: 'destination' });
+  link('root', 'page');
+  link('page', 'third');
+  link('third');
+  const plan = await build();
+  link('root', 'third');
+  link('third', 'page');
+  link('page');
+  expect((await build()).resources).toEqual(plan.resources);
+  await expect(assertListDestinationPlanCurrent(plan, build)).rejects.toThrow('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
+});
 test('fresh canonical reread detects new overflow before any HTTP and never expands held plan', async () => {
   const { reader, records } = fixture(base);
   const options = { reader, ref, intent, logicalStep: 'lists' as const };

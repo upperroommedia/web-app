@@ -80,6 +80,23 @@ it('explains shared list contention without claiming completion or inviting anot
   expect(publicationStatus(sermon, { ...waiting, error: undefined }, false)?.label).toBe('Retrying publishing…');
 });
 
+it.each([
+  ['subsplash', 'Subsplash'],
+  ['soundcloud', 'SoundCloud'],
+] as const)('explains a wait to reach %s without reporting an error', (provider, name) => {
+  const waiting: DurableJob = {
+    ...base,
+    state: 'retrying',
+    error: { code: 'PUBLISHING_PROVIDER_WAITING', provider, message: 'Waiting', retryable: true },
+  };
+  const status = publicationStatus(sermon, waiting, false);
+  expect(status).toMatchObject({ label: `Waiting to reach ${name}…`, warning: false, busy: true });
+  expect(status?.detail).toContain(
+    `We can’t reach ${name} right now. We’ll keep trying for about 30 minutes. You can leave this page.`
+  );
+  expect(publicationStatus(sermon, { ...waiting, state: 'needs_attention' }, false)?.warning).toBe(true);
+});
+
 it('uses destination work for this sermon and never turns uncertainty into success', () => {
   const job: DurableJob = {
     ...base,

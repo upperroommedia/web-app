@@ -21,6 +21,7 @@ import {
 import {
   getSubsplashMediaItemDiagnostics,
 } from './subsplashMediaItems';
+import { keepRefusal } from './providerRefusal';
 import { getHtmlEdgeBlock } from './upstreamHttpErrors';
 
 // Provider responses can contain large artwork and descriptions. Retain only
@@ -138,7 +139,10 @@ const throwIfSubsplashEdgeBlocked = (error: unknown): void => {
   logger.error('Subsplash series request was blocked by its edge network', {
     requestId: edgeBlock.requestId,
   });
-  throw new HttpsError('unavailable', 'Subsplash is temporarily blocking requests from our server. Please retry shortly.');
+  throw keepRefusal(
+    new HttpsError('unavailable', 'Subsplash is temporarily blocking requests from our server. Please retry shortly.'),
+    error
+  );
 };
 
 export interface DerivedSeriesMetadata {
