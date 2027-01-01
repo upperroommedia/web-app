@@ -51,7 +51,7 @@ export default function LoginPage() {
                   position: 'relative',
                 }}
               >
-                <Image unoptimized src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="48px" priority />
+                <Image src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="48px" priority />
               </Avatar>
               <Box>
                 <Typography

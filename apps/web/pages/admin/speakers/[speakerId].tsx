@@ -27,6 +27,7 @@ import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import SaveIcon from '@mui/icons-material/Save';
 import AppLayout from '../../../layout/AppLayout';
 import DeleteEntityPopup from '../../../components/DeleteEntityPopup';
+import Image from '../../../components/Image';
 import ImageViewer from '../../../components/ImageViewer';
 import firestore, { doc } from '../../../firebase/firestore';
 import useAuth from '../../../context/user/UserContext';
@@ -82,9 +83,11 @@ const SpeakerImageSummary = ({ images }: { images: ImageType[] }) => {
                     }}
                   >
                     {image ? (
-                      <img
+                      <Image
                         src={image.downloadLink}
+                        image={image}
                         alt={image.name}
+                        sizes="(min-width: 900px) 33vw, 100vw"
                         style={{ width: '100%', height: '100%', objectFit: 'contain' }}
                       />
                     ) : (

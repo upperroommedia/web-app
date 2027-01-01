@@ -39,6 +39,7 @@ export default defineConfig([
   },
   globalIgnores([
     'dist/**',
+    '.tmp/**',
     '.vercel/**',
     'out/**',
     'output/**',

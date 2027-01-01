@@ -45,9 +45,17 @@ interface Props {
   job: DurableJob;
   compact?: boolean;
   stale?: boolean;
+  /** Hides the reconnecting notice only. Actions always follow `stale`. */
+  rechecking?: boolean;
   showEntityLink?: boolean;
 }
-export default function JobStatusPanel({ job, compact = false, stale = false, showEntityLink = true }: Props) {
+export default function JobStatusPanel({
+  job,
+  compact = false,
+  stale = false,
+  rechecking = false,
+  showEntityLink = true,
+}: Props) {
   const { user } = useAuth();
   const canCommand = Boolean(user && (user.isAdmin() || user.uid === job.requestedBy));
   const canReview = useAdminDebug().enabled && Boolean(user?.isAdmin());
@@ -286,7 +294,7 @@ export default function JobStatusPanel({ job, compact = false, stale = false, sh
             ? ` · ${job.steps.find((step) => ['running', 'retrying', 'waiting'].includes(step.state))!.label}`
             : ''}
         </Typography>
-        {stale && <Alert severity="info">Reconnecting. Displayed status may be outdated.</Alert>}
+        {stale && !rechecking && <Alert severity="info">Reconnecting. Displayed status may be outdated.</Alert>}
         {stoppedMessage && <Alert severity="warning">{stoppedMessage}</Alert>}
         {job.attention && <Alert severity="warning">{job.attention.message}</Alert>}
         {job.error && (
@@ -360,7 +368,13 @@ export default function JobStatusPanel({ job, compact = false, stale = false, sh
         {childId && child.loading && <Typography role="status">Loading audio processing status…</Typography>}
         {child.error && <Alert severity="warning">{child.error}</Alert>}
         {child.job && (
-          <JobStatusPanel job={child.job} compact={compact} stale={child.stale} showEntityLink={showEntityLink} />
+          <JobStatusPanel
+            job={child.job}
+            compact={compact}
+            stale={child.stale}
+            rechecking={child.rechecking}
+            showEntityLink={showEntityLink}
+          />
         )}
         {notice && notice.scope === resolutionIdentity && (
           <Alert severity={notice.error ? 'warning' : 'info'}>{notice.message}</Alert>

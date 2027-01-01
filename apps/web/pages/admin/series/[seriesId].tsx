@@ -111,6 +111,9 @@ type InlineNotice = {
   message: string;
 } | null;
 
+/** The order last read from the server, and what identifies it to the server. */
+type ServerOrder = { key: string; membershipHash?: string };
+
 type SeriesPublishAttemptResult = { ok: true } | { ok: false; error?: unknown };
 
 const cloneSeriesDisplayItems = (source: SeriesDisplayItem[]): SeriesDisplayItem[] =>
@@ -857,7 +860,14 @@ const SeriesDetailsPage = () => {
 
   // Store original item order for revert functionality
   const [originalItems, setOriginalItems] = useState<SeriesDisplayItem[]>([]);
+  // A draft belongs to the order it was started from. That order is what the server must
+  // still hold when the draft is saved, even if this page has read a newer one since.
+  const [latestOrder, setLatestOrder] = useState<ServerOrder>({ key: '' });
+  const [draftedFrom, setDraftedFrom] = useState(latestOrder);
+  const submittedOrderJobRef = useRef<string | null>(null);
   const seriesLoadIdRef = useRef(0);
+  const shownRef = useRef<string | null>(null);
+  const unsavedOrderRef = useRef(false);
 
   // Ref for the sortable container to restrict drag bounds
   const containerRef = useRef<HTMLDivElement>(null);
@@ -877,7 +887,7 @@ const SeriesDetailsPage = () => {
   const [addItemNotice, setAddItemNotice] = useState<InlineNotice>(null);
 
   const isAdmin = user?.isAdmin() ?? false;
-  const { jobs } = useEntityJobs({ type: 'series', id: seriesId });
+  const { jobs, loading: jobsLoading } = useEntityJobs({ type: 'series', id: seriesId });
   const remoteActionsReady = !jobs.some(
     (job) => !['succeeded', 'failed', 'cancelled', 'superseded'].includes(job.state)
   );
@@ -885,6 +895,16 @@ const SeriesDetailsPage = () => {
     .filter((job) => ['succeeded', 'failed', 'cancelled', 'superseded'].includes(job.state))
     .map((job) => `${job.jobId}:${job.revision}`)
     .join('|');
+  // The finished work these rows reflect. When a job finishes, the rows stay but their
+  // actions wait for the refresh. Jobs that finished before the page opened are included
+  // in its first read.
+  const [reflected, setReflected] = useState<{ seriesId: string; jobs: string } | null>(null);
+  if (!jobsLoading && reflected?.seriesId !== seriesId) setReflected({ seriesId, jobs: settledJobRevision });
+  const rowsConfirmed = jobsLoading || (reflected?.seriesId === seriesId && reflected.jobs === settledJobRevision);
+  const jobsRef = useRef<{ settled: string | null; jobs: typeof jobs }>({ settled: null, jobs });
+  useEffect(() => {
+    jobsRef.current = { settled: jobsLoading ? null : settledJobRevision, jobs };
+  }, [jobs, jobsLoading, settledJobRevision]);
 
   const fetchRemoteSeriesState = useCallback(async (): Promise<GetSeriesRemoteStateOutputType> => {
     if (!seriesId) {
@@ -901,121 +921,184 @@ const SeriesDetailsPage = () => {
   }, [seriesId]);
 
   // Fetch series and items
-  const fetchSeriesData = useCallback(async () => {
-    if (!seriesId) return;
+  // Once shown to this viewer, the page stays while it is read again. `quiet` also keeps the
+  // Subsplash preview until its replacement is complete.
+  const fetchSeriesData = useCallback(
+    async (quiet?: boolean) => {
+      if (!seriesId) return;
 
-    const loadId = ++seriesLoadIdRef.current;
-    setLoading(true);
-    setError(null);
-    setRemoteSeriesState(null);
-    setRemoteLoadStatus('idle');
-    setRemoteLoadError(null);
-
-    try {
-      // Fetch series
-      const seriesDoc = await getDoc(doc(firestore, 'series', seriesId).withConverter(seriesConverter));
-      if (!seriesDoc.exists()) {
-        setError('Series not found');
-        setLoading(false);
-        return;
+      const loadId = ++seriesLoadIdRef.current;
+      const view = JSON.stringify([seriesId, user?.uid, isAdmin]);
+      const shown = shownRef.current === view;
+      const keepPreview = shown && quiet;
+      const { settled } = jobsRef.current;
+      const confirmRows = () => {
+        if (settled !== null) setReflected({ seriesId, jobs: settled });
+      };
+      if (!shown) setLoading(true);
+      if (!keepPreview) {
+        setError(null);
+        setRemoteSeriesState(null);
+        setRemoteLoadStatus('idle');
+        setRemoteLoadError(null);
       }
 
-      const seriesData = seriesDoc.data();
+      try {
+        // Fetch series
+        const seriesDoc = await getDoc(doc(firestore, 'series', seriesId).withConverter(seriesConverter));
+        if (!seriesDoc.exists()) {
+          setError('Series not found');
+          setLoading(false);
+          return;
+        }
 
-      // Check ownership (non-admins can only view their own series)
-      if (!isAdmin && seriesData.ownerId !== user?.uid) {
-        setError('You do not have permission to view this series');
-        setLoading(false);
-        return;
-      }
+        const seriesData = seriesDoc.data();
 
-      // The remote snapshot can be slow on a cold function. Start it as soon as
-      // the local series has passed its ownership check, alongside local reads.
-      const remoteStatePromise = seriesData.subsplashId
-        ? fetchRemoteSeriesState().then(
-            (state) => ({ state, error: null as unknown }),
-            (remoteError: unknown) => ({ state: null, error: remoteError })
-          )
-        : null;
-      setRemoteLoadStatus(remoteStatePromise ? 'loading' : 'ready');
+        // Check ownership (non-admins can only view their own series)
+        if (!isAdmin && seriesData.ownerId !== user?.uid) {
+          setError('You do not have permission to view this series');
+          setLoading(false);
+          return;
+        }
 
-      // Fetch series items
-      const itemsQuery = query(
-        collection(firestore, `series/${seriesId}/seriesItems`),
-        // Subsplash semantics: position 1 is the bottom item, so show highest position first.
-        orderBy('position', 'desc')
-      );
+        // The remote snapshot can be slow on a cold function. Start it as soon as
+        // the local series has passed its ownership check, alongside local reads.
+        const remoteStatePromise = seriesData.subsplashId
+          ? fetchRemoteSeriesState().then(
+              (state) => ({ state, error: null as unknown }),
+              (remoteError: unknown) => ({ state: null, error: remoteError })
+            )
+          : null;
+        if (!keepPreview) setRemoteLoadStatus(remoteStatePromise ? 'loading' : 'ready');
 
-      const itemsSnapshot = await getDocs(itemsQuery);
-      const itemsData = itemsSnapshot.docs.map((itemDoc) => {
-        const rawItem = itemDoc.data() as Partial<SeriesItem> & { sermonSubsplashId?: string | null };
+        // Fetch series items
+        const itemsQuery = query(
+          collection(firestore, `series/${seriesId}/seriesItems`),
+          // Subsplash semantics: position 1 is the bottom item, so show highest position first.
+          orderBy('position', 'desc')
+        );
 
-        return {
-          id: itemDoc.id,
-          position: typeof rawItem.position === 'number' ? rawItem.position : 0,
-          addedAt: rawItem.addedAt ?? null,
-          sermonSubsplashId: rawItem.sermonSubsplashId ?? undefined,
-          publishedToSubsplash: rawItem.publishedToSubsplash === true,
-        } as SeriesItem;
-      });
+        const itemsSnapshot = await getDocs(itemsQuery);
+        const itemsData = itemsSnapshot.docs.map((itemDoc) => {
+          const rawItem = itemDoc.data() as Partial<SeriesItem> & { sermonSubsplashId?: string | null };
 
-      // Fetch sermon data for each item
-      const itemsWithSermons: SeriesItemWithSermon[] = await Promise.all(
-        itemsData.map(async (item) => {
-          try {
-            const sermonDoc = await getDoc(doc(firestore, 'sermons', item.id));
-            if (sermonDoc.exists()) {
-              return { ...item, sermon: sermonDoc.data() as Sermon };
+          return {
+            id: itemDoc.id,
+            position: typeof rawItem.position === 'number' ? rawItem.position : 0,
+            addedAt: rawItem.addedAt ?? null,
+            sermonSubsplashId: rawItem.sermonSubsplashId ?? undefined,
+            publishedToSubsplash: rawItem.publishedToSubsplash === true,
+          } as SeriesItem;
+        });
+
+        // Fetch sermon data for each item
+        const itemsWithSermons: SeriesItemWithSermon[] = await Promise.all(
+          itemsData.map(async (item) => {
+            try {
+              const sermonDoc = await getDoc(doc(firestore, 'sermons', item.id));
+              if (sermonDoc.exists()) {
+                return { ...item, sermon: sermonDoc.data() as Sermon };
+              }
+            } catch (err) {
+              console.error(`Error fetching sermon ${item.id}:`, err);
             }
-          } catch (err) {
-            console.error(`Error fetching sermon ${item.id}:`, err);
-          }
-          return item;
-        })
-      );
+            return item;
+          })
+        );
 
-      if (loadId !== seriesLoadIdRef.current) return;
-      setSeries(seriesData);
-      const localDisplayItems = buildSeriesDisplayItems(itemsWithSermons, null);
-      setItems(localDisplayItems);
-      setSelectedSeriesItemIds((previousSelected) => {
-        const validIds = new Set(localDisplayItems.map((item) => item.displayId));
-        return new Set(Array.from(previousSelected).filter((itemId) => validIds.has(itemId)));
-      });
-      setOriginalItems(cloneSeriesDisplayItems(localDisplayItems));
-      setLoading(false);
-
-      // Local data is now visible. Reconcile remote-only items and ordering
-      // once the fresh Subsplash snapshot arrives; an older request cannot
-      // replace a subsequent local refresh or a different series.
-      if (remoteStatePromise) {
-        void remoteStatePromise.then(({ state, error: remoteError }) => {
-          if (loadId !== seriesLoadIdRef.current) return;
-          if (remoteError || !state) {
-            console.error('Error fetching remote series state:', remoteError);
-            setRemoteLoadError(getErrorMessage(remoteError, 'Failed to load Subsplash series state.'));
-            setRemoteLoadStatus('error');
-            return;
-          }
-
-          const mergedItems = buildSeriesDisplayItems(itemsWithSermons, state);
-          setItems(mergedItems);
+        if (loadId !== seriesLoadIdRef.current) return;
+        setSeries(seriesData);
+        setError(null);
+        // A quiet refresh must not discard an order the person has not saved yet. Once the
+        // server has confirmed that order, it is no longer a draft.
+        const hasDraft = () =>
+          Boolean(keepPreview) &&
+          unsavedOrderRef.current &&
+          !jobsRef.current.jobs.some((job) => job.jobId === submittedOrderJobRef.current && job.state === 'succeeded');
+        const applyItems = (next: SeriesDisplayItem[], membershipHash?: string) => {
+          const draft = hasDraft();
+          setLatestOrder({ key: next.map((item) => item.displayId).join('|'), membershipHash });
+          setItems((previous) => {
+            if (!draft) return next;
+            const order = new Map(previous.map((item, index) => [item.displayId, index]));
+            return [...next]
+              .sort((a, b) => (order.get(a.displayId) ?? -1) - (order.get(b.displayId) ?? -1))
+              .map((item, index) => ({ ...item, position: next.length - index }));
+          });
           setSelectedSeriesItemIds((previousSelected) => {
-            const validIds = new Set(mergedItems.map((item) => item.displayId));
+            const validIds = new Set(next.map((item) => item.displayId));
             return new Set(Array.from(previousSelected).filter((itemId) => validIds.has(itemId)));
           });
-          setOriginalItems(cloneSeriesDisplayItems(mergedItems));
-          setRemoteSeriesState(state);
+          setOriginalItems(cloneSeriesDisplayItems(next));
+        };
+        if (!keepPreview || !remoteStatePromise) applyItems(buildSeriesDisplayItems(itemsWithSermons, null));
+        if (keepPreview && !remoteStatePromise) {
+          setRemoteSeriesState(null);
           setRemoteLoadStatus('ready');
-        });
+        }
+        if (!remoteStatePromise) confirmRows();
+        if (keepPreview && remoteStatePromise) {
+          // This app's own record of what is published is current already. Rows, order and
+          // actions wait for Subsplash.
+          const recorded = new Map(itemsWithSermons.map((item) => [item.id, item]));
+          const update = (rows: SeriesDisplayItem[]) =>
+            rows.map((row) => {
+              const item = row.sermonId ? recorded.get(row.sermonId) : undefined;
+              return item ? { ...row, sermon: item.sermon, publishedToSubsplash: item.publishedToSubsplash } : row;
+            });
+          setItems(update);
+          setOriginalItems(update);
+        }
+        shownRef.current = view;
+        setLoading(false);
+
+        // Local data is now visible. Reconcile remote-only items and ordering
+        // once the fresh Subsplash snapshot arrives; an older request cannot
+        // replace a subsequent local refresh or a different series.
+        if (remoteStatePromise) {
+          void remoteStatePromise.then(({ state, error: remoteError }) => {
+            if (loadId !== seriesLoadIdRef.current) return;
+            if (remoteError || !state) {
+              console.error('Error fetching remote series state:', remoteError);
+              // Local rows alone cannot carry a draft: they lack the remote order it changes.
+              // Keep it, with its actions paused, until Subsplash answers.
+              if (!hasDraft()) {
+                if (keepPreview) {
+                  applyItems(buildSeriesDisplayItems(itemsWithSermons, null));
+                  setRemoteSeriesState(null);
+                }
+                confirmRows();
+              }
+              setRemoteLoadError(getErrorMessage(remoteError, 'Failed to load Subsplash series state.'));
+              setRemoteLoadStatus('error');
+              return;
+            }
+
+            applyItems(buildSeriesDisplayItems(itemsWithSermons, state), state.remoteMembershipHash);
+            confirmRows();
+            setRemoteSeriesState(state);
+            setRemoteLoadStatus('ready');
+            setRemoteLoadError(null);
+          });
+        }
+      } catch (err: unknown) {
+        if (loadId !== seriesLoadIdRef.current) return;
+        console.error('Error fetching series:', err);
+        // Losing access clears the page. A failed background read does not.
+        if (keepPreview && (err as { code?: string }).code !== 'permission-denied') {
+          setRemoteLoadStatus((status) => (status === 'loading' ? 'error' : status));
+          setPageNotice({
+            severity: 'error',
+            message: 'This series could not be refreshed, so changes are paused. Reload to try again.',
+          });
+          return;
+        }
+        setError(getErrorMessage(err, 'Failed to fetch series'));
+        setLoading(false);
       }
-    } catch (err: unknown) {
-      if (loadId !== seriesLoadIdRef.current) return;
-      console.error('Error fetching series:', err);
-      setError(getErrorMessage(err, 'Failed to fetch series'));
-      setLoading(false);
-    }
-  }, [fetchRemoteSeriesState, seriesId, user?.uid, isAdmin]);
+    },
+    [fetchRemoteSeriesState, seriesId, user?.uid, isAdmin]
+  );
 
   useEffect(() => {
     void fetchSeriesData();
@@ -1025,14 +1108,15 @@ const SeriesDetailsPage = () => {
   }, [fetchSeriesData]);
 
   useEffect(() => {
-    if (settledJobRevision) void fetchSeriesData();
+    if (settledJobRevision) void fetchSeriesData(true);
   }, [fetchSeriesData, settledJobRevision]);
 
   const retryRemoteSeriesState = useCallback(async () => {
     if (!series?.subsplashId || remoteLoadStatus === 'loading') return;
     // Retry both sides so a fresh Subsplash snapshot is never combined with
     // Firestore membership captured before another editor's changes.
-    await fetchSeriesData();
+    if (unsavedOrderRef.current) setRemoteLoadStatus('loading');
+    await fetchSeriesData(unsavedOrderRef.current);
   }, [fetchSeriesData, remoteLoadStatus, series?.subsplashId]);
 
   // Fetch available sermons for adding to series
@@ -1170,17 +1254,29 @@ const SeriesDetailsPage = () => {
   const hasOrderChanges =
     items.length !== originalItems.length ||
     items.some((item, index) => item.displayId !== originalItems[index]?.displayId);
+  useEffect(() => {
+    unsavedOrderRef.current = hasOrderChanges;
+  }, [hasOrderChanges]);
+  if (!hasOrderChanges && draftedFrom !== latestOrder) setDraftedFrom(latestOrder);
+  const orderConflict =
+    hasOrderChanges &&
+    (draftedFrom.key !== latestOrder.key || draftedFrom.membershipHash !== latestOrder.membershipHash);
+  // The first Subsplash answer replaces the local rows, so an order started before it would be lost.
+  const reorderReady = remoteActionsReady && rowsConfirmed && !(series?.subsplashId && remoteLoadStatus === 'loading');
 
   // Handle drag end to reorder items
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
-      if (!remoteActionsReady) return;
+      if (!reorderReady) return;
       const { active, over } = event;
 
       if (over && active.id !== over.id) {
+        submittedOrderJobRef.current = null;
         setItems((prevItems) => {
           const oldIndex = prevItems.findIndex((item) => item.displayId === active.id);
           const newIndex = prevItems.findIndex((item) => item.displayId === over.id);
+          // A refresh can remove a row while it is being dragged.
+          if (oldIndex < 0 || newIndex < 0) return prevItems;
 
           return arrayMove(prevItems, oldIndex, newIndex).map((item, i, source) => ({
             ...item,
@@ -1189,7 +1285,7 @@ const SeriesDetailsPage = () => {
         });
       }
     },
-    [remoteActionsReady]
+    [reorderReady]
   );
 
   // Revert to original order
@@ -1199,15 +1295,15 @@ const SeriesDetailsPage = () => {
 
   // Local order is a draft until the server confirms its durable job.
   const saveOrderChanges = useCallback(async () => {
-    if (!series || !hasOrderChanges) return;
+    if (!series || !hasOrderChanges || orderConflict) return;
     setIsSaving(true);
     try {
-      await submitDurableIntent({
+      const { jobId } = await submitDurableIntent({
         kind: 'series.reorder',
         entity: { type: 'series', id: seriesId },
         payload: {
           input: {
-            ...(remoteSeriesState ? { expectedRemoteMembershipHash: remoteSeriesState.remoteMembershipHash } : {}),
+            ...(draftedFrom.membershipHash ? { expectedRemoteMembershipHash: draftedFrom.membershipHash } : {}),
             itemOrder: items
               .filter((item) => item.remoteMediaItemId)
               .map((item, index, remoteItems) => ({
@@ -1220,6 +1316,7 @@ const SeriesDetailsPage = () => {
           },
         },
       });
+      submittedOrderJobRef.current = jobId;
       setPageNotice({
         severity: 'info',
         message: 'Order change requested. Your draft is retained until the server confirms the result.',
@@ -1229,7 +1326,7 @@ const SeriesDetailsPage = () => {
     } finally {
       setIsSaving(false);
     }
-  }, [hasOrderChanges, items, remoteSeriesState, series, seriesId]);
+  }, [draftedFrom, hasOrderChanges, items, orderConflict, series, seriesId]);
 
   const removeSeriesItems = useCallback(
     async (targets: SeriesDisplayItem[]) => {
@@ -1387,7 +1484,8 @@ const SeriesDetailsPage = () => {
   const allVisibleSermonsSelected =
     filteredAddableSermons.length > 0 && filteredAddableSermons.every((sermon) => selectedSermonIds.has(sermon.id));
   const someVisibleSermonsSelected = filteredAddableSermons.some((sermon) => selectedSermonIds.has(sermon.id));
-  const listActionsDisabled = isSaving || isAddingSelectedSermons || isRemovingItem || !remoteActionsReady;
+  const listActionsDisabled =
+    isSaving || isAddingSelectedSermons || isRemovingItem || !remoteActionsReady || !rowsConfirmed;
 
   return (
     <>
@@ -1703,6 +1801,12 @@ const SeriesDetailsPage = () => {
         >
           <Typography variant="h5" fontWeight={600}>
             Series Items
+            {/* Beside the heading, so the rows do not move. */}
+            {!rowsConfirmed && remoteActionsReady && (
+              <Typography component="span" role="status" variant="caption" color="text.secondary" sx={{ ml: 1 }}>
+                Checking for changes…
+              </Typography>
+            )}
           </Typography>
           <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} sx={{ width: { xs: '100%', sm: 'auto' } }}>
             {removableItemsCount > 0 && (
@@ -1750,7 +1854,7 @@ const SeriesDetailsPage = () => {
                   color="primary"
                   startIcon={isSaving ? <CircularProgress size={18} color="inherit" /> : <SaveIcon />}
                   onClick={saveOrderChanges}
-                  disabled={listActionsDisabled}
+                  disabled={listActionsDisabled || orderConflict}
                 >
                   Save Order
                 </Button>
@@ -1783,6 +1887,21 @@ const SeriesDetailsPage = () => {
             </Button>
           </Stack>
         </Box>
+
+        {orderConflict && (
+          <Alert
+            severity="warning"
+            sx={{ mb: 3 }}
+            action={
+              <Button color="inherit" size="small" onClick={revertOrder} disabled={listActionsDisabled}>
+                Load latest order
+              </Button>
+            }
+          >
+            This series changed while you were reordering it, so your order can’t be saved. Items added or removed since
+            are already shown. Load the latest order, then make your change again.
+          </Alert>
+        )}
 
         {pageNotice ? (
           <Alert severity={pageNotice.severity} sx={{ mb: 3 }}>
@@ -1852,7 +1971,7 @@ const SeriesDetailsPage = () => {
                       isPublishing={publishingItemId === item.id}
                       isUnpublishing={unpublishingItemId === item.id}
                       actionsDisabled={listActionsDisabled}
-                      reorderDisabled={listActionsDisabled || !item.canReorder}
+                      reorderDisabled={listActionsDisabled || !reorderReady || !item.canReorder}
                       canPublish={!item.isSubsplashOnlyPlaceholder && canPublishSermonToSeries(item.sermon)}
                       publishBlockedReason={SERIES_PUBLISH_BLOCKED_MESSAGE}
                     />
@@ -1952,7 +2071,7 @@ const SeriesDetailsPage = () => {
             startIcon={
               unpublishingItemId ? <CircularProgress size={16} color="inherit" /> : <CloudOffIcon fontSize="small" />
             }
-            disabled={!!unpublishingItemId || !remoteActionsReady}
+            disabled={!!unpublishingItemId || listActionsDisabled}
           >
             Unpublish
           </Button>

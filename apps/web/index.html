@@ -9,6 +9,15 @@
     <link rel="icon" href="/URM_icon.png" />
     <link rel="apple-touch-icon" href="/URM_icon.png" />
     <link rel="preload" href="/styles/fonts/InterLatin.woff2" as="font" type="font/woff2" crossorigin />
+    <script>
+      // Same choice next-themes makes, before the first paint instead of after startup.
+      try {
+        var theme = localStorage.getItem('theme');
+        if (theme !== 'light' && theme !== 'dark')
+          theme = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+        document.documentElement.classList.add(theme);
+      } catch (error) {}
+    </script>
     <style>
       body { margin: 0; background: #0f1115; color: #fff; }
       .app-loading { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; }

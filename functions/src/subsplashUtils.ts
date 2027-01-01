@@ -217,7 +217,7 @@ const releaseAuthRefreshLock = async (ownerToken: string): Promise<void> => {
   });
 };
 
-const fetchFreshAccessToken = async (): Promise<SubsplashAuthCacheRecord> => {
+const fetchFreshAccessToken = async (maxRetries = MAX_EDGE_BLOCK_RETRIES): Promise<SubsplashAuthCacheRecord> => {
   if (!process.env.SUBSPLASH_EMAIL || !process.env.SUBSPLASH_PASSWORD) {
     throw new Error('Missing SUBSPLASH_EMAIL or SUBSPLASH_PASSWORD in environment.');
   }
@@ -256,7 +256,7 @@ const fetchFreshAccessToken = async (): Promise<SubsplashAuthCacheRecord> => {
         requestId: edgeBlock?.requestId,
         failure: edgeBlock ? 'edge-block' : 'transport',
       });
-      if (attempt >= MAX_EDGE_BLOCK_RETRIES) {
+      if (attempt >= maxRetries) {
         throw keepRefusal(
           new HttpsError(
             'unavailable',
@@ -344,6 +344,17 @@ export const authenticateSubsplash = async (): Promise<string> => {
       inFlightAuthentication = null;
     }
   }
+};
+/**
+ * Sign-in for read-only scripts. It uses the shared token while that is fresh, but keeps a new one in this
+ * process only: it writes nothing, takes no lock, and asks once, so a refusal reaches the caller at once.
+ */
+export const authenticateSubsplashInMemory = async (): Promise<string> => {
+  if (inMemoryAccessToken && isAccessTokenFresh(inMemoryAccessTokenExpiresAtMs)) return inMemoryAccessToken;
+  const cached = await readCachedAuthRecord();
+  const record = cached && isAccessTokenFresh(cached.expiresAtMs) ? cached : await fetchFreshAccessToken(0);
+  setInMemoryAuthCache(record);
+  return record.accessToken;
 };
 type HTTPMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
 type Headers = {

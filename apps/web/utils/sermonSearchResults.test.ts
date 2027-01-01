@@ -4,7 +4,7 @@ import {
   hasPendingSermonLeavingSearch,
   reconcileAdminSermonSearchResults,
   sermonResultCount,
-  sermonPageState,
+  sermonPageReady,
 } from './sermonSearchResults';
 
 describe('reconcileAdminSermonSearchResults', () => {
@@ -345,7 +345,6 @@ describe('server-confirmed uploads during search', () => {
 
 describe('first sermon page', () => {
   const complete = {
-    opened: false,
     failed: false,
     hasSettledResults: true,
     artificial: false,
@@ -358,25 +357,21 @@ describe('first sermon page', () => {
   it.each(['hasSettledResults', 'hitsVerified', 'pendingVerified', 'activityVerified', 'trackedVerified'])(
     'does not expose partial rows if %s arrives last',
     (key) => {
-      expect(sermonPageState({ ...complete, [key]: false })).toEqual({ ready: false, waiting: true });
-      expect(sermonPageState(complete)).toEqual({ ready: true, waiting: false });
+      expect(sermonPageReady({ ...complete, [key]: false })).toBe(false);
+      expect(sermonPageReady(complete)).toBe(true);
     }
   );
-  it('keeps refreshes visible, degrades on error, and skips first-page subscriptions for later pages', () => {
-    expect(sermonPageState({ ...complete, artificial: true }).waiting).toBe(true);
-    expect(sermonPageState({ ...complete, opened: true, hasSettledResults: false }).waiting).toBe(false);
-    expect(sermonPageState({ ...complete, failed: true, hitsVerified: false })).toEqual({
-      ready: false,
-      waiting: false,
-    });
+  it('waits for real results, never claims a failure is ready, and skips first-page subscriptions for later pages', () => {
+    expect(sermonPageReady({ ...complete, artificial: true })).toBe(false);
+    expect(sermonPageReady({ ...complete, failed: true })).toBe(false);
     expect(
-      sermonPageState({
+      sermonPageReady({
         ...complete,
         firstPage: false,
         activityVerified: false,
         pendingVerified: false,
         trackedVerified: false,
-      }).ready
+      })
     ).toBe(true);
   });
   it('merges by upload time regardless of edit and job order, preserving text relevance and verified deletions', () => {

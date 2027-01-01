@@ -17,7 +17,7 @@ export default function EntityJobHistory(props: Props) {
 }
 
 function History({ entity, activeRefs }: Props) {
-  const { jobs, loading, error, stale } = useEntityJobs(entity, activeRefs);
+  const { jobs, loading, error, stale, rechecking } = useEntityJobs(entity, activeRefs);
   return (
     <Stack spacing={1.5} component="section" aria-label="Recent activity">
       <Typography variant="h6">Activity</Typography>
@@ -29,7 +29,7 @@ function History({ entity, activeRefs }: Props) {
         </Typography>
       )}
       {jobs.map((job) => (
-        <JobStatusPanel key={job.jobId} job={job} compact stale={stale} />
+        <JobStatusPanel key={job.jobId} job={job} compact stale={stale} rechecking={rechecking} />
       ))}
     </Stack>
   );

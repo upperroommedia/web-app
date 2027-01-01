@@ -10,6 +10,7 @@ const useEntityJobsMock = jest.fn();
 const collectionDataMock = jest.fn();
 const documentDataMock = jest.fn();
 const providerEnvironmentMock = jest.fn();
+const sermonLinkMock = jest.fn(() => ({ href: undefined as string | undefined, loading: false }));
 let admin = true;
 let debugMode = true;
 jest.mock('../context/user/AdminDebugContext', () => ({
@@ -21,6 +22,7 @@ let mockRuntimeProject = 'urm-app';
 jest.mock('../context/provider/ProviderEnvironmentContext', () => ({
   useProviderEnvironment: () => providerEnvironmentMock(),
 }));
+jest.mock('../hooks/useSermonLink', () => ({ __esModule: true, default: () => sermonLinkMock() }));
 jest.mock('../hooks/useDurableJobs', () => ({
   useDurableJob: (id?: string) => useDurableJobMock(id),
   useEntityJobs: (entity: DurableEntityRef, refs?: Record<string, DurableJobRef | undefined>) =>
@@ -186,6 +188,36 @@ describe('rendered durable job tracking', () => {
     admin = false;
     expect(renderToStaticMarkup(<JobStatusPanel job={stopped} />)).not.toContain('Review simulated list change');
   });
+  it('offers a published sermon in the app and says which of its lists are still unconfirmed', () => {
+    const live = { ...sermon, subsplashId: 'media' };
+    sermonLinkMock.mockReturnValue({ href: 'https://subspla.sh/t3cm6f5', loading: false });
+    const list = { ...emptySermonList, id: 'list', name: 'List', uploadStatus: { status: uploadStatus.UPLOADED } };
+    collectionDataMock.mockReturnValue([
+      [list, { ...list, id: 'other', name: 'Other', uploadStatus: { status: uploadStatus.NOT_UPLOADED } }],
+      false,
+      null,
+    ]);
+    const html = renderToStaticMarkup(<SermonPublishPanel sermon={live} />);
+    expect(html).toContain('href="https://subspla.sh/t3cm6f5"');
+    expect(html).toContain('In 1 of 2 lists');
+    expect(html).not.toContain('data-tone="success"');
+
+    const stopped = job({
+      kind: 'sermon.publish',
+      state: 'needs_attention',
+      attention: { code: 'x', message: 'x', stepId: 'lists' },
+    });
+    useEntityJobsMock.mockReturnValue({ jobs: [stopped], loading: false, stale: false, error: null });
+    expect(
+      renderToStaticMarkup(<SermonPublishPanel sermon={{ ...live, numberOfLists: 2, numberOfListsUploadedTo: 1 }} />)
+    ).toContain('In 1 of 2 lists · 1 unconfirmed');
+    expect(renderToStaticMarkup(<SermonPublishPanel sermon={live} showViewInApp={false} />)).not.toContain(
+      'subspla.sh'
+    );
+    providerEnvironmentMock.mockReturnValue({ status: { mode: 'sandbox', ready: true }, loading: false, error: false });
+    expect(renderToStaticMarkup(<SermonPublishPanel sermon={live} />)).not.toContain('subspla.sh');
+  });
+
   it('exposes the advanced configuration disclosure state and its controlled content', () => {
     const closed = renderToStaticMarkup(<SermonPublishPanel sermon={sermon} />);
     expect(buttonMarkup(closed, 'Advanced publish config')[0]).toContain('aria-expanded="false"');
