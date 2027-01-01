@@ -190,7 +190,8 @@ test.describe('phone rows stay compact through every status', () => {
       for (const [width, text] of [
         [393, 16],
         [320, 16],
-        [393, 32],
+        [390, 32],
+        [320, 32],
       ])
         test(`at ${width}px with ${text}px text`, async ({ page }) => {
           const { db } = admin();
@@ -204,8 +205,16 @@ test.describe('phone rows stay compact through every status', () => {
           await expect(row.getByRole('status')).toHaveCount(0);
           await restartFrames(page);
           const cutOff = () =>
-            row.evaluate((card) => {
+            row.evaluate((card, normal) => {
               const box = card.getBoundingClientRect();
+              // "SC" and the list count are repeated nowhere else on a row without a status. At
+              // normal text sizes the narrowest phones may shorten the longer labels; large text
+              // shows every one in full. A series name can be read on its page.
+              const label = (element: Element) => {
+                const chip = element.closest('.MuiChip-root');
+                if (!chip || chip.querySelector('.MuiChip-avatar')) return false;
+                return !normal || /^(SC|\d+\/\d+)$/.test(element.textContent ?? '');
+              };
               return [...card.querySelectorAll('*')]
                 .filter((element) => !element.children.length && element.textContent)
                 .filter((element) => {
@@ -215,12 +224,17 @@ test.describe('phone rows stay compact through every status', () => {
                     bottom > box.bottom ||
                     left < box.left ||
                     right > box.right ||
-                    // Shortened with an ellipsis. Only the status has nowhere else to be read.
-                    (Boolean(element.closest('[role=status]')) && element.scrollWidth > element.clientWidth)
+                    // Shortened with an ellipsis.
+                    (Boolean(element.closest('[role=status]') || label(element)) &&
+                      element.scrollWidth > element.clientWidth)
                   );
                 })
                 .map(({ textContent }) => textContent);
-            });
+            }, text === 16);
+          // A card off screen is not laid out.
+          await row.scrollIntoViewIfNeeded();
+          // No status line repeats the labels here.
+          expect(await cutOff(), 'cut off without a status').toEqual([]);
           try {
             for (const [index, [label, values]] of states.entries()) {
               await live.set(
