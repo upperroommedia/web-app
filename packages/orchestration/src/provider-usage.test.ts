@@ -1,3 +1,4 @@
+import { acknowledgedProjectionDigest } from './acknowledged-projection-digest';
 import { createHash } from 'node:crypto';
 jest.mock('firebase-admin/firestore', () => ({
   FieldValue: { increment: (delta: number) => ({ testIncrement: delta }) },
@@ -969,7 +970,11 @@ test('a same-sermon mirror added after frozen capture blocks the first DELETE un
 });
 test('reviewed unverified SC retention converts only its own unsent reservation and preserves another positive provider effect', async () => {
   const { db, docs, input, intent, jobId } = await desiredFixture();
-  Object.assign(intent.payload.payload.sermon, { soundCloudTrackId: 'track' });
+  Object.assign(intent.payload.payload.sermon, {
+    soundCloudTrackId: 'track',
+    // Older pictures have both spellings, which the two fingerprints order differently.
+    images: [{ averageColorHex: '#1', average_color_hex: '#1' }],
+  });
   const planId = createHash('sha256')
     .update(JSON.stringify(['test', jobId, 'own-sermon']))
     .digest('hex');
@@ -1004,7 +1009,7 @@ test('reviewed unverified SC retention converts only its own unsent reservation 
     trackId: 'track',
     resource: scResource,
     canonicalDocumentDigest: 'c'.repeat(64),
-    intentFingerprint: digest(intent),
+    intentFingerprint: acknowledgedProjectionDigest(intent),
     observationDigest: digest(observation),
     originalOwner: 'unverified',
     observedCurrentAccount: 'soundcloud:users:1',
@@ -1019,7 +1024,7 @@ test('reviewed unverified SC retention converts only its own unsent reservation 
     ...ref,
     generation: 1,
     workflowId: 'workflow',
-    intentFingerprint: digest(intent),
+    intentFingerprint: acknowledgedProjectionDigest(intent),
     retentionAcknowledged: true,
     actorUid: 'admin',
     commandId: 'cmd',
