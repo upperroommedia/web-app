@@ -214,7 +214,8 @@ async function executePublishingWorkflow(
     try {
       if (workingSides && patched('publishing-review-after-sides-v1'))
         await condition(() => !workingSides || resumed());
-      if (!resumed()) await review();
+      // Always, also after a resume: histories of earlier builds recorded its start.
+      await review();
     } finally {
       workingSides += 1;
     }
