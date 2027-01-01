@@ -24,7 +24,10 @@ const versions = Object.fromEntries(
     .map((k) => [k, '1'])
 );
 const inputFor = (buildId, image) => ({ accounts, versions, releaseId, buildId, image });
-export const plansFor = async ({ buildId, image }) => prepare(inputFor(buildId, image)).workers;
+/** Later builds report their failures. The first one was made before that. */
+export const plansFor = async ({ buildId, image }) =>
+  prepare({ ...inputFor(buildId, image), versions: { ...versions, FUNCTIONS_SENTRY_DSN: '1' } }).workers;
+const firstPrograms = { service: readFileSync(new URL('../../ops/temporal/request-workers/service.cjs', import.meta.url), 'utf8') };
 const uriOf = (id) => 'https://' + id + '-yshbijirxq-uc.a.run.app';
 const area = 'projects/urm-app/locations/us-central1/services/';
 const clone = (v) => (v === undefined ? undefined : structuredClone(v));
@@ -152,7 +155,8 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
     };
     s.traffic ??= latestTraffic;
     // Traffic pinned to a named revision stays there; otherwise it follows the newest ready one.
-    if (s.traffic[0].type === latestTraffic[0].type) s.trafficStatuses = [{ ...latestTraffic[0], revision: s.latestReadyRevision?.split('/').at(-1) }];
+    // A service that never had a ready revision reports no traffic.
+    if (s.traffic[0].type === latestTraffic[0].type && s.latestReadyRevision) s.trafficStatuses = [{ ...latestTraffic[0], revision: s.latestReadyRevision.split('/').at(-1) }];
     s.generation = s.observedGeneration = String(Number(s.generation) + 1);
     world.services.set(id, s);
     if (!world.policies.has(id)) world.policies.set(id, { etag: 'p' + token++ });
@@ -308,7 +312,7 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
     }
   };
   // ---- the first production build, as the first cutover left it
-  const input = inputFor(first, imageOf(first));
+  const input = { ...inputFor(first, imageOf(first)), programs: firstPrograms };
   const planned = prepare(input);
   const { createHash } = await import('node:crypto');
   const candidate = {
