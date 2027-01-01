@@ -2,7 +2,7 @@ import { routineQueue, useStagingRouting } from '../routine-queue';
 import { CancelledFailure } from '@temporalio/common';
 import { AwaitSermonAudio, DrainSermonAudio } from '../media';
 import type { MediaJobRef } from '../../../../../apps/process-audio/src/temporal/types';
-import { repairWaitMs } from './repairWait';
+import { repairWaitMs, type RefusedReads } from './repairWait';
 import { awaitPublishingReview, receivePublishingEvidence } from './review';
 export { publishingEvidenceAvailable } from './review';
 import { withDurableLifecycle } from '../lifecycle';
@@ -85,7 +85,8 @@ const release = proxyActivities<{ releasePublishingAudio(ref: PublishingJobRef):
 const criticalRepair = proxyActivities<{
   repairPublishingCritical(
     ref: PublishingJobRef,
-    certificateId: string
+    certificateId: string,
+    refused?: RefusedReads
   ): Promise<
     PublishingStepResult & {
       mode?: string;
@@ -467,7 +468,8 @@ async function executePublishingWorkflow(
         if (!isCancellation(error)) throw error;
         await CancellationScope.nonCancellable(async () => {
           if (criticalCertificateId && !continuation.cleanupOnly) {
-            let refusals = 0;
+            let refusals = 0,
+              waitedMs = 0;
             for (;;) {
               const before = resumeVersion;
               status = { state: 'running', step: 'critical-repair' };
@@ -479,7 +481,9 @@ async function executePublishingWorkflow(
                 retryAfterMs?: number;
               };
               try {
-                result = await criticalRepair.repairPublishingCritical(ref, criticalCertificateId);
+                result = await (refusals
+                  ? criticalRepair.repairPublishingCritical(ref, criticalCertificateId, { refusals, waitedMs })
+                  : criticalRepair.repairPublishingCritical(ref, criticalCertificateId));
               } catch {
                 try {
                   result = await recovery.reportPublishingCancellationFailure(ref);
@@ -511,11 +515,11 @@ async function executePublishingWorkflow(
               if (result.code === 'PUBLISHING_CRITICAL_REPAIR_PROJECTION_PENDING') {
                 status = { state: 'running', step: 'critical-repair', code: result.code };
                 refusals = result.retryAfterMs === undefined ? 0 : refusals + 1;
-                await sleep(
-                  patched('publishing-repair-write-wait-v1')
-                    ? repairWaitMs(result.retryAfterMs, refusals)
-                    : '30 seconds'
-                );
+                const waitMs = patched('publishing-repair-write-wait-v1')
+                  ? repairWaitMs(result.retryAfterMs, refusals)
+                  : 30_000;
+                waitedMs = refusals ? waitedMs + waitMs : 0;
+                await sleep(waitMs);
               } else {
                 status = { state: 'needs_review', step: 'critical-repair', code: result.code };
                 await condition(() => resumeVersion > before, '5 minutes');
