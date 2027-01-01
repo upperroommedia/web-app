@@ -8,7 +8,7 @@ import { backfillSermonLinks, liveSubsplash, type SubsplashReader } from '../../
 
 jest.mock('../../subsplashUtils', () => ({
   ...jest.requireActual('../../subsplashUtils'),
-  authenticateSubsplash: async () => 'token',
+  authenticateSubsplashInMemory: async () => 'token',
 }));
 
 const firestore = firebaseAdmin.firestore();

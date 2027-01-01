@@ -135,13 +135,13 @@ export async function backfillSermonLinks({
   return { mode, sermons: sermons.size, withSubsplashId: published.length, status, resultFile };
 }
 
-/** The same sign-in and headers as the deployed functions. GET requests only. */
+/** The same credentials and headers as the deployed functions. GET requests only. */
 export async function liveSubsplash(): Promise<SubsplashReader> {
-  const { authenticateSubsplash, createAxiosConfig } = await import('../subsplashUtils');
+  const { authenticateSubsplashInMemory, createAxiosConfig } = await import('../subsplashUtils');
   const { default: axios } = await import('../providerSandbox/http');
   const read = async (path: string) => {
     const url = `https://core.subsplash.com/media/v1/media-items${path}`;
-    const config = createAxiosConfig(url, await authenticateSubsplash(), 'GET');
+    const config = createAxiosConfig(url, await authenticateSubsplashInMemory(), 'GET');
     // No retries: a refusal must stop the run, and a rerun is safe.
     return (await axios({ ...config, ...{ skipSubsplashEdgeRetry: true } })).data;
   };
