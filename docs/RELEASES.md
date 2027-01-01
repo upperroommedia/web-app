@@ -29,8 +29,14 @@ The Firebase CLI refuses such changes in a workflow unless it gets `--force`, wh
 
 - a live function is missing from the source and is not on the `retired` list in [`scripts/release-functions.mjs`](../scripts/release-functions.mjs). Add it there in the pull request that removes the function;
 - a function asks for minimum instances, moves to another generation or has settings that cannot be read;
-- the Google permissions of a kit change, or it needs an API that is off. An administrator then deploys that kit once;
+- the Google permissions of a kit change, or a codebase gets its first event or its first Storage event. An administrator then deploys it once;
 - on production, the change is not one that the approved plan showed.
+
+### Permissions
+
+In the same step, the run asks Google whether its account may do everything that the planned parts need, and whether the needed APIs are on. [`scripts/release-permissions.mjs`](../scripts/release-permissions.mjs) has the list. A missing permission stops the run before it changes anything or takes the lock, and the message names it. The release account cannot turn on an API or give a function access to a new secret. An administrator does that before the release.
+
+`firebase deploy --dry-run` with the release account is the second proof. It changes no function, rule or live page. For the web app it leaves an empty, unpublished version in Hosting.
 
 ### Search
 

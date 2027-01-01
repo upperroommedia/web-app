@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { compareFunctions, discoverFunctions, needsForce, unseen } from './release-functions.mjs';
 import { github } from './release-github.mjs';
 import { google, readLive, settleLock, unlock } from './release-live.mjs';
+import { missingAccess } from './release-permissions.mjs';
 import { deploymentOrder, liveCommits, liveFunctions, part, planParts, planRelease, releaseEnvironment, repository, unsettledCommits } from './release-parts.mjs';
 import { RECORD, functionList, planTable, stateDigest, writeRecord } from './release-promote.mjs';
 
@@ -84,7 +85,7 @@ export function cleanCheckout(repo, cwd, commit) {
 }
 
 export async function deploy({
-  environment, commit, repo, read, inspect, settle = async () => {}, run, clean, expected, force = false,
+  environment, commit, repo, read, inspect, access = async () => [], settle = async () => {}, run, clean, expected, force = false,
   allowRollback = false, log = console.log, onPlan = () => {},
 }) {
   const production = environment.name === 'production';
@@ -104,12 +105,14 @@ export async function deploy({
       refusals.push(`${p.name}: staging already runs a newer commit of main. Start "Deploy to staging" instead of repeating an old run.`);
   try {
     // Before the first part takes the deployment lock, so a refusal leaves nothing behind.
-    if (!refusals.length)
+    if (!refusals.length) {
       for (const p of deploymentOrder(plan).filter((q) => part(q.id).codebases)) {
         p.functions = await inspect(p.id);
         const unknown = production ? unseen(p.functions, expected.functions?.[p.id]) : [];
         refusals.push(...[...p.functions.refusals, ...unknown].map((text) => `${p.name}: ${text}.`));
       }
+      refusals.push(...(await access(deploymentOrder(plan).map((p) => p.id))));
+    }
   } finally {
     onPlan(plan);
   }
@@ -190,14 +193,13 @@ async function main() {
       cleanCheckout(repo, process.cwd(), commit);
       found.set(id, discoverFunctions({ id, project: environment.project, env: childEnvironment }));
     }
-    const changes = compareFunctions({ ...found.get(id), functions: await api.functions() });
-    for (const name of new Set(Object.values(found.get(id).want).flatMap((build) => (build.requiredAPIs ?? []).map((a) => a.api))))
-      if (!(await api.apiEnabled(name))) changes.refusals.push(`it needs ${name}, which is not enabled in this project`);
-    return changes;
+    return compareFunctions({ ...found.get(id), functions: await api.functions() });
   };
+  const access = async (ids) =>
+    ids.length ? missingAccess({ api, environment, ids, found: (id) => found.get(id), functions: await api.functions() }) : [];
   const result = await deploy({
     ...options,
-    environment, commit, repo, read, inspect,
+    environment, commit, repo, read, inspect, access,
     expected: expected ? JSON.parse(expected) : undefined,
     settle: () => settleLock({ environment, api, github: github() }),
     clean: () => cleanCheckout(repo, process.cwd(), commit),

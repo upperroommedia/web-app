@@ -77,6 +77,26 @@ export function google({ project, token = accessToken(), request = fetch }) {
     /** Index builds go on after the command that started them. */
     unfinishedIndexes: () =>
       pages(`https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/operations?filter=` + encodeURIComponent('done=false'), 'operations'),
+    /** Which of these permissions this account does not have on one resource. */
+    async missingPermissions(kind, name, permissions) {
+      const body = { permissions };
+      const { permissions: granted = [] } = await (kind === 'bucket'
+        ? call(`https://storage.googleapis.com/storage/v1/b/${name}/iam/testPermissions?` + permissions.map((p) => 'permissions=' + p).join('&'))
+        : call(
+            {
+              project: `https://cloudresourcemanager.googleapis.com/v1/projects/${name}`,
+              account: `https://iam.googleapis.com/v1/projects/-/serviceAccounts/${name}`,
+              secret: `https://secretmanager.googleapis.com/v1/projects/${project}/secrets/${name}`,
+            }[kind] + ':testIamPermissions',
+            { method: 'POST', body }
+          ));
+      return permissions.filter((p) => !granted.includes(p));
+    },
+    /** Who was given access to this secret itself. Access given on the project is not in here. */
+    async secretReaders(name) {
+      const policy = await call(`https://secretmanager.googleapis.com/v1/projects/${project}/secrets/${name}:getIamPolicy`, { missing: true });
+      return policy && (policy.bindings ?? []).filter((b) => b.role === 'roles/secretmanager.secretAccessor').flatMap((b) => b.members ?? []);
+    },
     service: (id) => call(`https://run.googleapis.com/v2/projects/${project}/locations/${region}/services/${id}`, { missing: true }),
     hostingReleases: async (site) =>
       (await call(`https://firebasehosting.googleapis.com/v1beta1/sites/${site}/releases?pageSize=100`)).releases ?? [],

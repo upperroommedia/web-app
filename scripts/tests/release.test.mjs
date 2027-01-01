@@ -10,6 +10,7 @@ import { cleanCheckout, commandsFor, deploy } from '../release-deploy.mjs';
 import { compareFunctions, compareInventories, discoverFunctions, inventory, needsForce } from '../release-functions.mjs';
 import { functionsCommit, google, hostingCommit, readLive, recordedCommit, settleLock, unlock, workersCommit } from '../release-live.mjs';
 import { deploymentOrder, parts, planParts, planRelease, releaseEnvironment, repository } from '../release-parts.mjs';
+import { missingAccess, requirements } from '../release-permissions.mjs';
 import { functionList, promote, recordJob, stateDigest, summary, writeRecord } from '../release-promote.mjs';
 import { record } from '../release-record.mjs';
 
@@ -867,6 +868,49 @@ test('an operator sees why a lock has to stay, and removes only the one that was
     assert.match(refused.said, reason);
   }
   assert.match((await attempt({ lock: undefined })).said, /^There is no deployment lock/);
+});
+
+test('a missing permission stops a release before it takes the lock', async (t) => {
+  const f = incident(t);
+  const env = running(staging, f.live);
+  const asked = [];
+  const access = async (ids) => (asked.push(...ids), ['This account may not use x on the project.']);
+  await assert.rejects(env.deploy(f, f.c410, { access }), /Nothing was deployed\.\nThis account may not use x/);
+  assert.deepEqual([asked, env.log], [[...allFunctions, 'web'], []]);
+});
+
+test('the permission check covers every part, and names what is missing', async () => {
+  const live = (codebase, extra = {}) => ({ name: 'p/f', labels: { 'firebase-functions-codebase': codebase }, serviceConfig: { serviceAccountEmail: codebase + '@x', secretEnvironmentVariables: [{ key: 'OLD', secret: 'OLD' }] }, eventTrigger: { eventType: 'google.cloud.firestore.document.v1.written' }, ...extra });
+  const codebases = parts.flatMap((p) => p.codebases ?? []);
+  const functions = codebases.map((c) => live(c));
+  const source = (id, endpoint = {}) => ({ want: Object.fromEntries(parts.find((p) => p.id === id).codebases.map((c) => [c, { endpoints: { f: { secretEnvironmentVariables: [{ key: 'OLD', secret: 'OLD' }], ...endpoint } } }])) });
+  const ask = (ids, { endpoint, denied = {}, off = [], readers = [] } = {}) =>
+    missingAccess({
+      environment: production, ids, functions, found: (id) => source(id, endpoint),
+      api: {
+        missingPermissions: async (kind, name, permissions) => permissions.filter((p) => denied[p] === kind || denied[p] === name),
+        apiEnabled: async (name) => !off.includes(name), secretReaders: async () => readers,
+      },
+    });
+  assert.deepEqual(await ask(releasable), []);
+  // Each part asks for its own, and everything asks for the lock.
+  for (const [id, permission] of [['firestore', 'datastore.indexes.create'], ['database', 'firebasedatabase.instances.update'], ['storage', 'firebaserules.releases.update'], ['web', 'firebasehosting.sites.update'], ...[...allFunctions, 'kits', 'search'].map((id) => [id, 'run.services.setIamPolicy'])])
+    for (const missing of [permission, 'datastore.entities.delete'])
+      assert.deepEqual(await ask([id], { denied: { [missing]: 'project' } }), [`This account may not use ${missing} on the project.`], id);
+  assert.deepEqual(await ask(['functions-core'], { denied: { 'iam.serviceAccounts.actAs': 'urm-app@appspot.gserviceaccount.com' } }), ['This account may not use iam.serviceAccounts.actAs on urm-app@appspot.gserviceaccount.com.']);
+  assert.deepEqual(await ask(['functions-core'], { denied: { 'iam.serviceAccounts.actAs': 'core@x' } }), ['This account may not use iam.serviceAccounts.actAs on core@x.']);
+  assert.deepEqual(await ask(['storage'], { denied: { 'storage.buckets.update': 'bucket' } }), ['This account may not use storage.buckets.update on urm-app.appspot.com.']);
+  assert.match((await ask(['web'], { denied: { 'secretmanager.versions.access': 'ALGOLIA_APP_ID' } })).join(), /ALGOLIA_APP_ID/);
+  // The CLI would try to change these itself, halfway through.
+  assert.match((await ask(['functions-core'], { off: ['eventarc.googleapis.com'] })).join(), /eventarc.googleapis.com is not enabled/);
+  const secret = { secretEnvironmentVariables: [{ key: 'NEW', secret: 'NEW' }] };
+  assert.match((await ask(['functions-core'], { endpoint: secret })).join(), /core@x may not read the secret NEW/);
+  assert.match((await ask(['functions-core'], { endpoint: secret, readers: null })).join(), /NEW, which does not exist/);
+  assert.deepEqual(await ask(['functions-core'], { endpoint: secret, readers: ['serviceAccount:core@x'] }), []);
+  assert.match((await ask(['functions-core'], { endpoint: { eventTrigger: { eventType: 'google.cloud.storage.object.v1.finalized' } } })).join(), /core gets its first event of a kind/);
+  // A kit names its secret in its settings.
+  const kit = { want: source('search').want, parameter: (_, name) => (name === 'FIREBASE_SECRET_REF_OLD' ? 'projects/1/secrets/other:latest' : undefined) };
+  assert.equal(requirements({ environment: production, ids: ['search'], functions, found: () => kit }).grants[0].secret, 'other');
 });
 
 /** GitHub as the gate sees it. */
