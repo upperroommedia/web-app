@@ -28,6 +28,7 @@ import { withLegacyAdmissionLease } from './temporal/legacyAdmissionLease';
 import { enqueueSystemImage } from './temporal/images/admission';
 import { assertProviderMutationTransportAllowed } from './temporal/publishing/providerTransportPolicy';
 import { createHash } from 'node:crypto';
+import { retireReplacedVariants } from './imageVariants';
 // import { resize } from 'imagemagick';
 
 // const adminImageConvertor = {
@@ -104,23 +105,35 @@ const handleImageUpload = onObjectFinalized(
       logger.log(filePath);
       return logger.log('This is a folder, not the image');
     }
+    // A replaced original must not leave smaller copies of the old picture readable.
+    const retireReplaced = () =>
+      retireReplacedVariants({
+        firestore: firebaseAdmin.firestore(),
+        bucket: firebaseAdmin.storage().bucket(object.bucket),
+        path: filePath,
+        generation: String(object.generation),
+      });
+    const ignore = async (reason: string) => {
+      await retireReplaced();
+      logger.log(reason);
+    };
     if (!object.contentType) {
-      return logger.log('File has no Content-Type, no processing is required');
+      return ignore('File has no Content-Type, no processing is required');
     }
     if (!object.name) {
       return logger.log('File has no name');
     }
     if (!object.contentType.startsWith('image/')) {
-      return logger.log(`File of type '${object.contentType}' is not an image, no processing is required`);
+      return ignore(`File of type '${object.contentType}' is not an image, no processing is required`);
     }
     if (!metadata) {
-      return logger.log('No metadata found for image');
+      return ignore('No metadata found for image');
     }
     if (metadata.resizedImage === 'true') {
-      return logger.log('File is already a resized image, no processing is required');
+      return ignore('File is already a resized image, no processing is required');
     }
     if (metadata.type && !ImageSizes.includes(metadata.type as ImageSizeType)) {
-      return logger.log('File has no type');
+      return ignore('File has no type');
     }
 
     const imageName = object.name.split('/').pop();
@@ -130,6 +143,7 @@ const handleImageUpload = onObjectFinalized(
     logger.log('ImageName', imageName);
 
     if (process.env.TASK_ORCHESTRATOR_IMAGES === 'temporal') {
+      await retireReplaced();
       const projectId = firebaseAdmin.app().options.projectId ?? process.env.GCLOUD_PROJECT ?? '';
       await enqueueSystemImage({
         firestore: firebaseAdmin.firestore(),
@@ -179,6 +193,7 @@ const handleImageUpload = onObjectFinalized(
           // Download tokens and provider allocation are mutations. Register their start
           // before either can occur so a pause cannot silently drain this invocation.
           await lease.markEffectsStarted();
+          await retireReplaced();
           const downloadUrl = await ensureFirebaseDownloadUrl(remoteFile);
           logger.log('uploading to subsplash');
           const imageType = metadata.type as ImageSizeType;

@@ -279,6 +279,7 @@ const ImageSelector = (props: {
                     >
                       <Image
                         src={image.downloadLink}
+                        image={image}
                         fill
                         sizes="164px"
                         alt={image.name}
@@ -346,6 +347,7 @@ const ImageSelector = (props: {
                   >
                     <Image
                       src={image.downloadLink}
+                      image={image}
                       fill
                       sizes="164px"
                       alt={image.name}
