@@ -40,12 +40,19 @@ async function preview(src: string, id?: string): Promise<string> {
   return name && /^[a-f0-9]{32}$/.test(name) ? '/assets/cover-' + name + '.webp' : src;
 }
 
-// Resolve the immutable release asset before mounting an img. Setting a
-// remote src first can race the digest and wake the resize service.
+// Only staging releases carry the generated cover list.
+let releaseCovers: boolean | undefined;
+const hasReleaseCovers = () =>
+  (releaseCovers ??= typeof document !== 'undefined' && Boolean(document.querySelector('meta[name="urm-covers"]')));
+
+// A stored preview or release asset needs a lookup, so wait for it: setting a
+// remote src first can race the digest and wake the resize service. Any other
+// cover is already known, so return it for the first render instead of a frame later.
 export function useCardCover(src?: string, previewId?: string) {
   const [image, setImage] = useState<{ original: string; url: string }>();
+  const lookup = Boolean(src && (previewId || hasReleaseCovers()));
   useEffect(() => {
-    if (!src) return;
+    if (!src || !lookup) return;
     let live = true;
     void cachedPreview(src, previewId)
       .catch(() => src)
@@ -55,7 +62,8 @@ export function useCardCover(src?: string, previewId?: string) {
     return () => {
       live = false;
     };
-  }, [src, previewId]);
+  }, [src, previewId, lookup]);
+  if (!lookup) return src || undefined;
   return image && image.original === src ? image.url : undefined;
 }
 

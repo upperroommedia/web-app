@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -163,4 +163,43 @@ test('impact uses the actual complete git PR graph and fails closed for mismatch
   git('add', '.');
   git('commit', '--amend', '--no-edit');
   assert.equal(validationMode('pull_request', pr, git('rev-parse', 'HEAD'), cwd), 'full');
+});
+
+test('the required check passes only when every group and both list continuity shards passed', () => {
+  const workflow = readFileSync(
+    new URL('../../.github/workflows/temporal-application-validation.yml', import.meta.url),
+    'utf8'
+  );
+  const gate = workflow
+    .split('- name: Require the planned jobs to complete')[1]
+    ?.match(/run: \|\n((?: {10}.*\n)+)/)?.[1];
+  assert(gate, 'Expected the gate shell');
+  const status = (env) =>
+    spawnSync('bash', ['-e', '-c', gate], {
+      env: {
+        PATH: process.env.PATH,
+        GITHUB_RUN_ATTEMPT: '1',
+        PLAN_RESULT: 'success',
+        MODE: 'full',
+        GROUP_RESULT: 'success',
+        CONTINUITY_RESULT: 'success',
+        RETRY_PLAN: 'skipped',
+        REFRESH: 'skipped',
+        MISSING: '',
+        ...env,
+      },
+    }).status;
+  assert.equal(status({}), 0);
+  assert.equal(
+    status({ GITHUB_RUN_ATTEMPT: '2', RETRY_PLAN: 'success', MISSING: '["worker"]', REFRESH: 'success' }),
+    0
+  );
+  assert.equal(status({ MODE: 'prose', GROUP_RESULT: 'skipped', CONTINUITY_RESULT: 'skipped' }), 0);
+  for (const result of ['failure', 'cancelled', 'skipped', '']) {
+    assert.equal(status({ CONTINUITY_RESULT: result }), 1);
+    assert.equal(status({ GROUP_RESULT: result }), 1);
+  }
+  assert.match(workflow, /shard: \[1, 2\]\n[\s\S]*CONTINUITY_ARGS: --shard=\$\{\{ matrix\.shard \}\}\/2\n/);
+  // A rerun after a continuity failure must also rebuild the evidence of this attempt.
+  assert.match(workflow, /retry-plan:\n {4}needs: \[impact, application-group, list-continuity\]/);
 });

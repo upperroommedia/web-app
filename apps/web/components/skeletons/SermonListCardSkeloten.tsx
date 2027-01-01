@@ -5,19 +5,27 @@ import Card from '@mui/material/Card';
 import Skeleton from '@mui/material/Skeleton';
 import Box from '@mui/material/Box';
 import Stack from '@mui/material/Stack';
+import Typography from '@mui/material/Typography';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { alpha, useTheme } from '@mui/material/styles';
+import useAuth from '../../context/user/UserContext';
+import { sermonCardSize } from '../../utils/sermonCardSize';
 
 interface SermonListCardSkelotenProps {
   minimal?: boolean;
+  /** A label already known for this row. */
+  title?: string;
 }
 
-export default function SermonListCardSkeloten({ minimal = false }: SermonListCardSkelotenProps) {
+export default function SermonListCardSkeloten({ minimal = false, title }: SermonListCardSkelotenProps) {
   const theme = useTheme();
   const isDesktop = useMediaQuery(theme.breakpoints.up('md'));
   const isTablet = useMediaQuery(theme.breakpoints.up('sm'));
-  
-  const imageSize = isDesktop ? 150 : isTablet ? 90 : 70;
+  const { user } = useAuth();
+  const { image: imageSize, height } = sermonCardSize(
+    isDesktop ? 'desktop' : isTablet ? 'tablet' : 'phone',
+    user?.canPublish() ?? false
+  );
 
   return (
     <Card
@@ -27,7 +35,7 @@ export default function SermonListCardSkeloten({ minimal = false }: SermonListCa
         cursor: 'pointer',
         overflow: 'hidden',
         mb: { xs: 1, sm: 1.5 },
-        height: imageSize,
+        height,
         width: '100%',
         position: 'relative',
         '&::before': {
@@ -55,48 +63,78 @@ export default function SermonListCardSkeloten({ minimal = false }: SermonListCa
       <Skeleton variant="rectangular" sx={{ flexShrink: 0, width: imageSize, height: imageSize }} />
 
       {/* Content Area */}
-      <Box 
-        sx={{ 
-          flex: 1, 
+      <Box
+        sx={{
+          flex: 1,
           minWidth: 0,
-          display: 'flex', 
+          display: 'flex',
           flexDirection: 'row',
-          p: { xs: 0.5, sm: 1, md: 1 }, 
+          p: { xs: 0.5, sm: 1, md: 1 },
           overflow: 'hidden',
         }}
       >
         {/* Text Content */}
-        <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, flex: 1, minHeight: 0, minWidth: 0, justifyContent: 'space-between' }}>
+        <Box
+          sx={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 0.5,
+            flex: 1,
+            minHeight: 0,
+            minWidth: 0,
+            justifyContent: 'space-between',
+          }}
+        >
           {/* Title Row with Uploader Avatar */}
-          <Box sx={{ display: 'flex', flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', minWidth: 0, overflow: 'hidden', width: '100%' }}>
+          <Box
+            sx={{
+              display: 'flex',
+              flexDirection: 'row',
+              alignItems: 'flex-start',
+              justifyContent: 'space-between',
+              minWidth: 0,
+              overflow: 'hidden',
+              width: '100%',
+            }}
+          >
             <Stack gap={0.5} sx={{ flex: 1, minWidth: 0, width: 0, overflow: 'hidden' }}>
               {/* Title */}
-              <Skeleton 
-                variant="text" 
-                sx={{ 
-                  width: '70%', 
-                  height: { xs: 12, sm: 12, md: 13, lg: 16 },
-                  lineHeight: 1.2,
-                }} 
-              />
+              {title ? (
+                <Typography
+                  fontWeight={600}
+                  noWrap
+                  sx={{ lineHeight: 1.2, fontSize: { xs: '0.7rem', sm: '0.75rem', md: '0.8rem', lg: '1rem' } }}
+                >
+                  {title}
+                </Typography>
+              ) : (
+                <Skeleton
+                  variant="text"
+                  sx={{
+                    width: '70%',
+                    height: { xs: 12, sm: 12, md: 13, lg: 16 },
+                    lineHeight: 1.2,
+                  }}
+                />
+              )}
               {/* Speaker */}
-              <Skeleton 
-                variant="text" 
-                sx={{ 
-                  width: '40%', 
+              <Skeleton
+                variant="text"
+                sx={{
+                  width: '40%',
                   height: { xs: 10, sm: 11, md: 12 },
                   lineHeight: 1.2,
-                }} 
+                }}
               />
             </Stack>
             {/* Uploader Avatar - always visible */}
-            <Skeleton 
-              variant="circular" 
-              sx={{ 
+            <Skeleton
+              variant="circular"
+              sx={{
                 flexShrink: 0,
-                width: { xs: 20, sm: 24, md: 40 }, 
-                height: { xs: 20, sm: 24, md: 40 } 
-              }} 
+                width: { xs: 20, sm: 24, md: 40 },
+                height: { xs: 20, sm: 24, md: 40 },
+              }}
             />
           </Box>
 
@@ -111,25 +149,32 @@ export default function SermonListCardSkeloten({ minimal = false }: SermonListCa
 
           {/* Meta Row */}
           <Box sx={{ display: 'flex', flexDirection: 'row', gap: 0.5, flexShrink: 0 }}>
-            <Stack direction="row" spacing={0.5} alignItems="center" flex={1} sx={{ mt: 0.25, overflow: 'hidden', minWidth: 0 }}>
+            <Stack
+              direction="row"
+              spacing={0.5}
+              alignItems="center"
+              flex={1}
+              sx={{ mt: 0.25, overflow: 'hidden', minWidth: 0 }}
+            >
               {/* Play Button - Tablet only */}
-              {isTablet && (
-                <Skeleton variant="circular" sx={{ width: 30, height: 30, flexShrink: 0 }} />
-              )}
+              {isTablet && <Skeleton variant="circular" sx={{ width: 30, height: 30, flexShrink: 0 }} />}
               {/* Date */}
-              <Skeleton variant="text" sx={{ width: { xs: 50, sm: 80 }, height: { xs: 10, sm: 12 }, whiteSpace: 'nowrap' }} />
+              <Skeleton
+                variant="text"
+                sx={{ width: { xs: 50, sm: 80 }, height: { xs: 10, sm: 12 }, whiteSpace: 'nowrap' }}
+              />
               {/* Duration */}
               <Skeleton variant="text" sx={{ width: 30, height: { xs: 10, sm: 12 } }} />
               {/* Series Tag - Tablet only */}
               {isTablet && (
-                <Skeleton 
-                  variant="rounded" 
-                  sx={{ 
-                    width: 60, 
-                    height: 18, 
+                <Skeleton
+                  variant="rounded"
+                  sx={{
+                    width: 60,
+                    height: 18,
                     borderRadius: 10,
                     flexShrink: 0,
-                  }} 
+                  }}
                 />
               )}
             </Stack>

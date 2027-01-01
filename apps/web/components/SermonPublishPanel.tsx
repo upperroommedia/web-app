@@ -42,6 +42,7 @@ import useAuth from '../context/user/UserContext';
 import { isDevelopment } from '../firebase/firebase';
 import { DurableAdmissionUnknownError, submitDurableIntent } from '../utils/durableJobs';
 import { useDurableJob, useEntityJobs } from '../hooks/useDurableJobs';
+import { combineFreshness } from '../context/jobs/jobRegistry';
 import EntityJobHistory from './jobs/EntityJobHistory';
 import { isDurableJobTerminal, type DurableAdmissionRequest } from '@upperroom/contracts/temporal';
 import { buildSermonPublishIntent, hasPublishIntentChanges } from '../utils/sermonPublishIntent';
@@ -69,7 +70,13 @@ function SermonPublishPanel({
   const simulation = environment.status?.mode === 'sandbox';
   const modeUnavailable = environment.loading || environment.error || !environment.status?.ready;
   const entity = useMemo(() => ({ type: 'sermon' as const, id: sermon.id }), [sermon.id]);
-  const { jobs, loading: jobsLoading, error: jobsError, stale } = useEntityJobs(entity, sermon.activeDurableJobs);
+  const {
+    jobs,
+    loading: jobsLoading,
+    error: jobsError,
+    stale,
+    rechecking,
+  } = useEntityJobs(entity, sermon.activeDurableJobs);
   const listsRef = useMemo(
     () => collection(firestore, `sermons/${sermon.id}/sermonLists`).withConverter(sermonListConverter),
     [sermon.id]
@@ -96,6 +103,12 @@ function SermonPublishPanel({
   // The receipt may outlive the bounded history window. Observe its execution directly.
   const acceptedExecution = useDurableJob(acceptedJobId);
   const acceptedStale = Boolean(acceptedJobId && acceptedExecution.stale);
+  // Display only. Every action below waits for `stale` and `acceptedStale` to clear.
+  const freshness = combineFreshness(
+    { stale, rechecking, error: jobsError },
+    ...(acceptedJobId ? [acceptedExecution] : [])
+  );
+  const statusOutdated = stale && !rechecking;
   const [uncertainIntent, setUncertainIntent] = useState<Omit<DurableAdmissionRequest, 'requestId'>>();
   const [notice, setNotice] = useState<{ severity: 'info' | 'error'; message: string } | null>(null);
   const items = lists ?? [];
@@ -225,7 +238,7 @@ function SermonPublishPanel({
     (acceptedJob && !isDurableJobTerminal(acceptedJob.state) ? acceptedJob : undefined) ??
     publishingJob(jobs, sermon) ??
     acceptedJob;
-  const publication = currentJob && publicationStatus(sermon, currentJob, stale || acceptedStale);
+  const publication = currentJob && publicationStatus(sermon, currentJob, freshness.stale && !freshness.rechecking);
   const uncertainLists = publication?.uncertainLists;
   const listArray = items;
   const isListDataLoading = listsLoading;
@@ -289,7 +302,7 @@ function SermonPublishPanel({
   // These are the last confirmed destination projections written by durable activities.
   // The independent live request summary above reports progress, uncertainty and attention.
   const getListChipStatus = (list: SermonList): PublishDestinationState =>
-    stale || Boolean(jobsError || listsError) || listsLoading
+    statusOutdated || Boolean(jobsError || listsError) || listsLoading
       ? { state: 'checking', label: 'Checking status' }
       : list.uploadStatus?.status === uploadStatus.UPLOADED
       ? { state: 'published', label: 'Published' }
@@ -300,14 +313,14 @@ function SermonPublishPanel({
       : { state: 'not_published', label: 'Not published' };
   const listChipTooltip = (list: SermonList) => getListChipStatus(list).details || getListChipStatus(list).label;
   const seriesStatus: PublishDestinationState =
-    stale || Boolean(jobsError || seriesError) || seriesLoading
+    statusOutdated || Boolean(jobsError || seriesError) || seriesLoading
       ? { state: 'checking', label: 'Checking status' }
       : seriesPublished
       ? { state: 'published', label: 'Published' }
       : { state: 'not_published', label: 'Not published' };
   const seriesChipTooltip = seriesStatus.label;
   const soundCloudStatus: PublishDestinationState =
-    stale || Boolean(jobsError)
+    statusOutdated || Boolean(jobsError)
       ? { state: 'checking', label: 'Checking status' }
       : sermon.status.soundCloud === uploadStatus.ERROR
       ? { state: 'error', label: 'Needs attention' }
@@ -316,7 +329,7 @@ function SermonPublishPanel({
       : { state: 'not_published', label: 'Not published' };
   const destinationErrors = { soundcloud: undefined };
   const soundCloudExternalUrl =
-    !simulation && !modeUnavailable && soundcloudPublished && !stale ? sermon.soundCloudTrackUrl : undefined;
+    !simulation && !modeUnavailable && soundcloudPublished && !statusOutdated ? sermon.soundCloudTrackUrl : undefined;
   const actionButtonSx = {
     minHeight: { xs: 34, sm: 40, md: 44 },
     px: { xs: 1.25, sm: 1.75 },
@@ -375,12 +388,13 @@ function SermonPublishPanel({
           Unable to load current publishing state. Actions are paused until the connection recovers.
         </Alert>
       )}
-      {stale && <Alert severity="warning">Reconnecting. Displayed progress may be outdated.</Alert>}
+      {statusOutdated && <Alert severity="warning">Reconnecting. Displayed progress may be outdated.</Alert>}
 
       {currentJob ? (
         <PlainJobStatus
           job={currentJob}
-          stale={stale || acceptedStale}
+          stale={freshness.stale}
+          rechecking={freshness.rechecking}
           statusLabel={publication?.label}
           reviewMessage={
             uncertainLists

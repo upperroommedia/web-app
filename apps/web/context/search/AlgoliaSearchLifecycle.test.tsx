@@ -352,3 +352,45 @@ test.each(['logout', 'switch', 'role', 'expiry', 'near renewal'])(
     expect(mockGenerate).toHaveBeenCalledTimes(2);
   }
 );
+
+test('reports refused access, but not a network failure, so only a refusal hides loaded rows', async () => {
+  // A failed request is not repeated for 30 seconds.
+  const retry = async () => {
+    await jest.advanceTimersByTimeAsync(30_000);
+    render().resume();
+  };
+  mockGenerate.mockRejectedValue(Object.assign(new Error('offline'), { code: 'functions/unavailable' }));
+  await settle();
+  expect(render()).toMatchObject({ searchClient: null, accessDenied: false });
+  mockGenerate.mockRejectedValue(Object.assign(new Error('refused'), { code: 'functions/permission-denied' }));
+  await retry();
+  await settle();
+  expect(render()).toMatchObject({ searchClient: null, accessDenied: true });
+  mockGenerate.mockResolvedValue(credentials());
+  await retry();
+  await settle();
+  expect(render().accessDenied).toBe(false);
+});
+
+test('a failed request waits, unless a person retries or the connection returns', async () => {
+  mockGenerate.mockRejectedValue(Object.assign(new Error('offline'), { code: 'functions/unavailable' }));
+  await settle();
+  const before = mockGenerate.mock.calls.length;
+  render().resume();
+  await settle();
+  expect(mockGenerate).toHaveBeenCalledTimes(before);
+  render().resume(true);
+  await settle();
+  expect(mockGenerate).toHaveBeenCalledTimes(before + 1);
+  window.dispatchEvent(new Event('online'));
+  await settle();
+  expect(mockGenerate).toHaveBeenCalledTimes(before + 2);
+  // A working key is not renewed early by either.
+  mockGenerate.mockResolvedValue(credentials());
+  render().resume(true);
+  await settle();
+  window.dispatchEvent(new Event('online'));
+  render().resume(true);
+  await settle();
+  expect(mockGenerate).toHaveBeenCalledTimes(before + 3);
+});

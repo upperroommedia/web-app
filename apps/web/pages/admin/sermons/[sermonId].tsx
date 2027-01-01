@@ -134,7 +134,9 @@ const SermonDetailsPage = () => {
   );
   const sermon = sermonSnapshot?.data();
   const processingEntity = useMemo(() => ({ type: 'sermon' as const, id: sermonId ?? '' }), [sermonId]);
-  const { jobs: sermonJobs, stale: sermonJobsStale } = useEntityJobSummary(processingEntity, sermon?.activeDurableJobs);
+  const { jobs: sermonJobs, stale, rechecking } = useEntityJobSummary(processingEntity, sermon?.activeDurableJobs);
+  // Keep a known status on screen while its connection is re-established.
+  const sermonJobsStale = stale && !rechecking;
   const deletion = request
     ? sermonDeletionStatus(receipt.jobs, sermonId, receipt.stale || Boolean(receipt.error), request)
     : sermonDeletionStatus(sermonJobs, sermonId, sermonJobsStale);
