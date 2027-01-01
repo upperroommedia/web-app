@@ -366,6 +366,22 @@ After a switch that stopped half-way, some roles never sent the build any work,
 so Temporal has no drain to report. Such a role counts only when the fleet record
 (`routed`) and Temporal both say so, and nothing polls for it.
 
+The first succession of an environment can leave three builds draining, because it
+takes in the two that the router already watched. The next one is then refused until
+two are retired. Retire the oldest first and one at a time, each with its own new
+operation id. Keep the build that was replaced last until no one wants to go back.
+
+`assess` is the only proof that a build is empty. A service that has been quiet for a
+day is a hint and not a proof. There is no fixed time for it:
+
+- A run that waits for a person looks every 5 minutes, and a run that waits for a
+  provider looks after 1, 2, 4 and at most 24 hours. At that point it continues on the
+  new build. Allow a day after the last switch, also after a practised rollback.
+- Temporal then needs some minutes to report the build as drained.
+- A run that keeps retrying an activity, or that an older program left waiting
+  without a timer, can stay longer. `assess` names it. Finish or resume that publish
+  in the app. Do not end the run in Temporal to get past this.
+
 ```sh
 node scripts/temporal-worker-succession.mjs retire --config c.json --build <commit> --operation <new uuid> --apply
 ```

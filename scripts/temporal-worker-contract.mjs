@@ -198,16 +198,14 @@ function signature(checker, type) {
   const result = checker.getAwaitedType(s.getReturnType()) ?? s.getReturnType();
   return { parameters, result, declaration: s };
 }
-/** The part of two descriptions that differs, with a little of what surrounds it. */
+/** The part of two descriptions that differs, with a little of what surrounds it.
+ * Never shortened: a person accepts the whole difference, so all of it must be shown. */
 function excerpt(before, after) {
   let start = 0,
     end = 0;
   while (start < Math.min(before.length, after.length) && before[start] === after[start]) start++;
   while (end < Math.min(before.length, after.length) - start && before.at(-1 - end) === after.at(-1 - end)) end++;
-  const cut = (text) => {
-    const part = text.slice(Math.max(0, start - 60), text.length - Math.max(0, end - 40));
-    return part.length > 400 ? part.slice(0, 400) + ' ...' : part;
-  };
+  const cut = (text) => text.slice(Math.max(0, start - 60), text.length - Math.max(0, end - 40));
   return { before: cut(before), after: cut(after) };
 }
 const isAny = (type) => Boolean(type.flags & ts.TypeFlags.Any);
