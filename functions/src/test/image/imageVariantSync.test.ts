@@ -4,6 +4,7 @@ import { Storage } from '@google-cloud/storage';
 import sharp from 'sharp';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { IMAGE_VARIANT_WIDTHS, imageVariantPath } from '@upperroom/shared/shared/imageVariants';
+import storeImageVariantsTrigger from '../../imageVariantTrigger';
 import { MAX_IMAGE_BYTES, publishImageVariants, storeImageVariants, syncImageVariants } from '../../imageVariants';
 
 const firestore = firebaseAdmin.firestore();
@@ -220,3 +221,20 @@ test.each([
     server.close();
   }
 });
+
+test('the trigger handles its event, and a lasting failure ends after three tries instead of repeating', async () => {
+  const stamp = await upload(path, await picture('green'));
+  const record = { downloadLink: link(path), dateAddedMillis: stamp };
+  await images.doc(imageId).set(record);
+  const snapshot = (data?: object) => ({ exists: Boolean(data), data: () => data });
+  const event = { params: { imageId }, data: { before: snapshot(), after: snapshot(record) } };
+  const run = () =>
+    storeImageVariantsTrigger.run(event as unknown as Parameters<typeof storeImageVariantsTrigger.run>[0]);
+  await run();
+  expect(await names()).toEqual(wanted(stamp));
+  const failing = jest.spyOn(firestore, 'collection').mockImplementation(() => {
+    throw new Error('unavailable');
+  });
+  await run();
+  expect(failing).toHaveBeenCalledTimes(3);
+}, 20_000);
