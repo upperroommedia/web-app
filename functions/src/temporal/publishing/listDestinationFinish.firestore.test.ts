@@ -229,7 +229,17 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
     }
     const wait = (error: unknown) =>
       waitForRefusingProvider(error, 'PUBLISHING_TRANSIENT', () => jobHoldsProviderItems(db, ref));
-    return { authorize, attempt, sends, sessionRef, expectPublished, expectStopped, wait };
+    return {
+      authorize,
+      attempt,
+      sends,
+      sessionRef,
+      listId: listIds[0],
+      sermonId: nonce,
+      expectPublished,
+      expectStopped,
+      wait,
+    };
   }
 
   test('a crash before any request can publish normally', async () => {
@@ -256,6 +266,97 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
     await expect(changed.attempt()).rejects.toMatchObject(stopped);
     expect((await changed.sessionRef.get()).get('state')).toBe('aborted');
     expect(changed.sends).toEqual([]);
+  });
+
+  // Another publish finishes between planning and holding the list.
+  function addPageWhenHeld(listId: string, times: number) {
+    const held: string[][] = [];
+    let last = listId;
+    jest.mocked(withSubsplashLocks).mockImplementation(async (keys, run) => {
+      if (keys[0].startsWith('list:')) {
+        held.push([...keys].sort());
+        if (held.length <= times) {
+          const page = `${listId}-page-${held.length}`;
+          await db.doc('lists/' + page).set({ id: page, subsplashId: 'remote-' + page, rootListId: listId });
+          await db.doc('lists/' + last).update({ moreSermonsRef: 'remote-' + page });
+          last = page;
+        }
+      }
+      return run();
+    });
+    return held;
+  }
+  afterEach(() => jest.mocked(withSubsplashLocks).mockImplementation(async (_keys, run) => run()));
+
+  test('an overflow page added before the list is held is held as well', async () => {
+    const f = await fixture();
+    const held = addPageWhenHeld(f.listId, 1);
+    await f.attempt();
+    await f.expectPublished();
+    const list = `list:remote-${f.listId}`;
+    expect(held).toEqual([[list], [list, `${list}-page-1`]]);
+    expect((await f.sessionRef.get()).get('resources')).toHaveLength(2);
+    expect(f.sends).toEqual(['remove-oldest', 'add-new']);
+  });
+
+  test('a list that became a page of another list before it was held stops with nothing opened', async () => {
+    const f = await fixture();
+    jest.mocked(withSubsplashLocks).mockImplementation(async (keys, run) => {
+      if (keys[0].startsWith('list:')) await db.doc('lists/' + f.listId).update({ rootListId: 'another-root' });
+      return run();
+    });
+    await expect(f.attempt()).rejects.toMatchObject({ code: 'PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT' });
+    expect((await f.sessionRef.get()).exists).toBe(false);
+    expect(f.sends).toEqual([]);
+  });
+
+  test('a sermon removed from the list and added again while the list is held stops', async () => {
+    const f = await fixture();
+    const membership = db.doc(`sermons/${f.sermonId}/sermonLists/${f.listId}`);
+    const data = { id: f.listId, uploadStatus: { status: 'NOT_UPLOADED' } };
+    await membership.set(data);
+    jest.mocked(assertListDestinationPlanCurrent).mockImplementationOnce(async (plan, rebuild) => {
+      await membership.delete();
+      await membership.set(data);
+      await jest.requireActual('./mutationResourcePlan').assertListDestinationPlanCurrent(plan, rebuild);
+    });
+    await expect(f.attempt()).rejects.toMatchObject({ code: 'PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT' });
+    expect(f.sends).toEqual([]);
+  });
+
+  test('a list that keeps growing is left for a later retry with nothing opened', async () => {
+    const f = await fixture();
+    const held = addPageWhenHeld(f.listId, 4);
+    await expect(f.attempt()).rejects.toMatchObject({ code: 'PUBLISHING_LIST_RESOURCE_BUSY' });
+    expect(held).toHaveLength(4);
+    expect((await f.sessionRef.get()).exists).toBe(false);
+    expect(f.sends).toEqual([]);
+    await f.attempt();
+    await f.expectPublished();
+  });
+
+  test.each<[string, Record<string, unknown>, boolean]>([
+    ['finished', { status: 'UPLOADED', listItemId: 'row-other' }, true],
+    ['uncertain', { status: 'UPLOADED' }, false],
+  ])('the row of another sermon that arrives while the list is held: %s', async (_name, receipt, publishes) => {
+    const f = await fixture();
+    const membership = db.doc(`sermons/${f.sermonId}/sermonLists/${f.listId}`);
+    await membership.set({ id: f.listId, uploadStatus: { status: 'NOT_UPLOADED' } });
+    jest.mocked(assertListDestinationPlanCurrent).mockImplementationOnce(async (plan, rebuild) => {
+      const data = { id: 'other', subsplashId: 'media-other', position: 1, uploadStatus: receipt };
+      await db.doc(`lists/${f.listId}/listItems/other`).set(data);
+      await membership.update({ rootListId: f.listId });
+      const { assertListDestinationPlanCurrent: check } = jest.requireActual('./mutationResourcePlan');
+      await check(plan, rebuild);
+    });
+    if (publishes) {
+      await f.attempt();
+      await f.expectPublished();
+    } else {
+      await expect(f.attempt()).rejects.toMatchObject({ code: 'PUBLISHING_LIST_DESTINATION_CHANGED_UNSENT' });
+      expect((await f.sessionRef.get()).get('state')).toBe('aborted');
+      expect(f.sends).toEqual([]);
+    }
   });
 
   test.each<[Fault, string[]]>([
