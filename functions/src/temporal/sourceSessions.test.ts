@@ -53,6 +53,12 @@ describe('durable upload source admission', () => {
       );
     }
   });
+  it('refuses a file the audio service could not process, before it is uploaded', () => {
+    const admit = (size: number) =>
+      normalizeUploadSource({ ...input, source: { ...input.source, size } }, 'owner', 'job-123', db);
+    expect(admit(3 * 1024 ** 3).sourceUpload?.expectedFile.size).toBe(3 * 1024 ** 3);
+    expect(() => admit(3 * 1024 ** 3 + 1)).toThrow('larger than 3 GB');
+  });
   it('rejects missing content fingerprint and unsafe YouTube hosts', () => {
     expect(() =>
       normalizeUploadSource({ ...input, source: { ...input.source, fingerprint: undefined } }, 'owner', 'job-123', db)
