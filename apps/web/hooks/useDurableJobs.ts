@@ -7,8 +7,10 @@ import {
 } from '@upperroom/contracts/temporal';
 import firestore, {
   collection,
+  disableNetwork,
   doc,
   documentId,
+  enableNetwork,
   getDocFromServer,
   limit,
   onSnapshot,
@@ -33,6 +35,12 @@ jobRegistry.ask = async () => {
   await getDocFromServer(doc(firestore, 'users', uid)).catch((error: { code?: string }) => {
     if (error.code !== 'permission-denied') throw error;
   });
+};
+// For a person's own retry, when nothing unconfirmed is shown any more. Everything that listens hears that
+// it is offline, until it is asked for again. Unsent writes are kept.
+jobRegistry.reconnect = () => {
+  void disableNetwork(firestore);
+  void enableNetwork(firestore);
 };
 const ACTIVE_STATES = [
   'awaiting_source',
@@ -105,13 +113,19 @@ function useJobWindow({
       if (!uid) return () => undefined;
       const failure = () => fail('Live activity could not be refreshed. Displayed status may be outdated.');
       if (jobId) {
-        return onSnapshot(
-          doc(firestore, JOB_COLLECTION, jobId),
-          { includeMetadataChanges: true },
-          (snapshot) => {
-            next(snapshot.exists() ? [snapshot.data() as DurableJob] : [], snapshot.metadata.fromCache);
-          },
-          failure
+        return jobRegistry.listen((seen) =>
+          onSnapshot(
+            doc(firestore, JOB_COLLECTION, jobId),
+            { includeMetadataChanges: true },
+            (snapshot) => {
+              seen(snapshot.metadata.fromCache);
+              next(snapshot.exists() ? [snapshot.data() as DurableJob] : [], snapshot.metadata.fromCache);
+            },
+            () => {
+              seen(false);
+              failure();
+            }
+          )
         );
       }
       const filters = broad || (type === 'user' && id === uid) ? [] : [where('requestedBy', '==', uid)];
@@ -121,16 +135,22 @@ function useJobWindow({
           where(documentId(), 'in', idsKey.split(',')),
           limit(10)
         );
-        return onSnapshot(
-          refsQuery,
-          { includeMetadataChanges: true },
-          (snapshot) => {
-            next(
-              snapshot.docs.map((item) => item.data() as DurableJob),
-              snapshot.metadata.fromCache
-            );
-          },
-          failure
+        return jobRegistry.listen((seen) =>
+          onSnapshot(
+            refsQuery,
+            { includeMetadataChanges: true },
+            (snapshot) => {
+              seen(snapshot.metadata.fromCache);
+              next(
+                snapshot.docs.map((item) => item.data() as DurableJob),
+                snapshot.metadata.fromCache
+              );
+            },
+            () => {
+              seen(false);
+              failure();
+            }
+          )
         );
       }
       if (type && id) filters.push(where('entity.type', '==', type), where('entity.id', '==', id));
@@ -146,16 +166,22 @@ function useJobWindow({
         ...(cursorTime !== undefined && cursorId ? [startAfter(cursorTime, cursorId)] : []),
         limit(count)
       );
-      return onSnapshot(
-        jobsQuery,
-        { includeMetadataChanges: true },
-        (snapshot) => {
-          next(
-            snapshot.docs.map((item) => item.data() as DurableJob),
-            snapshot.metadata.fromCache
-          );
-        },
-        failure
+      return jobRegistry.listen((seen) =>
+        onSnapshot(
+          jobsQuery,
+          { includeMetadataChanges: true },
+          (snapshot) => {
+            seen(snapshot.metadata.fromCache);
+            next(
+              snapshot.docs.map((item) => item.data() as DurableJob),
+              snapshot.metadata.fromCache
+            );
+          },
+          () => {
+            seen(false);
+            failure();
+          }
+        )
       );
     },
     [uid, broad, type, id, jobId, idsKey, count, activeOnly, attentionOnly, cursorTime, cursorId]

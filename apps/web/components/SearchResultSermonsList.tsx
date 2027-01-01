@@ -25,10 +25,10 @@ import firestore, {
   orderBy,
   query,
   where,
+  type QuerySnapshot,
 } from '../firebase/firestore';
 import { sermonConverter } from '../types/Sermon';
 import { Sermon } from '../types/SermonTypes';
-import { useCollection } from 'react-firebase-hooks/firestore';
 import { normalizeAlgoliaSermonHit, type AlgoliaSermonHit } from '../utils/algolia/searchRecords';
 import {
   hasPendingSermonLeavingSearch,
@@ -37,7 +37,7 @@ import {
   sermonResultCount,
 } from '../utils/sermonSearchResults';
 import { useVisibleJobs } from '../hooks/useDurableJobs';
-import { QUIET_SECONDS, RECHECK_SECONDS } from '../context/jobs/jobRegistry';
+import { jobRegistry, QUIET_SECONDS, RECHECK_SECONDS } from '../context/jobs/jobRegistry';
 import { useVisibleTimeLimit } from '../hooks/useVisibleTimeLimit';
 import { trackedSermons } from '../utils/sermonActivity';
 import useAuth from '../context/user/UserContext';
@@ -168,22 +168,26 @@ const useLiveVisibleSermons = (sermonIds: string[], viewer: { uid?: string; isAd
               ? [orderBy(documentId()), startAt(idChunk[0]), endAt(idChunk[0])]
               : [where(documentId(), 'in', idChunk)])
           );
-          return onSnapshot(
-            sermonsQuery,
-            { includeMetadataChanges: true },
-            (snapshot) => {
-              const records: Record<string, Sermon> = {};
-              snapshot.docs.forEach((docSnapshot) => {
-                records[docSnapshot.id] = docSnapshot.data();
-              });
-              chunkSnapshots.set(key, { ids: idChunk, records, resolved: !snapshot.metadata.fromCache });
-              updateState();
-            },
-            (error) => {
-              chunkSnapshots.delete(key);
-              fail(error);
-              updateState();
-            }
+          return jobRegistry.listen((seen) =>
+            onSnapshot(
+              sermonsQuery,
+              { includeMetadataChanges: true },
+              (snapshot) => {
+                seen(snapshot.metadata.fromCache);
+                const records: Record<string, Sermon> = {};
+                snapshot.docs.forEach((docSnapshot) => {
+                  records[docSnapshot.id] = docSnapshot.data();
+                });
+                chunkSnapshots.set(key, { ids: idChunk, records, resolved: !snapshot.metadata.fromCache });
+                updateState();
+              },
+              (error) => {
+                seen(false);
+                chunkSnapshots.delete(key);
+                fail(error);
+                updateState();
+              }
+            )
           );
         },
         (ids, error) => {
@@ -258,9 +262,31 @@ const SearchResultSermonList = ({
 
     return query(collection(firestore, 'sermons').withConverter(sermonConverter), ...queryConstraints);
   }, [isAdmin, userUid]);
-  const [pendingSermonsSnapshot, , pendingSermonsError] = useCollection(pendingSermonsQuery, {
-    snapshotListenOptions: { includeMetadataChanges: true },
-  });
+  const [pendingAnswer, setPendingAnswer] = useState<{
+    query: typeof pendingSermonsQuery;
+    snapshot?: QuerySnapshot<Sermon>;
+    failed?: boolean;
+  }>();
+  useEffect(
+    () =>
+      jobRegistry.listen((seen) =>
+        onSnapshot(
+          pendingSermonsQuery,
+          { includeMetadataChanges: true },
+          (snapshot) => {
+            seen(snapshot.metadata.fromCache);
+            setPendingAnswer({ query: pendingSermonsQuery, snapshot });
+          },
+          () => {
+            seen(false);
+            setPendingAnswer({ query: pendingSermonsQuery, failed: true });
+          }
+        )
+      ),
+    [pendingSermonsQuery]
+  );
+  const { snapshot: pendingSermonsSnapshot, failed: pendingSermonsError } =
+    pendingAnswer?.query === pendingSermonsQuery ? pendingAnswer : {};
   // A cached searchPending query can contain uploads that finished while this page was away.
   const pendingSermonsServerConfirmed = Boolean(
     pendingSermonsSnapshot && !pendingSermonsSnapshot.metadata.fromCache && !pendingSermonsError
@@ -467,6 +493,7 @@ const SearchResultSermonList = ({
           <Button
             onClick={() => {
               onRetry?.(true);
+              if (!paused) jobRegistry.retry();
               refresh();
             }}
           >

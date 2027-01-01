@@ -220,6 +220,77 @@ export const muteNetworkEvents = (page: Page) =>
       window.addEventListener(type, (event) => event.stopImmediatePropagation(), true);
   });
 
+/** Lets the next answers to live queries that mention `field` get lost on the way to the page. The rest of
+ * the same reply arrives. Also counts how often those queries were asked, and every other lasting one. */
+export const loseAnswers = (page: Page, field: string, times = 0) =>
+  page.addInitScript(
+    ([mentions, initial]) => {
+      const loss = { times: initial, lost: [] as string[], asked: {} as Record<string, number>, others: 0 };
+      const dropping = new Set<string>();
+      Object.assign(window, { __loss: loss });
+      // Some test machines have no network at all.
+      Object.defineProperty(Navigator.prototype, 'onLine', { get: () => true });
+      const { send } = XMLHttpRequest.prototype;
+      XMLHttpRequest.prototype.send = function (body) {
+        if (typeof body === 'string')
+          for (const part of new URLSearchParams(body).values()) {
+            if (!part.includes('"addTarget"')) continue;
+            if (!part.includes(mentions)) {
+              // The question whether the server can be reached is about the viewer's own record.
+              if (!part.includes('/documents/users/')) loss.others++;
+              continue;
+            }
+            const { targetId, query } = JSON.parse(part).addTarget;
+            const id = String(targetId);
+            const name = JSON.stringify(query);
+            loss.asked[name] = (loss.asked[name] ?? 0) + 1;
+            // A query keeps its number when Firestore reconnects, and is then asked anew.
+            dropping.delete(id);
+            if (loss.times <= 0) continue;
+            dropping.add(id);
+            loss.times--;
+            if (!loss.lost.includes(name)) loss.lost.push(name);
+          }
+        return send.call(this, body);
+      };
+      const text = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseText')!;
+      Object.defineProperty(XMLHttpRequest.prototype, 'responseText', {
+        ...text,
+        get() {
+          // Firestore ignores answers to a question it did not ask. The length must stay the same.
+          return [...dropping].reduce(
+            (reply, id) =>
+              reply.replace(
+                new RegExp(`("targetIds":\\s*\\[\\s*)${id}(?=\\s*\\])`, 'g'),
+                (_, before) => before + '9'.repeat(id.length)
+              ),
+            text.get!.call(this) as string
+          );
+        },
+      });
+    },
+    [field, times] as const
+  );
+type Loss = { times: number; lost: string[]; asked: Record<string, number>; others: number };
+export const loss = (page: Page) => page.evaluate(() => (window as unknown as { __loss: Loss }).__loss);
+/** What the page must have asked since: each lost query once more, and nothing else. */
+export const askedAgain = ({ asked, lost, others }: Loss) => ({
+  asked: Object.fromEntries(Object.entries(asked).map(([name, count]) => [name, count + Number(lost.includes(name))])),
+  others,
+});
+export const loseNext = (page: Page, times: number) =>
+  page.evaluate((value) => {
+    (window as unknown as { __loss: { times: number } }).__loss.times = value;
+  }, times);
+
+/** Moves the page's clock on, leaving the real server time to answer. */
+export async function passTime(page: Page, seconds: number, until: () => Promise<boolean> = async () => false) {
+  for (let second = 0; second < seconds && !(await until()); second++) {
+    await page.clock.runFor(1000);
+    await page.waitForTimeout(100);
+  }
+}
+
 /** Leaves for the home screen and comes back. The phone drops the live
  * connection meanwhile, so the page is offline for a moment after it returns. */
 export async function leaveAndReturn(page: Page, { away = 500, reconnect = 1500, dropConnection = true } = {}) {

@@ -50,12 +50,45 @@ export class JobRegistry {
 
   /** Resolves once the server has answered over the same connection as the sources. */
   ask?: () => Promise<unknown>;
+  /** Closes that connection and opens it again. */
+  reconnect?: () => void;
+  private reconnectedAt = -Infinity;
+  private queries = new Set<{ confirmed: boolean; open: () => void; close: () => void }>();
+
+  /**
+   * Keeps a live query open until the returned function is called, and opens it again if its answer
+   * got lost. `open` reports for each answer whether it came from the cache, and a refusal as `false`.
+   */
+  listen(open: (seen: (fromCache: boolean) => void) => () => void): () => void {
+    const live = {
+      confirmed: false,
+      open: () => void (live.close = open((fromCache) => (live.confirmed = !fromCache))),
+      close: () => undefined as void,
+    };
+    this.queries.add(live);
+    live.open();
+    return () => {
+      this.queries.delete(live);
+      live.close();
+    };
+  }
+  /** A person's own retry. Pressing again before it can have worked does nothing. */
+  retry(): void {
+    if (Date.now() - this.reconnectedAt < RECHECK_SECONDS * 1000) return;
+    this.reconnectedAt = Date.now();
+    this.reconnect?.();
+  }
 
   /**
    * A source that has nothing new to report is silent, and so is one whose connection died:
    * Firestore may take minutes to notice, and the browser does not always say so. Ask the server
    * after a silence, on returning to the page and when the network changes. Without an answer,
    * no status is shown as current for longer than RECHECK_SECONDS.
+   *
+   * An answer can also get lost while a connection is replaced. Nobody asks for it again, and what
+   * depends on it would stay unconfirmed until a reload. If the server answers this question and a
+   * query is still unconfirmed RECHECK_SECONDS later, open that query again: once, until every one
+   * has been confirmed.
    */
   private watch(ask: () => Promise<unknown>): () => void {
     let quiet = 0;
@@ -63,7 +96,34 @@ export class JobRegistry {
     let checking = false;
     let asked = false;
     let settling = false;
+    let waited = 0;
+    let heard = false;
+    let reopened = false;
+    const lost = () => [...this.queries].filter((live) => !live.confirmed);
+    const recover = () => {
+      const queries = lost();
+      if (!queries.length) {
+        waited = 0;
+        heard = false;
+        reopened = false;
+        return;
+      }
+      if (reopened || (heard && checking) || globalThis.navigator?.onLine === false) return;
+      waited++;
+      if (!heard) {
+        if (waited >= SETTLING_SECONDS) check();
+      } else if (waited >= RECHECK_SECONDS) {
+        reopened = true;
+        // All are closed first: Firestore asks only once for equal queries.
+        queries.forEach((live) => live.close());
+        queries.forEach((live) => live.open());
+      }
+    };
     const answered = () => {
+      if (!heard && lost().length) {
+        heard = true;
+        waited = 0;
+      }
       quiet = settling ? QUIET_SECONDS - SETTLING_SECONDS : 0;
       settling = false;
       unanswered = 0;
@@ -86,6 +146,7 @@ export class JobRegistry {
     const timer = setInterval(() => {
       // Ticks, not clock time, for the same reason as below.
       if (hidden()) return;
+      recover();
       if (!checking) {
         if (++quiet >= QUIET_SECONDS) check();
         return;
@@ -102,6 +163,9 @@ export class JobRegistry {
     }, 1000);
     const onChange = () => {
       settling = true;
+      // The connection may have been replaced, with everything asked for again.
+      waited = 0;
+      heard = false;
       check();
     };
     const onVisible = () => {
