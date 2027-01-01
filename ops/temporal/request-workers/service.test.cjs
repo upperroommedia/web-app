@@ -86,7 +86,35 @@ test('staging worker authority is scoped to one live revision and application ch
     await assert.rejects(f.check());
     target[key] = before;
   }
-  await assert.rejects(setup('urm-app').check());
+});
+test('a later production build polls only with its exact, unexpired succession record', async () => {
+  const f = setup('urm-app');
+  // A record without a succession operation, such as a copied staging one, is refused.
+  await assert.rejects(f.check());
+  f.generation.operationId = '12345678-1234-4123-8123-123456789abc';
+  await f.check();
+  for (const [target, key, value] of [
+    [f.worker, 'revisionUid', 'wrong'],
+    [f.worker, 'revision', 'stale'],
+    [f.generation, 'image', 'other'],
+    [f.generation, 'parentBuild', 'other'],
+    [f.generation, 'projectId', 'urm-app-staging'],
+    [f.generation, 'operationId', 'latest'],
+    [f.generation, 'phase', 'registering'],
+    [f.generation, 'phase', 'retired'],
+    [f.control, 'admission', 'paused'],
+    [f.lock, 'exists', true],
+  ]) {
+    const before = target[key];
+    target[key] = value;
+    await assert.rejects(f.check(), undefined, key);
+    target[key] = before;
+  }
+  f.generation.phase = 'registering';
+  f.generation.expiresAt = Date.now() + 60000;
+  await f.check();
+  f.generation.expiresAt = Date.now() - 1;
+  await assert.rejects(f.check());
 });
 
 test('a bootstrap wake cannot grant normal polling, other jobs, or an unbounded maintenance window', async () => {

@@ -140,7 +140,22 @@ export async function verifyRequestWorkers({ projectId, buildId, image, releaseI
 // against its saved attempt before sending any further compare-and-set.
 export async function moveRequestWorkerRoutes(input) {
   assert(['urm-app-staging.qwejt', 'default'].includes(input.namespace));
-  return moveRoutes(input, false);
+  return moveRoutes(input, { environment: 'staging' });
+}
+
+// A later build, in either environment, while admission stays open. The caller
+// holds the succession lease in place of a paused release. Unlike the two paths
+// above, this one can finish a half-moved set of routes, forwards or back.
+// Orchestration is always the edge: new coordinators never meet old activity
+// workers on the way out, and stop starting first on the way back.
+export async function handoffRequestWorkerRoutes(input) {
+  const { environment, namespace, reverse = false } = input;
+  const project = { production: 'urm-app', staging: 'urm-app-staging' }[environment];
+  assert(project && [project + '.qwejt', 'default'].includes(namespace));
+  // Controls moves next to orchestration. A waiting review checks for a new
+  // version only when it wakes, so the gap between those two must stay short.
+  const order = ['email', 'images', 'search', 'media', 'controls', 'orchestration'];
+  return moveRoutes(input, { environment, resumable: true, order: reverse ? order.reverse() : order });
 }
 
 // Initial production has no old Temporal version. Never treat an unknown
@@ -148,18 +163,24 @@ export async function moveRequestWorkerRoutes(input) {
 export async function initializeRequestWorkerRoutes(input) {
   assert(['urm-app.qwejt', 'default'].includes(input.namespace));
   assert.equal(input.from, null);
-  return moveRoutes(input, true);
+  return moveRoutes(input, { environment: 'production', initialCutover: true });
 }
-async function moveRoutes({ namespace, from, to, operationId, service, guard, journal, readAttempt }, initialCutover) {
+async function moveRoutes(
+  { namespace, from, to, operationId, service, guard, journal, readAttempt, wait = (ms) => new Promise((r) => setTimeout(r, ms)) },
+  {
+    environment,
+    initialCutover = false,
+    resumable = false,
+    order = ['controls', 'email', 'images', 'search', 'media', 'orchestration'],
+  }
+) {
   assert.match(operationId, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
   const builds = initialCutover ? [to] : [from, to];
   for (const id of builds) assert.match(id, /^[0-9a-f]{40}$/);
   assert.notEqual(from, to);
-  const order = ['controls', 'email', 'images', 'search', 'media', 'orchestration'];
   const identity = 'request-handoff-' + operationId;
   const inspect = async (role) => {
-    const deploymentName =
-      'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + (initialCutover ? 'production' : 'staging');
+    const deploymentName = 'urm-worker-' + (role === 'orchestration' ? '' : role + '-') + environment;
     const { workerDeploymentInfo: info, conflictToken } = await service.describeWorkerDeployment({
       namespace,
       deploymentName,
@@ -194,7 +215,15 @@ async function moveRoutes({ namespace, from, to, operationId, service, guard, jo
           saved.deploymentName === deploymentName,
         'ATTEMPT'
       );
-    if (current === to) {
+    if (resumable) {
+      // A route may already be there, for example when a half-finished handoff is
+      // reversed. If this operation wrote it, or tries to, no one else may have.
+      ensure([from, to].includes(current), 'UNKNOWN_BUILD');
+      ensure(
+        !saved || info.lastModifierIdentity === (current === to ? identity : saved.priorIdentity),
+        'FOREIGN_CHANGE'
+      );
+    } else if (current === to) {
       ensure(saved && info.lastModifierIdentity === identity, 'FOREIGN_CHANGE');
     } else ensure(current === from && !saved, 'AMBIGUOUS_WRITE');
     for (const buildId of builds) {
@@ -211,7 +240,15 @@ async function moveRoutes({ namespace, from, to, operationId, service, guard, jo
         'QUEUE_REGISTRATION'
       );
     }
-    return { current, deploymentName, conflictToken };
+    return {
+      current,
+      deploymentName,
+      conflictToken,
+      saved,
+      priorIdentity: info.lastModifierIdentity,
+      // IN_PROGRESS: some queues still use the previous route.
+      settled: info.routingConfigUpdateState !== 1,
+    };
   };
   await guard();
   // Check all destinations before touching any route.
@@ -226,7 +263,17 @@ async function moveRoutes({ namespace, from, to, operationId, service, guard, jo
     );
     if (before.current === to) continue;
     const { deploymentName, conflictToken } = before;
-    await journal(role, { operationId, from, to, deploymentName, tokenSHA256: digest([...conflictToken]) });
+    // Sending again is safe on the resumable path. The token admits one change:
+    // an earlier request still in flight either is that change, or is refused.
+    if (!before.saved)
+      await journal(role, {
+        operationId,
+        from,
+        to,
+        deploymentName,
+        tokenSHA256: digest([...conflictToken]),
+        ...(resumable ? { priorIdentity: before.priorIdentity } : {}),
+      });
     await guard();
     await service.setWorkerDeploymentCurrentVersion({
       namespace,
@@ -235,7 +282,12 @@ async function moveRoutes({ namespace, from, to, operationId, service, guard, jo
       identity,
       conflictToken,
     });
-    ensure((await inspect(role)).current === to, 'ROUTING');
+    let after = await inspect(role);
+    for (let i = 0; resumable && !after.settled && i < 60; i++) {
+      await wait(500);
+      after = await inspect(role);
+    }
+    ensure(after.current === to && (!resumable || after.settled), 'ROUTING');
   }
   await guard();
   const final = await Promise.all(order.map(inspect));

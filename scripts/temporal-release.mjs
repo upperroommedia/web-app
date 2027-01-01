@@ -231,6 +231,7 @@ if (!args.includes('--apply'))
 const resourceBinding = loadReleaseResourceBinding(config);
 const requestHosting = resourceBinding.workerHosting === 'cloud-run-request-services';
 const requestController = requestHosting ? await import('./temporal-request-activation.mjs') : undefined;
+const succession = requestHosting ? await import('./temporal-succession.mjs') : undefined;
 let requestSetup;
 if (requestHosting) {
   // Never fall through to App Hosting, pool setup, or Kubernetes worker commands.
@@ -532,6 +533,10 @@ await runWithCleanup(
             throw new Error('RELEASE_NATIVE_AUTHORITY_CHANGED');
         }
         operationAcquired = true;
+        // A worker succession and this lock exclude each other: it refuses to act
+        // while the lock exists, and this check follows the lock.
+        const fleet = requestHosting ? (await firestore.doc(succession.FLEET).get()).data() : undefined;
+        succession?.assertNoSuccession(fleet, action);
         if (action === 'prepare-cloud-run-dispatch-diagnostic' && Object.hasOwn(acquiredOperation.data() ?? {}, 'cloudDispatchDiagnostic'))
           cloudIdentityPending = true;
         if (action === 'restore-auto' && Object.hasOwn(acquiredOperation.data() ?? {}, 'autoRolloutRestore'))
@@ -611,6 +616,15 @@ await runWithCleanup(
                 throw new Error('REQUEST_ADMISSION_CHANGED');
               return {control,state:s.data(),operation:l.data()};
             };
+            if (fleet) {
+              // A later build serves. The first activation receipt still stands as
+              // history, but the running system is what the fleet record names.
+              if(!state.requestActivation||state.phase==='provider-usage-ready')throw new Error('REQUEST_ACTIVATION_REQUIRED');
+              await firestore.runTransaction(check,{readOnly:true});
+              await requestController.verifyWorkerFleet({firestore,config,api});
+              await firestore.runTransaction(check,{readOnly:true});
+              return {...configuredPlatform,requestActivation:state.requestActivation};
+            }
             const path = key => firestore.doc('_control/temporalRequestActivation-'+config.releaseId+'-'+key);
             if(action==='workers-ready'&&state.phase==='provider-usage-ready') cloudWorkerProbePending=true;
             return requestController.ensureRequestWorkers({
