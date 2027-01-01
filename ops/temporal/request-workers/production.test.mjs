@@ -37,6 +37,18 @@ test('production candidates cannot wake, cross projects or reserve instances', (
   assert.throws(() => prepare({ ...input, accounts: { ...accounts, media: accounts.email } }));
   assert.throws(() => prepare({ ...input, versions: { ...input.versions, TEMPORAL_WORKER_API_KEY: 'latest' } }));
 });
+test('the audio limits fit its scratch disk', () => {
+  const { workers } = prepare(input);
+  const { volumes, containers } = workers.find((x) => x.body.labels['urm-role'] === 'media').body.template;
+  const GiB = 2 ** 30;
+  const limit = (name) => Number(containers[0].env.find((v) => v.name === 'TEMPORAL_MEDIA_' + name).value);
+  assert.equal(volumes.find((v) => v.name === 'scratch').emptyDir.sizeLimit, '10Gi');
+  assert(limit('WORKSPACE_MAX_BYTES') >= limit('MAX_SOURCE_BYTES') + 2 * limit('MAX_OUTPUT_BYTES'));
+  // Leaves room for what the file system keeps for itself.
+  assert(limit('WORKSPACE_MAX_BYTES') + limit('DISK_HEADROOM_BYTES') <= 9 * GiB);
+  // functions/src/temporal/sourceSessions.ts refuses uploads above the same size.
+  assert.equal(limit('MAX_SOURCE_BYTES'), 3 * GiB);
+});
 test('prepared dispatcher cannot poll or dispatch and has no provider secrets', () => {
   const {
     dispatcher: { body, id },
