@@ -40,6 +40,7 @@ import PlayCircleIcon from '@mui/icons-material/PlayCircle';
 import PauseCircleIcon from '@mui/icons-material/PauseCircle';
 import NavigateNextIcon from '@mui/icons-material/NavigateNext';
 import CalendarTodayIcon from '@mui/icons-material/CalendarToday';
+import ScheduleIcon from '@mui/icons-material/Schedule';
 import UploadIcon from '@mui/icons-material/Upload';
 import AddIcon from '@mui/icons-material/Add';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
@@ -493,17 +494,15 @@ const SermonDetailsPage = () => {
                   sm: '120px minmax(0, 1fr) 120px',
                   md: '160px minmax(0, 1fr) 160px',
                 },
-                gridTemplateAreas: {
-                  xs: '"artwork info" "actions actions"',
-                  sm: '"artwork info actions"',
-                },
+                // The cover and actions span both rows, so the app link sits right under the details.
+                gridTemplateRows: { sm: 'auto 1fr' },
                 gap: { xs: 1.5, sm: 2, md: 3 },
                 mb: { xs: 2, sm: 3 },
                 alignItems: 'flex-start',
               }}
             >
               {/* Cover Image - On the left */}
-              <Box data-testid="sermon-detail-artwork" sx={{ gridArea: 'artwork', flexShrink: 0 }}>
+              <Box data-testid="sermon-detail-artwork" sx={{ gridRow: { sm: '1 / span 2' }, flexShrink: 0 }}>
                 <Stack spacing={1.25} sx={{ width: { xs: 80, sm: 120, md: 160 } }}>
                   <Box
                     sx={{
@@ -548,7 +547,7 @@ const SermonDetailsPage = () => {
               </Box>
 
               {/* Info Section - Center */}
-              <Box data-testid="sermon-detail-info" sx={{ gridArea: 'info', minWidth: 0 }}>
+              <Box data-testid="sermon-detail-info" sx={{ minWidth: 0 }}>
                 <Stack spacing={{ xs: 1.25, sm: 1.75, md: 2 }}>
                   <Box>
                     <Typography
@@ -670,8 +669,6 @@ const SermonDetailsPage = () => {
                     </Stack>
                   </Box>
 
-                  <ViewInApp sermon={sermon} unconfirmed={publication?.uncertainLists} checking={sermonJobsStale} />
-
                   <Stack
                     direction={{ xs: 'column', md: 'row' }}
                     spacing={{ xs: 1.25, md: 2.5 }}
@@ -710,13 +707,16 @@ const SermonDetailsPage = () => {
                           </Typography>
                         </Stack>
                         {sermon.durationSeconds > 0 && (
-                          <Typography
-                            variant="body2"
-                            color="text.secondary"
-                            sx={{ fontSize: { xs: '0.7rem', sm: '0.85rem' } }}
-                          >
-                            <strong>Duration:</strong> {formatDuration(sermon.durationSeconds)}
-                          </Typography>
+                          <Stack direction="row" spacing={0.5} alignItems="center">
+                            <ScheduleIcon sx={{ fontSize: { xs: 14, sm: 18 }, color: 'text.secondary' }} />
+                            <Typography
+                              variant="body2"
+                              color="text.secondary"
+                              sx={{ fontSize: { xs: '0.7rem', sm: '0.85rem' } }}
+                            >
+                              <strong>Duration:</strong> {formatDuration(sermon.durationSeconds)}
+                            </Typography>
+                          </Stack>
                         )}
                       </Stack>
 
@@ -749,11 +749,17 @@ const SermonDetailsPage = () => {
                 </Stack>
               </Box>
 
+              {/* A full-width row on phones, under the details elsewhere. Takes no space when there is no link. */}
+              <Box sx={{ gridColumn: { xs: '1 / -1', sm: '2' }, minWidth: 0, '&:empty': { display: 'none' } }}>
+                <ViewInApp sermon={sermon} unconfirmed={publication?.uncertainLists} checking={sermonJobsStale} />
+              </Box>
+
               {/* Action Buttons - On the right */}
               <Box
                 data-testid="sermon-detail-actions"
                 sx={{
-                  gridArea: 'actions',
+                  gridColumn: { xs: '1 / -1', sm: '3' },
+                  gridRow: { sm: '1 / span 2' },
                   flexShrink: 0,
                   display: 'flex',
                   flexDirection: 'column',

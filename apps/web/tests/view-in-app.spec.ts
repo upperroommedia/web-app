@@ -43,11 +43,20 @@ const publishedTest = (mode: 'live' | 'sandbox') =>
 const liveTest = publishedTest('live');
 const simulatedTest = publishedTest('sandbox');
 
+/** A phone-sized run also uses a phone's user agent. */
+const isPhone = (page: Page) => page.viewportSize()!.width < 600;
+
 async function expectAppLink(page: Page, title: string) {
   const link = page.getByRole('link', { name: `View in app: ${title}`, exact: true });
   await expect(link).toBeVisible();
-  await expect(link).toHaveAttribute('href', 'https://subspla.sh/t3cm6f5');
-  await expect(link).toHaveAttribute('target', '_blank');
+  if (isPhone(page)) {
+    // The app's own address. Android also names the website to use when the app is missing.
+    await expect(link).toHaveAttribute('href', /^(sap9xtshd|intent):\/\/sap\//);
+    await expect(link).not.toHaveAttribute('target');
+  } else {
+    await expect(link).toHaveAttribute('href', 'https://subspla.sh/t3cm6f5');
+    await expect(link).toHaveAttribute('target', '_blank');
+  }
   await expect(link).toHaveAttribute('rel', /\bnoopener\b/);
   expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(40);
   await expect(page.getByTestId('view-in-app')).toContainText('In 3 of 4 lists');
@@ -78,6 +87,21 @@ liveTest(
     release();
     await expectAppLink(page, data.title);
     expect(await row.boundingBox()).toEqual(reserved);
+
+    if (isPhone(page)) {
+      // On its own row: the button lines up with Edit, and its list status with Delete.
+      const [link, edit, info] = await Promise.all(
+        [
+          page.getByRole('link', { name: /^View in app/ }),
+          page.getByRole('button', { name: 'Edit', exact: true }),
+          page.getByTestId('sermon-detail-info'),
+        ].map(async (target) => (await target.boundingBox())!)
+      );
+      expect(Math.abs(link.x - edit.x)).toBeLessThan(2);
+      expect(Math.abs(link.width - edit.width)).toBeLessThan(2);
+      expect(link.y).toBeGreaterThanOrEqual(info.y + info.height);
+      return;
+    }
 
     // Following the link must leave the publishing page where it was.
     await page.context().route('https://subspla.sh/**', (route) => route.fulfill({ body: 'Public page' }));
