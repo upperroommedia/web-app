@@ -4,6 +4,7 @@ import { OverflowBehavior } from '@upperroom/shared/types/List';
 import { sermonStatusType, uploadStatus, type Sermon } from '@upperroom/shared/types/SermonTypes';
 import { subsplashMock } from '../addToList/mocks';
 import { auditPublishedListDrift, resolvePublishedListDrift } from '../../helpers/publishedListDrift';
+import { runDurablePublishingOperation } from '../../temporal/publishing/durableOperationContext';
 import { clearFirestore, createListDocument, createSermonDocument } from '../addToList/firestoreHelpers';
 import type { SubsplashListRow } from '../../types/Subsplash';
 
@@ -512,7 +513,13 @@ describe('published list drift', () => {
     expect(untouchedUnpublishedSnapshot.data()?.uploadStatus).toEqual({ status: uploadStatus.NOT_UPLOADED });
   });
 
-  it('imports unmatched remote media into Firebase during explicit resolution', async () => {
+  it.each<[string, <T>(run: () => Promise<T>) => Promise<T>]>([
+    ['a callable', (run) => run()],
+    [
+      'the worker',
+      (run) => runDurablePublishingOperation('import-job', run, (mutate) => firestore.runTransaction(mutate)),
+    ],
+  ])('imports unmatched remote media into Firebase during explicit resolution by %s', async (_name, execute) => {
     const fixture = await seedPublishedOverflowFixture();
 
     subsplashMock.createMediaItem({
@@ -553,11 +560,13 @@ describe('published list drift', () => {
       expect.arrayContaining([expect.objectContaining({ code: 'REMOTE_ONLY_UNMATCHED', mediaItemId: 'media-remote' })])
     );
 
-    const result = await resolvePublishedListDrift({
-      listId: fixture.rootFirestoreListId,
-      token: 'fake-token',
-      strategy: 'FIREBASE_FROM_SUBSPLASH',
-    });
+    const result = await execute(() =>
+      resolvePublishedListDrift({
+        listId: fixture.rootFirestoreListId,
+        token: 'fake-token',
+        strategy: 'FIREBASE_FROM_SUBSPLASH',
+      })
+    );
 
     expect(result.importedSermonIds).toHaveLength(1);
     const importedSermonSnapshot = await firestore
@@ -575,6 +584,8 @@ describe('published list drift', () => {
     expect(importedSermonSnapshot.data()).not.toHaveProperty('shortCode');
     const importedLink = await firestore.collection('sermonLinks').doc(result.importedSermonIds[0]).get();
     expect(importedLink.data()).toEqual({ subsplashId: 'media-remote', shortCode: 'm52qnfm' });
+    // Saved in the same commit as the sermon.
+    expect(importedLink.createTime).toEqual(importedSermonSnapshot.createTime);
 
     const importedProjectionSnapshot = await firestore
       .collection('lists')

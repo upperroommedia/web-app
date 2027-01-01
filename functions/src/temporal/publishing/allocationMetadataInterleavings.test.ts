@@ -617,12 +617,15 @@ test.each(['later admitted title', 'changed remote title', 'missing editorial pr
 test('Temporal adopts the exact legacy audio generation and reads a stale acknowledged PATCH without resending', async () => {
   const { f, current, path, original, media } = legacyUploadFixture();
   let tags: string[] = [];
-  jest.mocked(providerHttp).mockImplementation(async () => ({ status: 200, data: { ...media, tags } } as never));
+  jest
+    .mocked(providerHttp)
+    .mockImplementation(async () => ({ status: 200, data: { ...media, tags, short_code: 'b8wrh3d' } } as never));
   await expect(f.deps.ensureSubsplashMedia(current, original)).rejects.toMatchObject({
     details: { code: 'PUBLISHING_TAG_READBACK_PENDING' },
   });
   expect(mockRecords.get(path)).toMatchObject({ mediaItemId: media.id, state: 'acknowledged', durable: true });
   expect(mockRecords.get('sermons/sermon')).toMatchObject({ subsplashId: media.id });
+  expect(mockRecords.get('sermonLinks/sermon')).toEqual({ subsplashId: media.id, shortCode: 'b8wrh3d' });
   tags = ['topic:One'];
   await f.deps.ensureSubsplashMedia(current, original);
   expect(mockRecords.get(path)).toMatchObject({ state: 'verified' });
