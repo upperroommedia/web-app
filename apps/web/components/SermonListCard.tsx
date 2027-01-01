@@ -923,6 +923,7 @@ const SermonListCard: FunctionComponent<Props> = ({
                 flex: 1,
                 minWidth: 0,
                 justifyContent: 'space-between',
+                containerType: 'inline-size',
               }}
             >
               <Box
@@ -995,6 +996,14 @@ const SermonListCard: FunctionComponent<Props> = ({
                   justifyContent: 'space-between',
                   gap: 0.5,
                   minWidth: 0,
+                  // Under 11rem the text is large for the screen, not just the screen narrow.
+                  // The row may then grow to show every label in full.
+                  '@container (max-width: 11rem)': {
+                    flexWrap: 'wrap',
+                    '& .MuiStack-root': { flexWrap: 'wrap' },
+                    '& .MuiChip-root': { height: 'auto', minHeight: 16 },
+                    '& .MuiChip-root .MuiChip-label': { whiteSpace: 'normal' },
+                  },
                 }}
               >
                 <Stack direction="row" spacing={0.35} alignItems="center" sx={{ minWidth: 0, flexShrink: 0 }}>
@@ -1034,6 +1043,7 @@ const SermonListCard: FunctionComponent<Props> = ({
                   <Stack
                     direction="row"
                     spacing={0.35}
+                    useFlexGap
                     alignItems="center"
                     sx={{ minWidth: 0, '& .MuiChip-root': { minWidth: 0 } }}
                   >
