@@ -333,6 +333,115 @@ test('a new build gets the right dispatcher limits, and going back restores the 
   await assert.rejects(deploy(other), /'30s'/);
   assert((await other.fleet()).operation);
 });
+const anchorIds = { router: 'urm-http-router-' + A.slice(0, 12), dispatcher: 'urm-dispatch-' + A.slice(0, 20) };
+const last = (name) => name.split('/').at(-1);
+async function begin(world, to = B) {
+  const s = world.controller();
+  await s.begin({ operationId: randomUUID(), to, image: imageOf(to), anchors: world.anchors, contracts: [A, B].filter((from) => from !== to).flatMap((from) => world.contracts(from, to)) });
+  await s.release();
+}
+const serving = (world, id) => world.services.get(id).trafficStatuses[0].revision;
+const pinnedError = (id) => (e) => {
+  assert.equal(e.code, 'TRAFFIC_PINNED', e.message);
+  assert(e.message.includes(id + ' must send 100% of its traffic to LATEST') && e.message.includes('update-traffic ' + id + ' ') && e.message.includes('--to-latest'), e.message);
+  return true;
+};
+test('a router or dispatcher that does not send all traffic to its latest revision is refused before anything is written', async () => {
+  for (const id of Object.values(anchorIds)) {
+    for (const change of [
+      (s, w) => w.setTraffic(id, serving(w, id)),
+      (s) => (s.traffic = [{ ...s.traffic[0], percent: 50 }, { type: 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION', revision: 'x', percent: 50 }]),
+      (s) => (s.traffic = [s.traffic[0], { type: 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION', revision: 'x', tag: 'try' }]),
+      (s) => (s.trafficStatuses = [{ ...s.trafficStatuses[0], type: 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION' }]),
+      (s) => (s.trafficStatuses = []),
+    ]) {
+      const world = await createWorld();
+      // Fixtures share the default, so give this service its own copy.
+      const s = structuredClone(world.services.get(id));
+      world.services.set(id, s);
+      change(s, world);
+      world.writes.length = 0;
+      await assert.rejects(world.controller().observeFleet(world.anchors), pinnedError(id));
+      await assert.rejects(begin(world), pinnedError(id));
+      assert.deepEqual(world.writes, []);
+      assert.equal(await world.fleet(), undefined);
+    }
+    // A later succession reads the record instead of the services. It looks at the traffic too.
+    const world = await createWorld();
+    await deploy(world);
+    world.setTraffic(id, serving(world, id));
+    const before = JSON.stringify(await world.fleet());
+    await assert.rejects(world.controller().requireTraffic(world.anchors), pinnedError(id));
+    await assert.rejects(begin(world, C), pinnedError(id));
+    await assert.rejects(world.controller().rollback({ operationId: randomUUID(), to: A }), pinnedError(id));
+    await assert.rejects(world.controller().verifyFleet(), pinnedError(id));
+    assert.equal(JSON.stringify(await world.fleet()), before);
+    world.setTraffic(id);
+    await world.controller().verifyFleet();
+  }
+});
+test('traffic pinned after begin stops each step before it moves anything, and the same command goes on once it is back', async () => {
+  for (const id of Object.values(anchorIds)) {
+    const world = await createWorld();
+    await begin(world);
+    const steps = [(s) => s.prepare(), (s) => s.register(), (s) => s.switchOver()];
+    for (const step of steps) {
+      world.setTraffic(id, serving(world, id));
+      const writes = world.writes.length;
+      await assert.rejects(step(world.controller()), pinnedError(id));
+      assert.equal(world.writes.length, writes);
+      assert.deepEqual(world.routes(), all(A));
+      world.setTraffic(id);
+      world.time += 6 * 60_000;
+      await step(world.controller());
+      world.time += 6 * 60_000;
+    }
+    await deployed(world);
+  }
+});
+test('traffic pinned while routes move leaves three ways out once it is back', async () => {
+  // The dispatcher is the last to move forward. Pin it after the first check, as a person might.
+  const stuck = async () => {
+    const world = await createWorld();
+    await begin(world);
+    await world.controller().prepare();
+    world.time += 6 * 60_000;
+    await world.controller().register();
+    world.time += 6 * 60_000;
+    const old = serving(world, anchorIds.dispatcher);
+    world.onRoute = () => world.setTraffic(anchorIds.dispatcher, old);
+    await assert.rejects(world.controller().switchOver(), pinnedError(anchorIds.dispatcher));
+    world.onRoute = undefined;
+    world.time += 6 * 60_000;
+    // No revision was created that nothing would use.
+    assert.equal(serving(world, anchorIds.dispatcher), last(world.services.get(anchorIds.dispatcher).latestCreatedRevision));
+    for (const command of [(s) => s.switchOver(), (s) => s.abandon(), (s) => s.rollback({ operationId: randomUUID(), to: A })])
+      await assert.rejects(command(world.controller()), pinnedError(anchorIds.dispatcher));
+    world.setTraffic(anchorIds.dispatcher);
+    return world;
+  };
+  let world = await stuck();
+  await world.controller().switchOver();
+  await deployed(world);
+  world = await stuck();
+  await assert.rejects(world.controller().abandon(), code('WRONG_PHASE'));
+  world.time += 6 * 60_000;
+  await world.controller().rollback({ operationId: randomUUID(), to: A });
+  assert.deepEqual(world.routes(), all(A));
+  assert.equal(world.dispatcher().TEMPORAL_BUILD_ID, A);
+  await world.controller().verifyFleet();
+  // Pinned before a route moved: the way out without the new build.
+  world = await createWorld();
+  await begin(world);
+  await world.controller().prepare();
+  world.time += 6 * 60_000;
+  world.setTraffic(anchorIds.router, serving(world, anchorIds.router));
+  await assert.rejects(world.controller().abandon(), pinnedError(anchorIds.router));
+  world.setTraffic(anchorIds.router);
+  world.time += 6 * 60_000;
+  await world.controller().abandon();
+  assert.equal(world.has(B), 0);
+});
 test('the identifier of a finished operation cannot start another one', async () => {
   const world = await createWorld();
   await deploy(world);
@@ -598,17 +707,24 @@ test('a process that lost its lease just before it sends a request does not send
     ['switchOver', { stop: 'switchOver' }],
     ['abandon', { stop: 'switchOver' }],
   ]) {
-    const world = await createWorld();
-    await deploy(world, setup);
-    let sent;
-    world.beforeSend = (method) => {
-      if (method === 'GET' || sent) return;
-      sent = world.writes.length;
-      const fleet = world.db.docs.get(FLEET);
-      world.db.docs.set(FLEET, { ...fleet, operation: { ...fleet.operation, lease: { holder: 'other', expiresAt: world.time + 60_000 } } });
-    };
-    await assert.rejects(world.controller()[command](), code('LEASE_LOST'), command);
-    assert.deepEqual(world.writes.slice(sent).filter((w) => w !== 'commit'), [], command);
+    for (const lose of [
+      // Somebody else has it, and it is still good.
+      (world, lease) => ({ holder: 'other', expiresAt: world.time + 60_000 }),
+      // Nobody took it, but it ran out. Another process may take it at any moment.
+      (world, lease) => ({ ...lease, expiresAt: world.time }),
+    ]) {
+      const world = await createWorld();
+      await deploy(world, setup);
+      let sent;
+      world.beforeSend = (method) => {
+        if (method === 'GET' || sent) return;
+        sent = world.writes.length;
+        const fleet = world.db.docs.get(FLEET);
+        world.db.docs.set(FLEET, { ...fleet, operation: { ...fleet.operation, lease: lose(world, fleet.operation.lease) } });
+      };
+      await assert.rejects(world.controller()[command](), code('LEASE_LOST'), command);
+      assert.deepEqual(world.writes.slice(sent).filter((w) => w !== 'commit'), [], command);
+    }
   }
 });
 test('a rollback does not begin when the services it returns to are not intact', async () => {
@@ -1148,6 +1264,69 @@ test('the first record includes every build that the router already watches', as
   assert.deepEqual((await world.fleet()).draining, [B]);
 });
 
+test('a build that earlier tooling patched in one role is watched and retired, but work cannot return to it', async () => {
+  const world = await createWorld();
+  await deploy(world);
+  world.db.docs.delete(FLEET);
+  world.db.docs.delete(generationPath(A));
+  const patched = imageOf(A).replace('/worker@', '/patched@');
+  const service = (build) => world.services.get('urm-http-orchestration-' + build.slice(0, 12));
+  const setImage = (build, image) => {
+    const s = service(build);
+    s.template.containers[0].image = world.revisions.get(s.latestReadyRevision).containers[0].image = image;
+  };
+  setImage(A, patched);
+  const contracts = [...world.contracts(B, C), ...world.contracts(A, C)];
+  await deploy(world, { id: op2, from: B, to: C, contracts });
+  const adopted = await world.generation(A);
+  assert.equal(Object.hasOwn(adopted, 'image'), false);
+  assert.deepEqual(Object.fromEntries(roles.map((r) => [r, adopted.workers[r].image])), { ...Object.fromEntries(roles.map((r) => [r, imageOf(A)])), orchestration: patched });
+  await world.controller().verifyFleet();
+  // Each service is compared with its own recorded image.
+  setImage(A, imageOf(A));
+  await assert.rejects(world.controller().verifyFleet(), code('SERVICE_DRIFT'));
+  setImage(A, patched);
+  // A build made by this command has one image, whatever its record says about a role.
+  setImage(C, patched);
+  await assert.rejects(world.controller().verifyFleet(), code('SERVICE_DRIFT'));
+  const made = world.db.docs.get(generationPath(C));
+  const claimed = structuredClone(made);
+  claimed.workers.orchestration.image = patched;
+  world.db.docs.set(generationPath(C), claimed);
+  await assert.rejects(world.controller().verifyFleet(), code('SERVICE_DRIFT'));
+  world.db.docs.set(generationPath(C), made);
+  setImage(C, imageOf(C));
+  // Not back to the patched build, and nothing is written when that is asked for.
+  const before = JSON.stringify([await world.fleet(), world.routes(), world.router()]);
+  for (const ask of [(s) => s.planReturn(A), (s) => s.rollback({ operationId: randomUUID(), to: A })])
+    await assert.rejects(ask(world.controller()), (e) => e.code === 'BUILD_HAS_MIXED_IMAGES' && e.message.includes(A));
+  assert.equal(JSON.stringify([await world.fleet(), world.routes(), world.router()]), before);
+  // Back to the build that was live before, and forward again, still works.
+  for (const to of [B, C]) {
+    world.time += 6 * 60_000;
+    await world.controller().rollback({ operationId: randomUUID(), to });
+    assert.deepEqual(world.routes(), all(to));
+    await world.controller().verifyFleet();
+  }
+  world.time += 60 * 60_000;
+  world.drain(A);
+  await retire(world, A);
+  assert.equal(world.has(A), 0);
+  // A record that exists already must agree with each service.
+  const again = await createWorld();
+  await deploy(again);
+  again.db.docs.delete(FLEET);
+  const s = again.services.get('urm-http-orchestration-' + A.slice(0, 12));
+  again.revisions.get(s.latestReadyRevision).containers[0].image = patched;
+  await assert.rejects(deploy(again, { id: op2, from: B, to: C, contracts }), code('BUILD_NOT_SERVING'));
+});
+test('a live build with mixed images cannot start a succession, because nothing could return to it', async () => {
+  const world = await createWorld();
+  const s = world.services.get('urm-http-media-' + A.slice(0, 12));
+  world.revisions.get(s.latestReadyRevision).containers[0].image = imageOf(C);
+  await assert.rejects(begin(world), code('BUILD_HAS_MIXED_IMAGES'));
+  assert.equal(await world.fleet(), undefined);
+});
 test('the fleet record keeps the fields that the search deployment check reads', async () => {
   // scripts/temporal-sermon-trigger-worker.mjs refuses every functions:core deploy
   // when one of these changes. Change that file in the same release.
