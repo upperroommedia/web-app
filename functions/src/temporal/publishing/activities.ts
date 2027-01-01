@@ -316,6 +316,9 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
         : failureType &&
           ['PERMISSION_CHANGED', 'PUBLISHING_PERMISSION_CHANGED', 'permission-denied'].includes(failureType)
         ? { state: 'blocked', code: 'PUBLISHING_PERMISSION_CHANGED' }
+        : // The same write would be refused again, so running the step again only hides the cause.
+        failureType === 'OPERATION_INVALID'
+        ? { state: 'failed', code: 'PUBLISHING_OPERATION_FAILED' }
         : { state: 'failed', code: 'PUBLISHING_TRANSIENT' };
       const known: PublishingStep[] = [
         'subsplash-media',

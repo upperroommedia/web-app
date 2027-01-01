@@ -122,6 +122,10 @@ describe('publishing activity boundary', () => {
     });
     expect(deps.ensureSubsplashMedia).not.toHaveBeenCalled();
     expect(deps.recordStep).toHaveBeenLastCalledWith(ref, 'lists', { state: 'failed', code: 'PUBLISHING_TRANSIENT' });
+    // A write that can never succeed is not run again.
+    const refused = { state: 'failed', code: 'PUBLISHING_OPERATION_FAILED' };
+    expect(await activities.recoverPublishingActivityFailure(ref, 'memberships', 'OPERATION_INVALID')).toEqual(refused);
+    expect(deps.recordStep).toHaveBeenLastCalledWith(ref, 'lists', refused);
   });
   it('blocks interrupted work when scoped receipt evidence is unavailable', async () => {
     (listProviderReceiptsForJob as jest.Mock).mockRejectedValue(new Error('private datastore failure'));
