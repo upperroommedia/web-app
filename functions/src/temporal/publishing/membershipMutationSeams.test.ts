@@ -53,6 +53,8 @@ jest.mock('../../helpers/seriesHelpers', () => ({ getSeriesItems: jest.fn() }));
 jest.mock('../../helpers/seriesRemoteState', () => ({ createSeriesMediaItemMembershipHash: jest.fn() }));
 jest.mock('../../helpers/publishedListDrift', () => ({ auditPublishedListDrift: jest.fn() }));
 jest.mock('../../locks/withSubsplashLocks', () => ({ withSubsplashLocks: jest.fn() }));
+jest.mock('./listDestinations', () => ({ prefetchListDiscovery: jest.fn(), publishListDestinations: jest.fn() }));
+jest.mock('./listDestinationAuthority', () => ({ chooseListDestinationFormat: jest.fn() }));
 jest.mock('./desiredDeletionCancellation', () => ({ abortCancelledDesiredProviderDeletions: jest.fn() }));
 jest.mock('./allocationBarrier', () => ({
   settleCancelledPublishingAllocations: jest.fn(async () => mockEvents.push('allocations')),
@@ -123,6 +125,7 @@ jest.mock('./providerMutationGuard', () => ({
   abortProvablyUnsentProviderMutationSessionsForJob: jest.fn(async () => []),
 }));
 jest.mock('./durableOperationContext', () => ({
+  runDurableTransaction: jest.fn(async (_db, run) => run({})),
   beginProviderMutationPlan: jest.fn(async () => {
     mockEvents.push('acquire');
   }),
@@ -170,6 +173,8 @@ jest.mock('./updateMembership', () => ({
 
 import { deletePublishingSubsplashMedia, deletePublishingSoundCloudTrack } from './providerDeletion';
 import { createFirebasePublishingDependencies } from './firebaseDependencies';
+import { publishListDestinations } from './listDestinations';
+import { chooseListDestinationFormat } from './listDestinationAuthority';
 import { addToListDomain } from '../../addToList';
 import { removeFromListDomain } from '../../removeFromList';
 import {
@@ -254,6 +259,16 @@ test('an uncertain addition retains ownership without publishing a partial outer
   expect(prepareProviderMutationPlanCommit).not.toHaveBeenCalled();
   expect(f.tx.set).not.toHaveBeenCalled();
   expect(f.tx.update).not.toHaveBeenCalled();
+});
+test('adding to one list uses the per-list path, which tolerates other publishes to that list', async () => {
+  const destinations = [{ listId: 'new', rootId: 'new', remoteId: 'new-remote' }];
+  jest.mocked(chooseListDestinationFormat).mockResolvedValueOnce(destinations);
+  await dependencies().deps.mutateLists(ref, { ...intent(), payload: {} });
+  expect(publishListDestinations).toHaveBeenCalledWith(
+    expect.objectContaining({ destinations, ref, mediaId: 'media' })
+  );
+  expect(beginProviderMutationPlan).not.toHaveBeenCalled();
+  expect(addToListDomain).not.toHaveBeenCalled();
 });
 test('canonical graph drift stops all provider requests after acquisition', async () => {
   jest.mocked(assertMutationResourcePlanCurrent).mockRejectedValueOnce(Error('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT'));
