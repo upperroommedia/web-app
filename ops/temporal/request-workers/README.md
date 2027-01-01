@@ -230,8 +230,38 @@ each role. It can finish its work and be retired, but work cannot return to it
 }
 ```
 
-`secretVersions` is for production only and has the same content as `versions`
-in the release's request snapshot. Staging copies its running services instead.
+In production, `secretVersions` has the content of `versions` in the release's
+request snapshot and also `FUNCTIONS_SENTRY_DSN`. Staging copies its running
+services instead, and accepts only `FUNCTIONS_SENTRY_DSN` here, which is optional.
+
+### Failure reports
+
+A new build sends its failures to the Sentry project of the functions, through
+`FUNCTIONS_SENTRY_DSN`. The first build never did, and its accounts cannot read that
+secret. Granting this is a step of the release that an administrator decides on. No
+command here does it: `check` and `begin` stop with `SECRET_ACCESS_MISSING` and print
+what is missing, for this and for every other secret. Once for each project, before
+`check`:
+
+```sh
+P=urm-app; S=FUNCTIONS_SENTRY_DSN; B=<active build, first 12 characters>
+gcloud secrets versions list $S --project=$P --filter=state=ENABLED   # the number for secretVersions
+for role in orchestration controls media images search email; do
+  account=$(gcloud run services describe urm-http-$role-$B --project=$P --region=us-central1 --format='value(spec.template.spec.serviceAccountName)')
+  gcloud secrets add-iam-policy-binding $S --project=$P --member=serviceAccount:$account --role=roles/secretmanager.secretAccessor
+done
+```
+
+To undo it, run the same with `remove-iam-policy-binding`, but **only after every
+build that has the setting is abandoned or retired**. Cloud Run reads the secret each
+time an instance starts. Without the grant, or when the pinned version is disabled or
+destroyed, it starts no instance of that build. To stop the reports of a running
+build, disable the key in Sentry instead.
+
+Anything else that is wrong with the value cannot stop a worker. An empty or malformed
+one turns reporting off, and the worker logs `"stage":"reporting","enabled":false`.
+When Sentry does not answer, a response waits at most a few seconds for it. Going back
+to a build without the setting needs nothing: its services are not changed.
 
 ### Steps
 

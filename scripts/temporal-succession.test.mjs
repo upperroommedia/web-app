@@ -134,6 +134,26 @@ test('a second production build is deployed beside the first and takes new work'
   assert.match(order[0], /urm-http-router/);
   assert.match(order.at(-1), /urm-dispatch/);
 });
+test('a new build reports failures although the running one does not, and work can go back and forward', async () => {
+  const service = (world, role, build) => world.services.get('urm-http-' + role + '-' + build.slice(0, 12));
+  const reports = (world, build) =>
+    roles.map((role) => service(world, role, build).template.containers[0].env.find((e) => e.name === 'TEMPORAL_SENTRY_DSN')?.valueSource.secretKeyRef);
+  const pinned = roles.map(() => ({ secret: 'FUNCTIONS_SENTRY_DSN', version: '1' }));
+  const world = await createWorld();
+  assert.deepEqual(reports(world, A), roles.map(() => undefined));
+  const before = roles.map((r) => structuredClone(service(world, r, A).template));
+  await deploy(world);
+  await deployed(world);
+  assert.deepEqual(reports(world, B), pinned);
+  for (const to of [A, B]) {
+    world.time += 6 * 60_000;
+    await world.controller().rollback({ operationId: randomUUID(), to });
+    assert.deepEqual(world.routes(), all(to));
+  }
+  // The earlier services were never given the setting, or changed in any other way.
+  assert.deepEqual(roles.map((r) => service(world, r, A).template), before);
+  assert.deepEqual(reports(world, B), pinned);
+});
 test('a deployment resumes after a crash at every outside write', async () => {
   const points = await everyCrash(async () => {}, deploy, deployed);
   assert(points > 200, 'only ' + points + ' crash points');

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { prepare } from '../ops/temporal/request-workers/production.mjs';
 import { releasePrograms } from './temporal-request-activation.mjs';
 import { verifyRequestWorkers } from './temporal-release-request-services.mjs';
-import { boundedService, commands, createTransport, parseArguments, plansFromRunning, validateConfig } from './temporal-worker-succession.mjs';
+import { boundedService, checkSecretAccess, commands, createTransport, parseArguments, plansFromRunning, validateConfig } from './temporal-worker-succession.mjs';
 import { A, B, createWorld, imageOf, plansFor, releaseId } from './tests/temporal-succession-fixture.mjs';
 
 const operation = '11111111-1111-4111-8111-111111111111';
@@ -35,9 +35,15 @@ test('the configuration names one exact image, project and set of builds', () =>
     { anchors: { router: A } },
     { trees: { main: '/a' } },
     { secretVersions: undefined },
+    { secretVersions: { FUNCTIONS_SENTRY_DSN: 'latest' } },
     { unknown: 1 },
   ])
     assert.throws(() => validateConfig({ ...good, ...change }), JSON.stringify(change));
+  const { secretVersions, ...staging } = { ...good, projectId: 'urm-app-staging', image: good.image.replace('urm-app', 'urm-app-staging') };
+  validateConfig(staging);
+  validateConfig({ ...staging, secretVersions: { FUNCTIONS_SENTRY_DSN: '1' } });
+  // Staging keeps the versions of its running services.
+  assert.throws(() => validateConfig({ ...staging, secretVersions: { SUBSPLASH_EMAIL: '1' } }), /secretVersions/);
 });
 test('a command that creates a build runs only from the exact checkout of that build', (t) => {
   const folder = mkdtempSync(join(tmpdir(), 'succession-command-'));
@@ -82,7 +88,55 @@ test('a staging plan changes only the build of the service that is running', asy
     assert.deepEqual(body.template.containers[0].resources, before.containers[0].resources);
     assert.equal(body.template.containers[0].env.length, before.containers[0].env.length);
   }
+  // Failure reporting is added to what runs, also over an earlier pin, and changes nothing else.
+  const reporting = (version) => ({ name: 'TEMPORAL_SENTRY_DSN', valueSource: { secretKeyRef: { secret: 'FUNCTIONS_SENTRY_DSN', version } } });
+  const older = async (url) => {
+    const s = await api(url);
+    s.template.containers[0].env.unshift(reporting('1'));
+    return s;
+  };
+  for (const source of [api, older]) {
+    const reported = await plansFromRunning({ api: source, projectId: 'urm-app-staging', releaseId, secretVersions: { FUNCTIONS_SENTRY_DSN: '2' }, source: 'program' })({ buildId: B, image, from: A });
+    const expected = structuredClone(plans);
+    for (const { body } of expected) body.template.containers[0].env.push(reporting('2'));
+    assert.deepEqual(reported, expected);
+  }
   await assert.rejects(plansFromRunning({ api, projectId: 'urm-app-staging', releaseId, source: 'p' })({ buildId: B, image, from: A.replace(/.$/, 'b') }), /another build/);
+});
+test('secrets that the new workers cannot read are found before anything starts, and never granted', async () => {
+  const plans = await plansFor({ buildId: B, image: imageOf(B) });
+  const everyone = plans.map((p) => 'serviceAccount:' + p.body.template.serviceAccount);
+  const media = 'serviceAccount:' + plans.find((p) => p.body.labels['urm-role'] === 'media').body.template.serviceAccount;
+  const accessor = 'roles/secretmanager.secretAccessor';
+  const calls = [];
+  const access = (change = {}) => {
+    const api = async (url, method) => {
+      calls.push([url, method]);
+      const [, secret, version] = /^https:..secretmanager.googleapis.com.v1.projects.urm-app.secrets.([\w-]+)(?:.versions.(\d+)|:getIamPolicy)$/.exec(url);
+      const changed = secret === 'FUNCTIONS_SENTRY_DSN' ? change : {};
+      if (!version) return { bindings: changed.bindings ?? [{ role: accessor, members: everyone }] };
+      if (changed.state === 404) throw Object.assign(new Error('404'), { status: 404 });
+      return { state: changed.state ?? 'ENABLED' };
+    };
+    return checkSecretAccess({ api, projectId: 'urm-app', plans });
+  };
+  const secrets = await access();
+  assert(['FUNCTIONS_SENTRY_DSN', 'TEMPORAL_WORKER_API_KEY', 'TEMPORAL_EMAIL_EGRESS_DESCRIPTOR', 'SUBSPLASH_EMAIL'].every((s) => secrets.includes(s)));
+  const refused = (change, ...expected) =>
+    assert.rejects(access(change), (e) => {
+      assert.equal(e.code, 'SECRET_ACCESS_MISSING');
+      assert.deepEqual(e.message.split('\n').slice(1), expected);
+      return true;
+    });
+  const grant = (member) => 'gcloud secrets add-iam-policy-binding FUNCTIONS_SENTRY_DSN --project=urm-app --member=' + member + ' --role=' + accessor;
+  await refused({ bindings: [{ role: accessor, members: everyone.filter((m) => m !== media) }] }, grant(media));
+  // Another role or a conditional grant is not enough.
+  for (const binding of [{ role: 'roles/secretmanager.viewer', members: everyone }, { role: accessor, members: everyone, condition: { title: 'soon' } }])
+    await refused({ bindings: [binding] }, ...[...everyone].sort().map(grant));
+  await refused({ state: 'DISABLED' }, 'Version 1 of FUNCTIONS_SENTRY_DSN is DISABLED');
+  await refused({ state: 404 }, 'Version 1 of FUNCTIONS_SENTRY_DSN is MISSING');
+  // Only reads, and never of a value.
+  for (const [url, method] of calls) assert(method === undefined && !url.includes(':access'));
 });
 test('a service must refuse strangers and pass its own check', async () => {
   const calls = [];
