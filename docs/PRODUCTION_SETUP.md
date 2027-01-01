@@ -172,7 +172,7 @@ The new production handler is:
 https://us-central1-urm-app.cloudfunctions.net/kit-image-processing-api-handler
 ```
 
-The browser calls the project-specific handler directly for responsive images. Local files bypass the handler. Verify transformed dimensions, private token handling and content type after rollout.
+The browser no longer calls this handler; it loads stored copies instead. See [artwork delivery](WEB_HOSTING.md#artwork-delivery). Web releases from before that change still use it, so keep it until none is served.
 
 ### Live migration verification (October 11, 2026)
 

@@ -48,6 +48,7 @@ import { alpha, useTheme } from '@mui/material/styles';
 
 import AppLayout from '../../../layout/AppLayout';
 import SeriesCover from '../../../components/SeriesCover';
+import Image from '../../../components/Image';
 import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import AvatarWithDefaultImage from '../../../components/AvatarWithDefaultImage';
 import DeleteEntityPopup from '../../../components/DeleteEntityPopup';
@@ -135,7 +136,9 @@ const SermonDetailsPage = () => {
   );
   const sermon = sermonSnapshot?.data();
   const processingEntity = useMemo(() => ({ type: 'sermon' as const, id: sermonId ?? '' }), [sermonId]);
-  const { jobs: sermonJobs, stale: sermonJobsStale } = useEntityJobSummary(processingEntity, sermon?.activeDurableJobs);
+  const { jobs: sermonJobs, stale, rechecking } = useEntityJobSummary(processingEntity, sermon?.activeDurableJobs);
+  // Keep a known status on screen while its connection is re-established.
+  const sermonJobsStale = stale && !rechecking;
   const deletion = request
     ? sermonDeletionStatus(receipt.jobs, sermonId, receipt.stale || Boolean(receipt.error), request)
     : sermonDeletionStatus(sermonJobs, sermonId, sermonJobsStale);
@@ -446,6 +449,8 @@ const SermonDetailsPage = () => {
     );
   }
 
+  const artwork = sermon.images?.find((img) => img.type === 'square');
+
   return (
     <>
       <title>{sermon.title} | Admin | Upper Room Media</title>
@@ -507,14 +512,18 @@ const SermonDetailsPage = () => {
                       borderRadius: { xs: 1, sm: 2 },
                       overflow: 'hidden',
                       boxShadow: 2,
-                      bgcolor: sermon.images?.find((img) => img.type === 'square')?.averageColorHex || 'action.hover',
-                      backgroundImage: sermon.images?.find((img) => img.type === 'square')?.downloadLink
-                        ? `url(${sermon.images.find((img) => img.type === 'square')?.downloadLink})`
-                        : 'url(/URM_icon.png)',
-                      backgroundSize: 'cover',
-                      backgroundPosition: 'center',
+                      bgcolor: artwork?.averageColorHex || 'action.hover',
                     }}
-                  />
+                  >
+                    <Image
+                      src={artwork?.downloadLink || '/URM_icon.png'}
+                      image={artwork}
+                      alt=""
+                      sizes="160px"
+                      priority
+                      style={{ display: 'block', width: '100%', height: '100%', objectFit: 'cover' }}
+                    />
+                  </Box>
                   {sermon.status.audioStatus === sermonStatusType.PROCESSED && (
                     <Button
                       variant="contained"

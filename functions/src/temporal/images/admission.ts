@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Storage } from '@google-cloud/storage';
 import type { Firestore } from 'firebase-admin/firestore';
 import type { ImageIntent } from './types';
+import { imageVariantFolder, isImageStamp } from '@upperroom/shared/shared/imageVariants';
 
 /** Derive provider identity from the canonical record, never trust browser IDs. */
 export async function normalizeImageAdmission(input: {
@@ -23,6 +24,16 @@ export async function normalizeImageAdmission(input: {
     if (image.source?.bucket !== input.imagesBucket) throw new Error('Image source belongs to an unapproved bucket');
     if (!image.source?.generation)
       throw new Error('Legacy image must have its source generation reconciled before deletion');
+    // Some covers have public copies under more than one date. Name them all here,
+    // because the worker that deletes them is not allowed to list objects.
+    let variantStamps: number[] = [];
+    if (!image.source.path.startsWith('durable-image-sources/')) {
+      const folder = imageVariantFolder(snapshot.id);
+      const [copies] = await input.storage.bucket(input.imagesBucket).getFiles({ prefix: folder });
+      variantStamps = [...new Set(copies.map((copy) => Number(copy.name.slice(folder.length).split('/')[0])))].filter(
+        isImageStamp
+      );
+    }
     const allocation = image.durableJobId
       ? (await input.firestore.collection('temporalImageReceipts').doc(image.durableJobId).get()).data()
       : undefined;
@@ -38,6 +49,7 @@ export async function normalizeImageAdmission(input: {
       name: image.name,
       type: image.type,
       ...(image.subsplashId ? { remoteId: image.subsplashId } : {}),
+      ...(variantStamps.length ? { variantStamps } : {}),
     };
   }
   const sourcePath = `durable-image-sources/${input.actorUid}/${input.requestId}/source`;
