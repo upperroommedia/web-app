@@ -442,3 +442,26 @@ test('a SoundCloud authorization rejection requests reconnect without replacing 
     ).toMatchObject({ attention, actions: ['resolve'] });
   }
 });
+
+test('the blocking task disappears with its attention', () => {
+  const session = { mutationSessionId: 'a'.repeat(64) };
+  const blocked = {
+    kind: 'sermon.publish' as const,
+    state: 'needs_attention' as const,
+    revision: 3,
+    attention: { kind: 'provider_dependency' as const, stepId: 'lists', message: 'Held' },
+    result: { blockingJobId: 'holder', ...session },
+  };
+  const busy = { state: 'blocked', code: 'PUBLISHING_LIST_RESOURCE_BUSY' };
+  const freed = createDomainAttentionProjection(blocked, 'lists', busy);
+  expect(freed).toMatchObject({ state: 'retrying', attention: undefined });
+  expect(freed.result).toEqual(session);
+  expect(createDomainSuccessProjection(blocked, 'lists', { state: 'completed' })?.result).toEqual(session);
+  // Another step says nothing about the list, and a job that was never blocked keeps its result.
+  expect(
+    createDomainAttentionProjection(blocked, 'soundcloud-track', { ...busy, code: 'PUBLISHING_TRANSIENT' })
+  ).toMatchObject({ attention: blocked.attention, result: blocked.result });
+  expect(
+    createDomainSuccessProjection({ ...blocked, result: session }, 'lists', { state: 'completed' })
+  ).not.toHaveProperty('result');
+});

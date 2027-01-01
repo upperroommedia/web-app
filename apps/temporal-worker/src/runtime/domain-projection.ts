@@ -54,6 +54,12 @@ export function createStoppedRepairProjection(
       }),
   };
 }
+/** The job's result without the task that used to block it, when it names one. */
+function withoutBlockingJob(result: DurableJob['result']): Pick<DurableJobPatch, 'result'> {
+  if (!result || !('blockingJobId' in result)) return {};
+  const { blockingJobId, ...rest } = result;
+  return { result: rest };
+}
 /** Reviewed cancellation remains live until external changes are confirmed and cleaned. */
 export function createDomainAttentionProjection(
   job: Pick<DurableJob, 'kind'> & Partial<Pick<DurableJob, 'state' | 'attention' | 'actions' | 'error' | 'result'>>,
@@ -230,7 +236,7 @@ export function createDomainAttentionProjection(
       : {}),
     ...(result.receiptId || Object.keys(blockedByJob).length || Object.keys(mutationResult).length
       ? { result: { ...(result.receiptId ? { receiptId: result.receiptId } : {}), ...blockedByJob, ...mutationResult } }
-      : {}),
+      : withoutBlockingJob(job.result)),
     error: {
       ...(waitingFor && { provider: waitingFor }),
       code: waitingFor
@@ -284,5 +290,10 @@ export function createDomainSuccessProjection(
     return;
   const account =
     job.kind.startsWith('invite.') || ['role.resolve', 'role.assign', 'speaker.resolve'].includes(job.kind);
-  return { state: 'running', expectedRevision: job.revision, actions: account ? [] : ['cancel'] };
+  return {
+    state: 'running',
+    expectedRevision: job.revision,
+    actions: account ? [] : ['cancel'],
+    ...withoutBlockingJob(job.result),
+  };
 }
