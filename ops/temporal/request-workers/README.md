@@ -241,11 +241,13 @@ moves the router and dispatcher to it. Never disable an older version before eve
 service that still names it is gone.
 
 The Cloud Run job `temporal-key-renewal` checks both keys on the third of every month
-and replaces a key with less than 120 days left. A failure becomes a Sentry error in
-the functions project. `ops/temporal/key-renewal/setup.sh <project>` creates or updates
+and replaces a key with less than 120 days left. Both keys must work against Temporal
+each time. A failure becomes a Sentry error in the functions project, and Sentry also
+raises an alert when the monthly check-in `temporal-key-renewal` stays away. `ops/temporal/key-renewal/setup.sh <project>` creates or updates
 it. The YouTube computer runs `newest-key.py` before each start, as
 `ExecStartPre=-/usr/bin/python3 %h/.local/share/urm-direct-<environment>/newest-key.py <project>`,
-and keeps its current key when that fails.
+and keeps its current key when that fails. To undo a bad key, add the last good one
+again as a new version; disabling the bad version does not bring the previous one back.
 
 ### Failure reports
 

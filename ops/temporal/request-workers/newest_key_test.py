@@ -34,13 +34,28 @@ class NewestKey(unittest.TestCase):
         self.assertEqual(module.update(self.path, lambda: key(1000), 100), ("current", 900))
         self.assertEqual(self.path.stat().st_mtime_ns, before)
 
-    def test_a_failure_or_a_worse_key_keeps_this_one(self):
+    def test_a_failure_or_an_ended_key_keeps_this_one(self):
         def offline():
             raise OSError("no network")
 
-        for fetch in (offline, lambda: key(900), lambda: "not a key", lambda: ""):
+        for fetch in (offline, lambda: key(90), lambda: "not a key", lambda: ""):
             self.assertEqual(module.update(self.path, fetch, 100), ("kept", 900))
             self.assertEqual(self.path.read_text(), key(1000))
+
+    def test_a_key_that_ends_sooner_is_taken_so_a_bad_one_can_be_undone(self):
+        self.assertEqual(module.update(self.path, lambda: key(900, "good"), 100), ("replaced", 800))
+        self.assertEqual(self.path.read_text(), key(900, "good"))
+
+    def test_a_damaged_or_missing_key_is_repaired(self):
+        def offline():
+            raise OSError("no network")
+
+        for damage in (lambda: self.path.write_text(""), lambda: self.path.write_text("h.x.s"),
+                       lambda: self.path.write_bytes(b"\xff\xfe"), self.path.unlink):
+            damage()
+            self.assertEqual(module.update(self.path, offline, 100), ("kept", 0))
+            self.assertEqual(module.update(self.path, lambda: key(5000), 100), ("replaced", 4900))
+            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ e = os.environ
 print(json.dumps({
     'apiVersion': 'run.googleapis.com/v1', 'kind': 'Job', 'metadata': {'name': e['NAME']},
     'spec': {'template': {'spec': {'taskCount': 1, 'template': {'spec': {
-        'serviceAccountName': e['SA'], 'maxRetries': 0, 'timeoutSeconds': '900',
+        'serviceAccountName': e['SA'], 'maxRetries': 0, 'timeoutSeconds': '1800',
         'containers': [{
             'image': e['IMAGE'], 'command': ['node'], 'args': ['-e', open('renew.cjs').read()],
             'resources': {'limits': {'cpu': '1', 'memory': '512Mi'}},

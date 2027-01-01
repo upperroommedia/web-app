@@ -66,20 +66,31 @@ def replace(path, key):
         raise
 
 
+def ends(key):
+    """When a key ends; 0 for one that is missing or damaged."""
+    try:
+        return expiry(key)
+    except (IndexError, KeyError, TypeError, ValueError):
+        return 0
+
+
 def update(path, fetch, now):
-    """Returns what happened. Never replaces a key with one that ends sooner."""
-    current = path.read_text().strip()
+    """Returns what happened. The stored key wins, also when it ends sooner: that is how a bad key is undone."""
+    try:
+        current = path.read_text().strip()
+    except (OSError, ValueError):
+        current = ""
     try:
         found = fetch()
         if found == current:
-            return "current", expiry(current) - now
-        if expiry(found) <= max(now, expiry(current)):
-            raise ValueError("The stored key does not last longer than this one")
+            return "current", ends(current) - now
+        if expiry(found) <= now:
+            raise ValueError("The stored key has ended")
         replace(path, found)
         return "replaced", expiry(found) - now
     except Exception as error:  # Every failure means: keep working with the key that is here.
         print("could not fetch the newest key: " + type(error).__name__, file=sys.stderr)
-        return "kept", expiry(current) - now
+        return "kept", max(0, ends(current) - now)
 
 
 def main():
