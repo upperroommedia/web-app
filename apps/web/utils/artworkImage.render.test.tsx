@@ -91,7 +91,7 @@ test('a private upload uses its preview even when a search record dropped the fl
   expect(cardPreviewId(undefined)).toBeUndefined();
 });
 
-test('misses survive a reload, expire so a later batch is noticed, and tolerate blocked storage', () => {
+test('misses survive a reload, expire within minutes so one network failure is not kept, and tolerate blocked storage', () => {
   const store = new Map<string, string>();
   const sessionStorage = {
     getItem: (key: string) => store.get(key) ?? null,
@@ -104,7 +104,7 @@ test('misses survive a reload, expire so a later batch is noticed, and tolerate 
   jest.isolateModules(() => {
     const reloaded = jest.requireActual('./missingVariants') as typeof import('./missingVariants');
     expect(reloaded.isVariantMissing('a')).toBe(true);
-    now.mockReturnValue(1_000_000 + 61 * 60 * 1000);
+    now.mockReturnValue(1_000_000 + 2 * 60 * 1000 + 1);
     expect(reloaded.isVariantMissing('a')).toBe(false);
   });
   Object.defineProperty(globalThis, 'sessionStorage', {

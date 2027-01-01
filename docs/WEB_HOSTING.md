@@ -27,21 +27,30 @@ masked replay recorder starts on interaction or after five seconds.
 Covers, thumbnails and avatars load files that already exist. They never call
 an image-resizing function.
 
-- **Public artwork** (originals under `speaker-images/`) has four WebP copies at
+- **Public artwork** (originals under `speaker-images/`, or on Subsplash's CDN)
+  has four WebP copies at
   `image-variants/v1/{imageId}/{dateAddedMillis}/{width}.webp` in the images
-  bucket. The upload function and the Subsplash image import write them.
-- **Private uploads** (`durable-image-sources/`) get no public copy. Signed-in
-  users see the preview stored at `images/{id}/previews/card`.
-- **If a copy is missing**, the browser shows the original file and remembers the
-  miss for an hour.
+  bucket.
+- **Uploads made in the app** are private (`durable-image-sources/`) and stay
+  private after approval and publishing. They get no public copy. Signed-in
+  users see one small preview stored at `images/{id}/previews/card`.
+- **If a copy is missing**, the browser shows the original file and doesn't ask
+  for the copy again for two minutes.
 
-Copies are cached for 30 days and never change: a replaced image gets a new
-`dateAddedMillis` and so a new URL. **Deleting an image deletes its copies, but a
-browser or shared cache that already holds one can show it for up to 30 days.**
-If you delete an image by hand, also delete its whole `image-variants/v1/{imageId}/`
-folder. Some covers have copies under more than one date.
+The `storeimagevariants` function makes the public copies. It runs when an
+`images` record is created, gets a new picture or date, or is deleted. It has no
+minimum instances, handles one image at a time in at most five instances, and
+ignores other edits to a record, so a script that writes many records only
+queues work. It has no retry policy: it tries a failed image three times and
+then logs `Smaller image copies need the image variant batch or manual cleanup`.
 
-Fill in missing copies with the batch. It is a dry run unless `--apply` repeats
+Copies are cached for 30 days and never change, so **give a replaced picture a
+new `dateAddedMillis`**. Deleting an image deletes its copies under every date.
+**A browser or shared cache that already holds one can still show it for up to
+30 days.** If you delete an `images` record by hand, the function deletes the
+copies, but you must delete the original yourself.
+
+Fill in any copies the function missed with the batch. It is a dry run unless `--apply` repeats
 the project ID. It only adds files under `image-variants/v1/`, and it can be
 stopped and rerun safely. Run `pnpm run build:packages` first.
 
