@@ -107,6 +107,8 @@ Merge the fix to `main` and release. The release also contains everything that w
 
 `durable-application` is the required check. It runs for every pull request, whatever it changes, and fails unless every planned job passed. The same workflow runs once for each commit on `main`, and a release needs that result.
 
+The nightly media tool update opens its pull request with the workflow's own token. GitHub holds the checks of such a pull request until someone with write access opens it and selects **Approve workflows to run**. Each new nightly commit needs that again. Starting the check from the Actions page does not count for the pull request.
+
 The rules above are tested in [`scripts/tests/release.test.mjs`](../scripts/tests/release.test.mjs) and [`scripts/test-automation-policy.py`](../scripts/test-automation-policy.py).
 
 ## Not automatic yet

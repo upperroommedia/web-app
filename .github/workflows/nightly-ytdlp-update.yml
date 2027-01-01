@@ -24,7 +24,6 @@ on:
       - pnpm-lock.yaml
 
 permissions:
-  actions: write
   contents: write
   pull-requests: write
 
@@ -250,6 +249,7 @@ jobs:
           PY
           pnpm install --lockfile-only --ignore-scripts
 
+      # The checks of this pull request wait until a person starts them. See docs/RELEASES.md.
       - name: Commit and open version bump PR
         if: steps.version-check.outputs.should_update == 'true'
         env:
@@ -286,5 +286,3 @@ jobs:
           else
             gh pr create --base main --head "$branch_name" --title "$title" --body "$body"
           fi
-          # A push made with this token starts no pull request checks, and main requires them.
-          gh workflow run temporal-application-validation.yml --ref "$branch_name"

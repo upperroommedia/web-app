@@ -86,11 +86,6 @@ class AutomationPolicy(unittest.TestCase):
         for file in (ROOT / "workflows").glob("*.yml"):
             self.assertIn("permissions", yaml.safe_load(file.read_text()), file.name)
 
-    def test_media_updates_start_their_own_checks(self):
-        workflow = yaml.safe_load((ROOT / "workflows/nightly-ytdlp-update.yml").read_text())
-        self.assertEqual(workflow["permissions"]["actions"], "write")
-        self.assertIn('gh workflow run temporal-application-validation.yml --ref "$branch_name"', MEDIA["steps"][-1]["run"])
-
     def test_only_the_rolling_media_pr_is_eligible(self):
         step = next(step for step in MEDIA["steps"] if step.get("id") == "rolling")
         live = copy.deepcopy(BOT)
