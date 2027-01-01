@@ -34,6 +34,23 @@ test('a refresh and the back button return to the same page of Sermons', async (
   expect(query(page)).toEqual({ page: '2' });
 });
 
+test('leaving Sermons and coming straight back keeps the page', async ({ page }) => {
+  await page.goto('/admin/sermons?page=2');
+  for (let visit = 0; visit < 6; visit++) {
+    await expect(shown(page, 20)).toBeVisible();
+    // The view that closes reports an empty search a moment later, when the address is this page again.
+    await page.evaluate(async (wait) => {
+      document.querySelector<HTMLElement>('a[href="/admin/series"]')!.click();
+      while (location.pathname !== '/admin/series') await new Promise((done) => setTimeout(done));
+      await new Promise((done) => setTimeout(done, wait));
+      history.back();
+    }, visit * 15);
+    await expect(page).toHaveURL(/\/admin\/sermons/);
+    await page.waitForTimeout(400);
+    expect(query(page)).toEqual({ page: '2' });
+  }
+});
+
 test('a search is kept with its words, and Sermons in the menu starts over', async ({ page }) => {
   await page.goto('/admin/sermons?page=2');
   await expect(shown(page, 20)).toBeVisible();

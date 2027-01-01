@@ -64,10 +64,18 @@ export function useUrlSearch() {
   useEffect(() => {
     latest.current = search;
   }, [search]);
+  const open = useRef(false);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
   const replace = useCallback(
     (change: (search: string) => string) => {
-      // A list that is closing must not write to the page that replaced it.
-      if (window.location.pathname !== pathname) return;
+      // A list that is closing must not write to the page that replaced it, nor to its own page
+      // when someone comes straight back.
+      if (!open.current || window.location.pathname !== pathname) return;
       const next = change(latest.current);
       if (next === latest.current) return;
       latest.current = next;
