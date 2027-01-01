@@ -64,6 +64,27 @@ test('a foreign list lock is retryable without presenting an unknown provider re
   });
   expect(projection.attention).toBeUndefined();
 });
+test('a list held by a task that needs review shows it at once and clears when the retry can wait normally', () => {
+  const busy = { state: 'blocked', code: 'PUBLISHING_LIST_RESOURCE_BUSY', mutationSessionId: 'a'.repeat(64) };
+  const shown = createDomainAttentionProjection({ kind: 'sermon.publish', state: 'running' }, 'lists', {
+    ...busy,
+    blockingJobId: 'job_123',
+  });
+  expect(shown).toMatchObject({
+    state: 'needs_attention',
+    actions: ['cancel'],
+    attention: { kind: 'provider_dependency', stepId: 'lists' },
+    result: { blockingJobId: 'job_123' },
+  });
+  const later = createDomainAttentionProjection(
+    { kind: 'sermon.publish', state: 'needs_attention', attention: shown.attention },
+    'lists',
+    busy
+  );
+  expect(later).toMatchObject({ state: 'retrying', actions: ['cancel'] });
+  expect(Object.keys(later)).toContain('attention');
+  expect(later.attention).toBeUndefined();
+});
 test('an exhausted list wait identifies the holder without offering a generic resume', () => {
   expect(
     createDomainAttentionProjection({ kind: 'sermon.publish' }, 'lists', {

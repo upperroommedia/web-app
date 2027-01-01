@@ -64,6 +64,23 @@ test('metadata lookup failure remains sanitized and does not start provider effe
   });
   expect(effect).not.toHaveBeenCalled();
 });
+test('metadata that Firestore refuses is reported and not retried', async () => {
+  const { context, store } = setup();
+  store.registerActivityExecution.mockRejectedValue(Object.assign(new Error('private/path'), { code: 3 }));
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  const effect = jest.fn();
+  try {
+    await expect(context.run('applyAccountClaims', [ref], ['claims'], effect)).rejects.toMatchObject({
+      type: 'OPERATION_INVALID',
+      nonRetryable: true,
+    });
+    expect(effect).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(warn.mock.calls[0][0])).toMatchObject({ type: 'OPERATION_INVALID', errorCode: 3 });
+  } finally {
+    warn.mockRestore();
+  }
+});
 
 test('drain witness follows settlement on both success and provider rejection', async () => {
   const { context, store } = setup();

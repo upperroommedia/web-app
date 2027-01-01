@@ -632,7 +632,12 @@ describe('authenticated durable admission transaction', () => {
       list = db.doc('lists/provider-list');
     await db.runTransaction((tx) =>
       withProviderIndexedTransaction(tx, db, projectId, async (recording) => {
-        recording.create(list, { name: 'Provider list', subsplashId: 'canonical-list-provider', count: 0 });
+        recording.create(list, {
+          name: 'Provider list',
+          subsplashId: 'canonical-list-provider',
+          count: 180,
+          logicalCount: 200,
+        });
       })
     );
     const receipt = await submitServerDurableJob({
@@ -651,7 +656,8 @@ describe('authenticated durable admission transaction', () => {
     expect((await db.doc(`sermons/${sermonId}/sermonLists/${list.id}`).get()).get('subsplashId')).toBe(
       resource.remoteId
     );
-    expect((await list.get()).get('count')).toBe(1);
+    // These describe what Subsplash shows, so a draft must not change them.
+    expect((await list.get()).data()).toMatchObject({ count: 180, logicalCount: 200 });
   });
   it('indexes a frozen publishing intent exactly once alongside its canonical provider reference', async () => {
     process.env.TASK_ORCHESTRATOR_PUBLISHING = 'temporal';

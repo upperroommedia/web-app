@@ -88,7 +88,7 @@ export async function observeCloudRunDispatchService(platform, api, admission) {
       }
       callerIdentity = { audience: nativeService.uri, eventSubject: accounts[0], schedulerSubject: accounts[1] };
     }
-    const expected = renderServerlessDispatchService(config, admission, callerIdentity);
+    const expected = renderServerlessDispatchService(config, admission, callerIdentity, nativeService);
     const service = {
       ...nativeService,
       name: canonicalName(nativeService.name),

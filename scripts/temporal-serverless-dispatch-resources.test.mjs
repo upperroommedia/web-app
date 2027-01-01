@@ -16,6 +16,17 @@ const observed = () => {
   const names = dispatchResourceNames(config().buildId);
   return { name: names.service, uri: `https://${names.serviceId}-251680231116.us-central1.run.app` };
 };
+test('only a dispatcher with exactly the former limits keeps them', () => {
+  const former = { maxInstanceRequestConcurrency: 1, timeout: '30s' }, current = { maxInstanceRequestConcurrency: 8, timeout: '60s' };
+  const limits = (existing) => {
+    const { maxInstanceRequestConcurrency, timeout } = renderServerlessDispatchService(config(), 'disabled', undefined, existing).template;
+    return { maxInstanceRequestConcurrency, timeout };
+  };
+  assert.deepEqual(limits({ template: former }), former);
+  for (const template of [undefined, {}, current, { ...former, timeout: '60s' }, { ...current, timeout: '30s' }, { ...former, maxInstanceRequestConcurrency: '1' }])
+    assert.deepEqual(limits({ template }), current);
+  assert.deepEqual(limits(undefined), current);
+});
 test('private dispatch uses request-billed zero-minimum compute and a separate image entrypoint', () => {
   const c = config();
   const s = renderServerlessDispatchService(c, 'enabled', { audience: observed().uri, eventSubject: '12345678901234567891', schedulerSubject: '12345678901234567892' });
@@ -24,8 +35,8 @@ test('private dispatch uses request-billed zero-minimum compute and a separate i
   assert.equal(s.invokerIamDisabled, false);
   assert.deepEqual(s.scaling, { minInstanceCount: 0, maxInstanceCount: 1 });
   assert.deepEqual(s.template.scaling, { minInstanceCount: 0, maxInstanceCount: 1 });
-  assert.equal(s.template.maxInstanceRequestConcurrency, 1);
-  assert.equal(s.template.timeout, '30s');
+  assert.equal(s.template.maxInstanceRequestConcurrency, 8);
+  assert.equal(s.template.timeout, '60s');
   assert.equal(s.template.serviceAccount, n.runnerServiceAccount);
   const container = s.template.containers[0];
   assert.equal(container.image, c.image);

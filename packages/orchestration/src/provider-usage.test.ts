@@ -289,6 +289,30 @@ test('absence of index readiness or canonical edge divergence fails closed', asy
     })
   ).rejects.toThrow('NOT_READY');
 });
+test('a leftover edge accepts its reference again, but never while the resource is reserved or deleted', async () => {
+  const { docs, db } = memory();
+  const path = 'lists/latest/listItems/sermon';
+  const row = { id: 'sermon', physicalPlacement: { subsplashListId: 'image1' } };
+  const change = (before: unknown, after: unknown) =>
+    db.runTransaction(async (tx) => {
+      (await prepareProviderUsageChanges(tx, db, [{ projectId: 'test', canonicalPath: path, before, after }]))();
+    });
+  await change(undefined, row);
+  // A listener can remove the placement without updating the index.
+  const stripped = { id: 'sermon' };
+  await change(stripped, row);
+  expect(docs.get(aggregate).referenceCount).toBe(1);
+  await change(row, stripped);
+  expect(docs.get(aggregate).referenceCount).toBe(0);
+  expect(docs.has(`${aggregate}/edges/${providerEdgeKey(path)}`)).toBe(false);
+  // The unsafe direction, a reference that the index does not know, still stops.
+  await expect(change(row, row)).rejects.toThrow('EDGE_MISMATCH');
+  await change(undefined, row);
+  for (const state of ['reserved', 'deleted']) {
+    docs.get(aggregate).state = state;
+    await expect(change(stripped, row)).rejects.toThrow('CLEANUP_RESERVED');
+  }
+});
 test('adopted existing resource is always retained because selection does not prove exclusive ownership', async () => {
   const { docs, db } = memory();
   seedReceipt(docs);

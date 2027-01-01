@@ -8,7 +8,9 @@ The image source object generation is pinned for reads/deletes. Deletion derives
 
 Search uses separate `urm-search` worker concurrency. Each document takes the existing `_algoliaSyncLocks` lease, reads current Firestore truth instead of stale event contents, retains both pending and last confirmed alternate objectIDs, waits for Algolia tasks, and reads Firestore again before declaring convergence. Changed/deleted alternate IDs are removed before saving the current record. Provider errors are sanitized before entering workflow history. The bounded activity budget fits inside the shared legacy lease.
 
-Full indexing pages 25 source documents at a time, uses deterministic per-page/document admission IDs, waits for all admitted jobs to succeed, and carries a cursor/count through ContinueAsNew after 100 pages. A source failure blocks successful backfill completion. Collection-group cursors use document paths. Backfills coexist with live traffic through the same document locks and authoritative reads.
+A full rebuild is one `SearchRebuild` workflow for one index, and only an operator can start it (see "Rebuilding a search index" below). It lists up to 500 document IDs, records them in its history, and only then writes that page as one batch, waits until Algolia reports it published, and reads the documents again. Recording the IDs first matters: if an attempt dies after writing and a document is deleted meanwhile, the retry still knows which record to remove. Before writing anything, and again at the end, it lists index records whose document no longer exists, together with documents whose last update failed, and repairs them. It stops for approval if more than 50 records or 5% of the index would be removed, whichever is more, and always if that is more than a fifth of the index. Live updates keep running during a rebuild. It takes no document locks, because reading again after publication is what protects newer changes.
+
+`SearchBackfill` is the previous full rebuild. It stays registered for its existing histories and for the staging bootstrap. It pages 25 source documents at a time, uses deterministic per-page/document admission IDs, waits for all admitted jobs to succeed, and carries a cursor/count through ContinueAsNew after 100 pages. A source failure blocks successful backfill completion. Collection-group cursors use document paths. Backfills coexist with live traffic through the same document locks and authoritative reads.
 
 The metadata helper loads lazily inside the image byte-processing activity. Image
 acknowledgements and core admission retain their receipt logic without loading Sharp
@@ -51,9 +53,21 @@ open admission, never continuation admission, and acknowledges effects before
 download-token metadata or provider writes. A paused or Temporal-owned image domain
 rejects fresh legacy claims; already admitted work remains visible to release draining.
 
-Keep `TASK_ORCHESTRATOR_SEARCH=legacy` until the dispatcher, matching worker config/secrets and namespace are ready. Drain Cloud Tasks full-index pages and in-flight legacy leases before changing the deployed kit to `temporal`. The kit's trigger then creates durable jobs/outbox instead of calling Algolia. Never enable both execution owners intentionally. Runtime search configurations are server-owned and keyed by existing FIREBASE_KIT_INSTANCE_ID; the worker receives API keys privately. No key or record body belongs in jobs or history.
+Keep `TASK_ORCHESTRATOR_SEARCH=legacy` until the dispatcher, matching worker config/secrets and namespace are ready. Drain in-flight legacy leases before changing the deployed kit to `temporal`. The kit's trigger then creates durable jobs/outbox instead of calling Algolia. Never enable both execution owners intentionally. Runtime search configurations are server-owned and keyed by existing FIREBASE_KIT_INSTANCE_ID; the worker receives API keys privately. No key or record body belongs in jobs or history.
 
 Source image finalize admission and durable canonical commit use the common server bridge. Before activating image ownership, reconcile existing sources/receipts and ensure canonical generation fences are checked atomically with publication. An ambiguous ingest cannot be adopted by title, dimensions, MIME type, or a selected ID. Existing provider bytes cannot be proven identical through this API. Review retains the selected resource without PUT; the user starts a separate upload for new bytes.
+
+## Rebuilding a search index
+
+Nothing starts a rebuild automatically. First compare the index with Firestore, which changes nothing:
+
+```sh
+node scripts/temporal-rebuild-search.mjs --project PROJECT --index sermons-index --config /private/instances.json
+```
+
+The config is the search worker's private instance map, in a file that only you can read. Its key must also allow `browse`. The report shows how many documents and records there are, how many records would be removed, which documents failed, and what would stop a rebuild. Add `--apply` to start it, and `--approve-removals COUNT` if more records than the limit should really go. The command refuses while a release is in progress, while a rebuild of that index is unfinished, or if the deployed worker does not have `SearchRebuild`.
+
+The rebuild is a normal job, so it can be cancelled or resumed like others. Cancelling finishes confirming the page being written. If that fails, or if no search worker starts within ten minutes, the result has `status: unconfirmed_writes`, and the index needs another rebuild. A rebuild that stops for a person records why in `result.stoppedBy`, and keeps it if it is then cancelled. A rebuild that stopped for approval cannot be resumed with a higher limit: cancel it, then start one with `--approve-removals`.
 
 ## Legacy image generation reconciliation
 

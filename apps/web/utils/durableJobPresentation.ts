@@ -81,6 +81,9 @@ export function stoppedRepairMessage(job: DurableJob): string | undefined {
   if (result?.mode !== 'partial_stop' || result.contentPreserved !== true) return undefined;
   if (result.providerEffects === 'not_started')
     return 'Stopped before destination changes. Content was kept. Review the destination before starting a new task.';
+  // Closing a publish after review never takes anything down.
+  if (result.providerEffects === 'partial' && job.kind === 'sermon.publish')
+    return 'Publishing stopped before it finished. Nothing already published was removed. Check the sermon’s destinations before publishing again.';
   if (result.providerEffects === 'partial')
     return 'Stopped after some destination changes. Remaining content was kept. Review the destination before starting a new task.';
   return undefined;

@@ -19,6 +19,7 @@ test('real controls factory exposes metadata without provider mutation activitie
     'exhaustEmailRetries',
     'finishImage',
     'confirmSearchPage',
+    'finishSearchRebuild',
   ])
     expect(controls).toContain(name);
   for (const name of [
@@ -31,6 +32,7 @@ test('real controls factory exposes metadata without provider mutation activitie
     'deliverEmail',
     'uploadImageBytes',
     'syncSearchDocument',
+    'reconcileSearchDocuments',
   ])
     expect(controls).not.toContain(name);
   const effects = Object.keys(queues['urm-orchestration']);

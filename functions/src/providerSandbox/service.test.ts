@@ -25,9 +25,9 @@ jest.mock('./store', () => ({
     const store = {
       now: clock,
       hasIdentity: async (provider: string, family: string, id: string) => staged.has(key(provider, family, id)),
-      get: async (provider: string, family: string, id: string, optional: boolean) => {
+      get: async (provider: string, family: string, id: string, optional: boolean, includeDeleted = false) => {
         const value = staged.get(key(provider, family, id));
-        if (!value || value.deleted) {
+        if (!value || (value.deleted && !includeDeleted)) {
           if (optional) return undefined;
           throw Object.assign(new Error('not found'), { response: { status: 404 } });
         }
@@ -125,6 +125,21 @@ it('preserves ordered memberships and truthfully tombstones deleted rows', async
   await request('/builder/v1/lists/list', 'PATCH', { _embedded: { 'list-rows': [] } });
   expect(resources.get(key('subsplash', 'list-rows', rowId))?.deleted).toBe(true);
   expect((await request('/builder/v1/list-rows?filter[source_list]=list')).data.total).toBe(0);
+});
+it('still returns a deleted list row by ID with its deletion date, unlike an unknown row', async () => {
+  seed('lists', 'list', { _embedded: {} });
+  seed('list-rows', 'row', { type: 'media-item', position: 1, _embedded: { 'source-list': { id: 'list' } } });
+  expect((await request('/builder/v1/list-rows/row')).data).not.toHaveProperty('deleted_at');
+  expect((await request('/builder/v1/list-rows/row', 'DELETE')).status).toBe(204);
+  const deleted = await request('/builder/v1/list-rows/row');
+  expect(deleted).toMatchObject({
+    status: 200,
+    data: { id: 'row', app_key: '9XTSHD', position: 1, _embedded: { 'source-list': { id: 'list' } } },
+  });
+  expect(deleted.data.deleted_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+  expect(deleted.data.updated_at).toBe(deleted.data.deleted_at);
+  expect((await request('/builder/v1/list-rows?filter[source_list]=list')).data.total).toBe(0);
+  await expect(request('/builder/v1/list-rows/unknown')).rejects.toMatchObject({ response: { status: 404 } });
 });
 it('accepts 200 list rows and preserves them on a Subsplash capacity rejection', async () => {
   seed('lists', 'list', { title: 'Original' });
