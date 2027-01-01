@@ -21,7 +21,35 @@ export interface MutationCanonicalReader {
 export interface ImmutableMutationResourcePlan extends PublishingMutationPlan {
   readonly graphFingerprint: string;
   readonly canonicalPaths: readonly string[];
+  /** Membership, order, placement and media only. */
+  readonly structureFingerprint: string;
 }
+// Copied from the sermon by its other jobs. No list request depends on them.
+const otherLaneFields = [
+  'editedAtMillis',
+  'soundCloudTrackId',
+  'soundCloudTrackUrl',
+  'soundCloudPublication',
+  'publishActivity',
+  'numberOfLists',
+  'numberOfListsUploadedTo',
+  'audioArtifacts',
+  'durationSeconds',
+];
+const structuralFields = [
+  'id',
+  'type',
+  'subsplashId',
+  'uploadStatus',
+  'position',
+  'physicalPlacement',
+  'rootListId',
+  'overflowDepth',
+  'overflowBehavior',
+  'moreSermonsRef',
+  'manualOverflowRowId',
+  'manualOverflowTargetSubsplashId',
+];
 interface SourceOptions {
   ref: DurableJobRef;
   db?: Firestore;
@@ -128,14 +156,15 @@ class Graph {
     const docs = (await this.reader.collection(path)).sort((a, b) => a.path.localeCompare(b.path));
     for (const doc of docs) {
       if (doc.path !== `${path}/${doc.id}` || !identifier(doc.id)) invalid('PROVIDER_MUTATION_CANONICAL_SCOPE_INVALID');
-      // A sermon listener may mirror the edit clock and aggregate publication
-      // result after a different writer releases this list. The physical row
+      // Another job for a sermon in this list (SoundCloud, audio, its own
+      // publish) copies its progress onto the row at any time. The physical row
       // receipt (uploadStatus), placement, media identity and order stay sealed.
       if (destinationMirror) {
         const evidence = { ...doc.data };
-        delete evidence.editedAtMillis;
+        for (const field of otherLaneFields) delete evidence[field];
         const receipt = object(evidence.uploadStatus);
-        const status = object(evidence.status);
+        const status: Data = { subsplash: object(evidence.status).subsplash };
+        evidence.status = status;
         if (
           evidence.id === doc.id &&
           evidence.type === undefined &&
@@ -145,11 +174,8 @@ class Graph {
           typeof receipt.listItemId === 'string' &&
           receipt.listItemId.length > 0 &&
           (status.subsplash === 'NOT_UPLOADED' || status.subsplash === 'UPLOADED')
-        ) {
-          const copy = { ...status };
-          copy.subsplash = 'UPLOADED';
-          evidence.status = copy;
-        }
+        )
+          status.subsplash = 'UPLOADED';
         this.evidence.set(doc.path, evidence);
       } else this.evidence.set(doc.path, doc.data);
     }
@@ -255,10 +281,21 @@ class Graph {
         resources.map((resource) => Object.freeze(resource))
       ) as unknown as ProviderMutationResource[],
       graphFingerprint: fingerprint({ intent, evidence, resources }),
+      structureFingerprint: fingerprint({
+        intent,
+        resources,
+        evidence: evidence.map(([path, value]) => [path, structure(path, value)]),
+      }),
       canonicalPaths: Object.freeze([...this.evidence.keys()].filter((path) => !path.startsWith('query:')).sort()),
     });
   }
 }
+const structure = (path: string, value: unknown): unknown => {
+  if (path.startsWith('query:lists:')) return (value as [string, unknown][]).map(([match]) => match);
+  if (path.startsWith('query:') || !value) return value;
+  const data = object(value);
+  return structuralFields.map((field) => data[field] ?? null);
+};
 const graph = (options: SourceOptions, includeSoundCloud = false): Graph =>
   new Graph(
     options.reader ??
@@ -392,4 +429,21 @@ export async function assertMutationResourcePlanCurrent(
     fingerprint(current.resources) !== fingerprint(plan.resources)
   )
     invalid('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
+}
+/** Nothing has been sent yet and every list in the plan is held. Refresh the plan
+ * a few times when only unrelated details changed. A change to membership, order,
+ * placement or media still stops this publish. */
+export async function assertListDestinationPlanCurrent(
+  plan: ImmutableMutationResourcePlan,
+  rebuild: () => Promise<ImmutableMutationResourcePlan>,
+  refreshes = 3
+): Promise<void> {
+  for (let previous = plan, attempt = 0; ; attempt++) {
+    const current = await rebuild();
+    if (current.operation !== plan.operation || current.structureFingerprint !== plan.structureFingerprint) break;
+    if (current.graphFingerprint === previous.graphFingerprint) return;
+    if (attempt >= refreshes) break;
+    previous = current;
+  }
+  invalid('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
 }

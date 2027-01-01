@@ -71,6 +71,7 @@ it('projects bounded retry exhaustion using a safe code', async () => {
 
 it.each([
   { code: 'ECONNRESET', message: 'secret' },
+  { code: 10, message: 'secret' },
   { response: { status: 503 }, message: 'secret' },
 ])('classifies a raw readiness transport failure safely', async (error) => {
   const deps = store();
