@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import Pagination from '@mui/material/Pagination';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { useTheme } from '@mui/material/styles';
@@ -7,6 +8,11 @@ const CustomPagination = ({ onNavigate, ...props }: UsePaginationProps & { onNav
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down('sm'));
   const { currentRefinement, nbPages, refine } = usePagination(props);
+
+  // A saved page can be past the end after sermons were removed.
+  useEffect(() => {
+    if (nbPages > 0 && currentRefinement >= nbPages) refine(nbPages - 1);
+  }, [currentRefinement, nbPages, refine]);
 
   return (
     <Pagination

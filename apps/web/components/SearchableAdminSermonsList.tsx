@@ -1,15 +1,7 @@
 import { phase, milestone } from '../utils/pageTiming';
 import { useResultsStart } from '../hooks/useResultsStart';
-import {
-  type ComponentProps,
-  FunctionComponent,
-  useCallback,
-  useRef,
-  useState,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-} from 'react';
+import { useSermonSearchRouting } from '../hooks/useSermonSearchRouting';
+import { FunctionComponent, useCallback, useState, useEffect, useLayoutEffect, useMemo } from 'react';
 import { Configure, InstantSearch } from 'react-instantsearch';
 import Stack from '@mui/material/Stack';
 import Button from '@mui/material/Button';
@@ -138,11 +130,6 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
   const useMobileFilters = useMediaQuery(theme.breakpoints.down('lg'));
   const { anchor, returnToStart } = useResultsStart();
   const [showFilters, setShowFilters] = useState<boolean>(false);
-  // A new viewer or upload revision starts a new search view. Restore only the
-  // visible search controls, for this screen and this exact viewer.
-  const savedSearch = useRef<{ scope: string; state: ComponentProps<typeof InstantSearch>['initialUiState'] } | null>(
-    null
-  );
 
   if (!user) {
     throw new Error('User not found');
@@ -157,6 +144,7 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
   }, [searchClient, searchClientError]);
 
   const scope = JSON.stringify([user.uid, user.role, sermonSearchRevision]);
+  const routing = useSermonSearchRouting(scope);
   const handleFilterToggle = useCallback(() => setShowFilters((prev) => !prev), []);
 
   const search = useMemo(() => ({ scope, ...createResumableSearchClient(resume) }), [scope, resume]);
@@ -178,12 +166,7 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
           {!started && <StartingList hiddenSermonIds={hiddenSermonIds} />}
           <InstantSearch
             key={scope}
-            initialUiState={savedSearch.current?.scope === scope ? savedSearch.current.state : undefined}
-            onStateChange={({ uiState, setUiState }) => {
-              const { query, refinementList, page, sortBy } = uiState.sermons ?? {};
-              savedSearch.current = { scope, state: { sermons: { query, refinementList, page, sortBy } } };
-              setUiState(uiState);
-            }}
+            routing={routing}
             searchClient={search.client}
             indexName="sermons"
             stalledSearchDelay={400}
