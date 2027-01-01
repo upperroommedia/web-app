@@ -125,9 +125,10 @@ Sermons published before `sermonLinks` existed have no "View in app" button unti
 one-time backfill runs. Run it after the publishing worker that saves links is live; anything
 an older worker publishes is picked up by running it again.
 
-It writes only `sermonLinks` records, and only with `--apply urm-app`. Reads use the
-credentials above and Application Default Credentials. Subsplash's library is listed at one
-page a second (about 95 pages). If Subsplash refuses a request, the run stops before writing.
+It writes only `sermonLinks` records, only with `--apply urm-app`, and only while Temporal
+owns publishing. Reads use the credentials above and Application Default Credentials; a new
+Subsplash sign-in stays in the script's memory. Subsplash's library is listed at one page a
+second (about 95 pages). If Subsplash refuses a request, the run stops before writing.
 
 ```bash
 SUBSPLASH_EMAIL="$BACKFILL_EMAIL" SUBSPLASH_PASSWORD="$BACKFILL_PASSWORD" \

@@ -26,7 +26,11 @@ const link = async (id: string) => (await firestore.doc(`sermonLinks/${id}`).get
 const stored = async (name: string) =>
   JSON.stringify((await firestore.collection(name).get()).docs.map((doc) => [doc.id, doc.updateTime, doc.data()]));
 const refusal = (status: number) => Object.assign(new Error(`status code ${status}`), { response: { status } });
+const control = firestore.doc('_control/temporalRelease');
+const ownedBy = (owner: string, admission = 'open') =>
+  control.set({ schemaVersion: 1, revision: 1, admission, domains: { publishing: { owner, admission } } });
 const clear = async () => {
+  await control.delete();
   for (const name of ['sermons', 'sermonLinks'])
     await Promise.all((await firestore.collection(name).listDocuments()).map((document) => document.delete()));
 };
@@ -52,6 +56,7 @@ beforeEach(async () => {
     }),
   };
   await Promise.all([
+    ownedBy('temporal'),
     ...['listed', 'single', 'stale', 'foreign', 'malformed', 'gone', 'done'].map((id) => sermon(id)),
     firestore.doc('sermons/unpublished').set({ title: 'Never published' }),
     firestore.doc('sermonLinks/done').set({ subsplashId: 'media-done', shortCode: 'don1234' }),
@@ -100,6 +105,30 @@ describe('saving app links for existing sermons', () => {
     const links = await stored('sermonLinks');
     expect((await apply()).status).toEqual({ has_link: 4, not_on_subsplash: 2, no_code: 1 });
     expect(await stored('sermonLinks')).toBe(links);
+  });
+
+  it.each([
+    ['the old system owns publishing', () => ownedBy('legacy')],
+    ['ownership is unknown', () => control.delete()],
+  ])('refuses to write, before reading Subsplash, while %s', async (_name, prepare) => {
+    await prepare();
+    const before = await stored('sermonLinks');
+    await expect(apply()).rejects.toThrow('not owned by the active Temporal release');
+    expect(subsplash.listPage).not.toHaveBeenCalled();
+    expect(await stored('sermonLinks')).toBe(before);
+    expect((await run()).status).toMatchObject({ ready: 3 });
+  });
+
+  it('refuses to write when ownership changes while Subsplash is being read', async () => {
+    subsplash.item.mockImplementation(async () => void (await ownedBy('legacy')));
+    const before = await stored('sermonLinks');
+    await expect(apply()).rejects.toThrow('not owned by the active Temporal release');
+    expect(await stored('sermonLinks')).toBe(before);
+  });
+
+  it('can write while new tasks are paused for a release', async () => {
+    await ownedBy('temporal', 'paused');
+    expect((await apply()).status).toMatchObject({ written: 3 });
   });
 
   it('never saves a link for a sermon whose Subsplash item changed after it was looked up', async () => {

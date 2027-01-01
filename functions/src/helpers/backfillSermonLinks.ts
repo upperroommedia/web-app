@@ -4,12 +4,18 @@
  *   pnpm run backfill:sermon-links --out DIR                  dry run
  *   pnpm run backfill:sermon-links --out DIR --apply urm-app  write
  *
- * Writes only `sermonLinks` records, never a sermon. Subsplash is only read, and every link comes from an
+ * Writes only `sermonLinks` records, never a sermon, and only while Temporal owns publishing: until then a
+ * client can still change which Subsplash item a sermon names. Subsplash is only read, and every link comes from an
  * item it returned during this run. Sermons that already have their link are skipped, so a rerun resumes.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Firestore } from 'firebase-admin/firestore';
+import {
+  assertTemporalReleaseAdmission,
+  TEMPORAL_RELEASE_CONTROL_PATH,
+  type TemporalReleaseControl,
+} from '@upperroom/orchestration/release-admission';
 import { SERMON_LINKS, type SermonLink } from '@upperroom/shared/shared/subsplashShortLink';
 import { sermonLink, sermonLinkRef, type SubsplashItem } from './sermonLinks';
 
@@ -60,6 +66,14 @@ export async function backfillSermonLinks({
   log?: (message: string) => void;
 }) {
   if (apply !== undefined && apply !== PROJECT) throw new Error(`--apply must be exactly ${PROJECT}`);
+  const assertTemporalOwnsPublishing = async () => {
+    const control = (await firestore.doc(TEMPORAL_RELEASE_CONTROL_PATH).get()).data() as
+      | TemporalReleaseControl
+      | undefined;
+    // A pause for a release is fine; only ownership matters here.
+    assertTemporalReleaseAdmission(control, 'publishing', { continuation: true });
+  };
+  if (apply) await assertTemporalOwnsPublishing();
   const [sermons, saved] = await Promise.all([
     firestore.collection('sermons').select('subsplashId').get(),
     firestore.collection(SERMON_LINKS).get(),
@@ -116,6 +130,8 @@ export async function backfillSermonLinks({
       tx.set(sermonLinkRef(firestore, sermonId), link);
       return 'written';
     });
+  // Reading Subsplash takes minutes, so check again before the first write.
+  if (apply) await assertTemporalOwnsPublishing();
   const status: Partial<Record<Status, number>> = {};
   const lines: string[] = [];
   for (const { sermonId, subsplashId } of published) {
