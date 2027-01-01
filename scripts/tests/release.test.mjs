@@ -955,6 +955,23 @@ test('a record names the commit, the run and every part', async () => {
   await assert.rejects(writeRecord({ environment: staging, commit, live: flat(commit), run: '7', api }), /did not report/);
 });
 
+test('a web deployment names its commit, so the next run can read what is live', (t) => {
+  const f = fixture(t);
+  mkdirSync(join(f.cwd, 'scripts'));
+  cpSync(join(root, 'scripts/deploy-static-web.sh'), join(f.cwd, 'scripts/deploy-static-web.sh'));
+  const commit = f.merge('script');
+  const bin = join(f.cwd, '.git/bin'), log = join(f.cwd, '.git/log');
+  mkdirSync(bin);
+  for (const [name, body] of [['curl', 'echo 401'], ['gcloud', 'echo value'], ['pnpm', ''], ['node', `echo "$GITHUB_SHA" "$@" >> '${log}'`]]) {
+    writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(bin, name), 0o755);
+  }
+  const run = spawnSync('bash', ['scripts/deploy-static-web.sh', 'prod'], { cwd: f.cwd, encoding: 'utf8', env: { ...process.env, PATH: bin + ':' + process.env.PATH } });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(readFileSync(log, 'utf8'), new RegExp(`^${commit} scripts/temporal-deploy-guard.mjs --project urm-app -- pnpm exec firebase deploy --only hosting .*--message ${commit} `));
+  assert.deepEqual(hostingCommit([{ type: 'DEPLOY', message: commit, version: { name: 'v1' } }]), { commit });
+});
+
 test('production is reachable only from the release workflow on main, after approval', () => {
   const read = (name) => parse(readFileSync(join(root, '.github/workflows', name), 'utf8'));
   const release = read('release-production.yml'), shared = read('deploy.yml');
@@ -967,6 +984,8 @@ test('production is reachable only from the release workflow on main, after appr
     assert.equal(shared.on.workflow_call.inputs[input].default, undefined);
   }
   assert.equal(read('deploy-staging.yml').jobs.staging.with.environment, 'staging');
+  // The jobs before the approval, and staging, must not see every secret of the repository.
+  for (const job of [release.jobs.production, read('deploy-staging.yml').jobs.staging]) assert.deepEqual(Object.keys(job.secrets), ['SENTRY_AUTH_TOKEN']);
   // Each expression must name production explicitly and end in nothing.
   const job = shared.jobs.deploy;
   const setup = job.steps.findIndex((s) => s.uses === './.github/actions/setup-backend-deploy');
