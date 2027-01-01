@@ -168,7 +168,9 @@ async function readOriginal(
       return invalid();
   }
   const source = await tx.get(db.doc(`${ACKNOWLEDGED_PROJECTION_PLANS}/${sessionId}`));
-  if (source.get('intentFingerprint') !== desiredProviderDeletionIntentFingerprint(intent)) return invalid();
+  // The plan and the provider index each have their own fingerprint of the same intent. They differ
+  // whenever two field names sort differently, such as average_color_hex and averageColorHex.
+  if (source.get('intentFingerprint') !== acknowledgedProjectionDigest(intent)) return invalid();
   return {
     sessionId,
     requestId,

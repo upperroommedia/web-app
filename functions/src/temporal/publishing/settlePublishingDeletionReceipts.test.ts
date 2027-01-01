@@ -18,7 +18,6 @@ import {
 import { providerMutationFingerprint as hash } from './providerMutationGuard';
 import { acknowledgedProjectionDigest as digest } from './criticalAcknowledgedRepair';
 import { publishingMutationRequestFingerprint } from './durableOperationContext';
-import { desiredProviderDeletionIntentFingerprint } from '../../../../packages/orchestration/src/provider-usage';
 
 let mockIndexPending = false;
 let mockSettled: any[] = [];
@@ -99,7 +98,12 @@ function fixture(count = 1, provider: 'subsplash' | 'soundcloud' = 'subsplash') 
     entity: { type: 'sermon', id: 'sermon' },
     actorUid: 'actor',
     generation: 1,
-    payload: { sermonId: 'sermon', action: 'unpublish' },
+    // Older pictures have both spellings, which the two fingerprints order differently.
+    payload: {
+      sermonId: 'sermon',
+      action: 'unpublish',
+      image: { averageColorHex: '#1', average_color_hex: '#1' },
+    },
     createdAt: 1,
   };
   data.set('durableJobIntents/job', intent);
@@ -159,7 +163,7 @@ function fixture(count = 1, provider: 'subsplash' | 'soundcloud' = 'subsplash') 
       page = { requests: [request], finalFragment: true },
       pageDigest = digest(page);
     const sourcePath = `temporalPublishingAcknowledgedProjections/${sessionId}`,
-      intentFingerprint = desiredProviderDeletionIntentFingerprint(intent);
+      intentFingerprint = digest(intent);
     data.set(sourcePath, {
       schemaVersion: 2,
       ...scope,

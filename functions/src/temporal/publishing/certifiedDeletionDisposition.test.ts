@@ -1,3 +1,5 @@
+import { desiredProviderDeletionIntentFingerprint } from '../../../../packages/orchestration/src/provider-usage';
+import { acknowledgedProjectionDigest } from './acknowledgedProjectionDigest';
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
 import { acquireCertifiedPublishingDeletionSession, executeCertifiedPublishingDeletion } from './criticalDeletionGuard';
 import {
@@ -87,7 +89,11 @@ async function fixture(status = 204) {
   };
   const scope = { ...ref, operation: 'sermon.delete:original' },
     originalSessionId = hash(scope),
-    intentFingerprint = hash('intent');
+    // Older pictures have both spellings, which the two fingerprints order differently.
+    intent = { ...ref, image: { averageColorHex: '#1', average_color_hex: '#1' } },
+    intentFingerprint = acknowledgedProjectionDigest(intent),
+    headerFingerprint = desiredProviderDeletionIntentFingerprint(intent);
+  f.records.set('durableJobIntents/job', intent);
   const originalRequest = {
     step: 'delete:subsplash:original',
     method: 'DELETE' as const,
@@ -140,7 +146,7 @@ async function fixture(status = 204) {
     headerPath: `temporalSermonDeletionMirrorPlans/${hash('header')}`,
     headerDigest: hash('immutable header'),
     sourceProgramDigest: hash('program'),
-    intentFingerprint,
+    intentFingerprint: headerFingerprint,
     generation,
     workflowId: 'workflow',
   };
@@ -148,7 +154,7 @@ async function fixture(status = 204) {
     ...ref,
     generation,
     workflowId: sourceHeader.workflowId,
-    intentFingerprint,
+    intentFingerprint: headerFingerprint,
   });
   const absence = {
     schemaVersion: 1,

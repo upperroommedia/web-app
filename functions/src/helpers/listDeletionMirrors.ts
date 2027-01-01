@@ -247,7 +247,8 @@ export async function recordListDeletionProviderAbsence(db: Firestore, plan: Lis
     const source = plan.remoteListIds.length
       ? (await tx.get(db.doc(`${ACKNOWLEDGED_PROJECTION_PLANS}/${sessionId}`))).data()
       : undefined;
-    if (plan.remoteListIds.length && (!source || source.intentFingerprint !== header.intentFingerprint)) return fail();
+    // The header has the fingerprint of the provider index, and was compared with the intent above.
+    if (plan.remoteListIds.length && source?.intentFingerprint !== acknowledgedProjectionDigest(intent)) return fail();
     const proof = {
       headerDigest: headerIdentity(header),
       absenceDigest: digest,
@@ -1354,7 +1355,7 @@ export async function prepareListRootRemovalCheckpointFromAcknowledgedRepair(
   const source = await tx.get(db.doc(`${ACKNOWLEDGED_PROJECTION_PLANS}/${input.sessionId}`));
   if (
     !source.exists ||
-    source.get('intentFingerprint') !== header.intentFingerprint ||
+    source.get('intentFingerprint') !== acknowledgedProjectionDigest(intent) ||
     acknowledgedProjectionDigest(source.data()) !== input.projectionDigest ||
     input.sessionId !==
       providerMutationFingerprint({ projectId: plan.projectId, jobId: plan.jobId, operation: header.operation })
