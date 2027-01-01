@@ -1,5 +1,5 @@
+import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
-import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 import CheckCircleIcon from '@mui/icons-material/CheckCircle';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
@@ -21,6 +21,21 @@ interface ViewInAppProps {
 type SermonLink = ReturnType<typeof useSermonLink>;
 type ListPresence = NonNullable<ViewInAppProps['lists']> & Pick<ViewInAppProps, 'unconfirmed' | 'checking'>;
 
+/**
+ * Subsplash's short links only open its website on a phone, so phones get the app's own address.
+ * Android goes to the website by itself when the app is missing; iPhone has no such fallback.
+ */
+export function viewInAppAddress(shortLink: string, userAgent: string) {
+  const iPhone = /iPhone|iPod/.test(userAgent);
+  if (!iPhone && !/Android/.test(userAgent)) return shortLink;
+  const code = shortLink.slice(shortLink.lastIndexOf('/') + 1);
+  const action = JSON.stringify({ handler: 'nativeShell', moduleCommand: { route: `/media/d/${code}` } });
+  const path = `sap/${btoa(action).replace(/\+/g, '-').replace(/\//g, '_')}`;
+  return iPhone
+    ? `sap9xtshd://${path}`
+    : `intent://${path}#Intent;scheme=sap9xtshd;S.browser_fallback_url=${encodeURIComponent(shortLink)};end`;
+}
+
 /** The public page proves the sermon is live, not that its lists show it, so both are reported. */
 function listStatus({ published, total, unconfirmed, checking }: ListPresence) {
   if (checking) return { tone: 'neutral', label: 'Checking lists…' } as const;
@@ -39,30 +54,33 @@ function AppLink({ sermon, link, lists }: { sermon: Sermon; link: SermonLink; li
   if (!modeLoading && (error || !mode?.ready || mode.mode === 'sandbox')) return null;
   if (!link.loading && !link.href) return null;
   const loading = modeLoading || link.loading;
+  const address = link.href && viewInAppAddress(link.href, navigator.userAgent);
   const status = listStatus(lists);
   const StatusIcon = { success: CheckCircleIcon, warning: WarningAmberIcon, neutral: undefined }[status.tone];
   return (
-    <Stack
-      direction="row"
-      alignItems="center"
-      flexWrap="wrap"
-      useFlexGap
-      columnGap={1.5}
-      rowGap={0.5}
+    <Box
       data-testid="view-in-app"
-      // Hold the space so the page does not move when the link is ready.
-      sx={{ visibility: loading ? 'hidden' : undefined }}
+      sx={{
+        // Equal halves on phones, in line with the Edit and Delete buttons below.
+        display: 'grid',
+        alignItems: 'center',
+        gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'max-content minmax(0, 1fr)' },
+        columnGap: { xs: 0.75, sm: 1.5 },
+        // Hold the space so the page does not move when the link is ready.
+        visibility: loading ? 'hidden' : undefined,
+      }}
     >
       <Button
         component="a"
-        href={loading ? undefined : link.href}
-        target="_blank"
+        href={loading ? undefined : address}
+        // An app link in a new tab would leave an empty tab behind.
+        target={address === link.href ? '_blank' : undefined}
         rel="noopener noreferrer"
         aria-label={`View in app: ${sermon.title}`}
         variant="outlined"
         size="small"
         endIcon={<OpenInNewIcon />}
-        sx={{ minHeight: 40, px: 1.75 }}
+        sx={{ fontSize: { xs: '0.75rem', sm: '0.8rem' }, minHeight: 40, px: 1.75, whiteSpace: 'nowrap' }}
       >
         View in app
       </Button>
@@ -70,7 +88,13 @@ function AppLink({ sermon, link, lists }: { sermon: Sermon; link: SermonLink; li
         variant="body2"
         data-tone={status.tone}
         color={status.tone === 'neutral' ? 'text.secondary' : 'text.primary'}
-        sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}
+        sx={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: { xs: 'center', sm: 'flex-start' },
+          gap: 0.5,
+          fontSize: { xs: '0.8rem', sm: '0.875rem' },
+        }}
       >
         {StatusIcon && (
           <StatusIcon
@@ -83,7 +107,7 @@ function AppLink({ sermon, link, lists }: { sermon: Sermon; link: SermonLink; li
         )}
         {status.label}
       </Typography>
-    </Stack>
+    </Box>
   );
 }
 
