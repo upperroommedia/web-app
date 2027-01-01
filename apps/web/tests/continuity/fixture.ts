@@ -2,7 +2,7 @@ import { expect, test as base, type Page } from '@playwright/test';
 import { clearedReasons, listHistory, recordFrames } from './frames';
 import { PASSWORD, PROJECT, type Account, accounts, linkedSeriesId, seriesSermons, sermons } from './seed';
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const headers = {
   'access-control-allow-origin': '*',
   'access-control-allow-headers': 'authorization,content-type,x-algolia-api-key,x-algolia-application-id',
