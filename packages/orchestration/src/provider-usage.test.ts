@@ -687,11 +687,14 @@ test('unpublishing a SoundCloud track allows the copies on its own list rows, an
   // Another sermon that uses the same track still blocks the removal.
   await expect(prepare()).rejects.toThrow('DESIRED_DELETION_REFERENCED');
   await change(other, data, {});
+  // Nothing would clear a row that is not found by its id.
+  await expect(prepare()).rejects.toThrow('DESIRED_DELETION_REFERENCED');
+  await change(row, data, { id: entity.id, ...data });
   await prepare();
   expect(docs.get(key)).toMatchObject({ state: 'reserved', referenceCount: 3 });
   await change(`sermons/${entity.id}`, data, {});
   await expect(settle()).rejects.toThrow('SETTLEMENT_PENDING');
-  await change(row, data, {});
+  await change(row, { id: entity.id, ...data }, { id: entity.id });
   await settle();
   expect(docs.get(key)).toMatchObject({ state: 'deleted', referenceCount: 1 });
 });
