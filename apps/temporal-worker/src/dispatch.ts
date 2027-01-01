@@ -101,6 +101,7 @@ export async function runDispatchService() {
         return admission;
       })(),
       reconcileJob,
+      settled: (path) => dispatcher!.settled(path),
       authorization: process.env.TEMPORAL_DISPATCH_ADMISSION === 'enabled'
         ? nativeDispatchCallerAuthorization({ projectId: config.projectId, buildId: dispatchServiceBuild(config.buildId),
           audience: process.env.TEMPORAL_DISPATCH_AUDIENCE ?? '', eventSubject: process.env.TEMPORAL_DISPATCH_EVENT_SUBJECT ?? '',

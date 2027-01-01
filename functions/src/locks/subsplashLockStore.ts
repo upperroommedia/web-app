@@ -208,20 +208,17 @@ export const startHeartbeat = (lockKey: string, options: HeartbeatOptions): Hear
 export const releaseLock = async (lockKey: string, ownerToken: string): Promise<void> => {
   const ref = getLockRef(lockKey);
 
-  const tx = await ref.transaction((currentValue) => {
+  let ownedByOther = false;
+  await ref.transaction((currentValue) => {
     const currentRecord = parseLockRecord(lockKey, currentValue);
-    if (!currentRecord) {
-      return null;
-    }
-
-    if (currentRecord.ownerToken !== ownerToken) {
-      return;
-    }
-
-    return null;
+    ownedByOther = Boolean(currentRecord && currentRecord.ownerToken !== ownerToken);
+    // Another job in this process may be trying to take the lock, and the SDK shows its
+    // unconfirmed value here. Returning the value unchanged, rather than undefined, makes
+    // the server confirm it first; if it is wrong, this runs again with the real value.
+    return ownedByOther ? currentValue : null;
   });
 
-  if (!tx.committed && tx.snapshot.exists()) {
+  if (ownedByOther) {
     throw new Error(`Cannot release lock ${lockKey}; ownership mismatch.`);
   }
 };
