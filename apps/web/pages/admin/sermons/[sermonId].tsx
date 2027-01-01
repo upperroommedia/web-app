@@ -52,6 +52,7 @@ import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import AvatarWithDefaultImage from '../../../components/AvatarWithDefaultImage';
 import DeleteEntityPopup from '../../../components/DeleteEntityPopup';
 import SermonPublishPanel from '../../../components/SermonPublishPanel';
+import ViewInApp from '../../../components/ViewInApp';
 import firestore, { doc, getDoc, getDocs, collection, query, where, limit } from '../../../firebase/firestore';
 import storage, { ref, getDownloadURL } from '../../../firebase/storage';
 import { sermonStatusType } from '../../../types/SermonTypes';
@@ -660,6 +661,8 @@ const SermonDetailsPage = () => {
                     </Stack>
                   </Box>
 
+                  <ViewInApp sermon={sermon} unconfirmed={publication?.uncertainLists} checking={sermonJobsStale} />
+
                   <Stack
                     direction={{ xs: 'column', md: 'row' }}
                     spacing={{ xs: 1.25, md: 2.5 }}
@@ -986,6 +989,7 @@ const SermonDetailsPage = () => {
                   <SermonPublishPanel
                     sermon={sermon}
                     showActivityHistory={false}
+                    showViewInApp={false}
                     onUpdate={() => {
                       if (sermon.seriesId) {
                         void refreshSeriesState(sermon.seriesId);

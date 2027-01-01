@@ -19,6 +19,7 @@ export const SPECS = Object.freeze([
   'tests/admin-debug.spec.ts',
   'tests/guides.spec.ts',
   'tests/mobile-directory.spec.ts',
+  'tests/view-in-app.spec.ts',
   'tests/publish-dialog.spec.ts',
 ]);
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
