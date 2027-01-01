@@ -28,7 +28,20 @@ Both explicit phases require the exact release UUID, mode, domain list, backend/
 
 ## Reconcile a retained failed operation
 
-The staging workflow does this for its own failed runs: `settleLock` in `scripts/release-live.mjs` waits until the run has ended and Google reports no Functions operation, unsettled function or `web-reads` deployment, then deletes the exact lock it inspected. Production locks, locks of controlled releases and locks taken outside GitHub always need these steps.
+The staging workflow does this for its own failed runs: `settleLock` in `scripts/release-live.mjs` waits until the run has ended and Google reports no Functions operation, unsettled function or `web-reads` deployment, then deletes the exact lock it inspected.
+
+For a production lock that a failed release left, an operator who is signed in to `gcloud` and `gh` runs the same check:
+
+```sh
+node scripts/release-deploy.mjs unlock --environment production
+```
+
+It shows the operation, or says why the lock has to stay: the run is not over, a Functions or Firestore index operation is still running, a function is not settled, or the lock is not a release's. Otherwise it prints the same command with `--confirm OPERATION_ID`, which checks again and deletes exactly that lock. It refuses a lock that changed in between. It cannot know these, so look at them in the log of the run first:
+
+- **Rules, CORS and Hosting** change in one request, so nothing goes on after the run. The request may or may not have arrived. For rules and CORS the command names the unfinished deployment, and the next release repeats it. If you do not release again, compare the live rules in the Firebase console, and the CORS settings with `config/storage-cors/`.
+- **Cloud Run process-audio** and everything else that a person deployed by hand.
+
+Locks of controlled releases and locks taken outside GitHub always need the steps below.
 
 1. Stop queued automatic deployment runs for this project while inspecting. Read the exact project, operation ID, commit, creation timestamp and GitHub run/attempt from `_control/temporalReleaseOperation`. Inspect the matching run logs and any operator process; confirm the child process group is stopped. Do not print secret payloads or materialized env files.
 2. Inspect the actual APIs involved in that command, using the operation/resource IDs from its logs: Cloud Functions v1/v2 long-running operations and target function states; Cloud Run revisions/services for Gen2 Functions or independent runtimes; Firebase Rules releases and Firestore index operations; and the exact Storage bucket's current CORS configuration. Follow every submitted operation to a terminal state. A lost CLI connection or cancelled GitHub run does not cancel a submitted server operation.

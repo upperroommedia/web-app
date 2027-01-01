@@ -70,7 +70,7 @@ So a change to the web app alone can go out while newer workers wait. A merge th
 
 If staging already runs newer workers than production, release the workers to production first.
 
-If production changes between the plan and the approval, the deployment stops before changing anything. Start a new release.
+If production does not match its last record, the deployment stops before changing anything. Something was released outside this pipeline, or after the plan was made. Check that it was wanted, [update the record](#the-record-of-what-is-live) and start a new release.
 
 ## The record of what is live
 
@@ -100,7 +100,8 @@ Merge the fix to `main` and release. The release also contains everything that w
 ## When a deployment fails
 
 - **Staging**: fix the cause and merge, or start `deploy-staging` again. The failed run leaves the deployment lock behind. The next run removes it once that run has ended and Google reports no Functions operation or `web-reads` deployment in progress. It never removes a lock that belongs to anything else.
-- **Production**: the parts before the failure are live and the web app is still the old one. The record shows this. Follow "Reconcile a retained failed operation" in [DEPLOY_GUARD.md](../ops/temporal/DEPLOY_GUARD.md) to remove the lock. Then start a new release: the same commit continues where it stopped, and an older one goes back.
+- **Production**: the parts before the failure are live and the web app is still the old one. The record shows this. The failed run leaves the deployment lock behind. `node scripts/release-deploy.mjs unlock --environment production` says whether it can go and how to remove it; [DEPLOY_GUARD.md](../ops/temporal/DEPLOY_GUARD.md#reconcile-a-retained-failed-operation) has the details. Then start a new release: the same commit continues where it stopped, and an older one goes back. A part that stopped halfway can run either version, so the plan names both, and the release must be safe with both.
+- **An old staging run is repeated**: it is refused if staging already runs a newer commit of `main`. Start `deploy-staging` instead.
 - **A run shows as cancelled**: a newer push replaced it while it was waiting. The newer run deploys both.
 
 ## Checks

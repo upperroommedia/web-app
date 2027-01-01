@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { cleanCheckout, commandsFor, deploy } from '../release-deploy.mjs';
 import { compareFunctions, compareInventories, discoverFunctions, inventory, needsForce } from '../release-functions.mjs';
-import { functionsCommit, google, hostingCommit, readLive, recordedCommit, settleLock, workersCommit } from '../release-live.mjs';
+import { functionsCommit, google, hostingCommit, readLive, recordedCommit, settleLock, unlock, workersCommit } from '../release-live.mjs';
 import { deploymentOrder, parts, planParts, planRelease, releaseEnvironment, repository } from '../release-parts.mjs';
 import { functionList, promote, recordJob, stateDigest, summary, writeRecord } from '../release-promote.mjs';
 import { record } from '../release-record.mjs';
@@ -835,6 +835,38 @@ test('staging removes a failed run\'s lock only when nothing can still be runnin
   // A run that has only just ended is waited for.
   assert.equal(await settle({ run: { status: 'completed', updated_at: '2026-01-01T00:59:30Z' } }), true);
   await assert.rejects(settle({}, production), /holds the production lock/);
+});
+
+test('an operator sees why a lock has to stay, and removes only the one that was looked at', async () => {
+  const lock = { operationId: 'op-1', action: 'automatic-backend-deploy', commit: 'c'.repeat(40), createdAt: 1, githubRunId: '5', githubRunAttempt: '1', updateTime: 'u' };
+  const quiet = { lock, run: { status: 'completed', updated_at: '2026-01-01T00:00:00Z' }, indexes: [], records: {} };
+  const attempt = async (changes = {}, confirm) => {
+    const s = { ...quiet, ...changes }, removed = [], said = [];
+    await unlock({
+      environment: production, confirm, github: async () => s.run, now: () => Date.parse('2026-01-01T01:00:00Z'), log: (text) => said.push(text),
+      api: {
+        document: async (path) => (path.endsWith('temporalReleaseOperation') ? s.lock : s.records), deleteUnchanged: async (...args) => removed.push(args),
+        unfinishedOperations: async () => [], unfinishedIndexes: async () => s.indexes, functions: async () => [], service: async () => undefined,
+      },
+    }).catch((error) => said.push('ERROR ' + error.message));
+    return { removed, said: said.join('\n') };
+  };
+  const looked = await attempt({ records: { firestore: { pending: 'a'.repeat(40) }, storage: { pending: 'a'.repeat(40) } } });
+  assert.deepEqual(looked.removed, []);
+  assert.match(looked.said, /GitHub run 5[^]*Firestore rules[^]*did not finish[^]*cors_config[^]*unlock --environment production --confirm op-1$/);
+  assert.deepEqual((await attempt({}, 'op-1')).removed, [['_control/temporalReleaseOperation', 'u']]);
+  for (const [changes, confirm, reason] of [
+    [{}, 'op-2', /ERROR The lock belongs to operation op-1, not op-2/],
+    [{ lock: undefined }, 'op-1', /ERROR There is no deployment lock/],
+    [{ run: { status: 'in_progress' } }, 'op-1', /ERROR .* run 5 is in_progress\. Try again later/],
+    [{ indexes: [{}, {}] }, 'op-1', /ERROR .* 2 Firestore index operations/],
+    [{ lock: { ...lock, action: 'controlled-backend-deploy' } }, 'op-1', /ERROR .*controlled-backend-deploy.*DEPLOY_GUARD/],
+  ]) {
+    const refused = await attempt(changes, confirm);
+    assert.deepEqual(refused.removed, [], String(reason));
+    assert.match(refused.said, reason);
+  }
+  assert.match((await attempt({ lock: undefined })).said, /^There is no deployment lock/);
 });
 
 /** GitHub as the gate sees it. */

@@ -74,6 +74,9 @@ export function google({ project, token = accessToken(), request = fetch }) {
     functions: () => pages(functions + 'functions', 'functions'),
     unfinishedOperations: () => pages(functions + 'operations?filter=' + encodeURIComponent('done=false'), 'operations'),
     apiEnabled: async (name) => (await call(`https://serviceusage.googleapis.com/v1/projects/${project}/services/${name}`)).state === 'ENABLED',
+    /** Index builds go on after the command that started them. */
+    unfinishedIndexes: () =>
+      pages(`https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/operations?filter=` + encodeURIComponent('done=false'), 'operations'),
     service: (id) => call(`https://run.googleapis.com/v2/projects/${project}/locations/${region}/services/${id}`, { missing: true }),
     hostingReleases: async (site) =>
       (await call(`https://firebasehosting.googleapis.com/v1beta1/sites/${site}/releases?pageSize=100`)).releases ?? [],
@@ -198,7 +201,7 @@ export async function settleLock({
     if (!lock) return;
     if (environment.name !== 'staging')
       throw new Error(
-        `Deployment ${lock.operationId} holds the production lock. If it failed, follow "Reconcile a retained failed operation" in ops/temporal/DEPLOY_GUARD.md.`
+        `Deployment ${lock.operationId} holds the production lock. Nothing was deployed. If it failed, an operator looks at it with: ${unlockCommand(environment)}`
       );
     const blocker = await lockBlocker({ lock, api, github, now: now() });
     if (!blocker) {
@@ -211,4 +214,33 @@ export async function settleLock({
     log(`Waiting for the deployment lock: ${blocker.reason}.`);
     await sleep(20_000);
   }
+}
+
+export const unlockCommand = (environment) => `node scripts/release-deploy.mjs unlock --environment ${environment.name}`;
+
+/** For an operator: says why the lock has to stay, or how to remove it. Removes only the lock whose
+ * operation the operator names, and only if nothing changed it since it was inspected. */
+export async function unlock({ environment, api, github, confirm, now = Date.now, log = console.log }) {
+  const lock = await api.document(LOCK);
+  if (!lock) {
+    if (confirm) throw new Error(`There is no deployment lock in ${environment.project}. Nothing was removed.`);
+    return log(`There is no deployment lock in ${environment.project}.`);
+  }
+  log(`Operation ${lock.operationId} (${lock.action}) of commit ${lock.commit} took the lock at ${new Date(lock.createdAt ?? 0).toISOString()}${lock.githubRunId ? `, in GitHub run ${lock.githubRunId}` : ''}.`);
+  if (confirm && confirm !== lock.operationId) throw new Error(`The lock belongs to operation ${lock.operationId}, not ${confirm}. Nothing was removed.`);
+  const blocker = await lockBlocker({ lock, api, github, now: now() });
+  const indexes = blocker ? [] : await api.unfinishedIndexes();
+  const stay = blocker ?? (indexes.length ? { reason: `${indexes.length} Firestore index operations are still running`, wait: true } : undefined);
+  if (stay)
+    throw new Error(`The lock has to stay: ${stay.reason}. ${stay.wait ? 'Try again later.' : 'Follow "Reconcile a retained failed operation" in ops/temporal/DEPLOY_GUARD.md.'} Nothing was removed.`);
+  const records = (await api.document(RECORDS)) ?? {};
+  for (const { id, name } of parts)
+    if (records[id]?.pending)
+      log(
+        `${name}: the deployment of ${records[id].pending} did not finish, so either version can be live. The next release deploys it again.` +
+          (id === 'storage' ? ` To see the CORS settings now: gcloud storage buckets describe gs://${environment.bucket} --format='json(cors_config)'` : '')
+      );
+  if (!confirm) return log(`The run has ended, and no Functions, index or web-reads operation is running. Read the log of the run. To remove the lock: ${unlockCommand(environment)} --confirm ${lock.operationId}`);
+  await api.deleteUnchanged(LOCK, lock.updateTime);
+  log('Removed the lock. Start a new release to continue where the failed one stopped.');
 }

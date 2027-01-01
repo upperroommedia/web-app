@@ -3,6 +3,7 @@
 // staging and for production, so staging rehearses the production path.
 //
 //   release-deploy.mjs status --environment production [--record]
+//   release-deploy.mjs unlock --environment production [--confirm OPERATION]
 //   release-deploy.mjs deploy --environment staging --commit SHA
 import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, rmSync } from 'node:fs';
@@ -10,7 +11,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { compareFunctions, discoverFunctions, needsForce, unseen } from './release-functions.mjs';
 import { github } from './release-github.mjs';
-import { google, readLive, settleLock } from './release-live.mjs';
+import { google, readLive, settleLock, unlock } from './release-live.mjs';
 import { deploymentOrder, liveCommits, liveFunctions, part, planParts, planRelease, releaseEnvironment, repository, unsettledCommits } from './release-parts.mjs';
 import { RECORD, functionList, planTable, stateDigest, writeRecord } from './release-promote.mjs';
 
@@ -146,13 +147,13 @@ function parse(argv) {
   const [command, ...rest] = argv;
   const options = {};
   const flags = { '--force': 'force', '--allow-rollback': 'allowRollback', '--record': 'record' };
-  const values = { '--environment': 'environment', '--commit': 'commit', '--expected': 'expected' };
+  const values = { '--environment': 'environment', '--commit': 'commit', '--expected': 'expected', '--confirm': 'confirm' };
   for (let i = 0; i < rest.length; i++) {
     if (Object.hasOwn(flags, rest[i])) options[flags[rest[i]]] = true;
     else if (Object.hasOwn(values, rest[i])) options[values[rest[i]]] = rest[++i];
     else throw new Error('Unknown option ' + rest[i]);
   }
-  if (!['status', 'deploy'].includes(command)) throw new Error('Expected status or deploy');
+  if (!['status', 'unlock', 'deploy'].includes(command)) throw new Error('Expected status, unlock or deploy');
   return { command, ...options, environment: releaseEnvironment(options.environment) };
 }
 
@@ -160,6 +161,8 @@ async function main() {
   const { command, environment, commit, expected, ...options } = parse(process.argv.slice(2));
   const api = google({ project: environment.project });
   const read = () => readLive(environment, api);
+  const operatorToken = () => execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim();
+  if (command === 'unlock') return unlock({ environment, api, github: github({ token: operatorToken() }), confirm: options.confirm });
   if (command === 'status') {
     const live = await read();
     console.log(JSON.stringify(live, null, 2));
@@ -173,8 +176,7 @@ async function main() {
       // A part that stopped halfway has no commit of its own. The newest one shows the direction.
       const newest = repo.newest([...Object.values(commits), ...Object.values(unsettled).flat()].filter(Boolean));
       if (!newest) throw new Error('No part of production runs a commit of main');
-      const token = execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim();
-      await writeRecord({ environment, commit: newest, live: commits, functions: liveFunctions(live), unsettled, run: '', succeeded: true, api: github({ token }) });
+      await writeRecord({ environment, commit: newest, live: commits, functions: liveFunctions(live), unsettled, run: '', succeeded: true, api: github({ token: operatorToken() }) });
     }
     return;
   }
