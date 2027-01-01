@@ -201,7 +201,7 @@ test('build output that Git ignores cannot hide a change of its source', () => {
 test('a shared package with the same version in both trees is read from each tree', () => {
   const pack = (field, more = '') => {
     const root = tree({
-      messages: `import type { Shape${more && ', Added'} } from 'shared/shape'; ${more && 'export type Use = Added;'} const s = defineSignal<[Shape]>('changed');`,
+      messages: `import type { Shape${more && ', Added'} } from 'shared/shape'; ${more && 'declare const added: Added;'} const s = defineSignal<[Shape]>('changed');`,
     });
     const put = (path, text) => {
       mkdirSync(join(root, 'packages/shared'), { recursive: true });
