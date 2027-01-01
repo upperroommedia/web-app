@@ -17,6 +17,7 @@ import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { runtimeAlertRecipientsSecret } from './notifications/notificationSecrets';
 import { functionsSentryDsnSecret } from './sentry';
 import { createSoundCloudReconnectRequiredError } from './soundcloudAuthErrors';
+import { harmlessProviderRefusal, keepRefusal } from './helpers/providerRefusal';
 import { getHtmlEdgeBlock } from './helpers/upstreamHttpErrors';
 import { providerEgressRelayTokenSecret } from './providerRelay';
 import { currentSandboxProfile } from './providerSandbox/http';
@@ -344,13 +345,22 @@ const postSoundCloudTokenGrant = async (
           soundCloudRequestId: edgeBlock.requestId,
           soundCloudEdgePop: error.response?.headers?.['x-amz-cf-pop'],
         });
-        throw new HttpsError(
-          'unavailable',
-          'SoundCloud is temporarily blocking the connection from our server. Please try again later. If this continues, contact support.'
+        throw keepRefusal(
+          new HttpsError(
+            'unavailable',
+            'SoundCloud is temporarily blocking the connection from our server. Please try again later. If this continues, contact support.'
+          ),
+          error
         );
       }
 
       logger.error('SoundCloud token exchange failed', { status, soundCloudError });
+      if (harmlessProviderRefusal(error)) {
+        throw keepRefusal(
+          new HttpsError('unavailable', 'We couldn’t reach SoundCloud. Please try again shortly.'),
+          error
+        );
+      }
 
       if (status === 400 || status === 401) {
         const invalidGrant = error.code === 'invalid_grant' || soundCloudError?.error === 'invalid_grant';

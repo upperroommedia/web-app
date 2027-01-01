@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -197,6 +197,28 @@ test('build output that Git ignores cannot hide a change of its source', () => {
   const [change] = compareWorkerTrees(pack('approved'), pack('confirmed')).forward.changes;
   assert.match(change?.name ?? '', /^message:signal:changed:changed:/);
   assert.throws(() => compareWorkerTrees(pack('approved'), pack('', false)), /may be stale/);
+});
+test('a shared package with the same version in both trees is read from each tree', () => {
+  const pack = (field, more = '') => {
+    const root = tree({
+      messages: `import type { Shape${more && ', Added'} } from 'shared/shape'; ${more && 'declare const added: Added;'} const s = defineSignal<[Shape]>('changed');`,
+    });
+    const put = (path, text) => {
+      mkdirSync(join(root, 'packages/shared'), { recursive: true });
+      writeFileSync(join(root, 'packages/shared', path), text);
+    };
+    put('package.json', JSON.stringify({ name: 'shared', version: '1.0.0' }));
+    put('shape.d.ts', 'export interface Shape { stale?: true }');
+    put('shape.js', '');
+    put('shape.ts', 'export interface Shape { ' + field + '?: true } ' + more);
+    mkdirSync(join(root, 'apps/temporal-worker/node_modules'), { recursive: true });
+    symlinkSync(join(root, 'packages/shared'), join(root, 'apps/temporal-worker/node_modules/shared'));
+    return root;
+  };
+  // An export that only the new build has.
+  assert.deepEqual(compareWorkerTrees(pack('approved'), pack('approved', 'export type Added = 1;')).forward.changes, []);
+  const [change] = compareWorkerTrees(pack('approved'), pack('confirmed')).forward.changes;
+  assert.match(change?.name ?? '', /^message:signal:changed:changed:/);
 });
 test('acceptance names one exact difference and can never cover a removed activity', () => {
   const [from, to] = ['a'.repeat(40), 'b'.repeat(40)];

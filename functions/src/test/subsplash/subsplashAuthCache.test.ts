@@ -1,7 +1,9 @@
 import axios, { type AxiosRequestConfig } from 'axios';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
+import { harmlessProviderRefusal } from '../../helpers/providerRefusal';
 import {
   authenticateSubsplash,
+  authenticateSubsplashInMemory,
   clearSubsplashInMemoryAuthCacheForTests,
   resetSubsplashAuthCacheForTests,
 } from '../../subsplashUtils';
@@ -148,6 +150,58 @@ describe('subsplash auth cache', () => {
     const firstRequest = mockAxios.mock.calls[0][0] as AxiosRequestConfig;
     const secondRequest = mockAxios.mock.calls[1][0] as AxiosRequestConfig;
     expect(firstRequest.data).not.toBe(secondRequest.data);
+  });
+
+  describe('for read-only scripts', () => {
+    const shared = () => firebaseAdmin.database().ref('subsplashAuthSession');
+    const cache = (accessToken: string, lifetime: number) =>
+      shared().set({ cache: { accessToken, expiresAtMs: Date.now() + lifetime, refreshedAtMs: 1 } });
+
+    it('uses a fresh shared token without signing in', async () => {
+      await cache('shared-token', 300_000);
+      await expect(authenticateSubsplashInMemory()).resolves.toBe('shared-token');
+      expect(mockAxios).not.toHaveBeenCalled();
+    });
+
+    it('keeps a new token to itself and never touches the shared cache or lock', async () => {
+      await cache('expired-token', -5_000);
+      const before = (await shared().get()).val();
+      const seen: unknown[] = [];
+      const listener = shared().on('value', (snapshot) => seen.push(snapshot.val()));
+      mockAxios.mockResolvedValue({ data: { access_token: 'own-token', expires_in: 300 } } as never);
+      try {
+        await expect(authenticateSubsplashInMemory()).resolves.toBe('own-token');
+        await expect(authenticateSubsplashInMemory()).resolves.toBe('own-token');
+        expect((await shared().get()).val()).toEqual(before);
+      } finally {
+        shared().off('value', listener);
+      }
+      for (const value of seen) expect(value).toEqual(before);
+      expect(mockAxios).toHaveBeenCalledTimes(1);
+    });
+
+    it('asks once when the edge network refuses the sign-in', async () => {
+      mockAxios.mockRejectedValue(
+        Object.assign(new Error('Request failed with status code 403'), {
+          response: { status: 403, data: '<html><title>403 Forbidden</title></html>' },
+        })
+      );
+      await expect(authenticateSubsplashInMemory()).rejects.toMatchObject({ code: 'unavailable' });
+      expect(mockAxios).toHaveBeenCalledTimes(1);
+      expect((await shared().get()).exists()).toBe(false);
+    });
+  });
+
+  it('blames the connection, not a block, when Subsplash cannot be reached', async () => {
+    (axios.isAxiosError as unknown as jest.Mock).mockReturnValue(true);
+    const config = { url: 'https://core.subsplash.com/accounts/v1/oauth/token', method: 'post' };
+    mockAxios.mockRejectedValue(
+      Object.assign(new Error('timeout of 8000ms exceeded'), { isAxiosError: true, code: 'ECONNABORTED', config })
+    );
+    const failure = await authenticateSubsplash().catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: 'unavailable', message: expect.stringContaining('couldn’t reach Subsplash') });
+    expect(harmlessProviderRefusal(failure)).toMatchObject({ provider: 'subsplash', status: 0 });
+    expect(mockAxios).toHaveBeenCalledTimes(4);
   });
 
   it('does not retry a JSON permission error', async () => {

@@ -27,6 +27,7 @@ jest.mock('../../subsplashUtils', () => ({ authenticateSubsplash: async () => 't
 jest.mock('./mutationResourcePlan', () => ({
   buildPublishingListDestinationPlan: jest.fn(),
   assertListDestinationPlanCurrent: jest.fn(async (_plan, rebuild) => rebuild()),
+  sameMutationResources: () => true,
 }));
 
 const ref = { projectId: 'urm-app-staging', jobId: 'job' };
@@ -62,6 +63,21 @@ test('three independent chains run at once, while a failed chain keeps later pag
   await expect(result).rejects.toMatchObject({ code: 'PROVIDER_MUTATION_UNRESOLVED' });
   expect(seen).toEqual(['root', 'a', 'b', 'c', 'd']);
   expect(peak).toBe(3);
+});
+
+test('of several busy lists, the one that names the blocking task is reported', async () => {
+  const busy = (details?: object) =>
+    Object.assign(new Error('busy'), { code: 'PUBLISHING_LIST_RESOURCE_BUSY', details });
+  const named = busy({ blockingJobId: 'holder' });
+  const errors: Record<string, Error> = { a: busy(), b: named, c: busy() };
+  await expect(
+    runListDestinationGroups(
+      ['a', 'b', 'c'].map((listId) => ({ listId, rootId: listId })),
+      async ({ listId }) => {
+        throw errors[listId];
+      }
+    )
+  ).rejects.toBe(named);
 });
 
 test('a nested provider review code takes priority over an unsent sibling', async () => {
@@ -125,6 +141,7 @@ test('sibling ownership, committed projections and original unknown requests sur
     resources: [{ provider: 'subsplash', account: 'app:9XTSHD', resourceType: 'list', resourceId: remoteId }],
     graphFingerprint: 'hash',
     structureFingerprint: 'hash',
+    otherRows: {},
     canonicalPaths: [],
   }));
   jest.mocked(addPublishingListDestination).mockImplementation(async (remoteId) => {
@@ -267,7 +284,7 @@ test('sibling ownership, committed projections and original unknown requests sur
 });
 
 test('a busy list names the task that holds it only when that task needs review', async () => {
-  let state = 'needs_attention';
+  let holder: Record<string, unknown> = { state: 'needs_attention' };
   const session = 'b'.repeat(64);
   const records: Record<string, Record<string, unknown>> = {
     'lists/a': { subsplashId: 'remote-a' },
@@ -278,7 +295,7 @@ test('a busy list names the task that holds it only when that task needs review'
     collection: (key: string) => doc(path + '/' + key),
     doc: (key: string) => doc(path + '/' + key),
     get: async () => {
-      const data = path === 'durableJobs/holder' ? { state } : records[path];
+      const data = path === 'durableJobs/holder' ? holder : records[path];
       return { exists: Boolean(data), get: (field: string) => data?.[field], data: () => data };
     },
   });
@@ -307,10 +324,14 @@ test('a busy list names the task that holds it only when that task needs review'
     );
   const busy = { code: 'PUBLISHING_LIST_RESOURCE_BUSY', mutationSessionId: session };
   await expect(run()).rejects.toMatchObject({ ...busy, details: { blockingJobId: 'holder' } });
-  state = 'running';
-  const error = await run().catch((failure) => failure);
-  expect(error).toMatchObject(busy);
-  expect(error.details).toBeUndefined();
+  holder = { state: 'cancel_requested', attention: { kind: 'external_result_unknown' } };
+  await expect(run()).rejects.toMatchObject({ ...busy, details: { blockingJobId: 'holder' } });
+  for (const state of ['running', 'cancel_requested']) {
+    holder = { state };
+    const error = await run().catch((failure) => failure);
+    expect(error).toMatchObject(busy);
+    expect(error.details).toBeUndefined();
+  }
   expect(addPublishingListDestination).not.toHaveBeenCalled();
 });
 

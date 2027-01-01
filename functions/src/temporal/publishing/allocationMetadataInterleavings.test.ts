@@ -302,6 +302,51 @@ test('factory cannot bind an original positive create result after the captured 
   expect(uploadToSubsplashDomain).toHaveBeenCalledTimes(1);
   expect(f.store.releaseAudio).not.toHaveBeenCalled();
 });
+describe('the app link of a published sermon', () => {
+  const link = 'sermonLinks/sermon';
+  const publish = async (created: { id: string; short_code?: unknown; deleted_at?: unknown }) => {
+    const f = factory();
+    jest.mocked(uploadToSubsplashDomain).mockImplementationOnce(async (input: any, adapter: any) => {
+      await adapter.beforeCreateMedia();
+      originalAck(input.operationKey);
+      await adapter.commitCreatedMedia(created);
+      return created;
+    });
+    await f.deps.ensureSubsplashMedia(ref, intent());
+    // The sermon never carries the code, so nothing that copies or compares sermons can see it.
+    expect(mockRecords.get('sermons/sermon')).toMatchObject({ subsplashId: created.id });
+    expect(mockRecords.get('sermons/sermon')).not.toHaveProperty('shortCode');
+    return f;
+  };
+  it('is saved with the new Subsplash item and survives a repeated publish that reuses it', async () => {
+    const f = await publish({ id: 'original-media', short_code: 't3cm6f5' });
+    const saved = { subsplashId: 'original-media', shortCode: 't3cm6f5' };
+    expect(mockRecords.get(link)).toEqual(saved);
+    await f.deps.ensureSubsplashMedia(ref, intent());
+    expect(uploadToSubsplashDomain).toHaveBeenCalledTimes(1);
+    expect(mockRecords.get(link)).toEqual(saved);
+  });
+  it.each([
+    ['missing', undefined],
+    ['empty', ''],
+    ['not text', 1234567],
+    ['a path', '../admin'],
+    ['a URL', 'https://example.test/t3cm6f5'],
+    ['too long', 'a'.repeat(200)],
+  ])('is left out without failing the publish when the code is %s', async (_name, short_code) => {
+    await publish({ id: 'original-media', short_code });
+    expect(mockRecords.has(link)).toBe(false);
+  });
+  it('is left out when Subsplash marks the item as deleted', async () => {
+    await publish({ id: 'original-media', short_code: 't3cm6f5', deleted_at: '2026-12-31T00:00:00Z' });
+    expect(mockRecords.has(link)).toBe(false);
+  });
+  it('leaves a record of an earlier item naming that item when the new one has no code', async () => {
+    mockRecords.set(link, { subsplashId: 'earlier-media', shortCode: 'old1234' });
+    await publish({ id: 'original-media' });
+    expect(mockRecords.get(link)).toEqual({ subsplashId: 'earlier-media', shortCode: 'old1234' });
+  });
+});
 test('ordinary readiness cannot pass a pending or missing required tag checkpoint', async () => {
   const f = factory(),
     request = intent();
@@ -572,12 +617,15 @@ test.each(['later admitted title', 'changed remote title', 'missing editorial pr
 test('Temporal adopts the exact legacy audio generation and reads a stale acknowledged PATCH without resending', async () => {
   const { f, current, path, original, media } = legacyUploadFixture();
   let tags: string[] = [];
-  jest.mocked(providerHttp).mockImplementation(async () => ({ status: 200, data: { ...media, tags } } as never));
+  jest
+    .mocked(providerHttp)
+    .mockImplementation(async () => ({ status: 200, data: { ...media, tags, short_code: 'b8wrh3d' } } as never));
   await expect(f.deps.ensureSubsplashMedia(current, original)).rejects.toMatchObject({
     details: { code: 'PUBLISHING_TAG_READBACK_PENDING' },
   });
   expect(mockRecords.get(path)).toMatchObject({ mediaItemId: media.id, state: 'acknowledged', durable: true });
   expect(mockRecords.get('sermons/sermon')).toMatchObject({ subsplashId: media.id });
+  expect(mockRecords.get('sermonLinks/sermon')).toEqual({ subsplashId: media.id, shortCode: 'b8wrh3d' });
   tags = ['topic:One'];
   await f.deps.ensureSubsplashMedia(current, original);
   expect(mockRecords.get(path)).toMatchObject({ state: 'verified' });

@@ -33,6 +33,34 @@ completion. A positive original response permits factual canonical completion; a
 the request. Current-state GET comparisons cannot prove that an earlier request
 finished. Destructive drift resolution remains a user choice.
 
+## When a provider cannot be reached
+
+A read or sign-in counts as refused when the provider answers 429 or 503, blocks our server
+at its edge network, or does not answer. It cannot have changed any item there. While the job
+holds no provider session, the workflow then waits by itself: as long as `Retry-After` asks, or 5
+seconds doubling to 5 minutes, for about 30 minutes in total (`PROVIDER_WAIT_MINUTES`). The
+publisher sees that we cannot reach the provider and can cancel or leave the page. After that
+the job needs attention, with nothing sent and nothing held by that step, and a resume starts it again.
+
+Known limit: while the job holds a session, a refused read keeps its usual handling, because waiting
+would block other jobs. A list read refused after its list is claimed therefore stops for review after
+its short retries. A refused or unanswered write always stays uncertain and goes to review.
+
+Every refused call logs `provider_refused` with the provider, status, `Retry-After` in milliseconds,
+operation, `edgeBlock`, and who answered: `provider`, `relay`, `nobody`, or `unknown`. Firebase functions
+reach providers through our relay, which marks its answers with `x-provider-relay`; a relay
+that does not send this header yet is logged as `unknown`. Temporal workers call providers directly.
+A `provider_refused` with `edgeBlock: true` and `viaRelay: false` is the sign to reconsider that.
+
+Two follow-ups are deliberately not built. Reopen them only on this evidence:
+
+- **A write refused with 429** (`provider_refused` with status 429 and an operation other than a
+  GET or sign-in). Wait, then read the item again. If it is unchanged, record the first request as refused
+  with that read as evidence and send it as a new recorded attempt. Otherwise stop for review.
+- **A read refused after a claim** (`provider_refused_while_holding`). Abort the unsent session and claim
+  again under a new operation name with an attempt number and a small limit. A closed session must never
+  become active again: list listeners rely on that.
+
 ## Resource ownership and coexistence
 
 Existing Firestore list, series and media-item leases remain authoritative while

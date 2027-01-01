@@ -1,4 +1,4 @@
-import { createServerlessDispatchHandler } from './serverless-dispatch';
+import { createServerlessDispatchHandler, type DispatchPassContext } from './serverless-dispatch';
 import type { IncomingMessage, ServerResponse, IncomingHttpHeaders } from 'node:http';
 import type { DispatchRoute } from './dispatch-caller';
 
@@ -321,33 +321,131 @@ test('the actual pass receives only the verified caller and immutable event proj
   expect(Object.isFrozen(run.mock.calls[0][1].delivery)).toBe(true);
 });
 
-test.each(['scheduler', 'other-event', 'other-caller'] as const)(
-  'concurrent %s cannot inherit another delivery acknowledgement or claim authority', async kind => {
-    let finish!: (value: boolean) => void;
-    const run = jest.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
-    const options = config(run);
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+/** A run whose passes finish one at a time, in the order they started. */
+function passes() {
+  const finish: Array<(value: boolean) => void> = [];
+  const run = jest.fn(
+    (_signal: AbortSignal, _context: DispatchPassContext) => new Promise<boolean>((resolve) => finish.push(resolve))
+  );
+  return { run, finish };
+}
+const outboxEvent = (id: string, collection = 'durableJobOutbox') => ({
+  headers: {
+    'ce-id': id,
+    'ce-type': 'google.cloud.firestore.document.v1.written',
+    'ce-source': '//firestore.googleapis.com/projects/urm-app-staging/databases/(default)',
+    'ce-subject': `documents/${collection}/${id}`,
+  },
+});
+
+test.each(['scheduler', 'diagnostic', 'other-event', 'other-caller'] as const)(
+  'concurrent %s gets its own later pass and cannot inherit another acknowledgement or claim authority',
+  async (kind) => {
+    const { run, finish } = passes();
+    const options = { ...config(), run };
     const handler = createServerlessDispatchHandler(options);
     const first = request(handler);
-    await new Promise<void>(resolve => setImmediate(resolve));
-    if (kind === 'scheduler') options.authorization.verify.mockResolvedValueOnce({ kind: 'scheduler', subject: 'scheduler-owned' });
-    if (kind === 'other-caller') options.authorization.verify.mockResolvedValueOnce({ kind: 'event', subject: 'other-owned' });
-    const second = request(handler, kind === 'scheduler'
-      ? { url: '/reconcile', headers: { 'x-cloudscheduler-jobname': options.reconcileJob } }
-      : kind === 'other-event'
-        ? { headers: { 'ce-id': 'event-2', 'ce-type': 'google.cloud.firestore.document.v1.written',
-          'ce-source': '//firestore.googleapis.com/projects/urm-app-staging/databases/(default)',
-          'ce-subject': 'documents/durableJobCommands/command-2' } }
-        : {});
-    await new Promise<void>(resolve => setImmediate(resolve));
-    const beforeSettlement = second.result().status;
-    finish(true);
-    await Promise.all([first.done, second.done]);
-    await handler.drain();
-    expect(beforeSettlement).toBe(503);
-    expect(second.result().status).toBe(503);
+    await tick();
+    if (kind === 'scheduler')
+      options.authorization.verify.mockResolvedValueOnce({ kind: 'scheduler', subject: 'scheduler-owned' });
+    if (kind === 'other-caller')
+      options.authorization.verify.mockResolvedValueOnce({ kind: 'event', subject: 'other-owned' });
+    const second = request(
+      handler,
+      kind === 'scheduler'
+        ? { url: '/reconcile', headers: { 'x-cloudscheduler-jobname': options.reconcileJob } }
+        : kind === 'other-event'
+        ? outboxEvent('command-2', 'durableJobCommands')
+        : kind === 'diagnostic'
+        ? outboxEvent('diagnostic-00000000-0000-4000-8000-000000000000-outbox')
+        : {}
+    );
+    await tick();
     expect(run).toHaveBeenCalledTimes(1);
+    finish[0](true);
+    await first.done;
+    await tick();
+    // The first success does not answer the second delivery.
+    expect(second.result().status).toBe(0);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[1][1].caller.subject).toBe(
+      { scheduler: 'scheduler-owned', 'other-caller': 'other-owned' }[kind as string] ?? 'controlled'
+    );
+    finish[1](false);
+    await second.done;
+    expect([first.result().status, second.result().status]).toEqual([204, 503]);
+    await handler.drain();
   }
 );
+
+test('any number of events during a pass share exactly one more pass, without a 503', async () => {
+  const { run, finish } = passes();
+  const handler = createServerlessDispatchHandler({ ...config(), run });
+  const calls = [request(handler, outboxEvent('job-0'))];
+  await tick();
+  for (let id = 1; id <= 40; id++) calls.push(request(handler, outboxEvent(`job-${id}`)));
+  await tick();
+  finish[0](true);
+  await calls[0].done;
+  await tick();
+  expect(run).toHaveBeenCalledTimes(2);
+  finish[1](true);
+  await Promise.all(calls.map((call) => call.done));
+  expect(new Set(calls.map((call) => call.result().status))).toEqual(new Set([204]));
+  expect(run).toHaveBeenCalledTimes(2);
+  await handler.drain();
+});
+
+test('an event caused by our own finished write starts no pass', async () => {
+  const run = jest.fn().mockResolvedValue(true);
+  const settled = jest.fn().mockResolvedValue(true);
+  const handler = createServerlessDispatchHandler({ ...config(run), settled });
+  const call = request(handler);
+  await call.done;
+  expect(call.result().status).toBe(204);
+  expect(settled).toHaveBeenCalledWith('durableJobOutbox/job-1');
+  expect(run).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['is settled by the pass', [false, true], 204],
+  ['is still waiting after the pass', [false, false], 503],
+])('an event whose record %s', async (_name, answers, status) => {
+  const run = jest.fn().mockResolvedValue(true);
+  const settled = jest.fn();
+  for (const answer of answers) settled.mockResolvedValueOnce(answer);
+  const call = request(createServerlessDispatchHandler({ ...config(run), settled }));
+  await call.done;
+  expect(call.result().status).toBe(status);
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+test('a failed record check asks for redelivery', async () => {
+  const settled = jest.fn().mockRejectedValue(new Error('private'));
+  const options = { ...config(), settled };
+  const call = request(createServerlessDispatchHandler(options));
+  await call.done;
+  expect(call.result()).toEqual({ status: 503, body: '' });
+  expect(options.run).not.toHaveBeenCalled();
+});
+
+test.each(['deadline', 'shutdown'] as const)('a %s refuses the events that are still waiting', async (cause) => {
+  const { run, finish } = passes();
+  const handler = createServerlessDispatchHandler({ ...config(), run, passTimeoutMs: cause === 'deadline' ? 50 : 20000 });
+  const first = request(handler);
+  await tick();
+  const second = request(handler, outboxEvent('job-2'));
+  await tick();
+  const closing = cause === 'shutdown' ? handler.drain() : undefined;
+  await Promise.all([first.done, second.done]);
+  expect([first.result().status, second.result().status]).toEqual([503, 503]);
+  finish[0](true);
+  await closing;
+  await tick();
+  expect(run).toHaveBeenCalledTimes(1);
+  await handler.drain();
+});
 
 test('identical verified redelivery shares one successful pass', async () => {
   let finish!: (value: boolean) => void;
@@ -360,23 +458,6 @@ test('identical verified redelivery shares one successful pass', async () => {
   await Promise.all([first.done, duplicate.done]);
   expect(first.result().status).toBe(204);
   expect(duplicate.result().status).toBe(204);
-  await handler.drain();
-});
-
-test('an event cannot inherit an active Scheduler pass', async () => {
-  let finish!: (value: boolean) => void;
-  const run = jest.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
-  const options = config(run), handler = createServerlessDispatchHandler(options);
-  const first = request(handler, { url: '/reconcile', headers: { 'x-cloudscheduler-jobname': options.reconcileJob } });
-  await new Promise<void>(resolve => setImmediate(resolve));
-  const event = request(handler);
-  await event.done;
-  expect(event.result().status).toBe(503);
-  finish(true);
-  await first.done;
-  expect(first.result().status).toBe(204);
-  expect(run).toHaveBeenCalledTimes(1);
-  expect(run.mock.calls[0]).toHaveLength(2);
   await handler.drain();
 });
 

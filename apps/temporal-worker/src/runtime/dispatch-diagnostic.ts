@@ -11,7 +11,7 @@ const fail = (): never => {
 };
 const domains = ['media', 'publishing', 'images', 'emails', 'accounts', 'bundles', 'search'];
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const diagnosticSubject =
+export const diagnosticSubject =
   /^documents\/durableJob(Outbox|Commands)\/diagnostic-([a-f0-9-]{36})-(outbox|commands)$/;
 export interface DispatchDiagnosticManifest {
   schemaVersion: 2;

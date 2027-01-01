@@ -11,6 +11,8 @@ export interface MutationCanonicalDocument {
   path: string;
   id: string;
   data: Data;
+  /** Changes when the document is deleted and added again. */
+  created?: string;
 }
 /** An Admin-only reader. No provider lookups and no client supplied remote resource IDs. */
 export interface MutationCanonicalReader {
@@ -21,8 +23,14 @@ export interface MutationCanonicalReader {
 export interface ImmutableMutationResourcePlan extends PublishingMutationPlan {
   readonly graphFingerprint: string;
   readonly canonicalPaths: readonly string[];
-  /** Membership, order, placement and media only. */
+  /** Membership, order, placement and media only. A list destination keeps other sermons' rows in otherRows. */
   readonly structureFingerprint: string;
+  readonly otherRows: Readonly<Record<string, OtherRow>>;
+}
+interface OtherRow {
+  readonly fingerprint: string;
+  /** Uncertain when the row says it is published but does not name its Subsplash row. */
+  readonly published: 'no' | 'yes' | 'uncertain';
 }
 // Copied from the sermon by its other jobs. No list request depends on them.
 const otherLaneFields = [
@@ -49,6 +57,20 @@ const structuralFields = [
   'moreSermonsRef',
   'manualOverflowRowId',
   'manualOverflowTargetSubsplashId',
+  'maxListSize',
+  'created',
+];
+// listOnUpdate copies these from the list into every membership, seconds after a
+// publish first writes them. The plan seals them on the list documents themselves.
+const copiedListFields = [
+  'subsplashId',
+  'rootListId',
+  'overflowDepth',
+  'overflowBehavior',
+  'moreSermonsRef',
+  'manualOverflowRowId',
+  'manualOverflowTargetSubsplashId',
+  'maxListSize',
 ];
 interface SourceOptions {
   ref: DurableJobRef;
@@ -93,6 +115,7 @@ export function firestoreMutationCanonicalReader(db: Firestore, transaction?: Tr
     path: doc.ref.path,
     id: doc.id,
     data: doc.data(),
+    created: doc.createTime?.valueOf(),
   });
   const all = async (query: Query): Promise<MutationCanonicalDocument[]> => {
     if (transaction) {
@@ -115,7 +138,9 @@ export function firestoreMutationCanonicalReader(db: Firestore, transaction?: Tr
     async read(path) {
       const ref = db.doc(path);
       const doc = transaction ? await transaction.get(ref) : await ref.get();
-      return doc.exists ? { path: doc.ref.path, id: doc.id, data: doc.data()! } : undefined;
+      return doc.exists
+        ? { path: doc.ref.path, id: doc.id, data: doc.data()!, created: doc.createTime?.valueOf() }
+        : undefined;
     },
     collection: (path) => all(db.collection(path)),
     find: (path, field, value) => all(db.collection(path).where(field, '==', value)),
@@ -128,6 +153,7 @@ class Graph {
   private readonly resources = new Map<string, ProviderMutationResource>();
   private readonly expanded = new Set<string>();
   private readonly chains = new Map<string, Set<string>>();
+  private readonly otherRows = new Map<string, OtherRow>();
   constructor(
     private readonly reader: MutationCanonicalReader,
     private readonly soundcloudAccount?: string,
@@ -152,14 +178,21 @@ class Graph {
     // Other provider lanes update this sermon independently during the same workflow.
     this.evidence.set(path, { subsplashId: mediaId });
   }
-  async rows(path: string, destinationMirror = false): Promise<MutationCanonicalDocument[]> {
+  async membership(path: string): Promise<void> {
+    const doc = await this.read(path, false);
+    if (!doc) return;
+    const evidence: Data = { ...doc.data, created: doc.created };
+    for (const field of copiedListFields) delete evidence[field];
+    this.evidence.set(path, evidence);
+  }
+  async rows(path: string, destinationSermonId?: string): Promise<MutationCanonicalDocument[]> {
     const docs = (await this.reader.collection(path)).sort((a, b) => a.path.localeCompare(b.path));
     for (const doc of docs) {
       if (doc.path !== `${path}/${doc.id}` || !identifier(doc.id)) invalid('PROVIDER_MUTATION_CANONICAL_SCOPE_INVALID');
       // Another job for a sermon in this list (SoundCloud, audio, its own
       // publish) copies its progress onto the row at any time. The physical row
       // receipt (uploadStatus), placement, media identity and order stay sealed.
-      if (destinationMirror) {
+      if (destinationSermonId) {
         const evidence = { ...doc.data };
         for (const field of otherLaneFields) delete evidence[field];
         const receipt = object(evidence.uploadStatus);
@@ -177,6 +210,16 @@ class Graph {
         )
           status.subsplash = 'UPLOADED';
         this.evidence.set(doc.path, evidence);
+        if (doc.id !== destinationSermonId && evidence.type === undefined)
+          this.otherRows.set(doc.path, {
+            fingerprint: fingerprint(structure(doc.path, evidence)),
+            published:
+              receipt.status !== 'UPLOADED'
+                ? 'no'
+                : typeof receipt.listItemId === 'string' && receipt.listItemId
+                ? 'yes'
+                : 'uncertain',
+          });
       } else this.evidence.set(doc.path, doc.data);
     }
     // Membership evidence detects both deletion and insertion during post-acquisition revalidation.
@@ -220,7 +263,7 @@ class Graph {
     if (references) await this.assets(data);
     return data;
   }
-  async list(id: string, destinationMirror = false): Promise<void> {
+  async list(id: string, destinationSermonId?: string): Promise<void> {
     const selected = await this.read(`lists/${id}`);
     const rootId = identifier(selected!.data.rootListId) ?? id;
     if (this.expanded.has(`list:${rootId}`)) {
@@ -239,7 +282,7 @@ class Graph {
       this.resource('list', doc.data.subsplashId);
       // List rows reference media, but their PATCH target is the physical parent list.
       // Seal membership/order without exclusively locking every referenced sermon.
-      await this.rows(`${doc.path}/listItems`, destinationMirror);
+      await this.rows(`${doc.path}/listItems`, destinationSermonId);
       const next = identifier(doc.data.moreSermonsRef);
       if (!next) break;
       const matches = await this.reader.find('lists', 'subsplashId', next);
@@ -284,8 +327,19 @@ class Graph {
       structureFingerprint: fingerprint({
         intent,
         resources,
-        evidence: evidence.map(([path, value]) => [path, structure(path, value)]),
+        evidence: evidence
+          .filter(([path]) => !this.otherRows.has(path))
+          .map(([path, value]) => [
+            path,
+            path.startsWith('query:') && Array.isArray(value)
+              ? structure(
+                  path,
+                  value.filter((row) => !this.otherRows.has(row))
+                )
+              : structure(path, value),
+          ]),
       }),
+      otherRows: Object.freeze(Object.fromEntries(this.otherRows)),
       canonicalPaths: Object.freeze([...this.evidence.keys()].filter((path) => !path.startsWith('query:')).sort()),
     });
   }
@@ -367,9 +421,9 @@ export async function buildPublishingListDestinationPlan(
     return invalid('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
   // Each path is independent. finish() sorts the evidence before sealing.
   await Promise.all([
-    g.list(listId, true),
-    g.read(`sermons/${intent.sermonId}/sermonLists/${listId}`, false),
-    ...(rootId === listId ? [] : [g.read(`sermons/${intent.sermonId}/sermonLists/${rootId}`, false)]),
+    g.list(listId, intent.sermonId),
+    g.membership(`sermons/${intent.sermonId}/sermonLists/${listId}`),
+    ...(rootId === listId ? [] : [g.membership(`sermons/${intent.sermonId}/sermonLists/${rootId}`)]),
   ]);
   return g.finish(operation, intent);
 }
@@ -430,20 +484,29 @@ export async function assertMutationResourcePlanCurrent(
   )
     invalid('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
 }
-/** Nothing has been sent yet and every list in the plan is held. Refresh the plan
- * a few times when only unrelated details changed. A change to membership, order,
- * placement or media still stops this publish. */
+export const sameMutationResources = (a: ImmutableMutationResourcePlan, b: ImmutableMutationResourcePlan): boolean =>
+  fingerprint(a.resources) === fingerprint(b.resources);
+/** Nothing has been sent yet and every list in the plan is held, so no other publish
+ * can be changing these lists. What an earlier one did still arrives here late: a
+ * listener copies its result onto that sermon's own row. Accept a row that was not
+ * published before and now either names its Subsplash row or is still unpublished.
+ * Room, order and overflow come from the rows read from Subsplash after this check.
+ * A published row that was removed, moved or replaced stops this publish, and so does
+ * any change to this sermon's own row, its membership, the media, or the lists. */
 export async function assertListDestinationPlanCurrent(
   plan: ImmutableMutationResourcePlan,
-  rebuild: () => Promise<ImmutableMutationResourcePlan>,
-  refreshes = 3
+  rebuild: () => Promise<ImmutableMutationResourcePlan>
 ): Promise<void> {
-  for (let previous = plan, attempt = 0; ; attempt++) {
-    const current = await rebuild();
-    if (current.operation !== plan.operation || current.structureFingerprint !== plan.structureFingerprint) break;
-    if (current.graphFingerprint === previous.graphFingerprint) return;
-    if (attempt >= refreshes) break;
-    previous = current;
-  }
-  invalid('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
+  const current = await rebuild();
+  if (
+    current.operation !== plan.operation ||
+    current.structureFingerprint !== plan.structureFingerprint ||
+    Object.keys(plan.otherRows).some((path) => !current.otherRows[path]) ||
+    Object.entries(current.otherRows).some(([path, row]) => {
+      const before = plan.otherRows[path];
+      if (before?.fingerprint === row.fingerprint) return false;
+      return (before && before.published !== 'no') || row.published === 'uncertain';
+    })
+  )
+    invalid('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
 }

@@ -20,6 +20,8 @@ import type {
 import { authenticateSubsplash, createAxiosConfig } from '../../subsplashUtils';
 import type computeMetadataForImage from '../../computeMetadataForImage';
 import { ensureFirebaseDownloadUrl } from '../../storageDownloadUrl';
+import { deleteIfPresent, deleteImageVariants } from '../../imageVariants';
+import { isPublicImagePath } from '@upperroom/shared/shared/imageVariants';
 import { createDurableJobStore } from '../../../../packages/orchestration/src/job-store';
 import type { ImageActivities, ImageIntent } from './types';
 import { assertProviderMutationTransportAllowed } from '../publishing/providerTransportPolicy';
@@ -452,10 +454,15 @@ export function createImageActivities(deps: ImageDependencies): ImageActivities 
         saved = (await target.get()).data();
         if (saved?.deletion?.storageState !== 'confirmed') {
           await authorizeRemainingEffect();
-          await deps.storage
-            .bucket(intent.source.bucket)
-            .file(intent.source.path, { generation: intent.source.generation })
-            .delete({ ignoreNotFound: true, ifGenerationMatch: intent.source.generation });
+          const bucket = deps.storage.bucket(intent.source.bucket);
+          const original = bucket.file(intent.source.path, { generation: intent.source.generation });
+          await deleteIfPresent(bucket, original, { ifGenerationMatch: intent.source.generation });
+          // After the original, so a concurrent writer sees it is gone and cleans up after itself.
+          if (isPublicImagePath(intent.source.path)) {
+            const image = await deps.firestore.collection('images').doc(intent.imageId).get();
+            const stamps = new Set([...(intent.variantStamps ?? []), image.data()?.dateAddedMillis]);
+            for (const stamp of stamps) await deleteImageVariants(bucket, intent.imageId, stamp);
+          }
           await target.set(
             { deletion: { storageState: 'confirmed', storageConfirmedAt: Date.now() } },
             { merge: true }
