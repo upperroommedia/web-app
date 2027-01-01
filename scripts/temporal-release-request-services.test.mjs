@@ -77,7 +77,7 @@ for (const [name, mutate] of Object.entries({
   'idle reservation': ({ revision: r }) => (r.scaling.minInstanceCount = 1),
   'manual scaling': ({ service: s }) => (s.scaling.scalingMode = 'MANUAL'),
   'wrong account': ({ revision: r }) => (r.serviceAccount = 'other'),
-  'changed secret': ({ revision: r }) => (r.volumes[0].secret.items[0].version = 'latest'),
+  'changed secret': ({ revision: r }) => (r.volumes[0].secret.items[0].version = '1'),
   'missing role': ({ params: p }) => p.plans.pop(),
   'polling enabled': ({ revision: r }) =>
     (r.containers[0].env.find((e) => e.name === 'REQUEST_ENABLED').value = 'true'),

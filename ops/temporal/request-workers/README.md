@@ -235,6 +235,11 @@ In production, `secretVersions` has the content of `versions` in the release's
 request snapshot and also `FUNCTIONS_SENTRY_DSN`. Staging copies its running
 services instead, and accepts only `FUNCTIONS_SENTRY_DSN` here, which is optional.
 
+`TEMPORAL_WORKER_API_KEY` is the exception: workers, router and dispatcher read its
+newest version, because the key expires and is renewed without a release. A switch
+moves the router and dispatcher to it. Never disable an older version before every
+service that still names it is gone.
+
 ### Failure reports
 
 A new build sends its failures to the Sentry project of the functions, through

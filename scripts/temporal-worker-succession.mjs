@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { prepare as productionPlans, reporting } from '../ops/temporal/request-workers/production.mjs';
+import { followNewestKey, prepare as productionPlans, reporting } from '../ops/temporal/request-workers/production.mjs';
 import { createSuccession, roles } from './temporal-succession.mjs';
 import { assertAcceptedUsed, checkWorkerContract, verifyTree } from './temporal-worker-contract.mjs';
 
@@ -86,6 +86,7 @@ export function plansFromRunning({ api, projectId, releaseId, secretVersions = {
         const live = await api(area(projectId) + 'urm-http-' + role + '-' + from.slice(0, 12));
         const template = JSON.parse(JSON.stringify(live.template));
         for (const key of ['revision', 'client', 'clientVersion']) delete template[key];
+        followNewestKey(template);
         const [c] = template.containers;
         const env = Object.fromEntries(c.env.map((e) => [e.name, e.value]));
         assert.equal(env.TEMPORAL_BUILD_ID, from, 'The running ' + role + ' service has another build');
