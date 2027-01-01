@@ -648,6 +648,53 @@ test('desired DELETE reserves its exact own canonical and immutable intent refer
   });
   expect(docs.get(aggregate)).toMatchObject({ state: 'deleted', referenceCount: 0 });
 });
+test('unpublishing a SoundCloud track allows the copies on its own list rows, and settles once they are gone', async () => {
+  const { docs, db } = memory(),
+    jobId = 'unpublish-job',
+    entity = { type: 'sermon', id: 'own-sermon' },
+    track = { projectId: 'test', provider: 'soundcloud' as const, account: 'configured-account', remoteId: 'track1' },
+    key = `temporalProviderUsage/${providerResourceKey(track)}/epochs/epoch`,
+    input = { resource: track, jobId, resourceType: 'track' as const },
+    row = `lists/latest/listItems/${entity.id}`,
+    other = 'lists/latest/listItems/other-sermon',
+    data = { soundCloudTrackId: 'track1' },
+    payload = {
+      sermonId: entity.id,
+      action: 'unpublish',
+      generation: 1,
+      destinations: { soundcloud: true, listIds: [] },
+      payload: { sermon: { id: entity.id, ...data } },
+    },
+    intent = { projectId: 'test', jobId, kind: 'sermon.unpublish', entity, generation: 1, payload };
+  const change = (canonicalPath: string, before: object | undefined, after: object | undefined) =>
+    db.runTransaction(async (tx) => {
+      (await prepareProviderUsageChanges(tx, db, [{ projectId: 'test', canonicalPath, before, after }]))();
+      if (after) tx.set(db.doc(canonicalPath), after);
+    });
+  const prepare = () =>
+    db.runTransaction(async (tx) => {
+      (await prepareDesiredProviderDeletion(tx, db, input)).commit();
+    });
+  const settle = () =>
+    db.runTransaction(async (tx) => {
+      (await prepareDesiredProviderDeletionSettlement(tx, db, input))();
+    });
+  docs.set(`durableJobs/${jobId}`, { ...intent, payload: undefined, state: 'running', workflowId: 'workflow' });
+  await change(`durableJobIntents/${jobId}`, undefined, intent);
+  await change(`sermons/${entity.id}`, undefined, data);
+  await change(row, undefined, data);
+  await change(other, undefined, data);
+  // Another sermon that uses the same track still blocks the removal.
+  await expect(prepare()).rejects.toThrow('DESIRED_DELETION_REFERENCED');
+  await change(other, data, {});
+  await prepare();
+  expect(docs.get(key)).toMatchObject({ state: 'reserved', referenceCount: 3 });
+  await change(`sermons/${entity.id}`, data, {});
+  await expect(settle()).rejects.toThrow('SETTLEMENT_PENDING');
+  await change(row, data, {});
+  await settle();
+  expect(docs.get(key)).toMatchObject({ state: 'deleted', referenceCount: 1 });
+});
 test('desired DELETE blocks other canonical references, active intents and even own unresolved association bindings', async () => {
   for (const extra of ['canonical', 'intent', 'binding']) {
     const { db, input } = await desiredFixture();
