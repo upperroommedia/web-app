@@ -65,6 +65,7 @@ test.each([
     const patch = 'publishing-repair-write-wait-v1';
     const pending = { state: 'blocked', code: 'PUBLISHING_CRITICAL_REPAIR_PROJECTION_PENDING' };
     const { current, older } = await bundles(file, patch);
+    let refused: unknown[] = [];
     const run = async (bundle: { code: string }, ...results: object[]) => {
       const repairPublishingCritical = jest.fn().mockResolvedValueOnce(pending).mockResolvedValue({
         state: 'completed',
@@ -81,6 +82,7 @@ test.each([
         (handle) => expect(handle.result()).rejects.toThrow()
       );
       expect(repairPublishingCritical).toHaveBeenCalledTimes(2 + results.length);
+      refused = repairPublishingCritical.mock.calls.map(([, , value]) => value);
       return history;
     };
     const [before, after] = [await run(older), await run(current)];
@@ -90,8 +92,23 @@ test.each([
     await Worker.runReplayHistory({ workflowBundle: current }, before);
     await Worker.runReplayHistory({ workflowBundle: current }, after);
     // Refused reads wait as the provider asked, or longer; a committed write ends the slowdown.
-    const refused = await run(current, { retryAfterMs: 12_000 }, {});
-    expect(timers(refused)).toEqual([5, 12, 5]);
+    const paused = await run(current, { retryAfterMs: 12_000 }, { retryAfterMs: 0 }, {});
+    expect(timers(paused)).toEqual([5, 12, 20, 5]);
+    // The repair learns how long it has been refused, so that it can report it.
+    expect(refused).toEqual([
+      undefined,
+      undefined,
+      { refusals: 1, waitedMs: 12_000 },
+      { refusals: 2, waitedMs: 32_000 },
+      undefined,
+    ]);
+    // Histories written before the repair was told still replay.
+    const code = current.code.replace(/,\s*\{\s*refusals,\s*waitedMs,?\s*\}\s*\)/g, ')');
+    expect(code).not.toBe(current.code);
+    const untold = await run({ code }, { retryAfterMs: 12_000 }, {});
+    expect(refused).toEqual([undefined, undefined, undefined, undefined]);
+    await Worker.runReplayHistory({ workflowBundle: current }, untold);
+    await Worker.runReplayHistory({ workflowBundle: current }, paused);
   }
 );
 
