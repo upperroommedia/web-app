@@ -1,6 +1,6 @@
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { OAuth2Client, type TokenPayload } from 'google-auth-library';
-import { observeDispatchCallerAuthorization } from './dispatch-caller';
+import { dispatchServiceBuild, nativeDispatchCallerAuthorization, observeDispatchCallerAuthorization } from './dispatch-caller';
 const buildId = 'a'.repeat(40);
 const binding = { projectId: 'urm-app-staging', buildId,
   audience: `https://urm-dispatch-${buildId.slice(0,20)}-251680231116.us-central1.run.app`,
@@ -120,4 +120,28 @@ describe('production dispatchers use the stable project identities', () => {
       expect(()=>observeDispatchCallerAuthorization({...prod,...invalid},jest.fn())).toThrow('DISPATCH_CALLER_UNCONFIRMED');
     }
   });
+});
+
+test('a later production image runs only in the original dispatcher service with its original callers', () => {
+  const original = '5e462b0b7c14' + 'a'.repeat(28), later = 'b'.repeat(40);
+  const service = `urm-dispatch-${original.slice(0, 20)}`;
+  const production = { projectId: 'urm-app', audience: `https://${service}-yshbijirxq-uc.a.run.app`,
+    eventSubject: '112107151319619844897', schedulerSubject: '107148443351625188909' };
+  const bind = (env: Record<string, string>) =>
+    nativeDispatchCallerAuthorization({ ...production, buildId: dispatchServiceBuild(later, env as NodeJS.ProcessEnv) });
+  const before = process.env.K_SERVICE;
+  try {
+    process.env.K_SERVICE = service;
+    expect(() => bind({ TEMPORAL_DISPATCH_SERVICE_BUILD: original })).not.toThrow();
+    // Without the binding, the image still requires a service named for itself.
+    expect(() => bind({})).toThrow(/^DISPATCH_CALLER_UNCONFIRMED$/);
+    expect(() => bind({ TEMPORAL_DISPATCH_SERVICE_BUILD: 'c'.repeat(40) })).toThrow(/^DISPATCH_CALLER_UNCONFIRMED$/);
+    for (const invalid of ['', 'latest', original.slice(0, 20)])
+      expect(() => bind({ TEMPORAL_DISPATCH_SERVICE_BUILD: invalid })).toThrow(/^DISPATCH_CALLER_UNCONFIRMED$/);
+    process.env.K_SERVICE = `urm-dispatch-${later.slice(0, 20)}`;
+    expect(() => bind({ TEMPORAL_DISPATCH_SERVICE_BUILD: original })).toThrow(/^DISPATCH_CALLER_UNCONFIRMED$/);
+  } finally {
+    if (before === undefined) delete process.env.K_SERVICE;
+    else process.env.K_SERVICE = before;
+  }
 });

@@ -35,7 +35,12 @@ const bindings = {
     SMTP_PASSWORD: 'firestore-send-email-SMTP_PASSWORD',
   },
 };
-export function prepare({ image, buildId, releaseId, versions, accounts }) {
+// `programs` describes an earlier release with the programs of its own commit.
+// Without it, plans use the programs of this checkout.
+/** Events that arrive during a batch can share the next one, so the dispatcher takes
+ * several requests and has time for two batches. */
+export const dispatcherLimits = { timeout: '60s', maxInstanceRequestConcurrency: 8 };
+export function prepare({ image, buildId, releaseId, versions, accounts, programs = {} }) {
   assert.deepEqual(accounts, identities, 'Production IAM identity drift');
   assert(/^[a-f0-9]{40}$/.test(buildId));
   assert(/^us-central1-docker[.]pkg[.]dev\/urm-app\/urm-temporal\/worker@sha256:[a-f0-9]{64}$/.test(image));
@@ -119,7 +124,7 @@ export function prepare({ image, buildId, releaseId, versions, accounts }) {
     // Reuse only non-secret connection settings. Never inherit provider credentials,
     // worker polling, request-worker arguments or admission from the coordinator.
     dispatcher: disabledDispatcher(plans.find((p) => p.binding.role === 'orchestration')),
-    workers: plans.map((p) => worker(p, releaseId)),
+    workers: plans.map((p) => worker(p, releaseId, false, programs.service)),
     queue: wakeQueue(plans[0].binding),
     roleQueues: roleWakeQueues(projectId, buildId),
     followQueue: followQueue(plans[0].binding),
@@ -131,7 +136,8 @@ export function prepare({ image, buildId, releaseId, versions, accounts }) {
           eventServiceAccount: identities.event.email,
           schedulerServiceAccount: identities.scheduler.email,
         },
-        targets
+        targets,
+        programs.router
       );
     },
   };
@@ -165,8 +171,7 @@ function disabledDispatcher(plan) {
         serviceAccount: identities.router.email,
         executionEnvironment: 'EXECUTION_ENVIRONMENT_GEN2',
         scaling,
-        timeout: '60s',
-        maxInstanceRequestConcurrency: 8,
+        ...dispatcherLimits,
         volumes: volumes.filter((v) => v.name === 'temporal-api'),
         containers: [
           {

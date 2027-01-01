@@ -15,6 +15,14 @@ const productionCallers = {
   event: { subject: '112107151319619844897', email: 'td-e-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com' },
   scheduler: { subject: '107148443351625188909', email: 'td-s-ed7bb1ad1f94e673533c@urm-app.iam.gserviceaccount.com' },
 } as const;
+/** The dispatcher keeps the service, schedule and callers it was created with. A
+ * later image runs there with its own build ID, so name the service separately.
+ * This only selects which fixed service name is required, never a new caller. */
+export function dispatchServiceBuild(buildId: string, env: NodeJS.ProcessEnv = process.env): string {
+  const service = env.TEMPORAL_DISPATCH_SERVICE_BUILD ?? buildId;
+  if (!/^[a-f0-9]{40}$/.test(service)) fail();
+  return service;
+}
 function validate(binding: Binding): void {
   let url: URL;
   try { url = new URL(binding.audience); } catch { return fail(); }

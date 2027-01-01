@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { prepare } from '../ops/temporal/request-workers/production.mjs';
+import { releasePrograms } from './temporal-request-activation.mjs';
+import { verifyRequestWorkers } from './temporal-release-request-services.mjs';
+import { boundedService, commands, createTransport, parseArguments, plansFromRunning, validateConfig } from './temporal-worker-succession.mjs';
+import { A, B, createWorld, imageOf, plansFor, releaseId } from './tests/temporal-succession-fixture.mjs';
+
+const operation = '11111111-1111-4111-8111-111111111111';
+test('commands that change anything need --apply, and resumable ones need a named operation', () => {
+  for (const [name, [writes]] of Object.entries(commands)) {
+    const args = [name, '--config', 'c.json', '--operation', operation, '--build', B];
+    if (writes) assert.throws(() => parseArguments(args), /--apply/, name);
+    assert.equal(parseArguments([...args, '--apply']).command, name);
+  }
+  assert.throws(() => parseArguments(['begin', '--config', 'c', '--apply']), /reuse it to resume/);
+  assert.throws(() => parseArguments(['retire', '--config', 'c', '--apply', '--operation', operation]), /--build/);
+  assert.throws(() => parseArguments(['retire', '--config', 'c', '--build', B.slice(0, 12)]), /--apply|--build/);
+  for (const bad of [['delete'], [], ['status'], ['status', '--config', 'a', '--config', 'b'], ['status', '--config'], ['status', '--force', 'x']])
+    assert.throws(() => parseArguments(bad));
+});
+test('the configuration names one exact image, project and set of builds', () => {
+  const good = { projectId: 'urm-app', releaseId, to: B, image: imageOf(B), anchors: { router: A, dispatcher: A }, trees: { [A]: '/a' }, secretVersions: {} };
+  validateConfig(good);
+  for (const change of [
+    { projectId: 'other' },
+    { to: B.slice(0, 12) },
+    { image: imageOf(B).replace('urm-app', 'urm-app-staging') },
+    { image: imageOf(B).replace(/@.*/, ':latest') },
+    { anchors: { router: A } },
+    { trees: { main: '/a' } },
+    { secretVersions: undefined },
+    { unknown: 1 },
+  ])
+    assert.throws(() => validateConfig({ ...good, ...change }), JSON.stringify(change));
+});
+test('a command that creates a build runs only from the exact checkout of that build', (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'succession-command-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const config = join(folder, 'c.json');
+  const trees = { [A]: folder };
+  writeFileSync(config, JSON.stringify({ projectId: 'urm-app-staging', releaseId, to: B, image: imageOf(B).replace('urm-app', 'urm-app-staging'), anchors: { router: A, dispatcher: A }, trees }));
+  // Only git can be found, and no account: nothing here can reach a cloud service.
+  const bin = join(folder, 'bin');
+  mkdirSync(bin);
+  symlinkSync(execFileSync('which', ['git'], { encoding: 'utf8' }).trim(), join(bin, 'git'));
+  for (const command of Object.keys(commands).filter((name) => commands[name][1])) {
+    const args = [command, '--config', config, ...(commands[command][0] ? ['--apply'] : []), ...(command === 'begin' ? ['--operation', operation] : [])];
+    const { status, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL('temporal-worker-succession.mjs', import.meta.url)), ...args], { encoding: 'utf8', env: { PATH: bin, HOME: folder } });
+    assert.equal(status, 1);
+    assert.match(stderr, /The source tree is not the commit of build b{40}/, command);
+  }
+});
+test('a staging plan changes only the build of the service that is running', async () => {
+  const world = await createWorld();
+  // Give the running services the shape of staging.
+  const name = (v) => JSON.parse(JSON.stringify(v).replaceAll('projects/urm-app/', 'projects/urm-app-staging/'));
+  const api = async (url) => {
+    const s = name(world.services.get(url.split('/').at(-1)));
+    s.labels = { purpose: 'staging-request-worker', 'urm-role': 'x' };
+    s.ingress = 'INGRESS_TRAFFIC_ALL';
+    s.template.containers[0].env.push({ name: 'STAGING_PROVIDER_MODE', value: 'sandbox' });
+    return s;
+  };
+  const image = imageOf(B).replace('urm-app', 'urm-app-staging');
+  const plans = await plansFromRunning({ api, projectId: 'urm-app-staging', releaseId, source: 'program' })({ buildId: B, image, from: A });
+  assert.equal(plans.length, 6);
+  for (const { id, body } of plans) {
+    const role = body.labels['urm-role'];
+    assert.equal(id, 'urm-http-' + role + '-' + B.slice(0, 12));
+    const before = (await api('x/urm-http-' + role + '-' + A.slice(0, 12))).template;
+    const env = Object.fromEntries(body.template.containers[0].env.map((e) => [e.name, e.value]));
+    assert.equal(env.TEMPORAL_BUILD_ID, B);
+    assert.equal(env.REQUEST_ENABLED, 'false');
+    assert.equal(body.template.serviceAccount, before.serviceAccount);
+    assert.deepEqual(body.template.volumes, before.volumes);
+    assert.deepEqual(body.template.containers[0].resources, before.containers[0].resources);
+    assert.equal(body.template.containers[0].env.length, before.containers[0].env.length);
+  }
+  await assert.rejects(plansFromRunning({ api, projectId: 'urm-app-staging', releaseId, source: 'p' })({ buildId: B, image, from: A.replace(/.$/, 'b') }), /another build/);
+});
+test('a service must refuse strangers and pass its own check', async () => {
+  const calls = [];
+  const transport = (answers) =>
+    createTransport({
+      identityToken: () => 'token',
+      request: async (url, { headers }) => {
+        calls.push([url, Boolean(headers.Authorization)]);
+        return { status: answers[headers.Authorization ? 1 : 0] };
+      },
+    });
+  await transport([403, 204]).probe('https://s');
+  assert.deepEqual(calls, [['https://s/check', false], ['https://s/check', true]]);
+  await assert.rejects(transport([204, 204]).probe('https://s'), /without authentication/);
+  await assert.rejects(transport([403, 503]).probe('https://s'), /own check/);
+  await assert.rejects(transport([403, 503]).wake('https://s'), /did not finish/);
+});
+test('every Temporal call has a deadline shorter than the rollback wait', async () => {
+  const seen = [];
+  const connection = {
+    workflowService: { ping: async (v) => v },
+    withDeadline: (at, fn) => (seen.push(at - Date.now()), fn()),
+  };
+  assert.equal(await boundedService(connection).ping('x'), 'x');
+  assert(seen[0] > 0 && seen[0] <= 20_000);
+});
+test('a release is compared with the programs of its own commit, not of this checkout', async () => {
+  const asked = [];
+  const programs = releasePrograms(A, (path) => (asked.push(path), 'original ' + path));
+  assert.deepEqual(asked, ['ops/temporal/request-workers/service.cjs', 'ops/temporal/request-workers/router.cjs']);
+  assert.throws(() => releasePrograms('main', () => ''));
+  const world = await createWorld();
+  assert(world);
+  const { default: accounts } = await import('../ops/temporal/request-workers/production-identities.json', { with: { type: 'json' } });
+  const secrets = new Proxy({}, { get: () => '1' });
+  const plans = prepare({ accounts, versions: secrets, releaseId, buildId: A, image: imageOf(A), programs });
+  for (const { body } of plans.workers) assert.equal(body.template.containers[0].args[1], programs.service);
+  const targets = Object.fromEntries(plans.workers.map((w) => [w.body.labels['urm-role'], 'https://' + w.id + '-x-uc.a.run.app']));
+  assert.equal(plans.router(targets).body.template.containers[0].args[1], programs.router);
+  // A new build never inherits them: its workers must run this checkout's program.
+  const [first] = await plansFor({ buildId: B, image: imageOf(B) });
+  assert.notEqual(first.body.template.containers[0].args[1], programs.service);
+  assert.equal(typeof verifyRequestWorkers, 'function');
+});
