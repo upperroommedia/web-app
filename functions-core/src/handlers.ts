@@ -23,6 +23,7 @@ import listItemOnCreate from '../../functions/src/DocumentListeners/Lists/listIt
 import sermonListOnCreate from '../../functions/src/DocumentListeners/SermonLists/sermonListOnCreate';
 import sermonListOnDelete from '../../functions/src/DocumentListeners/SermonLists/sermonListOnDelete';
 import sermonListOnUpdate from '../../functions/src/DocumentListeners/SermonLists/sermonListOnUpdate';
+import providerSessionOnSettle from '../../functions/src/DocumentListeners/SermonLists/providerSessionOnSettle';
 import { createTopicBundle } from '../../functions/src/createTopicBundle';
 import topicOnWrite from '../../functions/src/DocumentListeners/Topics/topicOnWrite';
 import { createSubtitleBundle } from '../../functions/src/createSubtitleBundle';
@@ -85,6 +86,7 @@ exports.listitemoncreate = listItemOnCreate;
 exports.sermonlistoncreate = sermonListOnCreate;
 exports.sermonlistondelete = sermonListOnDelete;
 exports.sermonlistonupdate = sermonListOnUpdate;
+exports.providersessiononsettle = providerSessionOnSettle;
 exports.createtopicbundle = createTopicBundle;
 exports.topiconwrite = topicOnWrite;
 exports.createsubtitlebundle = createSubtitleBundle;

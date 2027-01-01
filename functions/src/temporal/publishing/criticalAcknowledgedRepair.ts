@@ -45,6 +45,7 @@ import {
   assertPublishingMutationTargetProofForSession,
   type PublishingMutationTargetProof,
 } from './mutationTargetProof';
+import { deletesRowFromList, LIST_ROW_SOFT_DELETION_PROOF, type ListRowSoftDeletion } from './listRowSoftDeletion';
 
 export const ACKNOWLEDGED_PROJECTION_PLANS = 'temporalPublishingAcknowledgedProjections';
 export const ACKNOWLEDGED_PROJECTION_PROGRESS = 'temporalPublishingAcknowledgedProjectionProgress';
@@ -95,6 +96,8 @@ export interface AcknowledgedProviderObservation {
   resourceId: string;
   state: 'present' | 'absent';
   body?: Record<string, unknown>;
+  /** Set only when absence was proved by the row's own deleted_at instead of a 404 or 410. */
+  softDeletion?: ListRowSoftDeletion;
 }
 export interface FrozenTargetAuthority {
   kind: PublishingMutationTargetProof['kind'];
@@ -1615,6 +1618,14 @@ export function verifyAcknowledgedProviderObservations(
     );
     if (!observed || observed.state !== (verification.expectedState ?? 'present')) fail();
     if (
+      observed.softDeletion &&
+      (verification.expectedState !== 'absent' ||
+        verification.provider !== 'subsplash' ||
+        verification.resourceType !== 'list-row' ||
+        !deletesRowFromList(verification.requiredSteps, verification.resourceId, observed.softDeletion.sourceListId))
+    )
+      fail();
+    if (
       verification.expectedState !== 'absent' &&
       (!observed?.body ||
         !Object.entries(verification.expectedProviderFields).every(([key, value]) => {
@@ -2726,6 +2737,47 @@ export async function commitAcknowledgedRepair(
   factualNonDestructiveStop?: true;
   settledUiStepIds?: string[];
 }> {
+  const result = await projectAcknowledgedRepair(tx, db, ref, operation, observations, options);
+  // Every other result has just verified these observations against the original DELETE.
+  if (!result.alreadyCommitted)
+    for (const { softDeletion, ...observed } of observations)
+      if (softDeletion) {
+        const proof = {
+          schemaVersion: 1,
+          ...ref,
+          sessionId: operation.sessionId,
+          projectionDigest: operation.projectionDigest,
+          ...(options.observationScope ? { observationScope: options.observationScope } : {}),
+          target: {
+            provider: observed.provider,
+            account: observed.account,
+            resourceType: observed.resourceType,
+            resourceId: observed.resourceId,
+          },
+          state: 'absent',
+          httpStatus: 200,
+          proof: LIST_ROW_SOFT_DELETION_PROOF,
+          ...softDeletion,
+        };
+        tx.set(
+          db.doc(
+            `${ACKNOWLEDGED_PROJECTION_PROGRESS}/${operation.sessionId}/absenceProofs/${acknowledgedProjectionDigest(
+              proof
+            )}`
+          ),
+          proof
+        );
+      }
+  return result;
+}
+async function projectAcknowledgedRepair(
+  tx: Transaction,
+  db: Firestore,
+  ref: DurableJobRef,
+  operation: AcknowledgedProjectionOperation,
+  observations: AcknowledgedProviderObservation[],
+  options: AcknowledgedRepairExecutionOptions
+): ReturnType<typeof commitAcknowledgedRepair> {
   if (!validateAcknowledgedProjectionOperation(operation)) fail();
   const source = await tx.get(db.doc(`${ACKNOWLEDGED_PROJECTION_PLANS}/${operation.sessionId}`));
   if (source.get('schemaVersion') === 2) return commitReadyCandidate(tx, db, ref, operation, observations, options);

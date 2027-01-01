@@ -23,6 +23,7 @@ const listOnUpdate = onDocumentUpdated({ document: 'lists/{listId}', retry: true
   const {
     /* eslint-disable @typescript-eslint/no-unused-vars */
     count: _countBefore,
+    logicalCount: _logicalCountBefore,
     updatedAtMillis: _updatedAtMillisBefore,
     /* eslint-enable @typescript-eslint/no-unused-vars */
     ...originalListNoCountOrUpdatedAt
@@ -30,15 +31,16 @@ const listOnUpdate = onDocumentUpdated({ document: 'lists/{listId}', retry: true
   const {
     /* eslint-disable @typescript-eslint/no-unused-vars */
     count: _countAfter,
+    logicalCount: _logicalCountAfter,
     updatedAtMillis: _updatedAtMillisAfter,
     /* eslint-enable @typescript-eslint/no-unused-vars */
     ...updatedListNoCountOrUpdatedAt
   } = updatedList;
-  const onlyCountUpdated = isEqual(originalListNoCountOrUpdatedAt, updatedListNoCountOrUpdatedAt);
+  const onlyCountsUpdated = isEqual(originalListNoCountOrUpdatedAt, updatedListNoCountOrUpdatedAt);
   logger.debug('Original list: ', originalList);
   logger.debug('Updated list: ', updatedList);
-  if (onlyCountUpdated) {
-    logger.log(`The count or updatedAtMillis were the only properties that changed for ${listId}. Returning early`);
+  if (onlyCountsUpdated) {
+    logger.log(`Only counts or updatedAtMillis changed for ${listId}. Returning early`);
     return;
   }
   try {
@@ -47,7 +49,9 @@ const listOnUpdate = onDocumentUpdated({ document: 'lists/{listId}', retry: true
       collectionGroup: 'sermonLists',
       id: listId,
       parentCollection: 'sermons',
-      project: (canonical, mirror) =>
+      // Nothing reads a list's logicalCount from its memberships. Copying it there
+      // rewrote every membership of the list, and re-ran its listener, on each publish.
+      project: ({ logicalCount: _logicalCount, ...canonical }, mirror) =>
         canonicalMirrorPatch(canonical, mirror, [
           'subsplashId',
           'moreSermonsRef',
@@ -58,7 +62,6 @@ const listOnUpdate = onDocumentUpdated({ document: 'lists/{listId}', retry: true
           'rootListId',
           'overflowDepth',
           'listTagAndPosition',
-          'logicalCount',
           'hasOverflowPages',
           'maxListSize',
         ]),

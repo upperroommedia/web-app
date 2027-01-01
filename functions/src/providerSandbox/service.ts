@@ -295,7 +295,12 @@ async function presented(
   resource: SandboxResource
 ): Promise<Record<string, any>> {
   const body = JSON.parse(JSON.stringify(resource.body));
-  if (resource.family === 'list-rows') return catalogCompatibleRow(body);
+  if (resource.family === 'list-rows') {
+    const row = catalogCompatibleRow(body);
+    if (!resource.deleted) return row;
+    const deletedAt = new Date(resource.updatedAtMillis).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    return { ...row, updated_at: deletedAt, deleted_at: deletedAt };
+  }
   if (resource.family === 'audios') {
     body._embedded = {
       ...body._embedded,
@@ -539,7 +544,10 @@ export async function handleSandboxRequest(
         });
       }
       if (method === 'GET')
-        return response(await presented(store, profile, (await store.get('subsplash', family, id!))!));
+        // Subsplash still returns a deleted list row by ID, marked with its deletion time.
+        return response(
+          await presented(store, profile, (await store.get('subsplash', family, id!, false, family === 'list-rows'))!)
+        );
       if (method === 'DELETE') {
         const existing = (await store.get('subsplash', family, id!))!;
         const tombstone = { ...updated(existing, existing.body, store.now), deleted: true };

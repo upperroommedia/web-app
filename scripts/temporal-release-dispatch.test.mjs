@@ -134,6 +134,19 @@ test('joins private dispatch serving revision, zero-minimum settings, native wak
   assert.match(proof.scope, /delivery and effective access unproved/);
   assert.equal(JSON.stringify(proof).includes('SMTP'), false);
 });
+for (const [name, limits, accepted] of [
+  ['accepts a dispatcher created with the former limits', { maxInstanceRequestConcurrency: 1, timeout: '30s' }, true],
+  ['refuses a mix of former and current limits', { maxInstanceRequestConcurrency: 1, timeout: '60s' }, false],
+  ['refuses unknown limits', { maxInstanceRequestConcurrency: 80, timeout: '60s' }, false],
+])
+  test(name, async () => {
+    const f = fixture();
+    Object.assign(f.service.template, limits);
+    Object.assign(f.revision, limits);
+    const proof = verifyCloudRunDispatchConfiguration(f.platform, f.api);
+    if (accepted) assert.equal((await proof).buildId, buildId);
+    else await assert.rejects(proof);
+  });
 for (const concern of [
   'reconciling',
   'failed-terminal',
