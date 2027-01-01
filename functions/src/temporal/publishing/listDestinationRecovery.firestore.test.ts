@@ -23,6 +23,7 @@ import {
 } from '../../helpers/addToListHelpers';
 import type { SubsplashListRow } from '../../types/Subsplash';
 import { beginProviderMutationPlan, runDurablePublishingOperation } from './durableOperationContext';
+import { saveSermonLink } from '../../helpers/sermonLinks';
 import axios from 'axios';
 
 let mockDb: Firestore;
@@ -35,6 +36,8 @@ jest.mock('../../subsplashUtils', () => ({
   createAxiosConfig: (url: string, _token: string, method: string, data?: unknown) => ({ url, method, data }),
 }));
 jest.mock('./providerAssociations', () => ({ reserveSubsplashAssociation: jest.fn(async () => {}) }));
+jest.mock('../../algoliaSecrets', () => ({ algoliaSecretsWithRuntimeAlerts: [] }));
+jest.mock('../../algoliaSyncSermon', () => ({ waitForSermonToReachAlgolia: jest.fn(async () => true) }));
 jest.mock('axios', () => ({ __esModule: true, default: jest.fn() }));
 
 const emulator = process.env.FIRESTORE_EMULATOR_HOST?.endsWith(':18081') ? describe : describe.skip;
@@ -300,14 +303,21 @@ emulator('parallel list format, crash budget, and independent factual repair', (
     { overflow: true, existing: true, crashBeforeProjection: true },
     { overflow: false, existing: false, crashBeforeProjection: false },
     { overflow: true, existing: true, crashBeforeProjection: true, contradictoryAck: true },
+    { overflow: false, existing: false, crashBeforeProjection: false, lateSermonWrite: true },
+    { overflow: false, existing: false, crashBeforeProjection: false, lateSermonWrite: true, short_code: 't3cm6f5' },
   ])(
-    'repairs the actual list PATCH and its selected receipt after death ($overflow, $existing, $crashBeforeProjection, $contradictoryAck)',
-    async ({ overflow, existing, crashBeforeProjection, contradictoryAck }) => {
+    'repairs the actual list PATCH and its selected receipt after death ($overflow, $existing, $crashBeforeProjection, $contradictoryAck, $lateSermonWrite, $short_code)',
+    async ({ overflow, existing, crashBeforeProjection, contradictoryAck, lateSermonWrite, short_code }) => {
       const f = await fixture(overflow);
       const listId = f.listIds[1],
         rootId = overflow ? f.listIds[0] : listId;
       const remoteId = 'remote-' + listId;
-      await db.doc('sermons/' + f.sermonId).set({ id: f.sermonId, subsplashId: f.mediaId });
+      const sermon = db.doc('sermons/' + f.sermonId);
+      const content = { id: f.sermonId, subsplashId: f.mediaId, title: 'Fig Tree', images: [], searchPending: false };
+      await db.runTransaction(async (tx) => {
+        tx.set(sermon, lateSermonWrite ? content : { id: f.sermonId, subsplashId: f.mediaId });
+        saveSermonLink(tx, db, f.sermonId, { id: f.mediaId, short_code });
+      });
       const session = await f.acquire(1),
         operation = session.scope.operation;
       const acknowledged: SubsplashListRow = {
@@ -384,8 +394,37 @@ emulator('parallel list format, crash budget, and independent factual repair', (
         await membership.update({ logicalCount: 1, updatedAtMillis: 123 });
       }
       expect((await membership.get()).exists).toBe(!crashBeforeProjection);
+      const copy = db.doc(`lists/${listId}/listItems/${f.sermonId}`);
+      const bytes = async () => JSON.stringify((await db.getAll(sermon, copy)).map((doc) => doc.data()));
+      const published = await bytes();
+      if (lateSermonWrite) {
+        // An earlier write of the sermon is delivered after the copy was frozen, and then the publish stops.
+        const { default: sermonWriteTrigger } = await import('../../DocumentListeners/Sermons/sermonWriteTrigger');
+        await sermonWriteTrigger.run({
+          params: { sermonId: f.sermonId },
+          data: { before: { data: () => ({ ...content, title: 'Before' }) }, after: { data: () => content } },
+        } as never);
+        expect(await bytes()).toBe(published);
+        // The copy is the same with and without an app link.
+        expect((await copy.get()).data()).toEqual({
+          ...content,
+          position: 1,
+          uploadStatus: { status: 'UPLOADED', listItemId: acknowledged.id },
+          physicalPlacement: {
+            firestoreListId: listId,
+            subsplashListId: remoteId,
+            listItemId: acknowledged.id,
+            overflowDepth: 0,
+            position: 1,
+          },
+        });
+      }
       const repaired = await f.recover(await f.certify(), () => result);
       expect(repaired).toMatchObject({ state: 'completed', settledMutationSessionIds: [session.id] });
+      if (lateSermonWrite) expect(await bytes()).toBe(published);
+      expect((await db.doc('sermonLinks/' + f.sermonId).get()).data()).toEqual(
+        short_code && { subsplashId: f.mediaId, shortCode: short_code }
+      );
       expect((await membership.get()).data()).toMatchObject({
         id: listId,
         _durableMembershipJobId: f.ref.jobId,

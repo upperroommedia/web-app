@@ -520,6 +520,7 @@ describe('published list drift', () => {
       title: 'Imported Remote Sermon',
       subtitle: 'Imported Subtitle',
       summary: 'Imported from Subsplash',
+      short_code: 'm52qnfm',
       duration: 900,
       audio_url: 'https://subsplash.example/audio.mp3',
       _embedded: {
@@ -571,6 +572,9 @@ describe('published list drift', () => {
       audioSource: 'subsplash',
       subsplashAudioUrl: 'https://subsplash.example/audio.mp3',
     });
+    expect(importedSermonSnapshot.data()).not.toHaveProperty('shortCode');
+    const importedLink = await firestore.collection('sermonLinks').doc(result.importedSermonIds[0]).get();
+    expect(importedLink.data()).toEqual({ subsplashId: 'media-remote', shortCode: 'm52qnfm' });
 
     const importedProjectionSnapshot = await firestore
       .collection('lists')
