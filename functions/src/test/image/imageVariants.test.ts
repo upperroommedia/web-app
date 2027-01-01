@@ -80,6 +80,37 @@ test('a replaced original never reuses the old URL and the old variants are reti
   expect(await names()).toEqual([...expected(second), ...others].sort());
 });
 
+test.each([
+  [
+    'its file name',
+    'cover-wide.jpeg',
+    'https://firebasestorage.googleapis.com/v0/b/urm-app-images/o/X?alt=media&token=T',
+  ],
+  [
+    'a tokenised link',
+    'Imported title',
+    'https://firebasestorage.googleapis.com/v0/b/urm-app-images/o/X?alt=media&token=T',
+  ],
+  ['a plain link', 'Imported title', 'https://storage.googleapis.com/urm-app-images/X'],
+])(
+  'a replaced original is found by %s, and a late event for an older upload changes nothing',
+  async (_by, name, link) => {
+    await images.doc(imageId).set({ name, downloadLink: link.replace('X', encodeURIComponent(path)) });
+    const retire = (generation: unknown) =>
+      retireReplacedVariants({ firestore: firebaseAdmin.firestore(), bucket, path, generation: String(generation) });
+    const generation = async () => (await bucket.file(path).getMetadata())[0].generation;
+    const first = await upload(await picture('green'));
+    const older = await generation();
+    await publishImageVariants({ bucket, imageId, path, stamp: first });
+    const second = await upload(await picture('red'));
+    await publishImageVariants({ bucket, imageId, path, stamp: second });
+    await retire(older);
+    expect(await names()).toEqual([...expected(first), ...expected(second)].sort());
+    await retire(await generation());
+    expect(await names()).toEqual(expected(second));
+  }
+);
+
 test.each(['durable-image-sources/uid/request/source', 'speaker-request-images/a.png'])(
   'a private original at %s is refused before it is read',
   async (name) => {

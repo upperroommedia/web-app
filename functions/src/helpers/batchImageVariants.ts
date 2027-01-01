@@ -23,7 +23,14 @@ import {
   isSubsplashImage,
   publicImageSource,
 } from '@upperroom/shared/shared/imageVariants';
-import { MAX_IMAGE_BYTES, publishImageVariants, renderImageVariants, storeImageVariants } from '../imageVariants';
+import {
+  MAX_IMAGE_BYTES,
+  publishImageVariants,
+  readSubsplashImage,
+  reasonOf,
+  renderImageVariants,
+  storeImageVariants,
+} from '../imageVariants';
 
 const PROJECTS = ['urm-app', 'urm-app-staging'];
 const RULES_ENDPOINT = 'https://firebasestorage.googleapis.com';
@@ -61,11 +68,6 @@ export interface BatchSummary {
 const add = (counts: Record<string, number>, key: string) => {
   counts[key] = (counts[key] ?? 0) + 1;
 };
-const reasonOf = (error: unknown) =>
-  String((error as Error)?.message ?? error)
-    .replace(/https?:\/\/\S+/g, '[url]')
-    .split('\n')[0]
-    .slice(0, 160);
 
 async function eachLimit<T>(items: T[], limit: number, work: (item: T) => Promise<void>) {
   const queue = [...items];
@@ -74,24 +76,6 @@ async function eachLimit<T>(items: T[], limit: number, work: (item: T) => Promis
       for (let item = queue.shift(); item !== undefined; item = queue.shift()) await work(item);
     })
   );
-}
-
-/** Subsplash's public CDN only: no redirects, no credentials, bounded size and type. */
-export async function readSubsplashImage(link: string, get: typeof fetch = fetch): Promise<Buffer> {
-  if (!isSubsplashImage(link)) throw new Error('Not a Subsplash CDN image');
-  const response = await get(link, { redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(60_000) });
-  if (response.status !== 200 || !/^image\/(jpeg|png|webp)$/i.test(response.headers.get('content-type') ?? '')) {
-    await response.body?.cancel();
-    throw new Error(`Subsplash returned ${response.status} ${response.headers.get('content-type')}`);
-  }
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-    size += chunk.length;
-    if (size > MAX_IMAGE_BYTES) throw new Error('larger than 25 MB');
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
 }
 
 async function listObjects(bucket: Bucket, prefix: string): Promise<Map<string, FileMetadata>> {

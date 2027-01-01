@@ -28,7 +28,7 @@ import { withLegacyAdmissionLease } from './temporal/legacyAdmissionLease';
 import { enqueueSystemImage } from './temporal/images/admission';
 import { assertProviderMutationTransportAllowed } from './temporal/publishing/providerTransportPolicy';
 import { createHash } from 'node:crypto';
-import { publishImageVariants, retireReplacedVariants } from './imageVariants';
+import { retireReplacedVariants } from './imageVariants';
 // import { resize } from 'imagemagick';
 
 // const adminImageConvertor = {
@@ -105,31 +105,6 @@ const handleImageUpload = onObjectFinalized(
       logger.log(filePath);
       return logger.log('This is a folder, not the image');
     }
-    if (!object.contentType) {
-      return logger.log('File has no Content-Type, no processing is required');
-    }
-    if (!object.name) {
-      return logger.log('File has no name');
-    }
-    if (!object.contentType.startsWith('image/')) {
-      return logger.log(`File of type '${object.contentType}' is not an image, no processing is required`);
-    }
-    if (!metadata) {
-      return logger.log('No metadata found for image');
-    }
-    if (metadata.resizedImage === 'true') {
-      return logger.log('File is already a resized image, no processing is required');
-    }
-    if (metadata.type && !ImageSizes.includes(metadata.type as ImageSizeType)) {
-      return logger.log('File has no type');
-    }
-
-    const imageName = object.name.split('/').pop();
-    if (!imageName) {
-      throw new HttpsError('invalid-argument', 'Image name is not valid');
-    }
-    logger.log('ImageName', imageName);
-
     // A replaced original must not leave smaller copies of the old picture readable.
     const retireReplaced = () =>
       retireReplacedVariants({
@@ -138,6 +113,34 @@ const handleImageUpload = onObjectFinalized(
         path: filePath,
         generation: String(object.generation),
       });
+    const ignore = async (reason: string) => {
+      await retireReplaced();
+      logger.log(reason);
+    };
+    if (!object.contentType) {
+      return ignore('File has no Content-Type, no processing is required');
+    }
+    if (!object.name) {
+      return logger.log('File has no name');
+    }
+    if (!object.contentType.startsWith('image/')) {
+      return ignore(`File of type '${object.contentType}' is not an image, no processing is required`);
+    }
+    if (!metadata) {
+      return ignore('No metadata found for image');
+    }
+    if (metadata.resizedImage === 'true') {
+      return ignore('File is already a resized image, no processing is required');
+    }
+    if (metadata.type && !ImageSizes.includes(metadata.type as ImageSizeType)) {
+      return ignore('File has no type');
+    }
+
+    const imageName = object.name.split('/').pop();
+    if (!imageName) {
+      throw new HttpsError('invalid-argument', 'Image name is not valid');
+    }
+    logger.log('ImageName', imageName);
 
     if (process.env.TASK_ORCHESTRATOR_IMAGES === 'temporal') {
       await retireReplaced();
@@ -217,18 +220,6 @@ const handleImageUpload = onObjectFinalized(
             .withConverter(firestoreAdminImagesConverter)
             .doc(subsplashImageId)
             .set(image);
-          try {
-            await publishImageVariants({
-              bucket,
-              imageId: image.id,
-              path: filePath,
-              stamp: image.dateAddedMillis,
-            });
-          } catch {
-            // Retrying would upload to the provider again. The app shows the original
-            // until the image variant batch is rerun.
-            logger.log('Image variants were not stored', { imageId: subsplashImageId });
-          }
         } catch (e) {
           if (e instanceof HttpsError) throw e;
           handleError(e, {

@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import sharp from 'sharp';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { IMAGE_VARIANT_WIDTHS, imageVariantPath, imageVariantSet } from '@upperroom/shared/shared/imageVariants';
-import { readSubsplashImage, runImageVariantBatch } from '../../helpers/batchImageVariants';
+import { runImageVariantBatch } from '../../helpers/batchImageVariants';
+import { readSubsplashImage } from '../../imageVariants';
 
 const project = 'urm-app';
 const firestore = firebaseAdmin.firestore();

@@ -86,26 +86,21 @@ describe('deleting public artwork', () => {
   }
   const source = { bucket: 'image-bucket', path: 'speaker-images/a.png', generation: '42' };
 
-  // The worker removes only the copies under the image's own date, and cannot list
-  // the rest. Some covers have copies under a second date. Before allowing any of
-  // these, record every date in the intent and have the worker remove them all.
-  test.each([
-    ['an older image without a source generation', { ...source, generation: undefined }],
-    ['an older image whose source generation was filled in', source],
-  ])('is refused while copies would stay readable: %s', async (_name, value) => {
-    await expect(deletion(value, dated(100, 200)).run()).rejects.toThrow();
+  test('an image without a source generation is still refused', async () => {
+    await expect(deletion({ ...source, generation: undefined }, dated(100)).run()).rejects.toThrow('reconciled');
   });
-  test('a second date alone is enough to refuse', async () => {
-    const h = deletion(source, dated(200));
-    await expect(h.run()).rejects.toThrow('more than one date');
+  // The worker cannot list, so a date missing here would stay readable after deletion.
+  test('names every date that has public copies, once', async () => {
+    const h = deletion(source, [...dated(100, 200), { name: 'image-variants/v1/image/notes.txt' }]);
+    await expect(h.run()).resolves.toMatchObject({ operation: 'delete', variantStamps: [100, 200] });
     expect(h.getFiles).toHaveBeenCalledWith({ prefix: 'image-variants/v1/image/' });
   });
-  test.each([[dated(100)], [[]]])('is allowed when the worker can remove every copy', async (files) => {
-    await expect(deletion(source, files).run()).resolves.toMatchObject({ operation: 'delete', imageId: 'image' });
+  test('an image without copies adds nothing to the request', async () => {
+    expect(await deletion(source, []).run()).not.toHaveProperty('variantStamps');
   });
   test('a private upload has no public copies to look for', async () => {
     const h = deletion({ ...source, path: 'durable-image-sources/uid/request/source' }, dated(200));
-    await expect(h.run()).resolves.toMatchObject({ operation: 'delete' });
+    expect(await h.run()).not.toHaveProperty('variantStamps');
     expect(h.getFiles).not.toHaveBeenCalled();
   });
 });

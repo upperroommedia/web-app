@@ -34,7 +34,8 @@ an unbounded remote URL proxy and logged the entire authenticated request;
 generation through an untracked continuation. Durable `image.delete` removes only
 the sealed generation, then checks the canonical source identity transactionally
 before deleting the canonical record. Raw administrator document deletion no longer
-implicitly deletes Storage objects; use the explicit durable deletion operation.
+implicitly deletes the original; use the explicit durable deletion operation. Only the
+smaller public copies follow the record, through the `storeimagevariants` trigger.
 ImageSelector continues to upload immutable source objects through
 `ingestDurableImage` and waits for the durable image job before selecting its result.
 

@@ -221,6 +221,55 @@ test('deleting public artwork removes the original first, then its variants, and
   );
   expect(h.records.has('images/image')).toBe(false);
 });
+describe('copies the worker cannot list', () => {
+  const run = (h: ReturnType<typeof harness>) =>
+    new MockActivityEnvironment().run(h.activities.deleteImageProviders, ref);
+  const refusal = () => Object.assign(new Error('forbidden'), { code: 403 });
+  /** Google answers 403 for an object that is not there, because this identity may not list. */
+  function storage(h: ReturnType<typeof harness>, readable: string[], permitted: boolean) {
+    const removed: string[] = [];
+    (h.deps.storage as unknown as { bucket: unknown }).bucket = () => ({
+      iam: {
+        testPermissions: async (names: string[]) => [Object.fromEntries(names.map((name) => [name, permitted]))],
+      },
+      file: (name: string) => ({
+        delete: async () => {
+          if (name.includes('/200/') || readable.includes(name)) throw refusal();
+          removed.push(name);
+        },
+        getMetadata: async () => {
+          if (!readable.includes(name)) throw refusal();
+          return [{}];
+        },
+      }),
+    });
+    return removed;
+  }
+  function prepared() {
+    const h = harness();
+    h.records.set('images/image', { ...h.records.get('images/image'), dateAddedMillis: 100 });
+    h.deps.loadIntent = (async () => ({
+      payload: { ...payload, variantStamps: [100, 200, 300] },
+    })) as unknown as typeof h.deps.loadIntent;
+    return h;
+  }
+  test('every recorded date is removed, and one already gone does not block the deletion', async () => {
+    const h = prepared();
+    const removed = storage(h, [], true);
+    await run(h);
+    expect(new Set(removed.slice(1).map((name) => name.split('/')[3]))).toEqual(new Set(['100', '300']));
+    expect(h.records.has('images/image')).toBe(false);
+  });
+  test.each([
+    ['the permission is missing', [], false],
+    ['the copy is still there', ['image-variants/v1/image/200/640.webp'], true],
+  ])('a refusal is not mistaken for success when %s', async (_name, readable, permitted) => {
+    const h = prepared();
+    storage(h, readable, permitted);
+    await expect(run(h)).rejects.toMatchObject({ type: 'ImageProviderFailure' });
+    expect(h.records.has('images/image')).toBe(true);
+  });
+});
 test('partial acknowledged deletion pauses on revocation; fresh admin continuation finishes without repeating confirmed remote effects', async () => {
   const h = harness();
   jest.mocked(axios).mockImplementationOnce(async () => {

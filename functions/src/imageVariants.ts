@@ -1,13 +1,15 @@
-import type { Bucket } from '@google-cloud/storage';
+import type { Bucket, File } from '@google-cloud/storage';
 import type { Firestore } from 'firebase-admin/firestore';
 import {
   IMAGE_VARIANT_CACHE_CONTROL,
   IMAGE_VARIANT_WIDTHS,
   imageVariantFolder,
   imageVariantPath,
+  imageVariantTarget,
   isImageId,
   isImageStamp,
   isPublicImagePath,
+  isSubsplashImage,
   publicImageSource,
 } from '@upperroom/shared/shared/imageVariants';
 
@@ -23,6 +25,30 @@ export type ImageVariantResult =
 
 export const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const status = (error: unknown) => Number((error as { code?: unknown })?.code);
+/** An error's first line without links, which may carry a token. */
+export const reasonOf = (error: unknown) =>
+  String((error as Error)?.message ?? error)
+    .replace(/https?:\/\/\S+/g, '[url]')
+    .split('\n')[0]
+    .slice(0, 160);
+
+/** Subsplash's public CDN only: no redirects, no credentials, bounded size and type. */
+export async function readSubsplashImage(link: string, get: typeof fetch = fetch): Promise<Buffer> {
+  if (!isSubsplashImage(link)) throw new Error('Not a Subsplash CDN image');
+  const response = await get(link, { redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(60_000) });
+  if (response.status !== 200 || !/^image\/(jpeg|png|webp)$/i.test(response.headers.get('content-type') ?? '')) {
+    await response.body?.cancel();
+    throw new Error(`Subsplash returned ${response.status} ${response.headers.get('content-type')}`);
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+    size += chunk.length;
+    if (size > MAX_IMAGE_BYTES) throw new Error('larger than 25 MB');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
 
 export async function renderImageVariants(
   bytes: Buffer,
@@ -70,13 +96,34 @@ export async function storeImageVariants(
   if (failed) throw failed.reason;
 }
 
+/**
+ * Delete an object that may already be gone. Google can answer 403 instead of 404
+ * to an identity that may not list. Accept that only when the object cannot be read
+ * and this identity does hold the permission, so a lost permission still fails.
+ */
+export async function deleteIfPresent(
+  bucket: Bucket,
+  file: File,
+  options: { ifGenerationMatch?: string } = {}
+): Promise<void> {
+  try {
+    await file.delete({ ignoreNotFound: true, ...options });
+  } catch (error) {
+    if (status(error) !== 403) throw error;
+    const read = await file.getMetadata().then(() => 200, status);
+    if (read === 404) return;
+    if (read !== 403) throw error;
+    const needed = ['storage.objects.delete', 'storage.objects.get'];
+    const [held] = await bucket.iam.testPermissions(needed);
+    if (!needed.every((permission) => held[permission])) throw error;
+  }
+}
+
 /** The worker may delete objects but not list them, so name each one. */
 export async function deleteImageVariants(bucket: Bucket, imageId: string, stamp: number): Promise<void> {
   if (!isImageId(imageId) || !isImageStamp(stamp)) return;
   await Promise.all(
-    IMAGE_VARIANT_WIDTHS.map((width) =>
-      bucket.file(imageVariantPath(imageId, stamp, width)).delete({ ignoreNotFound: true })
-    )
+    IMAGE_VARIANT_WIDTHS.map((width) => deleteIfPresent(bucket, bucket.file(imageVariantPath(imageId, stamp, width))))
   );
 }
 
@@ -93,12 +140,21 @@ export async function retireReplacedVariants({
   generation: string;
 }): Promise<void> {
   if (!isPublicImagePath(path)) return;
-  // Records are named after their file or link to it directly.
+  // Imported records are named after their title, and most links end in a token.
   const images = firestore.collection('images');
-  const link = `https://storage.googleapis.com/${bucket.name}/${encodeURIComponent(path)}`;
+  const encoded = encodeURIComponent(path);
+  const links = [
+    `https://storage.googleapis.com/${bucket.name}/${encoded}`,
+    `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encoded}`,
+  ];
   const matches = await Promise.all([
     images.where('name', '==', path.split('/').pop()).get(),
-    images.where('downloadLink', '==', link).get(),
+    ...links.map((link) =>
+      images
+        .where('downloadLink', '>=', link)
+        .where('downloadLink', '<', link + '\uf8ff')
+        .get()
+    ),
   ]);
   const ids = new Set(
     matches
@@ -106,14 +162,31 @@ export async function retireReplacedVariants({
       .filter((image) => publicImageSource(image.get('downloadLink'))?.path === path && isImageId(image.id))
       .map((image) => image.id)
   );
-  for (const id of ids) {
-    const [files] = await bucket.getFiles({ prefix: imageVariantFolder(id) });
-    await Promise.all(
-      files
-        .filter((file) => file.metadata.metadata?.sourceGeneration !== generation)
-        .map((file) => file.delete({ ignoreNotFound: true }))
-    );
-  }
+  if (!ids.size) return;
+  const copies = (await Promise.all([...ids].map((id) => bucket.getFiles({ prefix: imageVariantFolder(id) })))).flatMap(
+    ([files]) => files
+  );
+  const replaced = copies.filter((file) => file.metadata.metadata?.sourceGeneration !== generation);
+  if (!replaced.length) return;
+  // Events can arrive late or out of order. Look after listing: if this upload is
+  // still the current one, nothing in the list can be a copy of a newer one.
+  const [current] = await bucket
+    .file(path)
+    .getMetadata()
+    .catch((error) => {
+      if (status(error) === 404) return [undefined];
+      throw error;
+    });
+  if (String(current?.generation) !== generation) return;
+  await Promise.all(replaced.map((file) => file.delete({ ignoreNotFound: true })));
+}
+
+const total = (rendered: Map<number, Buffer>) => [...rendered.values()].reduce((sum, item) => sum + item.length, 0);
+async function missingWidths(bucket: Bucket, imageId: string, stamp: number): Promise<number[]> {
+  const stored = await Promise.all(
+    IMAGE_VARIANT_WIDTHS.map(async (width) => (await bucket.file(imageVariantPath(imageId, stamp, width)).exists())[0])
+  );
+  return IMAGE_VARIANT_WIDTHS.filter((_, index) => !stored[index]);
 }
 
 /** Safe to repeat: finished variants are kept and only missing widths are made. */
@@ -142,10 +215,7 @@ export async function publishImageVariants({
   const source = await current();
   if (!source) return { result: 'missing' };
   if (!(Date.parse(String(source.timeCreated)) <= stamp)) return { result: 'replaced' };
-  const stored = await Promise.all(
-    IMAGE_VARIANT_WIDTHS.map(async (width) => (await bucket.file(imageVariantPath(imageId, stamp, width)).exists())[0])
-  );
-  const wanted = IMAGE_VARIANT_WIDTHS.filter((_, index) => !stored[index]);
+  const wanted = await missingWidths(bucket, imageId, stamp);
   if (!wanted.length) return { result: 'exists' };
   if (Number(source.size) > MAX_IMAGE_BYTES) return { result: 'unsupported', reason: 'larger than 25 MB' };
 
@@ -161,7 +231,7 @@ export async function publishImageVariants({
   try {
     rendered = await renderImageVariants(bytes, wanted, maxPixels);
   } catch (error) {
-    return { result: 'unsupported', reason: (error as Error).message };
+    return { result: 'unsupported', reason: reasonOf(error) };
   }
   let failure: unknown;
   try {
@@ -175,5 +245,82 @@ export async function publishImageVariants({
     return { result: 'replaced' };
   }
   if (failure) throw failure;
-  return { result: 'created', bytes: [...rendered.values()].reduce((total, item) => total + item.length, 0) };
+  return { result: 'created', bytes: total(rendered) };
+}
+
+type ImageRecord = Parameters<typeof imageVariantTarget>[0];
+/** Links to one picture can differ only in their token. */
+const picture = (image: ImageRecord) => publicImageSource(image?.downloadLink)?.path ?? image?.downloadLink;
+const samePicture = (one: ImageRecord, other: ImageRecord) =>
+  one?.dateAddedMillis === other?.dateAddedMillis && picture(one) === picture(other);
+
+/**
+ * Make the stored copies match an `images` record as it is now. This is the only
+ * place that makes them outside the batch, whatever created the record. `before`
+ * and `after` are the event's record; decisions use a fresh read, because events
+ * can arrive late or twice. A record's link never chooses what is fetched: only a
+ * public file in this project's own images bucket or Subsplash's CDN is ever read.
+ */
+export async function syncImageVariants({
+  firestore,
+  bucket,
+  imageId,
+  before,
+  after,
+  get = fetch,
+}: {
+  firestore: Firestore;
+  bucket: Bucket;
+  imageId: string;
+  before?: ImageRecord;
+  after?: ImageRecord;
+  get?: typeof fetch;
+}): Promise<{ result: ImageVariantResult | 'unchanged' | 'deleted'; reason?: string; bytes?: number }> {
+  if (!isImageId(imageId) || (before && after && samePicture(before, after))) return { result: 'unchanged' };
+  const read = async (): Promise<ImageRecord> => {
+    const record = await firestore.collection('images').doc(imageId).get();
+    return record.exists ? { ...record.data(), id: imageId } : undefined;
+  };
+  // A new picture under an old date would otherwise keep the old copies.
+  if (before && after && before.dateAddedMillis === after.dateAddedMillis)
+    await deleteImageVariants(bucket, imageId, Number(after.dateAddedMillis));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const image = await read();
+    if (!image) {
+      // Whoever deleted the record, no copy may stay public, whatever its date or source.
+      const [copies] = await bucket.getFiles({ prefix: imageVariantFolder(imageId) });
+      await Promise.all(copies.map((copy) => copy.delete({ ignoreNotFound: true })));
+      return { result: 'deleted' };
+    }
+    const target = imageVariantTarget(image, bucket.name);
+    if (target?.bucket !== bucket.name) return { result: 'private' };
+    const path = publicImageSource(image.downloadLink)?.path;
+    const done = path
+      ? await publishImageVariants({ bucket, imageId, path, stamp: target.stamp })
+      : await publishSubsplashVariants(bucket, imageId, target.stamp, image.downloadLink!, get);
+    const now = await read();
+    if (now && samePicture(image, now)) return done;
+    await deleteImageVariants(bucket, imageId, target.stamp);
+  }
+  return { result: 'replaced', reason: 'the record kept changing' };
+}
+
+async function publishSubsplashVariants(
+  bucket: Bucket,
+  imageId: string,
+  stamp: number,
+  link: string,
+  get: typeof fetch
+): Promise<{ result: ImageVariantResult; reason?: string; bytes?: number }> {
+  const wanted = await missingWidths(bucket, imageId, stamp);
+  if (!wanted.length) return { result: 'exists' };
+  const bytes = await readSubsplashImage(link, get);
+  let rendered: Map<number, Buffer>;
+  try {
+    rendered = await renderImageVariants(bytes, wanted);
+  } catch (error) {
+    return { result: 'unsupported', reason: reasonOf(error) };
+  }
+  await storeImageVariants(bucket, imageId, stamp, rendered, 'subsplash');
+  return { result: 'created', bytes: total(rendered) };
 }

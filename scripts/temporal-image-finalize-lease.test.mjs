@@ -39,14 +39,12 @@ function fixture({
   providerError,
   owner = 'legacy',
   projectId = 'urm-app',
-  variantError,
 } = {}) {
   const calls = [];
   const logs = [];
   let options;
   let sourceOptions;
   let canonical;
-  let variants;
   const record = (name) => calls.push(name);
   const firestore = {
     collection(name) {
@@ -208,12 +206,6 @@ function fixture({
         assert.equal(generation, event.data.generation);
         record('retire-variants');
       },
-      publishImageVariants: async (input) => {
-        variants = input;
-        record('publish-variants');
-        if (variantError) throw variantError;
-        return { result: 'created' };
-      },
     },
     './temporal/images/admission': { enqueueSystemImage: async () => record('durable-ingress') },
     './temporal/publishing/providerTransportPolicy': {
@@ -223,13 +215,12 @@ function fixture({
   };
   const exports = evaluate(compiled, modules);
   return {
-    invoke: () => exports.default(event),
+    invoke: (supplied = event) => exports.default(supplied),
     calls,
     logs,
     options: () => options,
     sourceOptions: () => sourceOptions,
     canonical: () => canonical,
-    variants: () => variants,
     request: (config) => http.default(config),
   };
 }
@@ -290,22 +281,13 @@ test('Temporal-owned deployment uses only the durable ingress path', async () =>
   assert.deepEqual(f.calls, ['storage-client', 'retire-variants', 'durable-ingress']);
 });
 
-test('an upload stores its variants under the stamp every copy of the image will carry', async () => {
-  const f = fixture();
-  await f.invoke();
-  assert.ok(f.calls.indexOf('publish-variants') > f.calls.indexOf('canonical-write'));
-  assert.equal(f.variants().path, event.data.name);
-  assert.equal(f.variants().imageId, f.canonical().id);
-  assert.equal(f.variants().stamp, f.canonical().dateAddedMillis);
-});
-
-test('a variant failure never retries an upload the provider already accepted', async () => {
-  const f = fixture({ variantError: new Error('PRIVATE_VARIANT_DETAIL') });
-  await f.invoke();
-  assert.equal(f.calls.at(-1), 'lease-completed');
-  assert.ok(!f.calls.includes('alert'));
-  assert.ok(!JSON.stringify(f.logs).includes('PRIVATE_'));
-});
+// The record is published with this upload; its own trigger makes the copies.
+for (const change of [{ metadata: undefined }, { contentType: undefined }, { contentType: 'text/plain' }])
+  test(`a replaced original is cleaned up even when the upload is skipped: ${JSON.stringify(change)}`, async () => {
+    const f = fixture({ owner: 'temporal' });
+    await f.invoke({ ...event, data: { ...event.data, metadata: event.data.metadata, ...change } });
+    assert.deepEqual(f.calls, ['storage-client', 'retire-variants']);
+  });
 
 test('actual staging profile without explicit sandbox mode refuses transport without any side effect', async () => {
   const f = fixture({ projectId: 'urm-app-staging' });
