@@ -16,6 +16,7 @@ import type { DurableJobRef } from '../../../../../packages/contracts/temporal';
 import type { createPublishingEntityActivities } from '../../../../../functions/src/temporal/publishing/entityActivities';
 import { PROVIDER_WAIT_MINUTES } from '../../../../../packages/contracts/temporal';
 import { providerWaitMs, repairWaitMs, type RefusedReads } from './repairWait';
+import { waitAfterRefusal } from './refusalWait';
 import { awaitPublishingReview, receivePublishingEvidence } from './review';
 import { withDurableLifecycle } from '../lifecycle';
 import { publishingResume, publishingCriticalRepair } from './index';
@@ -207,8 +208,11 @@ async function waitForEntityCriticalRepair(
         const waitMs = patched('publishing-repair-write-wait-v1')
           ? repairWaitMs(result.retryAfterMs, refusals)
           : 30_000;
-        waitedMs = refusals ? waitedMs + waitMs : 0;
-        await sleep(waitMs);
+        if (refusals) waitedMs += await waitAfterRefusal(waitMs, () => version() > before);
+        else {
+          waitedMs = 0;
+          await sleep(waitMs);
+        }
         continue;
       }
       await condition(() => version() > before, '5 minutes');

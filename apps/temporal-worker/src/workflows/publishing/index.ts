@@ -4,6 +4,7 @@ import { AwaitSermonAudio, DrainSermonAudio } from '../media';
 import type { MediaJobRef } from '../../../../../apps/process-audio/src/temporal/types';
 import { PROVIDER_WAIT_MINUTES } from '../../../../../packages/contracts/temporal';
 import { providerWaitMs, repairWaitMs, type RefusedReads } from './repairWait';
+import { waitAfterRefusal } from './refusalWait';
 import { awaitPublishingReview, receivePublishingEvidence } from './review';
 export { publishingEvidenceAvailable } from './review';
 import { withDurableLifecycle } from '../lifecycle';
@@ -534,8 +535,11 @@ async function executePublishingWorkflow(
                 const waitMs = patched('publishing-repair-write-wait-v1')
                   ? repairWaitMs(result.retryAfterMs, refusals)
                   : 30_000;
-                waitedMs = refusals ? waitedMs + waitMs : 0;
-                await sleep(waitMs);
+                if (refusals) waitedMs += await waitAfterRefusal(waitMs, () => resumeVersion > before);
+                else {
+                  waitedMs = 0;
+                  await sleep(waitMs);
+                }
               } else {
                 status = { state: 'needs_review', step: 'critical-repair', code: result.code };
                 await condition(() => resumeVersion > before, '5 minutes');
