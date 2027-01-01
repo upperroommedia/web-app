@@ -1,3 +1,4 @@
+import { pageWithin } from '../hooks/useUrlState';
 import { useResultsStart } from '../hooks/useResultsStart';
 import {
   DirectoryRows,
@@ -399,7 +400,7 @@ const ListTable = ({
           component="div"
           count={totalLists}
           rowsPerPage={rowsPerPage}
-          page={page}
+          page={pageWithin(page, rowsPerPage, totalLists)}
           onPageChange={(_, newPage) => {
             handlePageChange(newPage);
             returnToStart();
