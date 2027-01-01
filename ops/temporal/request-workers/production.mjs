@@ -38,6 +38,15 @@ const bindings = {
 // Every role runs activities, and activities report failures. The dispatcher has no
 // access to this secret.
 export const reporting = { TEMPORAL_SENTRY_DSN: 'FUNCTIONS_SENTRY_DSN' };
+// The largest upload by January 2027 was 240 MB. These limits fit the scratch disk, which lets the old
+// and new services run side by side during a release. Uploads are refused above the source limit.
+export const mediaLimits = {
+  TEMPORAL_MEDIA_MAX_SOURCE_BYTES: String(3 * 2 ** 30),
+  TEMPORAL_MEDIA_MAX_OUTPUT_BYTES: String(2 * 2 ** 30),
+  TEMPORAL_MEDIA_WORKSPACE_MAX_BYTES: String(7 * 2 ** 30),
+  TEMPORAL_MEDIA_DISK_HEADROOM_BYTES: String(2 ** 30),
+};
+export const scratchDisk = { name: 'scratch', emptyDir: { medium: 'DISK', sizeLimit: '10Gi' } };
 // `programs` describes an earlier release with the programs of its own commit.
 // Without it, plans use the programs of this checkout. Only an earlier release may
 // lack the reporting secret, because it was made before its workers reported failures.
@@ -94,16 +103,7 @@ export function prepare({ image, buildId, releaseId, versions, accounts, program
       TEMPORAL_DISPATCHER_ENABLED: 'false',
       TEMPORAL_MEDIA_CONCURRENCY: '1',
       TMPDIR: '/tmp',
-      ...(media
-        ? {
-            // The largest upload by January 2027 was 240 MB. These fit the 10 GiB scratch disk below, which lets
-            // the old and new services run side by side during a release. Uploads are refused above the source limit.
-            TEMPORAL_MEDIA_MAX_SOURCE_BYTES: String(3 * 2 ** 30),
-            TEMPORAL_MEDIA_MAX_OUTPUT_BYTES: String(2 * 2 ** 30),
-            TEMPORAL_MEDIA_WORKSPACE_MAX_BYTES: String(7 * 2 ** 30),
-            TEMPORAL_MEDIA_DISK_HEADROOM_BYTES: String(2 ** 30),
-          }
-        : {}),
+      ...(media ? mediaLimits : {}),
       ...(email
         ? {
             AUTH_TYPE: 'UsernamePassword',
@@ -121,7 +121,7 @@ export function prepare({ image, buildId, releaseId, versions, accounts, program
     mount('temporal-api', 'TEMPORAL_WORKER_API_KEY', '/run/temporal-cloud', 'api-key');
     if (email) mount('email-egress', 'TEMPORAL_EMAIL_EGRESS_DESCRIPTOR', '/run/email', 'egress.json');
     if (media) {
-      volumes.push({ name: 'scratch', emptyDir: { medium: 'DISK', sizeLimit: '10Gi' } });
+      volumes.push(structuredClone(scratchDisk));
       volumeMounts.push({ name: 'scratch', mountPath: '/tmp' });
     }
     // An earlier release keeps the exact plan that it was verified with.
