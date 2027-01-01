@@ -38,7 +38,7 @@ import {
   ListDestinationCapacityError,
 } from './listDestinationAuthority';
 /** A task that itself needs review will not release the list on its own, so name it. */
-async function heldByAnotherTask(db: Firestore, sessionId?: string) {
+export async function heldByAnotherTask(db: Firestore, sessionId?: string) {
   const busy = failure('PUBLISHING_LIST_RESOURCE_BUSY', sessionId);
   try {
     const owner = sessionId && (await db.collection(PROVIDER_MUTATION_SESSIONS).doc(sessionId).get());

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { followNewestKey, prepare } from '../ops/temporal/request-workers/production.mjs';
+import { followNewestKey, mediaLimits, prepare } from '../ops/temporal/request-workers/production.mjs';
 import { releasePrograms } from './temporal-request-activation.mjs';
 import { verifyRequestWorkers } from './temporal-release-request-services.mjs';
 import { boundedService, checkSecretAccess, commands, createTransport, parseArguments, plansFromRunning, requireSameAccount, routerAccountOf, validateConfig } from './temporal-worker-succession.mjs';
@@ -71,6 +71,9 @@ test('a staging plan changes only the build of the service that is running', asy
     s.labels = { purpose: 'staging-request-worker', 'urm-role': 'x' };
     s.ingress = 'INGRESS_TRAFFIC_ALL';
     s.template.containers[0].env.push({ name: 'STAGING_PROVIDER_MODE', value: 'sandbox' });
+    // Staging started with more room than it needs.
+    for (const v of s.template.volumes) if (v.name === 'scratch') v.emptyDir.sizeLimit = '100Gi';
+    for (const e of s.template.containers[0].env) if (/^TEMPORAL_MEDIA_.*_BYTES$/.test(e.name)) e.value = '21474836480';
     return s;
   };
   const image = imageOf(B).replace('urm-app', 'urm-app-staging');
@@ -84,7 +87,12 @@ test('a staging plan changes only the build of the service that is running', asy
     assert.equal(env.TEMPORAL_BUILD_ID, B);
     assert.equal(env.REQUEST_ENABLED, 'false');
     assert.equal(body.template.serviceAccount, before.serviceAccount);
-    assert.deepEqual(body.template.volumes, followNewestKey(before).volumes);
+    const volumes = followNewestKey(before).volumes;
+    if (role === 'media') {
+      volumes.find((v) => v.name === 'scratch').emptyDir.sizeLimit = '10Gi';
+      for (const [limit, value] of Object.entries(mediaLimits)) assert.equal(env[limit], value);
+    }
+    assert.deepEqual(body.template.volumes, volumes);
     assert.deepEqual(body.template.containers[0].resources, before.containers[0].resources);
     assert.equal(body.template.containers[0].env.length, before.containers[0].env.length);
   }

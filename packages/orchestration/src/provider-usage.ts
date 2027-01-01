@@ -935,6 +935,16 @@ function desiredOwnCanonicalEdge(
       scope.chainIds.has(parts[1]) &&
       (parts.length === 2 || (parts.length === 4 && parts[2] === 'listItems'))
     );
+  // List rows copy the sermon, its SoundCloud track included. They drop the track when the sermon
+  // does, and the deletion settles only after every copy is gone. That update finds rows by their id.
+  if (input.resourceType === 'track' && scope.entityType === 'sermon')
+    return (
+      parts.length === 4 &&
+      parts[0] === 'lists' &&
+      parts[2] === 'listItems' &&
+      parts[3] === scope.entityId &&
+      objectRecord(data).id === scope.entityId
+    );
   if (input.resourceType === 'series' && scope.kind === 'series.delete')
     return parts.length === 4 && parts[0] === 'series' && parts[1] === scope.entityId && parts[2] === 'seriesItems';
   if (input.resourceType === 'media' && scope.kind === 'sermon.delete')

@@ -225,6 +225,13 @@ describe('publishing activity boundary', () => {
     expect(JSON.stringify(result)).not.toContain('secret');
     expect(deps.ensureSubsplashMedia).toHaveBeenCalledTimes(1);
   });
+  it('retries while a list row still names a track that another task is removing', async () => {
+    const deps = dependencies();
+    (deps.mutateLists as jest.Mock).mockRejectedValue(new Error('PROVIDER_RESOURCE_CLEANUP_RESERVED'));
+    expect(
+      await createPublishingActivities(deps).applyPublishingLists({ projectId: 'test', jobId: 'job-1' })
+    ).toMatchObject({ state: 'failed', code: 'PUBLISHING_TRANSIENT' });
+  });
   it('keeps a permanently aborted graph change blocked for a fresh intent instead of replaying it', async () => {
     const deps = dependencies();
     (deps.mutateLists as jest.Mock).mockRejectedValue(
