@@ -13,7 +13,7 @@
     "build:staging": "tsc --noEmit && vite build --mode staging",
     "start": "node serve.mjs",
     "test:ci": "pnpm run test:frontend:unit",
-    "test:frontend:unit": "pnpm exec jest utils --config jest.config.js",
+    "test:frontend:unit": "pnpm exec jest '\\.test\\.tsx?$' --config jest.config.js",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
     "test:continuity": "firebase emulators:exec --project demo-temporal-ci --only auth,firestore,database,storage --config ../../firebase.test.json \"playwright test --config playwright.continuity.config.ts $CONTINUITY_ARGS\"",
