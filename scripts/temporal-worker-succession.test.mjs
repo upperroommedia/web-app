@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { prepare } from '../ops/temporal/request-workers/production.mjs';
 import { releasePrograms } from './temporal-request-activation.mjs';
 import { verifyRequestWorkers } from './temporal-release-request-services.mjs';
-import { boundedService, checkSecretAccess, commands, createTransport, parseArguments, plansFromRunning, validateConfig } from './temporal-worker-succession.mjs';
+import { boundedService, checkSecretAccess, commands, createTransport, parseArguments, plansFromRunning, requireSameAccount, routerAccountOf, validateConfig } from './temporal-worker-succession.mjs';
 import { A, B, createWorld, imageOf, plansFor, releaseId } from './tests/temporal-succession-fixture.mjs';
 
 const operation = '11111111-1111-4111-8111-111111111111';
@@ -137,6 +137,15 @@ test('secrets that the new workers cannot read are found before anything starts,
   await refused({ state: 404 }, 'Version 1 of FUNCTIONS_SENTRY_DSN is MISSING');
   // Only reads, and never of a value.
   for (const [url, method] of calls) assert(method === undefined && !url.includes(':access'));
+});
+test('both sign-ins must be one account, and production knows the account of its router', () => {
+  requireSameAccount({ adcAndGcloudAccountMatch: true });
+  for (const operator of [{ adcAndGcloudAccountMatch: false }, {}, undefined]) assert.throws(() => requireSameAccount(operator), /with the same account/);
+  const accounts = { router: { email: 'router@urm-app' } };
+  const router = (serviceAccount) => ({ template: { serviceAccount } });
+  assert.equal(routerAccountOf({ projectId: 'urm-app', router: router('router@urm-app'), accounts }), 'router@urm-app');
+  assert.throws(() => routerAccountOf({ projectId: 'urm-app', router: router('other@urm-app'), accounts }), /another account/);
+  assert.equal(routerAccountOf({ projectId: 'urm-app-staging', router: router('tr@urm-app-staging'), accounts }), 'tr@urm-app-staging');
 });
 test('a service must refuse strangers and pass its own check', async () => {
   const calls = [];

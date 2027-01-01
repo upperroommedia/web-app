@@ -419,6 +419,73 @@ test('traffic pinned after begin stops each step before it moves anything, and t
     await deployed(world);
   }
 });
+test('a new retirement stops before it writes anything while traffic is pinned', async () => {
+  for (const id of Object.values(anchorIds)) {
+    const world = await createWorld();
+    await drained(world);
+    world.setTraffic(id, serving(world, id));
+    const writes = world.writes.length;
+    await assert.rejects(retire(world, A), pinnedError(id));
+    assert.equal(world.writes.length, writes);
+    assert.equal((await world.fleet()).operation, undefined);
+    world.setTraffic(id);
+    await retire(world, A);
+    assert.equal(world.has(A), 0);
+  }
+});
+/** Runs `command` until its router change is about to be sent, and returns that change so
+ * that it can arrive later. Cloud Run still refuses it once the service has changed. */
+async function lostRouterChange(world, command) {
+  const id = anchorIds.router;
+  Object.assign(world, { count: 0, crashAt: undefined, crashAfter: false });
+  let lost;
+  world.beforeSend = (method) => {
+    if (method !== 'PATCH' || lost) return;
+    lost = true;
+    throw new Error('CRASH');
+  };
+  await assert.rejects(command(), /CRASH/);
+  world.beforeSend = undefined;
+  world.time += 6 * 60_000;
+  const { etag } = world.services.get(id);
+  const operation = (await world.fleet()).operation.id;
+  const { template } = world.db.docs.get([...world.db.docs.keys()].find((k) => k.includes(operation) && k.endsWith('revision-' + id + '-route')));
+  return () => {
+    const s = world.services.get(id);
+    if (s.etag !== etag) return false;
+    const name = [id, 'route', operation.slice(0, 8)].join('-'),
+      full = s.name + '/revisions/' + name,
+      generation = String(Number(s.generation) + 1);
+    world.revisions.set(full, { ...structuredClone(template), name: full, uid: randomUUID() });
+    world.services.set(id, { ...s, template: structuredClone(template), etag: 'late', latestCreatedRevision: full, latestReadyRevision: full, trafficStatuses: [{ ...s.trafficStatuses[0], revision: name }], generation, observedGeneration: generation });
+    return true;
+  };
+}
+test('a router change of a dead process that arrives while it is being taken back does not block that', async () => {
+  const cases = [
+    { start: (w) => deploy(w, { stop: 'switchOver' }), command: (w) => w.controller().switchOver(), left: B },
+    { start: drained, command: (w) => retire(w, A, op2), left: undefined },
+  ];
+  for (const { start, command, left } of cases) {
+    const world = await createWorld();
+    await start(world);
+    world.time += 6 * 60_000;
+    const arrive = await lostRouterChange(world, () => command(world));
+    let arrived = false;
+    world.beforeSend = (method) => {
+      if (method === 'PATCH' && !arrived) arrived = arrive();
+    };
+    // The first answer is that the service changed. Repeating the command goes on.
+    await assert.rejects(world.controller().abandon(), code('SERVICE_DRIFT'));
+    assert(arrived);
+    world.time += 6 * 60_000;
+    await world.controller().abandon();
+    assert.equal((await world.fleet()).operation, undefined);
+    if (left) assert.equal(world.has(left), 0);
+    else assert.equal(world.has(A), 6);
+    await world.controller().verifyFleet();
+  }
+});
 test('traffic pinned while routes move leaves three ways out once it is back', async () => {
   // The dispatcher is the last to move forward. Pin it after the first check, as a person might.
   const stuck = async () => {

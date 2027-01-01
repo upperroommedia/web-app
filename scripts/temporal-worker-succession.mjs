@@ -112,6 +112,16 @@ export function plansFromRunning({ api, projectId, releaseId, secretVersions = {
       })
     );
 }
+/** Firestore is written with one sign-in and Cloud Run with the other. */
+export function requireSameAccount(operator) {
+  assert(operator?.adcAndGcloudAccountMatch === true, 'Sign in to gcloud and its application default credentials with the same account');
+}
+/** This account may wake every worker, so production names the one that must run the router. */
+export function routerAccountOf({ projectId, router, accounts }) {
+  const account = router.template.serviceAccount;
+  if (projectId === 'urm-app') assert.equal(account, accounts.router.email, 'The router runs as another account');
+  return account;
+}
 /** Cloud Run starts no instance of a service whose account cannot read one of its
  * secrets. Find that before anything is recorded. This reads access, never a value,
  * and grants nothing: the operator decides on the commands it prints. */
@@ -208,8 +218,7 @@ async function main() {
   try {
     resources = firebaseAdmin(projectId, databases[projectId]);
     assert.equal(resources.credential, adc.credential);
-    const operator = await verifyReleaseOperator({ runtimeRoot: root }, resources.credential);
-    assert(operator.adcAndGcloudAccountMatch === true, 'Sign in to gcloud and its application default credentials with the same account');
+    requireSameAccount(await verifyReleaseOperator({ runtimeRoot: root }, resources.credential));
     const api = createReleaseApi({ getAccessToken: async () => (await resources.credential.getAccessToken()).access_token });
     const apiKey = gcloud('secrets', 'versions', 'access', 'latest', '--secret=TEMPORAL_OPERATOR_API_KEY', '--project=' + projectId);
     const namespace = projectId + '.qwejt';
@@ -223,8 +232,7 @@ async function main() {
     });
     const accounts = JSON.parse(readFileSync(resolve(root, 'ops/temporal/request-workers/production-identities.json'), 'utf8'));
     const router = await api(area(projectId) + 'urm-http-router-' + config.anchors.router.slice(0, 12));
-    const routerAccount = router.template.serviceAccount;
-    if (projectId === 'urm-app') assert.equal(routerAccount, accounts.router.email);
+    const routerAccount = routerAccountOf({ projectId, router, accounts });
     const plansFor =
       projectId === 'urm-app'
         ? async ({ buildId, image }) => productionPlans({ buildId, image, releaseId, versions: config.secretVersions, accounts }).workers
