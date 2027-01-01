@@ -149,6 +149,23 @@ test('account directory fits narrow screens and loads other sections only on dem
   expect(providerChecks).toBe(1);
 });
 
+test('the account directory keeps its page and order after a refresh, but never a searched name', async ({
+  authenticatedMedia: { page },
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/admin/users');
+  const main = page.getByTestId('main-content-scroll');
+  await expect(main.getByText(address, { exact: true })).toBeVisible();
+  await main.getByRole('button', { name: 'Sort descending' }).click();
+  await main.getByRole('button', { name: 'Go to next page' }).click();
+  await expect(page).toHaveURL(/\/admin\/users\?sort=email\.desc&page=2$/);
+  await page.reload();
+  await expect(main.getByText(address, { exact: true })).toBeVisible();
+  await expect(main.getByText(/^26–/)).toBeVisible();
+  await main.getByRole('searchbox', { name: 'Search users' }).fill('Alexandra');
+  await expect(page).toHaveURL(/\/admin\/users\?sort=email\.desc$/);
+});
+
 test('speaker, topic and list directories keep artwork, sorting and actions usable on phones', async ({
   authenticatedMedia: { page },
 }) => {
