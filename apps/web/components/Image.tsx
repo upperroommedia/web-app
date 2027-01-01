@@ -1,4 +1,4 @@
-import { useState, type ImgHTMLAttributes, type CSSProperties } from 'react';
+import { useRef, useState, type ImgHTMLAttributes, type CSSProperties } from 'react';
 import { imageVariantSet } from '../../../packages/shared/shared/imageVariants';
 import { getFirebaseImagesBucket } from '../shared/firebaseProjectConfig';
 import type { ImageType } from '../types/Image';
@@ -31,7 +31,8 @@ export default function Image({
 }: Props) {
   // A caller that already chose another copy, such as a preview, gets exactly that.
   const record = image?.downloadLink === src ? image : undefined;
-  const cover = useCardCover(record && src, cardPreviewId(record));
+  const element = useRef<HTMLImageElement>(null);
+  const cover = useCardCover(record && src, cardPreviewId(record), element);
   const [failed, setFailed] = useState<string>();
   const variants =
     record && cover === src && process.env.NODE_ENV === 'production'
@@ -42,10 +43,12 @@ export default function Image({
   // Safari requests a new file after each attribute change. Point srcset straight
   // at the original, because removing it would ask for the missing copy again.
   const srcSet = variant?.srcSet ?? (variants && failed === variants.key ? copy : undefined);
-  if (record && !cover) return null;
+  // Without a source this paints nothing, but it marks the place and becomes the cover.
+  const waiting = Boolean(record && !cover);
   return (
     <img
-      alt={alt}
+      ref={element}
+      alt={waiting ? '' : alt}
       width={width}
       height={height}
       decoding="async"
@@ -57,9 +60,9 @@ export default function Image({
         ...style,
       }}
       {...rest}
-      sizes={srcSet && (sizes ?? (width ? parseInt(String(width), 10) + 'px' : '100vw'))}
-      srcSet={srcSet}
-      src={variant?.src ?? copy}
+      sizes={waiting ? undefined : srcSet && (sizes ?? (width ? parseInt(String(width), 10) + 'px' : '100vw'))}
+      srcSet={waiting ? undefined : srcSet}
+      src={waiting ? undefined : variant?.src ?? copy}
       onError={(event) => {
         // The same element moves on to the original, so nothing flashes or remounts.
         if (variant) {

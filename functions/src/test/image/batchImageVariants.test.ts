@@ -5,7 +5,7 @@ import sharp from 'sharp';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { IMAGE_VARIANT_WIDTHS, imageVariantPath, imageVariantSet } from '@upperroom/shared/shared/imageVariants';
 import { runImageVariantBatch } from '../../helpers/batchImageVariants';
-import { readSubsplashImage } from '../../imageVariants';
+import { readSubsplashImage, storeImageVariants } from '../../imageVariants';
 
 const project = 'urm-app';
 const firestore = firebaseAdmin.firestore();
@@ -193,6 +193,29 @@ test('a rerun writes nothing, then fills only what is missing or new', async () 
   const second = await generations();
   for (const [name, generation] of first)
     if (name !== imageVariantPath('green', stamp, 640)) expect(second.get(name)).toBe(generation);
+});
+
+test('a copy of another picture is replaced, and copies from before their source was recorded are kept', async () => {
+  const red = await picture('red', 40, 40);
+  const copies = new Map(IMAGE_VARIANT_WIDTHS.map((width) => [width, red]));
+  const generation = async (path: string) => String((await bucket.file(path).getMetadata())[0].generation);
+  const existing = async (id: string) =>
+    (await bucket.getFiles({ prefix: `image-variants/v1/${id}/` }))[0].map((file) => file.metadata.generation);
+  await storeImageVariants(bucket, 'green', stamp, copies, await generation('speaker-images/green.png'));
+  await storeImageVariants(bucket, 'blue', stamp, copies, await generation('speaker-images/green.png'));
+  const kept = await existing('green');
+  expect((await run()).status).toMatchObject({
+    'complete (canonical, storage)': 1,
+    'convertible (canonical, storage)': 3,
+  });
+  expect((await run(project)).status).toMatchObject({
+    'complete (canonical, storage)': 1,
+    'created (canonical, storage)': 3,
+  });
+  expect(await existing('green')).toEqual(kept);
+  const [bytes] = await bucket.file(imageVariantPath('blue', stamp, 160)).download();
+  const [, , blue] = await sharp(bytes).raw().toBuffer();
+  expect(blue).toBeGreaterThan(200);
 });
 
 test('newer content under the same image ID gets a new URL and never the old one', async () => {

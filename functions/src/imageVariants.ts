@@ -1,4 +1,5 @@
-import type { Bucket, File } from '@google-cloud/storage';
+import { createHash } from 'node:crypto';
+import type { Bucket, File, FileMetadata } from '@google-cloud/storage';
 import type { Firestore } from 'firebase-admin/firestore';
 import {
   IMAGE_VARIANT_CACHE_CONTROL,
@@ -57,16 +58,39 @@ export async function renderImageVariants(
 ): Promise<Map<number, Buffer>> {
   // Loaded on demand so functions that never resize do not pay for the codec at startup.
   const { default: sharp } = await import('sharp');
-  const rendered = await Promise.all(
-    widths.map((width) =>
-      sharp(bytes, { limitInputPixels: maxPixels, failOn: 'error' })
+  const rendered = new Map<number, Buffer>();
+  // One at a time: a large interlaced image is decoded whole for each width, and
+  // four of those at once do not fit in the function's memory.
+  for (const width of widths)
+    rendered.set(
+      width,
+      await sharp(bytes, { limitInputPixels: maxPixels, failOn: 'error' })
         .rotate()
         .resize({ width, withoutEnlargement: true })
         .webp({ quality: 78 })
         .toBuffer()
-    )
-  );
-  return new Map(widths.map((width, index) => [width, rendered[index]]));
+    );
+  return rendered;
+}
+
+/** What a copy was made from: a file's path, or a Subsplash link, and its generation. */
+export interface VariantSource {
+  from: string;
+  generation: string;
+}
+const SUBSPLASH = 'subsplash';
+const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+/**
+ * Whether a stored copy shows this source's present picture. Copies made before
+ * `source` was recorded carry only the generation. That is enough for a file in
+ * Storage, where each upload has its own. For Subsplash, accept such a copy only
+ * if the record has not been written since the copy was made.
+ */
+export function isCopyOf(stored: FileMetadata | undefined, source: VariantSource, recordWritten: number): boolean {
+  const made = stored?.metadata;
+  if (!stored || !made || made.sourceGeneration !== source.generation) return false;
+  if (made.source) return made.source === digest(source.from);
+  return source.generation !== SUBSPLASH || Date.parse(String(stored.timeCreated)) > recordWritten;
 }
 
 /** Never overwrites: a published URL is cached as immutable. */
@@ -75,8 +99,10 @@ export async function storeImageVariants(
   imageId: string,
   stamp: number,
   rendered: Map<number, Buffer>,
-  sourceGeneration: string
+  sourceGeneration: string,
+  from?: string
 ): Promise<void> {
+  const made = { sourceGeneration, ...(from && { source: digest(from) }) };
   // Wait for every save, even after a failure, so none lands after the caller's final check.
   const saves = await Promise.allSettled(
     [...rendered].map(async ([width, bytes]) => {
@@ -85,7 +111,7 @@ export async function storeImageVariants(
           resumable: false,
           contentType: 'image/webp',
           preconditionOpts: { ifGenerationMatch: 0 },
-          metadata: { cacheControl: IMAGE_VARIANT_CACHE_CONTROL, metadata: { sourceGeneration } },
+          metadata: { cacheControl: IMAGE_VARIANT_CACHE_CONTROL, metadata: made },
         });
       } catch (error) {
         if (status(error) !== 412) throw error;
@@ -143,8 +169,10 @@ export async function retireReplacedVariants({
   // Imported records are named after their title, and most links end in a token.
   const images = firestore.collection('images');
   const encoded = encodeURIComponent(path);
+  // The plain form is found with its slashes encoded or not, and however much else is.
+  const plain = [encoded, path.split('/').map(encodeURIComponent).join('/'), encodeURI(path), path];
   const links = [
-    `https://storage.googleapis.com/${bucket.name}/${encoded}`,
+    ...[...new Set(plain)].map((name) => `https://storage.googleapis.com/${bucket.name}/${name}`),
     `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encoded}`,
   ];
   const matches = await Promise.all([
@@ -182,14 +210,40 @@ export async function retireReplacedVariants({
 }
 
 const total = (rendered: Map<number, Buffer>) => [...rendered.values()].reduce((sum, item) => sum + item.length, 0);
-async function missingWidths(bucket: Bucket, imageId: string, stamp: number): Promise<number[]> {
-  const stored = await Promise.all(
-    IMAGE_VARIANT_WIDTHS.map(async (width) => (await bucket.file(imageVariantPath(imageId, stamp, width)).exists())[0])
+/** The widths still to make. Removes any copy of another picture, so its place is free. */
+async function wantedWidths(
+  bucket: Bucket,
+  imageId: string,
+  stamp: number,
+  keep: (stored: FileMetadata) => boolean
+): Promise<number[]> {
+  const wanted = await Promise.all(
+    IMAGE_VARIANT_WIDTHS.map(async (width) => {
+      const file = bucket.file(imageVariantPath(imageId, stamp, width));
+      const stored = await metadataOf(file);
+      if (stored && keep(stored)) return false;
+      if (stored)
+        await file
+          .delete({ ignoreNotFound: true, ifGenerationMatch: stored.generation })
+          // Another run has just replaced it. The caller looks again after storing.
+          .catch((error) => {
+            if (status(error) !== 412) throw error;
+          });
+      return true;
+    })
   );
-  return IMAGE_VARIANT_WIDTHS.filter((_, index) => !stored[index]);
+  return IMAGE_VARIANT_WIDTHS.filter((_, index) => wanted[index]);
+}
+async function metadataOf(file: File): Promise<FileMetadata | undefined> {
+  try {
+    return (await file.getMetadata())[0];
+  } catch (error) {
+    if (status(error) === 404) return undefined;
+    throw error;
+  }
 }
 
-/** Safe to repeat: finished variants are kept and only missing widths are made. */
+/** Safe to repeat: copies of this very picture are kept and only the others are made. */
 export async function publishImageVariants({
   bucket,
   imageId,
@@ -204,25 +258,21 @@ export async function publishImageVariants({
   maxPixels?: number;
 }): Promise<{ result: ImageVariantResult; reason?: string; bytes?: number }> {
   if (!isPublicImagePath(path) || !isImageId(imageId) || !isImageStamp(stamp)) return { result: 'private' };
-  const current = async () => {
-    try {
-      return (await bucket.file(path).getMetadata())[0];
-    } catch (error) {
-      if (status(error) === 404) return undefined;
-      throw error;
-    }
-  };
-  const source = await current();
-  if (!source) return { result: 'missing' };
-  if (!(Date.parse(String(source.timeCreated)) <= stamp)) return { result: 'replaced' };
-  const wanted = await missingWidths(bucket, imageId, stamp);
+  const original = await metadataOf(bucket.file(path));
+  const replaced = original && !(Date.parse(String(original.timeCreated)) <= stamp);
+  if (!original || replaced) {
+    // Nothing can be made, but a copy of some other picture must not stay.
+    await wantedWidths(bucket, imageId, stamp, ({ metadata }) => metadata?.source === digest(path));
+    return { result: replaced ? 'replaced' : 'missing' };
+  }
+  const source = { from: path, generation: String(original.generation) };
+  const wanted = await wantedWidths(bucket, imageId, stamp, (stored) => isCopyOf(stored, source, 0));
   if (!wanted.length) return { result: 'exists' };
-  if (Number(source.size) > MAX_IMAGE_BYTES) return { result: 'unsupported', reason: 'larger than 25 MB' };
+  if (Number(original.size) > MAX_IMAGE_BYTES) return { result: 'unsupported', reason: 'larger than 25 MB' };
 
-  const generation = String(source.generation);
   let bytes: Buffer;
   try {
-    [bytes] = await bucket.file(path, { generation }).download();
+    [bytes] = await bucket.file(path, { generation: source.generation }).download();
   } catch (error) {
     if (status(error) === 404) return { result: 'replaced' };
     throw error;
@@ -235,12 +285,12 @@ export async function publishImageVariants({
   }
   let failure: unknown;
   try {
-    await storeImageVariants(bucket, imageId, stamp, rendered, generation);
+    await storeImageVariants(bucket, imageId, stamp, rendered, source.generation, path);
   } catch (error) {
     failure = error;
   }
   // The original may have been deleted or replaced while these were being written.
-  if (String((await current())?.generation) !== generation) {
+  if (String((await metadataOf(bucket.file(path)))?.generation) !== source.generation) {
     await deleteImageVariants(bucket, imageId, stamp);
     return { result: 'replaced' };
   }
@@ -255,11 +305,14 @@ const samePicture = (one: ImageRecord, other: ImageRecord) =>
   one?.dateAddedMillis === other?.dateAddedMillis && picture(one) === picture(other);
 
 /**
- * Make the stored copies match an `images` record as it is now. This is the only
- * place that makes them outside the batch, whatever created the record. `before`
- * and `after` are the event's record; decisions use a fresh read, because events
- * can arrive late or twice. A record's link never chooses what is fetched: only a
- * public file in this project's own images bucket or Subsplash's CDN is ever read.
+ * Make the stored copies match an `images` record as it is now. The trigger and the
+ * batch both use this, so nothing else makes copies. `before` and `after` are the
+ * event's record; decisions use a fresh read, because events can arrive late or
+ * twice. A record's link never chooses what is fetched: only a public file in this
+ * project's own images bucket or Subsplash's CDN is ever read.
+ *
+ * Runs for one image can overlap. Each ends by reading the record again and finding
+ * only copies of its present picture, so whichever finishes last leaves them right.
  */
 export async function syncImageVariants({
   firestore,
@@ -267,6 +320,8 @@ export async function syncImageVariants({
   imageId,
   before,
   after,
+  stamp,
+  maxPixels,
   get = fetch,
 }: {
   firestore: Firestore;
@@ -274,53 +329,85 @@ export async function syncImageVariants({
   imageId: string;
   before?: ImageRecord;
   after?: ImageRecord;
+  /** Only for the batch: the date on a copy of the record embedded elsewhere. */
+  stamp?: number;
+  maxPixels?: number;
   get?: typeof fetch;
 }): Promise<{ result: ImageVariantResult | 'unchanged' | 'deleted'; reason?: string; bytes?: number }> {
   if (!isImageId(imageId) || (before && after && samePicture(before, after))) return { result: 'unchanged' };
-  const read = async (): Promise<ImageRecord> => {
+  const read = async () => {
     const record = await firestore.collection('images').doc(imageId).get();
-    return record.exists ? { ...record.data(), id: imageId } : undefined;
+    if (!record.exists) return undefined;
+    const image: NonNullable<ImageRecord> = { ...record.data(), id: imageId };
+    if (stamp) image.dateAddedMillis = stamp;
+    return { image, written: record.updateTime!.toMillis() };
   };
-  // A new picture under an old date would otherwise keep the old copies.
-  if (before && after && before.dateAddedMillis === after.dateAddedMillis)
-    await deleteImageVariants(bucket, imageId, Number(after.dateAddedMillis));
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const image = await read();
+  let made: Awaited<ReturnType<typeof syncImageVariants>> | undefined;
+  let current = await read();
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const image = current?.image;
+    const target = imageVariantTarget(image, bucket.name);
+    let done: Awaited<ReturnType<typeof syncImageVariants>>;
     if (!image) {
       // Whoever deleted the record, no copy may stay public, whatever its date or source.
       const [copies] = await bucket.getFiles({ prefix: imageVariantFolder(imageId) });
       await Promise.all(copies.map((copy) => copy.delete({ ignoreNotFound: true })));
-      return { result: 'deleted' };
+      done = { result: 'deleted' };
+    } else if (target?.bucket !== bucket.name) {
+      // The copies of a picture that gave way to a private one under the same date.
+      if (before && before.dateAddedMillis === image.dateAddedMillis)
+        await deleteImageVariants(bucket, imageId, Number(before.dateAddedMillis));
+      done = { result: 'private' };
+    } else {
+      const path = publicImageSource(image.downloadLink)?.path;
+      const copies = { bucket, imageId, stamp: target.stamp, maxPixels };
+      done = path
+        ? await publishImageVariants({ ...copies, path })
+        : await publishSubsplashVariants({ ...copies, link: image.downloadLink!, written: current!.written, get });
     }
-    const target = imageVariantTarget(image, bucket.name);
-    if (target?.bucket !== bucket.name) return { result: 'private' };
-    const path = publicImageSource(image.downloadLink)?.path;
-    const done = path
-      ? await publishImageVariants({ bucket, imageId, path, stamp: target.stamp })
-      : await publishSubsplashVariants(bucket, imageId, target.stamp, image.downloadLink!, get);
     const now = await read();
-    if (now && samePicture(image, now)) return done;
-    await deleteImageVariants(bucket, imageId, target.stamp);
+    if (image ? now && samePicture(image, now.image) : !now) {
+      if (done.result === 'exists' && made) return made;
+      if (done.result !== 'created') return done;
+      // Look once more: another run may have stored a copy of an older picture first.
+      made = { ...done, bytes: (done.bytes ?? 0) + (made?.bytes ?? 0) };
+    } else {
+      made = undefined;
+      if (image && target && now?.image.dateAddedMillis !== image.dateAddedMillis)
+        await deleteImageVariants(bucket, imageId, target.stamp);
+    }
+    current = now;
   }
-  return { result: 'replaced', reason: 'the record kept changing' };
+  throw new Error('The record or its copies kept changing');
 }
 
-async function publishSubsplashVariants(
-  bucket: Bucket,
-  imageId: string,
-  stamp: number,
-  link: string,
-  get: typeof fetch
-): Promise<{ result: ImageVariantResult; reason?: string; bytes?: number }> {
-  const wanted = await missingWidths(bucket, imageId, stamp);
+async function publishSubsplashVariants({
+  bucket,
+  imageId,
+  stamp,
+  link,
+  written,
+  maxPixels,
+  get,
+}: {
+  bucket: Bucket;
+  imageId: string;
+  stamp: number;
+  link: string;
+  written: number;
+  maxPixels?: number;
+  get: typeof fetch;
+}): Promise<{ result: ImageVariantResult; reason?: string; bytes?: number }> {
+  const source = { from: link, generation: SUBSPLASH };
+  const wanted = await wantedWidths(bucket, imageId, stamp, (stored) => isCopyOf(stored, source, written));
   if (!wanted.length) return { result: 'exists' };
   const bytes = await readSubsplashImage(link, get);
   let rendered: Map<number, Buffer>;
   try {
-    rendered = await renderImageVariants(bytes, wanted);
+    rendered = await renderImageVariants(bytes, wanted, maxPixels);
   } catch (error) {
     return { result: 'unsupported', reason: reasonOf(error) };
   }
-  await storeImageVariants(bucket, imageId, stamp, rendered, 'subsplash');
+  await storeImageVariants(bucket, imageId, stamp, rendered, SUBSPLASH, link);
   return { result: 'created', bytes: total(rendered) };
 }

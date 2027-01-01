@@ -18,5 +18,5 @@ test('a cover with a stored private preview still waits, so the full original ne
     renderToStaticMarkup(
       <SermonCover size={70} src={privateLink} image={{ id, downloadLink: privateLink } as ImageType} />
     )
-  ).toBe('');
+  ).not.toContain('src=');
 });

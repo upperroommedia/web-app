@@ -92,6 +92,7 @@ test.each([
     'https://firebasestorage.googleapis.com/v0/b/urm-app-images/o/X?alt=media&token=T',
   ],
   ['a plain link', 'Imported title', 'https://storage.googleapis.com/urm-app-images/X'],
+  ['a plain link with its slash as it is', 'Imported title', 'https://storage.googleapis.com/urm-app-images/' + path],
 ])(
   'a replaced original is found by %s, and a late event for an older upload changes nothing',
   async (_by, name, link) => {

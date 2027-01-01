@@ -33,7 +33,8 @@ an image-resizing function.
   bucket.
 - **Uploads made in the app** are private (`durable-image-sources/`) and stay
   private after approval and publishing. They get no public copy. Signed-in
-  users see one small preview stored at `images/{id}/previews/card`.
+  users see one small preview stored at `images/{id}/previews/card`. The page
+  reads it when the cover is within about one screen of view.
 - **If a copy is missing**, the browser shows the original file and doesn't ask
   for the copy again for two minutes.
 
@@ -51,8 +52,10 @@ new `dateAddedMillis`**. Deleting an image deletes its copies under every date.
 copies, but you must delete the original yourself.
 
 Fill in any copies the function missed with the batch. It is a dry run unless `--apply` repeats
-the project ID. It only adds files under `image-variants/v1/`, and it can be
-stopped and rerun safely. Run `pnpm run build:packages` first.
+the project ID. It changes only files under `image-variants/v1/`, and it can be
+stopped and rerun safely. Each copy records which picture it was made from. The
+batch keeps copies of the image's present picture and replaces any others. Copies
+made before that was recorded are kept if they name the original's current upload. Run `pnpm run build:packages` first.
 
 ```sh
 pnpm run batch:image-variants --project urm-app --out /tmp/image-variants

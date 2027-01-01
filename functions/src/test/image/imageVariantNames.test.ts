@@ -55,6 +55,7 @@ test('a list cover still linked to Subsplash uses the stored copy of the same im
     link.replace('.com', '.com.evil.test'),
     link.replace('cdn.', 'user@cdn.'),
     link.replace('.com', '.com:8443'),
+    'blob:' + link,
   ])
     expect(isSubsplashImage(other)).toBe(false);
 });

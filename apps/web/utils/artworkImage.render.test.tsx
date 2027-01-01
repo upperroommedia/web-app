@@ -67,7 +67,9 @@ test('a list cover linked to Subsplash uses our stored copy', () => {
 });
 
 test('a private upload never asks for a variant, and waits for its signed-in preview', () => {
-  expect(html(<Image src={privateImage.downloadLink} image={privateImage} alt="" />)).toBe('');
+  expect(html(<Image src={privateImage.downloadLink} image={privateImage} sizes="70px" alt="Cover" />)).toBe(
+    '<img alt="" decoding="async" loading="lazy"/>'
+  );
 });
 
 test('a variant known to be missing is not requested again: the original is used at once, never a function', () => {

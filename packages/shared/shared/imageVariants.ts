@@ -62,7 +62,8 @@ export function publicImageSource(link?: string): { bucket: string; path: string
 export function isSubsplashImage(link?: string): boolean {
   try {
     const url = new URL(link ?? '');
-    return url.origin === 'https://cdn.subsplash.com' && !url.username && !url.password;
+    // A blob: link has the origin of the page inside it, so check the protocol as well.
+    return url.protocol === 'https:' && url.origin === 'https://cdn.subsplash.com' && !url.username && !url.password;
   } catch {
     return false;
   }

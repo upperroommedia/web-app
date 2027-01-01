@@ -5,7 +5,13 @@ import sharp from 'sharp';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { IMAGE_VARIANT_WIDTHS, imageVariantPath } from '@upperroom/shared/shared/imageVariants';
 import storeImageVariantsTrigger from '../../imageVariantTrigger';
-import { MAX_IMAGE_BYTES, publishImageVariants, storeImageVariants, syncImageVariants } from '../../imageVariants';
+import {
+  MAX_IMAGE_BYTES,
+  publishImageVariants,
+  renderImageVariants,
+  storeImageVariants,
+  syncImageVariants,
+} from '../../imageVariants';
 
 const firestore = firebaseAdmin.firestore();
 const bucket = firebaseAdmin.storage().bucket('urm-app-images');
@@ -81,6 +87,7 @@ test.each([
   ['any other address', 'https://example.test/a.png'],
   ['the metadata service', 'http://169.254.169.254/computeMetadata/v1/'],
   ['Subsplash without https', cdn.replace('https:', 'http:')],
+  ['a blob link that borrows the Subsplash origin', 'blob:' + cdn],
   ['a lookalike host', 'https://cdn.subsplash.com.example.test/a.png'],
   ['a host hidden behind a user name', 'https://cdn.subsplash.com@example.test/a.png'],
   ['another port', 'https://cdn.subsplash.com:8443/a.png'],
@@ -183,6 +190,120 @@ test.each(['date', 'picture', 'deleted'])(
       expect(await color(change === 'date' ? stamp + 5 : stamp)).toBe(change === 'date' ? 'blue' : 'red');
   }
 );
+
+const every = async (background: string) => {
+  const bytes = await picture(background, 40, 40);
+  return new Map(IMAGE_VARIANT_WIDTHS.map((width) => [width, bytes]));
+};
+const generationOf = async (name: string) => String((await bucket.file(name).getMetadata())[0].generation);
+const stored = async () =>
+  new Map((await bucket.getFiles({ prefix: 'image-variants/' }))[0].map((f) => [f.name, f.metadata.generation]));
+
+test('the widths are made one after another, so a large image fits in memory', async () => {
+  const bytes = await picture('green', 3000, 2000);
+  let most = 0;
+  const timer = setInterval(() => {
+    const { queue, process } = sharp.counters();
+    most = Math.max(most, queue + process);
+  }, 1);
+  const rendered = await renderImageVariants(bytes);
+  clearInterval(timer);
+  expect([...rendered.keys()]).toEqual([...IMAGE_VARIANT_WIDTHS]);
+  expect(most).toBe(1);
+});
+
+test.each(['another file', 'an older upload', 'another file with the same generation'])(
+  'copies left from %s are replaced, and the right ones are kept',
+  async (left) => {
+    const stamp = await upload(path, await picture('blue'));
+    await images.doc(imageId).set({ downloadLink: link(path), dateAddedMillis: stamp });
+    const generation = await generationOf(path);
+    await storeImageVariants(
+      bucket,
+      imageId,
+      stamp,
+      await every('red'),
+      left === 'another file with the same generation' ? generation : '1',
+      left === 'an older upload' ? path : 'speaker-images/red.png'
+    );
+    await bucket.file(imageVariantPath(imageId, stamp, 160)).delete();
+    expect(await sync()).toMatchObject({ result: 'created' });
+    for (const width of IMAGE_VARIANT_WIDTHS) expect(await color(stamp, width)).toBe('blue');
+    const first = await stored();
+    expect(await sync()).toMatchObject({ result: 'exists' });
+    expect(await stored()).toEqual(first);
+  }
+);
+
+test('copies made before their source was recorded are kept if they name the current upload', async () => {
+  const stamp = await upload(path, await picture('blue'));
+  await images.doc(imageId).set({ downloadLink: link(path), dateAddedMillis: stamp });
+  await storeImageVariants(bucket, imageId, stamp, await every('blue'), await generationOf(path));
+  const first = await stored();
+  expect(await sync()).toMatchObject({ result: 'exists' });
+  expect(await stored()).toEqual(first);
+});
+
+test('a Subsplash copy follows its link, and an older one is kept only if the record has not changed since', async () => {
+  const get = (async (url: string) =>
+    new Response(new Uint8Array(await picture(url === cdn ? 'blue' : 'red')), {
+      headers: { 'content-type': 'image/png' },
+    })) as unknown as typeof fetch;
+  await images.doc(imageId).set({ downloadLink: cdn, dateAddedMillis: 100 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await storeImageVariants(bucket, imageId, 100, await every('blue'), 'subsplash');
+  expect(await sync({ get })).toMatchObject({ result: 'exists' });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await images.doc(imageId).set({ downloadLink: cdn.replace('/a/', '/b/'), dateAddedMillis: 100 });
+  expect(await sync({ get })).toMatchObject({ result: 'created' });
+  expect(await color(100)).toBe('red');
+  await images.doc(imageId).set({ downloadLink: cdn, dateAddedMillis: 100 });
+  expect(await sync({ get })).toMatchObject({ result: 'created' });
+  expect(await color(100)).toBe('blue');
+});
+
+test('a picture that gives way to a private one under the same date loses its public copies', async () => {
+  const stamp = await upload(path, await picture('blue'));
+  const before = { downloadLink: link(path), dateAddedMillis: stamp };
+  const after = { downloadLink: link('durable-image-sources/uid/request/source'), dateAddedMillis: stamp };
+  await images.doc(imageId).set(before);
+  await sync();
+  await images.doc(imageId).set(after);
+  expect(await sync({ before, after })).toEqual({ result: 'private' });
+  expect(await names()).toEqual([]);
+});
+
+test('a record deleted and made again with another picture gets that picture, even from late events', async () => {
+  await upload('speaker-images/red.png', await picture('red'));
+  const stamp = await upload(path, await picture('blue'));
+  const before = { downloadLink: link('speaker-images/red.png'), dateAddedMillis: stamp };
+  const after = { downloadLink: link(path), dateAddedMillis: stamp };
+  await images.doc(imageId).set(before);
+  await sync({ after: before });
+  await images.doc(imageId).set(after);
+  await sync({ before });
+  await sync({ after });
+  expect(await names()).toEqual(wanted(stamp));
+  for (const width of IMAGE_VARIANT_WIDTHS) expect(await color(stamp, width)).toBe('blue');
+});
+
+test('a record made again while its copies are being deleted gets them back', async () => {
+  const stamp = await upload(path, await picture('blue'));
+  const record = { downloadLink: link(path), dateAddedMillis: stamp };
+  await images.doc(imageId).set(record);
+  await sync();
+  await images.doc(imageId).delete();
+  const list = bucket.getFiles.bind(bucket) as unknown as (query: object) => Promise<unknown>;
+  const spy = jest.spyOn(bucket, 'getFiles').mockImplementationOnce((async (query: object) => {
+    const copies = await list(query);
+    await images.doc(imageId).set(record);
+    expect(await sync()).toMatchObject({ result: 'exists' });
+    return copies;
+  }) as never);
+  expect(await sync({ before: record })).toMatchObject({ result: 'created' });
+  spy.mockRestore();
+  expect(await names()).toEqual(wanted(stamp));
+});
 
 test('a photo stored sideways is turned upright', async () => {
   const bytes = await sharp(await picture('green', 900, 600))

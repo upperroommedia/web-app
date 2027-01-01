@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type RefObject } from 'react';
 import type { ImageType } from '../types/Image';
 import Image from './Image';
 
@@ -66,29 +66,88 @@ let releaseCovers: boolean | undefined;
 const hasReleaseCovers = () =>
   (releaseCovers ??= typeof document !== 'undefined' && Boolean(document.querySelector('meta[name="urm-covers"]')));
 
+/**
+ * The element a cover scrolls in, because margins on the window do not reach inside
+ * it, and the element to watch. Safari never reports anything inside a row whose
+ * `content-visibility` lets it skip drawing, so watch that row instead.
+ */
+function surroundings(cover: Element) {
+  let root: Element | null = null;
+  let watched = cover;
+  for (let parent = cover.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+    const style = getComputedStyle(parent);
+    if (style.contentVisibility === 'auto') watched = parent;
+    if (/auto|scroll/.test(style.overflowY)) root = parent;
+  }
+  return { root, watched };
+}
+const inView = new Set<Promise<void>>();
+/**
+ * Reads a preview once its cover is within a screen of view. Firestore answers
+ * reads made together in one piece, so covers below the screen ask only after
+ * those in view have arrived. Otherwise they would hold them up.
+ */
+function readWhenNear(element: Element | null, read: () => Promise<void>): () => void {
+  if (!element || typeof IntersectionObserver === 'undefined') {
+    void read();
+    return () => undefined;
+  }
+  let live = true;
+  const { root, watched } = surroundings(element);
+  const observer = new IntersectionObserver(
+    (entries) => {
+      const entry = entries.find(({ isIntersecting }) => isIntersecting);
+      if (!entry) return;
+      observer.disconnect();
+      const { top = 0, bottom = window.innerHeight } = root?.getBoundingClientRect() ?? {};
+      if (entry.boundingClientRect.bottom > top && entry.boundingClientRect.top < bottom) {
+        const reading = read().finally(() => inView.delete(reading));
+        inView.add(reading);
+        return;
+      }
+      // Every cover in view registers in this frame, before the timer looks.
+      setTimeout(async () => {
+        await Promise.allSettled(inView);
+        if (live) await read();
+      });
+    },
+    { root, rootMargin: '100% 0px' }
+  );
+  observer.observe(watched);
+  return () => {
+    live = false;
+    observer.disconnect();
+  };
+}
+
 // A stored preview or release asset needs a lookup, so wait for it: setting a
 // remote src first can race the digest and wake the resize service. Any other
 // cover is already known, so return it for the first render instead of a frame later.
-export function useCardCover(src?: string, previewId?: string) {
+export function useCardCover(
+  src: string | undefined,
+  previewId: string | undefined,
+  element: RefObject<Element | null>
+) {
   const [image, setImage] = useState<{ original: string; previewId?: string; user?: object | null; url?: string }>();
   const lookup = Boolean(src && (previewId || hasReleaseCovers()));
   const user = previewId ? session?.currentUser : undefined;
   useEffect(() => {
     if (!src || !lookup) return;
     let live = true;
-    const load = previewId
-      ? loadCardPreview(src, previewId).catch(() => undefined)
-      : preview(src).then(
-          (url) => ({ url }),
-          () => ({ url: src })
+    const show = (loaded: { user?: object | null; url?: string }) => {
+      if (live) setImage({ original: src, previewId, ...loaded });
+    };
+    const stop = previewId
+      ? readWhenNear(element.current, () => loadCardPreview(src, previewId).then(show, () => undefined))
+      : void preview(src).then(
+          (url) => show({ url }),
+          () => show({ url: src })
         );
-    void load.then((loaded) => {
-      if (live && loaded) setImage({ original: src, previewId, ...loaded });
-    });
     return () => {
       live = false;
+      stop?.();
     };
-  }, [src, previewId, lookup, user]);
+  }, [src, previewId, lookup, user, element]);
   if (!lookup) return src || undefined;
   if (image && image.original === src && image.previewId === previewId && image.user === user) return image.url;
   // Going back to a list: this sign-in has already read the preview.

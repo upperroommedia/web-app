@@ -4,10 +4,10 @@
  *   pnpm run batch:image-variants --project urm-app --out DIR                  dry run
  *   pnpm run batch:image-variants --project urm-app --out DIR --apply urm-app  write
  *
- * Writes only under image-variants/v1/ in the project's images bucket and never
- * overwrites. Originals and Firestore are only read. Finished images are found
- * by listing the bucket, so an interrupted run resumes and a rerun picks up
- * whatever arrived since.
+ * Writes only under image-variants/v1/ in the project's images bucket. Originals and
+ * Firestore are only read. Finished images are found by listing the bucket, so an
+ * interrupted run resumes and a rerun picks up whatever arrived since. A copy of
+ * the image's present picture is kept; a copy of any other picture is replaced.
  */
 import { createWriteStream, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -24,12 +24,12 @@ import {
   publicImageSource,
 } from '@upperroom/shared/shared/imageVariants';
 import {
+  isCopyOf,
   MAX_IMAGE_BYTES,
-  publishImageVariants,
   readSubsplashImage,
   reasonOf,
   renderImageVariants,
-  storeImageVariants,
+  syncImageVariants,
 } from '../imageVariants';
 
 const PROJECTS = ['urm-app', 'urm-app-staging'];
@@ -126,6 +126,7 @@ export async function runImageVariantBatch({
     listObjects(bucket, IMAGE_VARIANT_ROOT),
   ]);
   const canonical = new Map(images.docs.map((image) => [image.id, image.data()]));
+  const written = new Map(images.docs.map((image) => [image.id, image.updateTime.toMillis()]));
   const notEligible: Record<string, number> = {};
   const versions = new Map<string, Pick<BatchRow, 'imageId' | 'stamp' | 'record'>>();
   const want = (record: BatchRow['record'], image: Record<string, unknown>) => {
@@ -181,18 +182,36 @@ export async function runImageVariantBatch({
       if (file && !original) return finish({ ...base, status: 'missing', reason: 'original not in Storage' });
       if (original && !(Date.parse(String(original.timeCreated)) <= stamp))
         return finish({ ...base, status: 'replaced', reason: 'original re-uploaded after this record was dated' });
-      const missing = IMAGE_VARIANT_WIDTHS.filter((width) => !stored.has(imageVariantPath(imageId, stamp, width)));
+      const from = file
+        ? { from: file.path, generation: String(original!.generation) }
+        : { from: link, generation: 'subsplash' };
+      const missing = IMAGE_VARIANT_WIDTHS.filter(
+        (width) => !isCopyOf(stored.get(imageVariantPath(imageId, stamp, width)), from, written.get(imageId)!)
+      );
       if (!missing.length) return finish({ ...base, status: 'complete', sourceBytes: size });
       if (size > MAX_IMAGE_BYTES) return finish({ ...base, status: 'unsupported', reason: 'larger than 25 MB' });
 
-      if (file && apply) {
-        const done = await publishImageVariants({ bucket, imageId, path: file.path, stamp, maxPixels: MAX_PIXELS });
-        const status = done.result === 'exists' ? 'complete' : done.result === 'private' ? 'unsupported' : done.result;
-        if (status === 'created') {
+      if (apply) {
+        // Reads the record again, because it may have changed since this run began.
+        const done = await syncImageVariants({ firestore, bucket, imageId, stamp, maxPixels: MAX_PIXELS, get });
+        const named = {
+          exists: 'complete',
+          private: 'unsupported',
+          unchanged: 'unsupported',
+          deleted: 'missing',
+        } as const;
+        const status = done.result in named ? named[done.result as keyof typeof named] : (done.result as 'created');
+        if (done.result === 'created') {
           sourceBytes += size;
           objectsToWrite += missing.length;
         }
-        return finish({ ...base, status, reason: done.reason, sourceBytes: size, variantBytes: done.bytes });
+        return finish({
+          ...base,
+          status,
+          reason: done.reason,
+          sourceBytes: size,
+          variantBytes: done.bytes,
+        });
       }
       const bytes = file
         ? (await bucket.file(file.path, { generation: String(original!.generation) }).download())[0]
@@ -203,12 +222,11 @@ export async function runImageVariantBatch({
       } catch (error) {
         return finish({ ...base, status: 'unsupported', reason: reasonOf(error), sourceBytes: bytes.length });
       }
-      if (apply) await storeImageVariants(bucket, imageId, stamp, rendered, 'subsplash');
       sourceBytes += bytes.length;
       objectsToWrite += missing.length;
       finish({
         ...base,
-        status: apply ? 'created' : 'convertible',
+        status: 'convertible',
         sourceBytes: bytes.length,
         variantBytes: [...rendered.values()].reduce((total, item) => total + item.length, 0),
       });

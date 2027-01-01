@@ -40,7 +40,7 @@ const stored = (source: string, text = 'PREVIEW') => ({
 const firstPaint = (source = src, image = id) =>
   renderToStaticMarkup(
     <SermonCover size={70} src={source} image={{ id: image, downloadLink: source, cardPreview: true } as ImageType} />
-  );
+  ).replace(/^<img(?!.* src=).*$/, ''); // Waiting: an element that asks for nothing.
 const reads = async (count: number) => {
   while (getDoc.mock.calls.length < count) await new Promise(setImmediate);
 };
