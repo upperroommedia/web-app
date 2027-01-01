@@ -25,6 +25,8 @@ import {
   isRetryingDomainStep,
   type DomainStepResult,
 } from './domain-projection';
+import { reportLongRefusal } from './repair-refusals';
+import type { RefusedReads } from '../workflows/publishing/repairWait';
 import type { WorkerWitness } from './worker-witness';
 import type { Client } from '@temporalio/client';
 import { ActivityExecutionContext } from './execution';
@@ -758,7 +760,7 @@ export function createRuntimeActivities(
               validateAccountOperation: accountActivities.validateAccountOperation,
             }
           : {}),
-        repairPublishingCritical: async (ref: DurableJobRef, certificateId: string) => {
+        repairPublishingCritical: async (ref: DurableJobRef, certificateId: string, refused?: RefusedReads) => {
           const simulatorStop = await readSandboxListStopHandoff(
             db,
             ref,
@@ -885,7 +887,11 @@ export function createRuntimeActivities(
                     });
                   });
                 },
-              }).catch(pauseAfterRefusedRead)
+              }).catch((error: unknown) => {
+                const paused = pauseAfterRefusedRead(error);
+                reportLongRefusal(ref.jobId, paused.retryAfterMs, refused);
+                return paused;
+              })
             );
           });
           const settled = createMutationSettlementProjection(await store.loadJob(ref), result, Date.now());
