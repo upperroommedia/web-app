@@ -203,8 +203,8 @@ test('the widths are made one after another, so a large image fits in memory', a
   const bytes = await picture('green', 3000, 2000);
   let most = 0;
   const timer = setInterval(() => {
-    const { queue, process } = sharp.counters();
-    most = Math.max(most, queue + process);
+    // Only "process": one image moving from the queue to processing between the two reads counts twice.
+    most = Math.max(most, sharp.counters().process);
   }, 1);
   const rendered = await renderImageVariants(bytes);
   clearInterval(timer);

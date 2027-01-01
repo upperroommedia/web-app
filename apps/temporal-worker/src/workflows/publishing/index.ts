@@ -196,6 +196,30 @@ async function executePublishingWorkflow(
     });
   };
   let status: { state: string; step: string; code?: string } = { state: 'running', step: 'plan' };
+  // SoundCloud and Subsplash run side by side. Preparing a review freezes every new
+  // change of the whole job, so it must not begin while the other side is still
+  // working: that would stop a list halfway and keep it from every other publish.
+  let workingSides = 0;
+  const side = async (work: () => Promise<void>): Promise<void> => {
+    workingSides += 1;
+    try {
+      await work();
+    } finally {
+      workingSides -= 1;
+    }
+  };
+  const reviewWhenOthersSettle = async (resumed: () => boolean, review: () => Promise<void>): Promise<void> => {
+    if (!workingSides) return review();
+    workingSides -= 1;
+    try {
+      if (workingSides && patched('publishing-review-after-sides-v1'))
+        await condition(() => !workingSides || resumed());
+      // Always, also after a resume: histories of earlier builds recorded its start.
+      await review();
+    } finally {
+      workingSides += 1;
+    }
+  };
   setHandler(publishingCriticalRepair, ({ certificateId }) => {
     if (/^[a-f0-9]{64}$/.test(certificateId)) {
       criticalCertificateId = certificateId;
@@ -307,11 +331,10 @@ async function executePublishingWorkflow(
       }
       // An authenticated control action must reconcile receipt ambiguity or
       // reconnect authorization before sending this signal.
-      await awaitPublishingReview(ref, {
-        resumed: () => resumeVersion > beforeAttempt,
-        evidenceVersion,
-        rotate: () => reviewRotate(step),
-      });
+      const resumed = () => resumeVersion > beforeAttempt;
+      await reviewWhenOthersSettle(resumed, () =>
+        awaitPublishingReview(ref, { resumed, evidenceVersion, rotate: () => reviewRotate(step) })
+      );
       automaticRetries = 0;
       encodingChecks = 0;
       providerWaits = 0;
@@ -389,7 +412,7 @@ async function executePublishingWorkflow(
           const plan = reviewedPlan ?? (await routine(ref.projectId).loadPublishingPlan(ref));
           if (plan.action === 'publish') {
             const soundcloud = plan.soundcloud
-              ? (async () => {
+              ? side(async () => {
                   await run(
                     'soundcloud-track',
                     () => mutate.ensurePublishingSoundCloud(ref),
@@ -401,7 +424,7 @@ async function executePublishingWorkflow(
                       () => mutate.checkPublishingSoundCloudReady(ref),
                       'checkPublishingSoundCloudReady'
                     );
-                })()
+                })
               : Promise.resolve();
             const subsplash = async () => {
               if (!plan.lists && !plan.series) return;
@@ -413,7 +436,7 @@ async function executePublishingWorkflow(
               if (plan.series) await run('series', () => mutate.applyPublishingSeries(ref), 'applyPublishingSeries');
             };
             // All destination work settles before local completion; each records its own progress.
-            const destinations = await Promise.allSettled([soundcloud, subsplash()]);
+            const destinations = await Promise.allSettled([soundcloud, side(subsplash)]);
             const failed = destinations.find(
               (outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected'
             );
