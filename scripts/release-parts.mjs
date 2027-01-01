@@ -170,6 +170,11 @@ export function repository(cwd = process.cwd()) {
         throw error;
       }
     },
+    /** The last one of these commits on main, or undefined. */
+    newest(commits) {
+      const on = commits.filter((c) => this.onMain(c));
+      return on.reduce((best, c) => (this.isAncestor(best, c) ? c : best), on[0]);
+    },
     onMain: (commit) => available(commit) && git('merge-base', commit, MAIN).trim() === commit,
     /** The files that one merge into main changed. */
     merged: (commit) => git('diff', '--name-only', '--no-renames', '-z', commit + '^1', commit, '--').split('\0').filter(Boolean),

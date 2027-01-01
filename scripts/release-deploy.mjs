@@ -12,7 +12,7 @@ import { compareFunctions, discoverFunctions, needsForce, unseen } from './relea
 import { github } from './release-github.mjs';
 import { google, readLive, settleLock } from './release-live.mjs';
 import { deploymentOrder, liveCommits, liveFunctions, part, planParts, planRelease, releaseEnvironment, repository, unsettledCommits } from './release-parts.mjs';
-import { functionList, planTable, stateDigest, writeRecord } from './release-promote.mjs';
+import { RECORD, functionList, planTable, stateDigest, writeRecord } from './release-promote.mjs';
 
 const guard = (environment, ...rest) => ['node', 'scripts/temporal-deploy-guard.mjs', '--project', environment.project, ...rest];
 const firebase = (environment, config, only, ...flags) => [
@@ -67,7 +67,10 @@ export function assertExpected(expected, live) {
   const unsettled = unsettledCommits(live);
   for (const [id, commit] of Object.entries(liveCommits(live)))
     if ((expected.live[id] ?? null) !== commit || String(expected.unsettled?.[id] ?? '') !== String(unsettled[id] ?? ''))
-      throw new Error(`Production changed after this plan was made (${id}). Start a new release to see the current difference.`);
+      throw new Error(
+        `Production does not match the record that this plan was based on (${id}). Nothing was deployed. Something changed it outside this pipeline, or after the plan was made. ` +
+          `Check that the change is wanted, record it with: ${RECORD} . Then start a new release.`
+      );
 }
 
 /** Each part starts from the reviewed files, whatever the previous one generated. Other ignored
@@ -161,8 +164,13 @@ async function main() {
     if (options.record && environment.name !== 'production') throw new Error('Start the deploy-staging workflow to record staging');
     if (options.record) {
       const commits = liveCommits(live), unsettled = unsettledCommits(live);
+      const repo = repository();
+      repo.git('fetch', '--quiet', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main');
+      // A part that stopped halfway has no commit of its own. The newest one shows the direction.
+      const newest = repo.newest([...Object.values(commits), ...Object.values(unsettled).flat()].filter(Boolean));
+      if (!newest) throw new Error('No part of production runs a commit of main');
       const token = execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim();
-      await writeRecord({ environment, commit: commits['functions-core'], live: commits, functions: liveFunctions(live), unsettled, run: '', succeeded: true, api: github({ token }) });
+      await writeRecord({ environment, commit: newest, live: commits, functions: liveFunctions(live), unsettled, run: '', succeeded: true, api: github({ token }) });
     }
     return;
   }

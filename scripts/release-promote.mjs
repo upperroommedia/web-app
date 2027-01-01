@@ -14,6 +14,8 @@ import {
   COMMIT, deploymentOrder, liveCommits, part, parts, planRelease, releaseEnvironment, repository, unmanagedChanges,
 } from './release-parts.mjs';
 
+/** Writes down what production runs now. Needed once, and after changes made outside this pipeline. */
+export const RECORD = 'node scripts/release-deploy.mjs status --environment production --record';
 const TASK = 'release-record';
 const ACTIONS_BOT = 41898282;
 const VALIDATION = 'temporal-application-validation.yml';
@@ -122,7 +124,7 @@ export async function choose({ requested, api, repo, decide }) {
 export async function promote({ requested = '', allowRollback = false, api, repo }) {
   // For display only. The deployment job compares this with production itself after the approval.
   const [last] = await recordsOf(api, releaseEnvironment('production'));
-  if (!last?.commit) throw new Error('Production has no release record. Write the first one as described in docs/RELEASES.md.');
+  if (!last?.commit) throw new Error('Production has no release record. Write the first one: ' + RECORD);
   const live = Object.fromEntries(
     parts.map(({ id }) => [id, last.unsettled[id] ? { commit: null, problem: 'a deployment stopped halfway', commits: last.unsettled[id] } : { commit: last.live[id] }])
   );
@@ -159,7 +161,7 @@ export function summary(r) {
         : 'Production already runs this version. There is nothing to approve.\n',
     planTable(r.plan),
     functionList(r.plan),
-    `Production as recorded on ${plain(r.last.at)} by ${plain(r.last.by)}. The release stops after the approval if production no longer matches.\n`,
+    `Production as recorded on ${plain(r.last.at)} by ${plain(r.last.by)}. The release stops after the approval if production no longer matches. If it was changed outside this pipeline, run \`${RECORD}\` first.\n`,
     ...r.plan
       .filter((p) => p.action === 'left')
       .map(

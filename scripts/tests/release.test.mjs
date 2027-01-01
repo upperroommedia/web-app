@@ -633,7 +633,7 @@ test('a production release that stopped halfway can continue while workers are l
     assert(again.done.includes(id) && again.done.includes('web'));
     // Production moved on since the record: another version joined.
     env.live[id] = { ...halfway, commits: [a] };
-    await assert.rejects(env.deploy(f, b, { expected: plan.expected }), /changed after this plan/);
+    await assert.rejects(env.deploy(f, b, { expected: plan.expected }), /does not match the record/);
   }
   // A merge between any of the versions and the new one still counts.
   const both = f.merge('both', 'functions-core/a.ts', 'apps/temporal-worker/src/a.ts');
@@ -646,6 +646,14 @@ test('a production release that stopped halfway can continue while workers are l
     assert.match(release(f, b, { live: [a, { 'functions-core': { ...halfway, commits } }], staging: { workers: a } }).refusals.join(), /cannot be shown to be independent/);
 });
 
+test('the record of production is written from the newest commit, whatever state single parts are in', (t) => {
+  const f = fixture(t);
+  const a = f.merge('a', 'x'), b = f.merge('b', 'x'), c = f.merge('c', 'x');
+  assert.equal(f.repo.newest([b, c, a]), c);
+  assert.equal(f.repo.newest([b, 'f'.repeat(40), a]), b);
+  assert.equal(f.repo.newest([]), undefined);
+});
+
 test('production deploys nothing when it changed after the plan, or without a plan', async (t) => {
   const f = fixture(t);
   const a = f.merge('a', 'x');
@@ -653,10 +661,10 @@ test('production deploys nothing when it changed after the plan, or without a pl
   const env = running(production, everywhere(a));
   const approved = { commit: a, live: flat(a), staging: flat(b) };
   await assert.rejects(env.deploy(f, b), /needs the plan that was approved/);
-  await assert.rejects(env.deploy(f, b, { expected: { ...approved, live: { ...approved.live, workers: b } } }), /changed after this plan was made \(workers\)/);
+  await assert.rejects(env.deploy(f, b, { expected: { ...approved, live: { ...approved.live, workers: b } } }), /does not match the record that this plan was based on \(workers\)/);
   await assert.rejects(env.deploy(f, b, { expected: approved, force: true }), /only what changed/);
   env.live.workers = { commit: a, problem: 'a worker replacement is in progress' };
-  await assert.rejects(env.deploy(f, b, { expected: approved }), /changed after this plan/);
+  await assert.rejects(env.deploy(f, b, { expected: approved }), /status --environment production --record \. Then start a new release/);
   assert.deepEqual(env.log, []);
 });
 
