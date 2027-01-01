@@ -646,6 +646,27 @@ test('a production release that stopped halfway can continue while workers are l
     assert.match(release(f, b, { live: [a, { 'functions-core': { ...halfway, commits } }], staging: { workers: a } }).refusals.join(), /cannot be shown to be independent/);
 });
 
+test('repeating an old staging run cannot take staging back', async (t) => {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  const b = f.merge('rules', 'firestore.rules', 'apps/web/a.tsx');
+  const c = f.merge('stricter rules', 'firestore.rules', 'apps/web/a.tsx');
+  const env = running(staging, everywhere(c));
+  await assert.rejects(env.deploy(f, b), /Nothing was deployed.*Web app: staging already runs a newer commit of main\. Start "Deploy to staging"/s);
+  const halfway = running(staging, everywhere(b, { web: { commit: null, problem: 'halfway', commits: [b, c] } }));
+  await assert.rejects(halfway.deploy(f, b), /staging already runs a newer commit/);
+  assert.deepEqual([env.log, halfway.log], [[], []]);
+  // A version that was never on main does not block the way back to it.
+  f.git('checkout', '-q', '-b', 'side', a);
+  writeFileSync(join(f.cwd, 'apps-web'), '');
+  mkdirSync(join(f.cwd, 'apps/web'), { recursive: true });
+  writeFileSync(join(f.cwd, 'apps/web/a.tsx'), 'side');
+  f.git('add', '.');
+  f.git('commit', '-q', '-m', 'side');
+  const side = running(staging, everywhere(c, { web: { commit: f.git('rev-parse', 'HEAD') } }));
+  assert.deepEqual((await side.deploy(f, c)).done, ['web']);
+});
+
 test('the record of production is written from the newest commit, whatever state single parts are in', (t) => {
   const f = fixture(t);
   const a = f.merge('a', 'x'), b = f.merge('b', 'x'), c = f.merge('c', 'x');

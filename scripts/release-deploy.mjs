@@ -97,6 +97,10 @@ export async function deploy({
   const { plan, refusals } = production
     ? planRelease({ target: commit, live: before, staging: expected.staging, repo, attempted: expected.commit, allowRollback })
     : { plan: planParts({ environment, target: commit, live: before, repo, force }), refusals: [] };
+  // Re-running an old run asks for its old commit again. Going back happens on main, with a revert.
+  if (!production)
+    for (const p of deploymentOrder(plan).filter((q) => q.backwards && (q.commits ?? [q.live]).some((c) => repo.onMain(c))))
+      refusals.push(`${p.name}: staging already runs a newer commit of main. Start "Deploy to staging" instead of repeating an old run.`);
   try {
     // Before the first part takes the deployment lock, so a refusal leaves nothing behind.
     if (!refusals.length)
