@@ -289,7 +289,19 @@ function sourceHost(options) {
       const found = ts.resolveModuleName(name.text, file, options, host, cache, redirect);
       const path = found.resolvedModule?.resolvedFileName;
       const source = path && isBuilt(path) && sourceOf(path);
-      return source ? { ...found, resolvedModule: { ...found.resolvedModule, resolvedFileName: source, extension: '.ts', isExternalLibraryImport: false } } : found;
+      const own = source || (path && !/[/]node_modules[/]/.test(path) && path);
+      // TypeScript merges files whose package has the same name and version. The two trees
+      // hold such packages with different contents, so leave that identity out.
+      return own
+        ? {
+            ...found,
+            resolvedModule: {
+              ...found.resolvedModule,
+              packageId: undefined,
+              ...(source && { resolvedFileName: source, extension: '.ts', isExternalLibraryImport: false }),
+            },
+          }
+        : found;
     });
   return host;
 }
