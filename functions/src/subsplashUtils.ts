@@ -8,6 +8,7 @@ import { logger } from 'firebase-functions/v2';
 import { HttpsError } from 'firebase-functions/v2/https';
 import FormData from 'form-data';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
+import { keepRefusal } from './helpers/providerRefusal';
 import { getHtmlEdgeBlock } from './helpers/upstreamHttpErrors';
 import './providerRelay';
 import { currentSandboxProfile } from './providerSandbox/http';
@@ -82,9 +83,9 @@ axios.interceptors?.response?.use(undefined, async (error: unknown) => {
   logger.error('Subsplash API request remained blocked by its edge network', {
     requestId: blockedRequestId,
   });
-  throw new HttpsError(
-    'unavailable',
-    'Subsplash is temporarily blocking requests from our server. Please retry shortly.'
+  throw keepRefusal(
+    new HttpsError('unavailable', 'Subsplash is temporarily blocking requests from our server. Please retry shortly.'),
+    error
   );
 });
 
@@ -256,9 +257,14 @@ const fetchFreshAccessToken = async (maxRetries = MAX_EDGE_BLOCK_RETRIES): Promi
         failure: edgeBlock ? 'edge-block' : 'transport',
       });
       if (attempt >= maxRetries) {
-        throw new HttpsError(
-          'unavailable',
-          'Subsplash is temporarily blocking requests from our server. Please retry shortly.'
+        throw keepRefusal(
+          new HttpsError(
+            'unavailable',
+            edgeBlock
+              ? 'Subsplash is temporarily blocking requests from our server. Please retry shortly.'
+              : 'We couldn’t reach Subsplash. Nothing was sent. Please try again shortly.'
+          ),
+          error
         );
       }
       await sleep(300 * 2 ** attempt);

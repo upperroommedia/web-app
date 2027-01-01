@@ -16,6 +16,8 @@ function compile(relativePath) {
 const compiled = compile('../functions/src/handleImageUpload.ts');
 const profileCompiled = compile('../functions/src/providerSandbox/profile.ts');
 const httpCompiled = compile('../functions/src/providerSandbox/http.ts');
+const refusalCompiled = compile('../functions/src/helpers/providerRefusal.ts');
+const upstreamErrorsCompiled = compile('../functions/src/helpers/upstreamHttpErrors.ts');
 class HttpsError extends Error {
   constructor(code, message = code) {
     super(message);
@@ -123,6 +125,9 @@ function fixture({
     },
     'node:async_hooks': { AsyncLocalStorage },
     './profile': profile,
+    '../helpers/providerRefusal': evaluate(refusalCompiled, {
+      './upstreamHttpErrors': evaluate(upstreamErrorsCompiled, {}),
+    }),
     '@upperroom/shared/firebase/firebaseAdmin': admin,
     '../temporal/publishing/durableOperationContext': {
       getDurablePublishingJobId: () => assert.fail('Legacy live transport must not inspect a durable context'),

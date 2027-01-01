@@ -43,6 +43,9 @@ export interface PublishingStepResult {
   blockingJobId?: string;
   /** Exclusive mutable-provider session requiring original-completion or isolation proof. */
   mutationSessionId?: string;
+  /** This provider refused a read or sign-in while the job held no list or other provider item.
+   * Nothing was sent, so the workflow can wait and run the whole step again. */
+  waitForProvider?: { provider: 'subsplash' | 'soundcloud'; retryAfterMs: number };
   /** Cancellation reconciliation may only adopt/delete effects, never resume the desired mutation. */
   cancelOnly?: true;
 }
@@ -79,6 +82,8 @@ export interface PublishingDomainDependencies {
   loadIntent(ref: PublishingJobRef): Promise<PrivatePublishingIntent>;
   assertCurrent(ref: PublishingJobRef, intent: PrivatePublishingIntent): Promise<void>;
   markCritical?(ref: PublishingJobRef, reasonCode: string, prepare?: DurableCriticalPreparation): Promise<void>;
+  /** Whether this job still owns provider items that other jobs wait for. */
+  holdsProviderItems?(ref: PublishingJobRef): Promise<boolean>;
   recordStep(ref: PublishingJobRef, step: PublishingStep, state: PublishingStepResult): Promise<void>;
   ensureSubsplashMedia(ref: PublishingJobRef, intent: PrivatePublishingIntent): Promise<void>;
   ensureSoundCloudTrack(ref: PublishingJobRef, intent: PrivatePublishingIntent): Promise<void>;

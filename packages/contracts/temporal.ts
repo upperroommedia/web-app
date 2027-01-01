@@ -62,6 +62,18 @@ export type DurableStepState =
   | 'cancelled'
   | 'skipped';
 
+/** How long a publish waits by itself for a provider that is not answering.
+ * Running workflows depend on it: changing it needs a new `patched()` version. */
+export const PROVIDER_WAIT_MINUTES = 30;
+/** Shown while a task waits to reach a provider. */
+export function providerWaitText(provider: 'subsplash' | 'soundcloud'): { label: string; detail: string } {
+  const name = provider === 'subsplash' ? 'Subsplash' : 'SoundCloud';
+  return {
+    label: `Waiting to reach ${name}…`,
+    detail: `We can’t reach ${name} right now. We’ll keep trying for about ${PROVIDER_WAIT_MINUTES} minutes.`,
+  };
+}
+
 export interface DurableJobRef {
   jobId: string;
   projectId: string;

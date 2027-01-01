@@ -297,7 +297,11 @@ export default function JobStatusPanel({
         {stale && !rechecking && <Alert severity="info">Reconnecting. Displayed status may be outdated.</Alert>}
         {stoppedMessage && <Alert severity="warning">{stoppedMessage}</Alert>}
         {job.attention && <Alert severity="warning">{job.attention.message}</Alert>}
-        {job.error && <Alert severity="error">{job.error.message}</Alert>}
+        {job.error && (
+          <Alert severity={job.error.code === 'PUBLISHING_PROVIDER_WAITING' ? 'info' : 'error'}>
+            {job.error.message}
+          </Alert>
+        )}
         {mutationReview && <Alert severity="warning">{providerMutationReviewMessage(job)}</Alert>}
         {graphChangedUnsent && (
           <Alert severity="warning">

@@ -41,7 +41,10 @@ async function heldByAnotherTask(db: Firestore, sessionId?: string) {
     const jobId = owner && owner.get('scope.jobId');
     if (typeof jobId !== 'string') return busy;
     const job = await db.collection('durableJobs').doc(jobId).get();
-    return job.get('state') === 'needs_attention' ? Object.assign(busy, { details: { blockingJobId: jobId } }) : busy;
+    // A cancelled task that is still cleaning up by itself has nothing to review.
+    const needsReview =
+      job.get('state') === 'needs_attention' || (job.get('state') === 'cancel_requested' && job.get('attention'));
+    return needsReview ? Object.assign(busy, { details: { blockingJobId: jobId } }) : busy;
   } catch {
     return busy;
   }

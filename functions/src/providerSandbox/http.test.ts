@@ -256,3 +256,29 @@ test('publishing request timing excludes headers, object IDs and query secrets o
     log.mockRestore();
   }
 });
+test('a refused provider call logs only fixed labels, with or without a publishing job', async () => {
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    mockProject = 'urm-app';
+    delete process.env.STAGING_PROVIDER_MODE;
+    const raw = jest.requireMock('axios').default;
+    const url = 'https://core.subsplash.com/builder/v1/lists/private-id?key=private-key';
+    const refused = (method: string, status: number, data: unknown) =>
+      Object.assign(new Error('private-message'), {
+        isAxiosError: true,
+        config: { url, method, headers: { Authorization: 'Bearer private-token' } },
+        response: { status, data, headers: { 'retry-after': '20', 'x-private': 'private-header' } },
+      });
+    jest.spyOn(raw, 'get').mockRejectedValue(refused('get', 429, { errors: ['private-body'] }));
+    jest.spyOn(raw, 'patch').mockRejectedValue(refused('patch', 403, '<html>private-body</html>'));
+    await expect(http.get(url, { headers })).rejects.toThrow();
+    await expect(http.patch(url, { title: 'private-title' }, { headers })).rejects.toThrow();
+    const fixed = { event: 'provider_refused', provider: 'subsplash', answeredBy: 'provider', viaRelay: false };
+    expect(warn.mock.calls.map(([line]) => JSON.parse(line))).toEqual([
+      { ...fixed, status: 429, retryAfterMs: 20_000, edgeBlock: false, operation: 'GET builder/v1/lists' },
+      { ...fixed, status: 403, retryAfterMs: 20_000, edgeBlock: true, operation: 'PATCH builder/v1/lists' },
+    ]);
+  } finally {
+    jest.restoreAllMocks();
+  }
+});
