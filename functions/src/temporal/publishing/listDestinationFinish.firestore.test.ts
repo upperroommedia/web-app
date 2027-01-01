@@ -26,6 +26,7 @@ import {
   prepareAcknowledgedProjectionPlan,
   prepareSealedSessionCommit,
 } from './criticalAcknowledgedRepair';
+import { withSubsplashLocks } from '../../locks/withSubsplashLocks';
 import { runDurablePublishingOperation, runPublishingProviderMutation } from './durableOperationContext';
 import { waitForRefusingProvider } from './providerWait';
 import type { PrivatePublishingIntent } from './types';
@@ -57,6 +58,7 @@ type Fault =
   | 'both local commits fail'
   | 'last commit fails'
   | 'last commit response lost'
+  | 'last commit repeats after another item was recorded'
   | { write: object };
 
 const emulator = process.env.FIRESTORE_EMULATOR_HOST?.endsWith(':18081') ? describe : describe.skip;
@@ -102,6 +104,7 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
       .collection(PROVIDER_MUTATION_SESSIONS)
       .doc(digest({ ...ref, operation: listDestinationOperation(ref, listIds[0]) }));
     const sends: string[] = [];
+    const authorize = jest.fn(fence);
 
     // Each call is a new process: it holds no session from an earlier attempt.
     async function attempt(fault?: Fault) {
@@ -155,7 +158,7 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
             intent,
             mediaId,
             destinations,
-            authorize: fence,
+            authorize,
             commitCurrent: async (write: (tx: Transaction) => Promise<void>) => {
               localCommits++;
               if (fault === 'both local commits fail') throw aborted();
@@ -168,6 +171,10 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
               }
               await db.runTransaction(write);
               if (fault === 'last commit response lost' && localCommits === 2) throw aborted();
+              if (fault === 'last commit repeats after another item was recorded' && localCommits === 2) {
+                await sessionRef.update({ publishedMediaId: 'other' });
+                await db.runTransaction(write);
+              }
             },
           }),
         undefined,
@@ -222,7 +229,7 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
     }
     const wait = (error: unknown) =>
       waitForRefusingProvider(error, 'PUBLISHING_TRANSIENT', () => jobHoldsProviderItems(db, ref));
-    return { attempt, sends, sessionRef, expectPublished, expectStopped, wait };
+    return { authorize, attempt, sends, sessionRef, expectPublished, expectStopped, wait };
   }
 
   test('a crash before any request can publish normally', async () => {
@@ -280,6 +287,59 @@ emulator('finishing a list whose Subsplash requests are complete', () => {
       expect(f.sends).toEqual(['remove-oldest', 'add-new']);
     }
   );
+
+  test('finishing from a receipt checks permission again while it holds every list', async () => {
+    const f = await fixture();
+    await expect(f.attempt('last commit fails')).rejects.toMatchObject({ code: 10 });
+    const keys = (await f.sessionRef.get())
+      .get('resources')
+      .map(({ resourceId }: { resourceId: string }) => 'list:' + resourceId);
+    let holding: string[] = [];
+    const checkedWith: string[][] = [];
+    jest.mocked(withSubsplashLocks).mockImplementation(async (locks, run) => {
+      const outer = holding;
+      holding = [...outer, ...locks];
+      try {
+        return await run();
+      } finally {
+        holding = outer;
+      }
+    });
+    try {
+      f.authorize.mockImplementation(async () => void checkedWith.push(holding));
+      await f.attempt();
+      expect(checkedWith).toContainEqual(expect.arrayContaining(keys));
+      await f.expectPublished();
+    } finally {
+      jest.mocked(withSubsplashLocks).mockImplementation(async (_keys, run) => run());
+    }
+
+    const revoked = await fixture();
+    await expect(revoked.attempt('last commit fails')).rejects.toMatchObject({ code: 10 });
+    const denied = Object.assign(new Error('no longer allowed'), { code: 'PUBLISHING_PERMISSION_CHANGED' });
+    // The first check, before any list, still passes.
+    revoked.authorize.mockResolvedValueOnce(undefined).mockRejectedValue(denied);
+    await expect(revoked.attempt()).rejects.toBe(denied);
+    expect((await revoked.sessionRef.get()).get('state')).toBe('active');
+  });
+
+  test.each(['publishedMediaId', 'publishedDestinationId'])(
+    'a committed session with another %s is not taken for this one',
+    async (field) => {
+      const f = await fixture();
+      await f.attempt();
+      await f.sessionRef.update({ [field]: 'other' });
+      await expect(f.attempt()).rejects.toMatchObject({ code: 'PROVIDER_MUTATION_UNRESOLVED' });
+      expect(f.sends).toEqual(['remove-oldest', 'add-new']);
+    }
+  );
+
+  test('a repeated commit stops when the session was recorded for another item', async () => {
+    const f = await fixture();
+    await expect(f.attempt('last commit repeats after another item was recorded')).rejects.toMatchObject({
+      code: 'PROVIDER_MUTATION_UNRESOLVED',
+    });
+  });
 
   test.each([
     'sending',

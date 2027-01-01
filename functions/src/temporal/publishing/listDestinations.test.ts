@@ -64,6 +64,21 @@ test('three independent chains run at once, while a failed chain keeps later pag
   expect(peak).toBe(3);
 });
 
+test('of several busy lists, the one that names the blocking task is reported', async () => {
+  const busy = (details?: object) =>
+    Object.assign(new Error('busy'), { code: 'PUBLISHING_LIST_RESOURCE_BUSY', details });
+  const named = busy({ blockingJobId: 'holder' });
+  const errors: Record<string, Error> = { a: busy(), b: named, c: busy() };
+  await expect(
+    runListDestinationGroups(
+      ['a', 'b', 'c'].map((listId) => ({ listId, rootId: listId })),
+      async ({ listId }) => {
+        throw errors[listId];
+      }
+    )
+  ).rejects.toBe(named);
+});
+
 test('a nested provider review code takes priority over an unsent sibling', async () => {
   const unknown = Object.assign(new Error('original response unknown'), {
     code: 'failed-precondition',

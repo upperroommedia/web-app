@@ -1,4 +1,5 @@
 import { TestWorkflowEnvironment } from '@temporalio/testing';
+import { ApplicationFailure } from '@temporalio/common';
 import { bundleWorkflowCode, Worker } from '@temporalio/worker';
 import { repairWaitMs } from './repairWait';
 
@@ -161,6 +162,45 @@ test.each([
   // An hour is waited in parts, so that a new worker release is noticed too.
   expect([timers(before.history), timers(after.history)]).toEqual([[11], [300]]);
   expect(after.certificates).toEqual(['e'.repeat(64), 'f'.repeat(64)]);
+  expect([patchMarkers(before.history, patch), patchMarkers(after.history, patch)]).toEqual([0, 1]);
+  for (const { history } of [before, after]) await Worker.runReplayHistory({ workflowBundle: current }, history);
+});
+
+test('a refused review check waits for evidence, and still replays histories that retried it', async () => {
+  const patch = 'publishing-review-invalid-v1';
+  const { current, older } = await bundles('./index', patch, fastTimers.workflowModules);
+  const run = async (bundle: { code: string }, checks: number) => {
+    const compilePublishingCriticalRepairEvidence = jest.fn(async () => {
+      throw ApplicationFailure.nonRetryable('refused', 'OPERATION_INVALID');
+    });
+    const history = await start(
+      bundle,
+      'publishingWorkflow',
+      [ref, { reviewOnly: { step: 'lists' } }],
+      {
+        compilePublishingCriticalRepairEvidence,
+        beginDurableReview: jest.fn(),
+        beginDurableCleanup: jest.fn(),
+        finishDurableJob: jest.fn(),
+        cleanupCancelledPublishing: jest.fn().mockResolvedValue({ state: 'completed', cancelOnly: true }),
+        releasePublishingAudio: jest.fn().mockResolvedValue({ released: true }),
+      },
+      async (handle) => {
+        const deadline = Date.now() + 30_000;
+        const waiting = async () =>
+          compilePublishingCriticalRepairEvidence.mock.calls.length < checks ||
+          (bundle === current && !timers(await handle.fetchHistory()).length);
+        while ((await waiting()) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+        await handle.cancel();
+        await expect(handle.result()).rejects.toThrow();
+      }
+    );
+    return { history, checks: compilePublishingCriticalRepairEvidence.mock.calls.length };
+  };
+  const before = await run(older, 3);
+  expect(before.checks).toBeGreaterThanOrEqual(3);
+  const after = await run(current, 1);
+  expect([after.checks, timers(after.history)]).toEqual([1, [3600]]);
   expect([patchMarkers(before.history, patch), patchMarkers(after.history, patch)]).toEqual([0, 1]);
   for (const { history } of [before, after]) await Worker.runReplayHistory({ workflowBundle: current }, history);
 });
