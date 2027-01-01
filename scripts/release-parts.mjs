@@ -4,6 +4,8 @@
 import { execFileSync } from 'node:child_process';
 
 export const COMMIT = /^[a-f0-9]{40}$/;
+/** In full, because a tag can be named main or origin/main, and Git prefers tags. */
+export const MAIN = 'refs/remotes/origin/main';
 export const SEARCH_KIT = 'function-kits/firestore-algolia-search/';
 
 const environments = {
@@ -166,6 +168,7 @@ export function repository(cwd = process.cwd()) {
         throw error;
       }
     },
+    onMain: (commit) => available(commit) && git('merge-base', commit, MAIN).trim() === commit,
     /** The files that one merge into main changed. */
     merged: (commit) => git('diff', '--name-only', '--no-renames', '-z', commit + '^1', commit, '--').split('\0').filter(Boolean),
     commits(from, to) {

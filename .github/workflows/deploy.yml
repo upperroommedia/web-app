@@ -62,6 +62,14 @@ jobs:
           ref: ${{ inputs.commit }}
           fetch-depth: 0
           persist-credentials: false
+      # Before anything from this commit runs. Full ref names, because a tag can be named main.
+      - name: Check that the commit is on main
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$COMMIT" ]]
+          git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main || { echo '::error::This commit is not on main'; exit 1; }
       # Named here rather than in secrets, so nothing can fall back to the other environment.
       # Google accepts the production pair only from release-production.yml on main, after approval.
       - uses: ./.github/actions/setup-backend-deploy

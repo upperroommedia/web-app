@@ -35,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == refs/heads/main ]] || { echo '::error::Staging deploys main only'; exit 1; }
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
           [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
           if [[ "$commit" != "$GITHUB_SHA" ]]; then
             echo "::notice title=Superseded::${GITHUB_SHA:0:8} is no longer the newest commit. This run deploys ${commit:0:8}, which contains it."

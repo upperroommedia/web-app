@@ -11,7 +11,7 @@ esac
 
 commit=$(git rev-parse HEAD)
 # main can move while this runs. The next staging run deploys whatever is newer.
-git fetch --quiet --no-tags origin main
+git fetch --quiet --no-tags origin refs/heads/main
 if ! git merge-base --is-ancestor "$commit" FETCH_HEAD || [[ -n "$(git status --porcelain)" ]]; then
   echo 'Use a clean checkout of a commit on origin/main' >&2
   exit 1

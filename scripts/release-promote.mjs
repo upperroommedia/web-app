@@ -70,7 +70,7 @@ const recordsOf = async (api, environment) =>
 export async function stagingRefusal({ record, api, repo }) {
   const { commit } = record;
   if (!COMMIT.test(commit ?? '') || !/^[1-9][0-9]*$/.test(record.run)) return 'its staging record is incomplete';
-  if (!repo.available(commit) || !repo.isAncestor(commit, 'origin/main')) return 'it is not on main';
+  if (!repo.onMain(commit)) return 'it is not on main';
   const run = await api('actions/runs/' + record.run);
   if (
     record.creator !== ACTIONS_BOT ||
@@ -80,6 +80,8 @@ export async function stagingRefusal({ record, api, repo }) {
     !['push', 'workflow_dispatch'].includes(run.event)
   )
     return 'its staging record was not written by the staging workflow';
+  // For a run of a tag, GitHub reports the name of the tag as the branch.
+  if (!repo.onMain(run.head_sha)) return 'its staging workflow did not run from main';
   const { jobs } = await api(`actions/runs/${record.run}/jobs?filter=all&per_page=100`);
   const written = jobs.some((j) => j.name.split(' / ').at(-1) === recordJob('staging', commit, record.live, record.functions) && j.conclusion === 'success');
   if (!written) return 'the staging workflow did not finish it, or did not write this record';

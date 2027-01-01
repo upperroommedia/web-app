@@ -126,6 +126,8 @@ test('the staging run picks the newest commit, and an overtaken run succeeds as 
   const cwd = mkdtempSync(join(tmpdir(), 'newest-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const older = 'a'.repeat(40), newest = 'b'.repeat(40);
+  // The short form of this request can answer with a tag named main.
+  assert.match(workflow.jobs.target.steps[0].run, /git\/ref\/heads\/main" --jq \.object\.sha/);
   const start = (sha, ref = 'refs/heads/main') => {
     writeFileSync(join(cwd, 'out'), '');
     const r = spawnSync('bash', ['-c', `gh() { echo ${newest}; }\n` + workflow.jobs.target.steps[0].run], {
@@ -154,6 +156,11 @@ test('a web deployment does not fail because main moved, but refuses other branc
   f.git('checkout', '-q', older);
   // The stub makes the next check fail, which shows that this one passed.
   assert.match(run(), /protected YouTube status function/);
+  // A tag with the name of the branch must not stop or redirect a deployment.
+  f.git('push', '-q', 'origin', older + '^{commit}:refs/tags/main');
+  f.git('checkout', '-q', 'refs/remotes/origin/main');
+  assert.match(run(), /protected YouTube status function/);
+  f.git('checkout', '-q', older);
   writeFileSync(join(f.cwd, 'untracked'), '');
   assert.match(run(), /clean checkout of a commit on origin\/main/);
   rmSync(join(f.cwd, 'untracked'));
@@ -740,7 +747,7 @@ function gate(f, { staging: records, production: last, validated = () => true, r
     if (path.includes('/workflows/')) { const sha = path.match(/head_sha=(\w+)/)[1]; return { workflow_runs: [{ head_sha: sha, conclusion: validated(sha) ? 'success' : 'failure' }] }; }
     const record = records[Number(path.match(/runs\/(\d+)/)[1]) - 100];
     if (path.includes('/jobs')) return { jobs: jobs ?? [{ name: 'Staging / ' + recordJob('staging', record.commit, record.signed ?? record.live, record.signedFunctions ?? record.functions ?? listed()), conclusion: 'success' }] };
-    return { path: '.github/workflows/deploy-staging.yml', head_branch: 'main', event: 'push', head_repository: { full_name: 'upperroommedia/web-app' }, ...run };
+    return { path: '.github/workflows/deploy-staging.yml', head_branch: 'main', event: 'push', head_sha: record.commit, head_repository: { full_name: 'upperroommedia/web-app' }, ...run };
   };
 }
 const flat = (commit, changes = {}) => Object.fromEntries(parts.map((p) => [p.id, changes[p.id] ?? commit]));
@@ -782,6 +789,38 @@ test('only a commit that staging ran and that passed validation can be promoted'
   f.git('commit', '-q', '--allow-empty', '-m', 'unmerged');
   const unmerged = f.git('rev-parse', 'HEAD');
   await assert.rejects(pick({ staging: [{ commit: unmerged, live: flat(unmerged) }] }), /not on main/);
+});
+
+test('a tag named main or origin/main cannot put another commit into production', async (t) => {
+  const f = fixture(t);
+  const a = f.merge('start', 'x');
+  const good = f.merge('web', 'apps/web/a.tsx');
+  f.git('checkout', '-q', '-b', 'side');
+  writeFileSync(join(f.cwd, 'evil'), '');
+  f.git('add', '.');
+  f.git('commit', '-q', '-m', 'Fix a typo');
+  const evil = f.git('rev-parse', 'HEAD');
+  for (const tag of ['main', 'origin/main']) f.git('tag', tag, evil);
+  const production = { commit: a, live: flat(a) };
+  const records = [{ commit: evil, live: flat(evil) }, { commit: good, live: flat(good) }];
+  const result = await promote({ api: gate(f, { staging: records, production }), repo: f.repo });
+  assert.deepEqual([result.commit, result.skipped.map((s) => [s.commit, s.reason])], [good, [[evil, 'it is not on main']]]);
+  // Nor may a run of such a tag vouch for a commit that is on main.
+  await assert.rejects(promote({ api: gate(f, { staging: records.slice(1), production, run: { head_sha: evil } }), repo: f.repo }), /did not run from main/);
+
+  // The deployment checks it again, before it runs anything from that commit.
+  const { steps } = parse(readFileSync(join(root, '.github/workflows/deploy.yml'), 'utf8')).jobs.deploy;
+  const checkout = steps.findIndex((s) => s.uses?.startsWith('actions/checkout@'));
+  assert.equal(steps[checkout].with['fetch-depth'], 0);
+  const check = steps[checkout + 1];
+  assert(steps.findIndex((s) => s.uses?.startsWith('./')) > checkout + 1);
+  const status = (head, commit) => {
+    f.git('checkout', '-q', '--detach', head);
+    return spawnSync('bash', ['-c', check.run], { cwd: f.cwd, env: { PATH: process.env.PATH, COMMIT: commit } }).status;
+  };
+  assert.deepEqual([status(good, good), status(a, a)], [0, 0]);
+  assert.notEqual(status(evil, evil), 0);
+  assert.notEqual(status(a, good), 0);
 });
 
 test('the plan shows what changes, what is left alone, and treats commit titles as plain text', async (t) => {
@@ -828,7 +867,8 @@ test('production is reachable only from the release workflow on main, after appr
   assert.equal(read('deploy-staging.yml').jobs.staging.with.environment, 'staging');
   // Each expression must name production explicitly and end in nothing.
   const job = shared.jobs.deploy;
-  for (const expression of [job.environment, ...Object.values(job.steps[2].with)])
+  const setup = job.steps.findIndex((s) => s.uses === './.github/actions/setup-backend-deploy');
+  for (const expression of [job.environment, ...Object.values(job.steps[setup].with)])
     assert.match(expression, /^\$\{\{ inputs\.environment == 'production' && '[^']+' \|\| inputs\.environment == 'staging' && '[^']+' \|\| '' \}\}$/);
   const text = readFileSync(join(root, '.github/workflows/deploy.yml'), 'utf8');
   assert.match(text, /'temporal-production'/);
