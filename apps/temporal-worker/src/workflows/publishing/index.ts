@@ -2,7 +2,9 @@ import { routineQueue, useStagingRouting } from '../routine-queue';
 import { CancelledFailure } from '@temporalio/common';
 import { AwaitSermonAudio, DrainSermonAudio } from '../media';
 import type { MediaJobRef } from '../../../../../apps/process-audio/src/temporal/types';
-import { repairWaitMs, type RefusedReads } from './repairWait';
+import { PROVIDER_WAIT_MINUTES } from '../../../../../packages/contracts/temporal';
+import { providerWaitMs, repairWaitMs, type RefusedReads } from './repairWait';
+import { waitAfterRefusal } from './refusalWait';
 import { awaitPublishingReview, receivePublishingEvidence } from './review';
 export { publishingEvidenceAvailable } from './review';
 import { withDurableLifecycle } from '../lifecycle';
@@ -213,6 +215,8 @@ async function executePublishingWorkflow(
     if (activityStage && completedStages.has(activityStage)) return;
     let automaticRetries = 0;
     let encodingChecks = 0;
+    let providerWaits = 0;
+    let providerDeadline: number | undefined;
     for (;;) {
       status = { state: 'running', step };
       const beforeAttempt = resumeVersion;
@@ -258,7 +262,18 @@ async function executePublishingWorkflow(
         await sleep(delayMs);
         continue;
       }
-      if (result.code === 'PUBLISHING_TRANSIENT' && automaticRetries < 5) {
+      // The step holds nothing and sent nothing, so a long wait blocks no other task.
+      const waitFor =
+        result.waitForProvider && patched('publishing-provider-wait-v1') ? result.waitForProvider : undefined;
+      if (waitFor) {
+        providerDeadline ??= Date.now() + PROVIDER_WAIT_MINUTES * 60_000;
+        const delayMs = providerWaitMs(waitFor.retryAfterMs, providerWaits, providerDeadline - Date.now());
+        if (delayMs !== undefined) {
+          providerWaits += 1;
+          await sleep(delayMs);
+          continue;
+        }
+      } else if (result.code === 'PUBLISHING_TRANSIENT' && automaticRetries < 5) {
         await sleep(Math.min(60_000, 1000 * 2 ** automaticRetries));
         automaticRetries += 1;
         continue;
@@ -299,6 +314,8 @@ async function executePublishingWorkflow(
       });
       automaticRetries = 0;
       encodingChecks = 0;
+      providerWaits = 0;
+      providerDeadline = undefined;
     }
   };
   return withDurableLifecycle(
@@ -518,8 +535,11 @@ async function executePublishingWorkflow(
                 const waitMs = patched('publishing-repair-write-wait-v1')
                   ? repairWaitMs(result.retryAfterMs, refusals)
                   : 30_000;
-                waitedMs = refusals ? waitedMs + waitMs : 0;
-                await sleep(waitMs);
+                if (refusals) waitedMs += await waitAfterRefusal(waitMs, () => resumeVersion > before);
+                else {
+                  waitedMs = 0;
+                  await sleep(waitMs);
+                }
               } else {
                 status = { state: 'needs_review', step: 'critical-repair', code: result.code };
                 await condition(() => resumeVersion > before, '5 minutes');

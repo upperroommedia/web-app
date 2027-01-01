@@ -30,6 +30,7 @@ import { getAuthenticatedSoundCloudAccountId, formatTagList } from '../../soundc
 import type { ProviderMutationResource } from './providerMutationGuard';
 import {
   abortProvablyUnsentProviderMutationSessionsForJob,
+  jobHoldsProviderItems,
   ForeignProviderMutationLockError,
 } from './providerMutationGuard';
 import { reconcilePublishingDeletionCheckpoints } from './providerDeletion';
@@ -67,6 +68,7 @@ import { uploadStatus } from '@upperroom/shared/types/SermonTypes';
 import { isAxiosError } from 'axios';
 import { uploadEditorialFingerprint, uploadProviderMetadataFingerprint } from '../../helpers/subsplashUploadMetadata';
 import { exactUploadAudioSource, sameUploadAudioSource } from '../../helpers/subsplashUploadAudioSource';
+import { saveSermonLink } from '../../helpers/sermonLinks';
 import { buildSubsplashTags, sameSubsplashTags, uploadTagVerification } from '../../helpers/subsplashTags';
 import {
   completeSubsplashUploadTags,
@@ -351,12 +353,14 @@ async function recoverLegacyUpload(
       ...(saved.state === 'allocating' ? { state: 'pending' } : {}),
     });
     tx.update(sermonRef(intent), { subsplashId: id, approverId: intent.actorUid });
+    saveSermonLink(tx, db(), intent.sermonId, media);
   });
   return id;
 }
 /** All provider responses stay in private activity memory/receipts, never in workflow results. */
 export function createFirebasePublishingDependencies(store: Store): PublishingDomainDependencies {
   const dependencies: PublishingDomainDependencies = {
+    holdsProviderItems: (ref) => jobHoldsProviderItems(db(), ref),
     ...store,
     async ensureSubsplashMedia(ref, intent) {
       const sermon = await canonical(intent);
@@ -453,6 +457,7 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
                 if (desiredTags.length)
                   tx.set(tagMarker, { mediaItemId: created.id, desiredTags, state: 'pending', durable: true });
                 tx.update(sermonRef(intent), { subsplashId: created.id, approverId: intent.actorUid });
+                saveSermonLink(tx, db(), intent.sermonId, created);
                 settle();
               });
             },

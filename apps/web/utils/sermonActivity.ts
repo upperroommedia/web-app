@@ -1,4 +1,4 @@
-import { isDurableJobTerminal, type DurableJob } from '@upperroom/contracts/temporal';
+import { isDurableJobTerminal, providerWaitText, type DurableJob } from '@upperroom/contracts/temporal';
 import { uploadStatus, type Sermon } from '../types/SermonTypes';
 
 const TRACKED_KINDS = new Set(['upload.create', 'audio.process', 'sermon.publish', 'sermon.unpublish']);
@@ -159,6 +159,14 @@ export function publicationStatus(sermon: Sermon, job: DurableJob | undefined, s
   else if (job?.state === 'retrying' && job.error?.code === 'PUBLISHING_LIST_RESOURCE_BUSY') {
     label = 'Waiting for a shared list…';
     hint = 'Another task is using this list. We’ll retry automatically. You can leave this page.';
+  } else if (
+    job?.state === 'retrying' &&
+    job.error?.code === 'PUBLISHING_PROVIDER_WAITING' &&
+    (job.error.provider === 'subsplash' || job.error.provider === 'soundcloud')
+  ) {
+    const text = providerWaitText(job.error.provider);
+    label = text.label;
+    hint = `${text.detail} You can leave this page.`;
   } else if (job?.state === 'retrying') label = 'Retrying ' + verb.toLowerCase() + '…';
   else if (job?.state === 'reconciling') label = 'Verifying changes…';
   else if (!active || job.state === 'queued') label = verb + ' queued';

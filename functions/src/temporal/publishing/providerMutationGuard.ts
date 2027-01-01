@@ -813,6 +813,20 @@ export async function prepareProviderMutationSessionCommitFromClosedEvidence(
   };
 }
 
+/** Whether the job still has an unfinished claim, which makes other jobs wait for its items. */
+export async function jobHoldsProviderItems(
+  db: Firestore,
+  scope: { projectId: string; jobId: string }
+): Promise<boolean> {
+  const sessions = await db
+    .collection(PROVIDER_MUTATION_SESSIONS)
+    .where('scope.projectId', '==', scope.projectId)
+    .where('scope.jobId', '==', scope.jobId)
+    .select('state')
+    .get();
+  return sessions.docs.some((session) => !['committed', 'aborted'].includes(session.get('state')));
+}
+
 /** Server-only complete job scan. Public projections should expose only opaque session IDs and unresolved state. */
 export async function listProviderMutationSessionsForJob(
   db: Firestore,

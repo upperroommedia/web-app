@@ -26,6 +26,7 @@ export interface MockSubsplashMediaItem {
   duration?: number;
   tags?: string[];
   audio_url?: string;
+  short_code?: string;
   _embedded?: {
     images?: SubsplashImage[];
   };

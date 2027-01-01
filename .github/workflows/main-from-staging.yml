@@ -87,7 +87,7 @@ jobs:
           pnpm run build:packages
           node scripts/functions-npm-locks.mjs check
           pnpm run build-functions-codebases
-          pnpm --dir apps/web exec jest utils --config jest.config.js --runInBand --watchman=false --forceExit
+          pnpm --dir apps/web exec jest '\.test\.tsx?$' --config jest.config.js --runInBand --watchman=false --forceExit
       - name: Validate independent npm kits
         run: |
           for kit in function-kits/{firestore-algolia-search,firestore-send-email,image-processing-api/source}; do

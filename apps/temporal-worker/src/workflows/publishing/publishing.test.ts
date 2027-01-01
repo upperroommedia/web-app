@@ -286,8 +286,8 @@ describe('native publishing workflows', () => {
       expect(activities.ensurePublishingSoundCloud).toHaveBeenCalledTimes(1);
       expect(activities.compilePublishingCriticalRepairEvidence).not.toHaveBeenCalled();
       const history = await handle.fetchHistory();
-      const delay = history.events?.find((event) => event.timerStartedEventAttributes)
-        ?.timerStartedEventAttributes?.startToFireTimeout;
+      const delay = history.events?.find((event) => event.timerStartedEventAttributes)?.timerStartedEventAttributes
+        ?.startToFireTimeout;
       expect(Number(delay?.seconds)).toBe(1);
       await Worker.runReplayHistory(replay, history);
     });
@@ -767,9 +767,12 @@ describe('native publishing workflows', () => {
       expect(activities.commitPublishingProjection).not.toHaveBeenCalled();
       expect(activities.finishDurableJob).toHaveBeenCalledWith(ref, 'cancelled');
       const history = await handle.fetchHistory();
-      expect(history.events?.filter((event) =>
-        event.workflowExecutionCancelRequestedEventAttributes?.identity === 'urm-staging-sandbox-list-settlement'
-      )).toHaveLength(1);
+      expect(
+        history.events?.filter(
+          (event) =>
+            event.workflowExecutionCancelRequestedEventAttributes?.identity === 'urm-staging-sandbox-list-settlement'
+        )
+      ).toHaveLength(1);
       await Worker.runReplayHistory(
         {
           workflowsPath: require.resolve('./index'),
@@ -903,6 +906,7 @@ describe('native publishing workflows', () => {
       state: 'blocked',
       code: 'PUBLISHING_LIST_RESOURCE_BUSY',
       mutationSessionId: holder,
+      blockingJobId: 'holder-job',
     });
     const worker = await Worker.create({
       connection: environment.nativeConnection,
@@ -928,7 +932,7 @@ describe('native publishing workflows', () => {
         ref,
         'lists',
         'PUBLISHING_LIST_RESOURCE_REVIEW_REQUIRED',
-        undefined,
+        'holder-job',
         holder
       );
       expect(activities.finishDurableJob).not.toHaveBeenCalled();

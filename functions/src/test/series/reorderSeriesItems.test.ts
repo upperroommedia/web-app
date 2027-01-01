@@ -8,6 +8,7 @@ import { subsplashSeriesMock, networkFailureInjector, TestRequest } from './mock
 import { clearFirestore, createSeriesDocument } from './firestoreHelpers';
 import reorderSeriesItems, { ReorderSeriesItemsInputType, ReorderSeriesItemsOutputType } from '../../reorderSeriesItems';
 import * as seriesHelpers from '../../helpers/seriesHelpers';
+import { loadSeriesRemoteState } from '../../helpers/seriesRemoteState';
 import * as lockStore from '../../locks/subsplashLockStore';
 
 // Type for the handler function
@@ -424,6 +425,44 @@ describe('reorderSeriesItems - Remote source of truth', () => {
     await expect(reorderSeriesItemsHandler(request)).rejects.toMatchObject({
       code: 'failed-precondition',
     });
+  });
+
+  it('refuses an order drafted before another editor saved theirs', async () => {
+    const subsplashSeries = subsplashSeriesMock.createSeries('Shared Series');
+    const items = [1, 2, 3, 4].map((position) =>
+      subsplashSeriesMock.createMediaItem(`Item ${position}`, { seriesId: subsplashSeries.id, position })
+    );
+    const [one, two, three, four] = items.map(({ id }) => id);
+    const firestoreId = await createSeriesDocument({
+      subsplashId: subsplashSeries.id,
+      name: 'Shared Series',
+      itemCount: items.length,
+    });
+    // What the series page reads, and keeps with a draft.
+    const read = async () =>
+      (await loadSeriesRemoteState(firestoreId, subsplashSeries.id, 'token')).remoteMembershipHash;
+    const save = (expectedRemoteMembershipHash: string, order: string[]) =>
+      reorderSeriesItemsHandler({
+        auth: testCallableAuth('admin'),
+        data: {
+          firestoreSeriesId: firestoreId,
+          expectedRemoteMembershipHash,
+          itemOrder: order.map((mediaItemId, index) => ({ mediaItemId, position: order.length - index })),
+        },
+      });
+    const shown = () =>
+      subsplashSeriesMock
+        .getSeriesItems(subsplashSeries.id)
+        .sort((left, right) => (right.position ?? 0) - (left.position ?? 0))
+        .map(({ id }) => id);
+
+    const draftedFrom = await read();
+    const theirs = [one, four, three, two];
+    await save(await read(), theirs);
+    expect(shown()).toEqual(theirs);
+
+    await expect(save(draftedFrom, [three, four, two, one])).rejects.toMatchObject({ code: 'failed-precondition' });
+    expect(shown()).toEqual(theirs);
   });
 
   it('rejects reorder payloads that omit remote-only series items', async () => {

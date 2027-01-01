@@ -75,6 +75,7 @@ const DetailImageGallery = ({ images = [], altName }: DetailImageGalleryProps) =
             >
               <Image
                 src={image.downloadLink}
+                image={image}
                 alt={`${altName} ${image.type}`}
                 fill
                 sizes="(max-width: 600px) calc(100vw - 64px), 240px"

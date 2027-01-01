@@ -65,6 +65,12 @@ it('does not offer commands or completion from stale observations', () => {
   expect(html).not.toContain('Complete');
   expect(html).not.toContain('Request cancellation');
 });
+it('keeps the last status while its connection is re-established, without offering commands', () => {
+  const html = renderToStaticMarkup(<PlainJobStatus job={job()} stale rechecking statusLabel="Publishing" />);
+  expect(html).toContain('Publishing');
+  expect(html).not.toContain('Reconnecting');
+  expect(html).not.toContain('Request cancellation');
+});
 it('separates source receipt from queued child processing', () => {
   child = job({ jobId: 'audio', kind: 'audio.process', state: 'queued' });
   const html = renderToStaticMarkup(

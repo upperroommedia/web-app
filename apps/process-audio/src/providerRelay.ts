@@ -3,6 +3,7 @@ import { Readable, Transform } from 'node:stream';
 import express, { type Router } from 'express';
 
 const RELAY_PREFIX = '/internal/provider-relay';
+const RELAY_MARKER = 'x-provider-relay';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_SUBSPLASH_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_SOUND_CLOUD_TRACK_BYTES = 4 * 1024 * 1024 * 1024;
@@ -94,6 +95,8 @@ export const createProviderRelayRouter = (
   const router = express.Router();
 
   router.use((request, response, next) => {
+    // Tells callers our own errors from the provider's.
+    response.setHeader(RELAY_MARKER, 'own-error');
     if (!sharedToken) {
       response.status(503).json({ error: 'Provider relay is unavailable.' });
       return;
@@ -223,6 +226,7 @@ export const createProviderRelayRouter = (
         const value = upstream.headers.get(name);
         if (value) response.setHeader(name, value);
       }
+      response.setHeader(RELAY_MARKER, 'passed-on');
       response.status(upstream.status).send(body);
     } catch {
       bodyStream?.destroy();

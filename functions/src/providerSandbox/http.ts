@@ -8,6 +8,7 @@ import {
 } from './profile';
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
 import { getDurablePublishingJobId, getPublishingSourceStepIds } from '../temporal/publishing/durableOperationContext';
+import { providerForUrl, refusedProviderCall } from '../helpers/providerRefusal';
 import type { SandboxRequestContext, StageAssetRef } from './types';
 
 const context = new AsyncLocalStorage<SandboxRequestContext>();
@@ -32,12 +33,7 @@ const fail = (message: string): never => {
   throw Object.assign(new Error(message), { code: 'PROVIDER_SANDBOX_TRANSPORT_REQUIRED' });
 };
 export const SANDBOX_MEDIA_ORIGIN = 'https://provider-sandbox.invalid';
-const providerFor = (url: URL): 'subsplash' | 'soundcloud' | undefined =>
-  url.origin === 'https://core.subsplash.com'
-    ? 'subsplash'
-    : ['https://api.soundcloud.com', 'https://secure.soundcloud.com'].includes(url.origin)
-    ? 'soundcloud'
-    : undefined;
+const providerFor = (url: URL) => providerForUrl(url.origin);
 const safeStageInput = (url: URL): boolean => {
   const buckets = ['urm-app-staging.firebasestorage.app', 'urm-app-staging.appspot.com', 'urm-app-staging-images'];
   if (url.protocol !== 'https:' || url.username || url.password || url.hash) return false;
@@ -56,30 +52,55 @@ function requestUrl(config: AxiosRequestConfig): URL {
   return url;
 }
 // Restrict logs to fixed labels. Never log URLs, payloads, tokens or provider IDs.
-async function timedProviderCall<R>(config: AxiosRequestConfig, send: () => Promise<R>): Promise<R> {
+const ROUTES = {
+  subsplash: [
+    'accounts/v1/oauth/token',
+    'builder/v1/list-rows',
+    'builder/v1/lists',
+    'files/v1/audios',
+    'files/v1/images',
+    'transcoder/v1/jobs',
+    'media/v1/media-items',
+    'media/v1/media-series',
+    'tags/v1/tags',
+  ],
+  soundcloud: ['oauth/token', 'me', 'tracks', 'playlists'],
+};
+function callLabels(config: AxiosRequestConfig): { route: string; method: string } {
+  const method = (config.method ?? 'GET').toUpperCase();
+  let route = 'other';
+  try {
+    const url = new URL(config.url ?? '');
+    const provider = providerFor(url);
+    route = provider
+      ? ROUTES[provider].find((path) => url.pathname === '/' + path || url.pathname.startsWith('/' + path + '/')) ??
+        provider
+      : 'transfer';
+  } catch {
+    /* Invalid URLs are handled by the transport. */
+  }
+  return { route, method: /^(GET|PUT|DELETE|POST|PATCH|HEAD|OPTIONS)$/.test(method) ? method : 'other' };
+}
+async function reportRefusal<R>(config: AxiosRequestConfig, send: () => Promise<R>): Promise<R> {
+  try {
+    return await send();
+  } catch (error) {
+    const refusal = refusedProviderCall(error);
+    if (refusal) {
+      const { route, method } = callLabels(config);
+      console.warn(JSON.stringify({ event: 'provider_refused', ...refusal, operation: `${method} ${route}` }));
+    }
+    throw error;
+  }
+}
+async function timedProviderCall<R>(config: AxiosRequestConfig, call: () => Promise<R>): Promise<R> {
+  const send = () => reportRefusal(config, call);
   // The worker supplies this scope for both sandbox and live activities.
   // Legacy traffic must never consult the durable publishing context.
   const jobId = context.getStore()?.jobId;
   if (!jobId) return send();
   const mode = getProviderExecutionProfile().mode;
-  let route = 'other';
-  try {
-    const url = new URL(config.url ?? '');
-    const provider = providerFor(url);
-    route =
-      provider === 'subsplash'
-        ? [
-            'builder/v1/list-rows',
-            'builder/v1/lists',
-            'files/v1/audios',
-            'transcoder/v1/jobs',
-            'media/v1/media-items',
-          ].find((path) => url.pathname === '/' + path || url.pathname.startsWith('/' + path + '/')) ?? 'subsplash'
-        : provider ?? 'transfer';
-  } catch {
-    /* Invalid URLs are handled by the transport. */
-  }
-  const method = (config.method ?? 'GET').toUpperCase();
+  const { route, method } = callLabels(config);
   const start = performance.now();
   let status = 0;
   try {
@@ -96,7 +117,7 @@ async function timedProviderCall<R>(config: AxiosRequestConfig, send: () => Prom
         jobId,
         mode,
         route,
-        method: /^(GET|PUT|DELETE|POST|PATCH|HEAD|OPTIONS)$/.test(method) ? method : 'other',
+        method,
         status,
         durationMs: Math.round(performance.now() - start),
       })
