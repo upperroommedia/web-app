@@ -1,4 +1,5 @@
-import { safeCancellation } from './safe-activities';
+import { isInvalidWriteError } from '../../../../functions/src/temporal/publishing/operationErrors';
+import { logActivityFailure, safeCancellation } from './safe-activities';
 import type { WorkerWitness } from './worker-witness';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Context } from '@temporalio/activity';
@@ -158,6 +159,11 @@ export class ActivityExecutionContext {
       const code = (error as { code?: string })?.code;
       if (['STALE_EXECUTION', 'PROJECT_MISMATCH', 'STALE_GENERATION'].includes(code ?? ''))
         throw ApplicationFailure.nonRetryable('This execution is no longer current', code!);
+      if (isInvalidWriteError(error)) {
+        const failure = ApplicationFailure.nonRetryable('Operation can never succeed as written', 'OPERATION_INVALID');
+        logActivityFailure(name, Context.current().info?.attempt, failure, error);
+        throw failure;
+      }
       throw ApplicationFailure.retryable(
         'Execution metadata is temporarily unavailable',
         'EXECUTION_METADATA_UNAVAILABLE'

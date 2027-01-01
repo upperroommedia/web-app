@@ -21,6 +21,7 @@ import {
   runDurableTransaction,
   runDurablePublishingOperation,
 } from './durableOperationContext';
+import { isTransientGrpcError } from './operationErrors';
 import { listProviderReceiptsForJob } from './providerReceipts';
 import { cancelPublishingEffects } from './cancellation';
 import { abortProvablyUnsentProviderMutationSessionsForJob } from './providerMutationGuard';
@@ -109,6 +110,7 @@ export function createPublishingEntityActivities(store: PublishingEntityActivity
     const response = error && typeof error === 'object' && 'response' in error ? error.response : undefined;
     const status = response && typeof response === 'object' && 'status' in response ? response.status : undefined;
     const transient =
+      isTransientGrpcError(error) ||
       (candidate &&
         [
           'unavailable',

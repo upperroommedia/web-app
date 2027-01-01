@@ -9,6 +9,7 @@ import type {
 } from './types';
 import { listProviderReceiptsForJob } from './providerReceipts';
 import { runDurablePublishingOperation } from './durableOperationContext';
+import { describeError, isTransientGrpcError } from './operationErrors';
 
 /** Domain composition remains outside Firebase/Temporal transports and is testable with provider adapters. */
 export function createPublishingActivities(dependencies: PublishingDomainDependencies) {
@@ -116,6 +117,7 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
           ? error.response.status
           : undefined;
       const transportTransient =
+        isTransientGrpcError(error) ||
         ['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'ERR_NETWORK', 'EAI_AGAIN'].includes(candidate ?? '') ||
         (typeof responseStatus === 'number' && (responseStatus === 429 || responseStatus >= 500));
       const code = ['PROVIDER_MUTATION_UNRESOLVED', 'PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED'].includes(
@@ -213,6 +215,10 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
         ...(blockingJobId ? { blockingJobId } : {}),
         ...(mutationSessionId ? { mutationSessionId } : {}),
       };
+      // Only the classification reaches the task, so keep the cause findable in the logs.
+      console.warn(
+        JSON.stringify({ event: 'publishing_step_failed', jobId: ref.jobId, step, code, ...describeError(error) })
+      );
       await dependencies.recordStep(ref, step, result);
       return result;
     }

@@ -103,6 +103,32 @@ describe('publishing activity boundary', () => {
       { state: 'needs_review', code: 'PROVIDER_CREATE_AMBIGUOUS' }
     );
   });
+  it('retries Firestore contention, which arrives as a gRPC number, and logs the cause without its message', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const deps = dependencies(),
+      ref = { jobId: 'job-1', projectId: 'test' };
+    try {
+      for (const [grpc, code] of [
+        [10, 'PUBLISHING_TRANSIENT'],
+        [14, 'PUBLISHING_TRANSIENT'],
+        [3, 'PUBLISHING_OPERATION_FAILED'],
+        [7, 'PUBLISHING_OPERATION_FAILED'],
+      ]) {
+        (deps.mutateLists as jest.Mock).mockRejectedValue(Object.assign(new Error('private detail'), { code: grpc }));
+        expect(await createPublishingActivities(deps).applyPublishingLists(ref)).toEqual({ state: 'failed', code });
+        expect(JSON.parse(warn.mock.calls.pop()![0])).toEqual({
+          event: 'publishing_step_failed',
+          jobId: 'job-1',
+          step: 'lists',
+          code,
+          errorName: 'Error',
+          errorCode: grpc,
+        });
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
   it('checks active revision before performing a provider mutation', async () => {
     const deps = dependencies();
     (deps.assertCurrent as jest.Mock).mockRejectedValue(

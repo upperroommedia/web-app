@@ -146,6 +146,7 @@ jest.mock('./mutationResourcePlan', () => ({
     operation: `job:${logicalStep}`,
     resources: [{ provider: 'subsplash', account: 'account', resourceType: 'media', resourceId: 'media' }],
     graphFingerprint: 'graph',
+    structureFingerprint: 'graph',
     canonicalPaths: [],
   })),
   assertMutationResourcePlanCurrent: jest.fn(async () => {

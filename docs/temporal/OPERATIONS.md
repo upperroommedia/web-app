@@ -105,6 +105,17 @@ Do not delete old pods based on elapsed time or zero CPU. The `retire` operation
 
 Replay patch markers preserve the original command sequence of historical waits. Old immutable worker images do not retroactively gain these timers or new code. Retain those versions until their existing work completes or a separately reviewed, compatible per-run recovery moves it; a patched source release alone is not evidence that historical executions migrated. Never mutate an image under an existing build ID.
 
+### Certified repairs waiting for a worker fix
+
+When a new build fixes a certified repair, a publication already waiting for review must reach that build first:
+
+1. Make the new build current and confirm it is serving.
+2. Wait until the publication's workflow runs on the new build. A quiet review looks for a new build only when its timer ends, which can take up to an hour; a resume signal wakes it sooner.
+3. Choose a time when nobody is publishing. A long repair makes many provider reads, and a publication refused by a busy provider can stop for review.
+4. Reload the publication and resolve it with the certificate prepared after the move. Do not reuse an earlier certificate.
+
+If it is resolved while still on an old build, that build attempts the repair without the fix.
+
 ## Continuous backups and isolated point-in-time recovery
 
 The Barman plugin continuously archives WAL, with `archive_timeout=60s`, and takes an immediate plus nightly base backup. Both databases are in the same PostgreSQL physical backup. Archive latency and failed backups must alert; 60 seconds is a requested WAL segment switch interval, not a guaranteed RPO. Object-store failure or archive lag increases data-loss exposure. Enforce at-rest encryption, versioning/object lock where supported, a 30-day retention policy and an independently secured off-host account. Test that cleanup cannot remove the last recoverable chain. Off-host prefixes/identities cannot be shared between environments.
