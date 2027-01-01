@@ -471,7 +471,8 @@ const SermonListCard: FunctionComponent<Props> = ({
         noWrap={!isMobile}
         title={publication.detail}
         sx={{
-          fontSize: { xs: '0.72rem', sm: '0.7rem', md: '0.81rem' },
+          // On a phone the longest status just fits one line beside the picture.
+          fontSize: { xs: '0.69rem', sm: '0.7rem', md: '0.81rem' },
           fontWeight: 600,
           // A tablet card has 16px between the speaker and its controls.
           lineHeight: { xs: 1.35, sm: 1.2, md: 1.35 },
@@ -887,16 +888,20 @@ const SermonListCard: FunctionComponent<Props> = ({
           },
         }}
       >
-        {/* Square Image */}
+        {/* Square image. If large text makes a phone's card taller, the picture stays whole and centered. */}
         <Box
           sx={{
             flexShrink: 0,
             width: imageSize,
-            height: imageSize,
+            height: isMobile ? 'auto' : imageSize,
+            display: 'flex',
+            alignItems: 'center',
             bgcolor: sermonImage?.averageColorHex || 'action.hover',
           }}
         >
-          <SermonCover image={sermonImage} size={imageSize} src={sermonImage?.downloadLink || '/URM_icon.png'} />
+          <Box sx={{ width: imageSize, height: imageSize }}>
+            <SermonCover image={sermonImage} size={imageSize} src={sermonImage?.downloadLink || '/URM_icon.png'} />
+          </Box>
         </Box>
 
         {/* Content Area */}

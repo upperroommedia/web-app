@@ -231,8 +231,23 @@ test.describe('phone rows stay compact through every status', () => {
                 })
                 .map(({ textContent }) => textContent);
             }, text === 16);
+          // The artwork is a whole square that fills its row, or is centered in one that grew.
+          const artwork = () =>
+            row.evaluate((card, rowHeight) => {
+              const outer = card.getBoundingClientRect();
+              const cover = card.querySelector('img')!.getBoundingClientRect();
+              const above = cover.top - outer.top - 1;
+              const below = outer.bottom - 1 - cover.bottom;
+              return {
+                square: Math.abs(cover.width - cover.height) < 0.5,
+                centered: Math.abs(above - below) < 1,
+                gap: outer.height > rowHeight + 0.5 ? 0 : Math.round(above + below),
+              };
+            }, height);
+          const whole = { square: true, centered: true, gap: 0 };
           // A card off screen is not laid out.
           await row.scrollIntoViewIfNeeded();
+          expect(await artwork(), 'artwork without a status').toEqual(whole);
           // No status line repeats the labels here.
           expect(await cutOff(), 'cut off without a status').toEqual([]);
           try {
@@ -257,6 +272,7 @@ test.describe('phone rows stay compact through every status', () => {
               const replaced = account === 'uploader' && values.kind === 'sermon.delete';
               await expect(row.getByText('Continuity Series 1')).toHaveCount(index % 2 || replaced ? 0 : 1);
               expect(await cutOff(), `cut off while "${label}"`).toEqual([]);
+              expect(await artwork(), `artwork while "${label}"`).toEqual(whole);
             }
           } finally {
             await live.delete();
