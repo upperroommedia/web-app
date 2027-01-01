@@ -177,3 +177,172 @@ For an incident after promotion use pause, rollback-ui, restore-reviewed-ui
 and a new read-only smoke before open. Rollback publishes the reviewed
 maintenance page while preserving Temporal ownership and existing workflow
 histories. Do not direct old mutations to the legacy backend after migration.
+
+## Replace the workers of a live release
+
+Use `scripts/temporal-worker-succession.mjs` for every worker build after the
+one that opened the release, in production and in staging. Admission stays open
+and no work is paused. The release documents, the dispatcher and router names,
+queues, triggers and schedules do not change. Each build has its own six role
+services and its own record in `_control/requestWorkers-<commit>`. The current
+arrangement is in `_control/requestWorkerFleet`.
+
+A run stays on the build it started on until it reaches a point where it
+continues as new. The router therefore watches every build that is not retired,
+and wakes the one that a run is pinned to. Two older builds may drain at the
+same time. The next succession is refused until one of them is retired. The first
+record of an environment also takes in every build that its router already watches.
+
+### Before you start
+
+1. Build the image from a clean commit on the target branch. Check out that
+   commit, install, and build the workspace packages. Run every command from it.
+2. Have a clean checkout, installed and built the same way, of each build that
+   is still running, and of the release's first build. The YouTube computer
+   keeps the first build for the whole release.
+3. Sign in to gcloud and its application default credentials as a release
+   operator. The account needs to manage Cloud Run services and their IAM, act
+   as the role accounts, invoke the role services, read
+   `TEMPORAL_OPERATOR_API_KEY`, and write the control documents. The key needs
+   write access to the namespace.
+4. Write the configuration. It holds no secret values.
+
+```json
+{
+  "projectId": "urm-app",
+  "releaseId": "<release id>",
+  "to": "<new commit>",
+  "image": "us-central1-docker.pkg.dev/urm-app/urm-temporal/worker@sha256:<digest>",
+  "anchors": { "router": "<commit in the router's name>", "dispatcher": "<commit in the dispatcher's name>" },
+  "trees": { "<running commit>": "/path/to/its/checkout" },
+  "accepted": [],
+  "secretVersions": { "<secret name>": "<number>" }
+}
+```
+
+`secretVersions` is for production only and has the same content as `versions`
+in the release's request snapshot. Staging copies its running services instead.
+
+### Steps
+
+Choose one UUID for the deployment and keep it. Repeat a command that stopped:
+it continues where it was. A process that was killed holds its lease for up to
+five minutes.
+
+```sh
+node scripts/temporal-worker-succession.mjs check    --config c.json
+node scripts/temporal-worker-succession.mjs begin    --config c.json --operation <uuid> --apply
+node scripts/temporal-worker-succession.mjs prepare  --config c.json --apply
+node scripts/temporal-worker-succession.mjs register --config c.json --apply
+node scripts/temporal-worker-succession.mjs switch   --config c.json --apply
+node scripts/temporal-worker-succession.mjs status   --config c.json
+```
+
+`check` compares the old and new source trees: queue names, the inputs of each
+workflow, which are also what a run hands over when it continues as new, and the
+inputs and results of activities, signals, queries and updates. It refuses every
+difference, also one that is probably harmless, and prints the old and new shape.
+Decide whether a run or message from either build still works. Then add the exact
+name, including its last part, to `accepted`. A removed activity or message can
+never be accepted. `opaque` lists shapes with a field that has no type to compare;
+look at those by hand when their code changed. It reads sources, so old build
+output in a checkout cannot hide a change.
+
+**`check` does not look at the format of Firestore documents.** Both builds read and
+write the same ones during a succession, and after a rollback the old build reads
+what the new one wrote. When a build changes a document, check that by hand.
+
+`begin` writes only the record. `prepare` creates the six private services with
+polling off. `register` turns polling on for registration, while
+no route points at them. `switch` first makes the router watch both builds, then
+moves the Temporal versions one role at a time, controls and orchestration last,
+and finally moves the dispatcher. For a new build it always sets the dispatcher to
+8 requests at a time and 60 seconds (`dispatcherLimits`), whatever the running one
+has, and refuses any other result. A rollback gives back the limits that the old
+build ran with.
+
+Approve a publishing repair only when `status` shows its own run on the new
+build. A run that waits for approval moves only when it next wakes. If it is
+approved while it is still on the old build, that build starts the repair, and
+the move in the middle can cost a second approval.
+
+### Go back
+
+**Do not roll back while a publishing repair runs, unless leaving it running is
+worse.** `status` and `plan-rollback` list such repairs and how many writes are
+done. A repair with hundreds of writes takes from half an hour to several hours.
+A rollback in the middle never leaves a write half done. But the repair moves to
+the old build after its next write, and stops with its lists locked at the first
+write that build cannot do. It then needs the newer build back, and possibly a
+second approval by an administrator. A new `switch` during a repair also moves it
+to another build. Wait for the repair before `retire` too; it is refused until then.
+
+As long as no route has moved, use `abandon --apply`, also when `switch` has
+started. It gives the router back exactly the program and variables it had, and
+deletes only the new services. That commit cannot be deployed again; use a new
+one. Until a route has moved, `rollback` answers `NOTHING_MOVED`.
+
+After a route has moved, `abandon` answers `WRONG_PHASE` and changes nothing. Use
+`plan-rollback --build <old commit>` and then
+`rollback --build <old commit> --operation <new uuid> --apply`. New work returns
+to the old build. Runs that already reached the new build stay there and finish,
+or return at their next continuation. The plan lists
+
+- `waiting`: runs that would wait, because the target lacks something they need;
+- `repairs`: publishing repairs, with what would happen to each;
+- `differences`: other values that a run could carry in a changed shape.
+
+A rollback does not hold back new jobs that only the newer build understands, such
+as a search rebuild (`SearchRebuild`). Whichever build is current, such a job is
+accepted and its run starts, but the old build cannot execute it. Temporal keeps
+retrying its first step. The job shows no progress and nothing is lost: the run
+starts properly once the newer build is current again. A cancellation waits just
+as long. So start no search rebuild while an older build is current.
+
+If any of the lists is not empty, the rollback also needs
+`--acknowledge-waiting <digest>` from that plan. Use `rollback` with the newer
+commit to go forward again. It makes the same plan for that direction.
+
+Both commands wait a minute when they replace an interrupted one, so that
+nothing it sent can still arrive.
+
+`switch`, `rollback`, `abandon` and `retire` always install the router's program
+together with its variables. They send the router one real recovery check and
+need its answer before they move a route, delete a service or report success.
+`ROUTER_NOT_WORKING` means that waiting work would not be found. Read the
+router's log, then repeat the command, or go back as described here.
+`REVISION_NOT_READY` means that Cloud Run could not start a revision in six
+attempts. The earlier revision keeps serving. Repeat the same command, whichever
+it was: it makes six more attempts under new names.
+
+### Retire the old build
+
+`assess --build <commit>` shows each reason to keep a build. It is eligible only
+when no open run is pinned to it, no activity runs on it, no role routes to it,
+nothing is queued for it, and Temporal reports every role as drained after the
+last route change. A status that is unknown or out of date counts as a reason.
+After a switch that stopped half-way, some roles never sent the build any work,
+so Temporal has no drain to report. Such a role counts only when the fleet record
+(`routed`) and Temporal both say so, and nothing polls for it.
+
+```sh
+node scripts/temporal-worker-succession.mjs retire --config c.json --build <commit> --operation <new uuid> --apply
+```
+
+It stops the wakes, waits until no worker of that build polls, checks again, and
+only then deletes the six services. If work appeared in between, it restores the
+wakes and deletes nothing. `abandon --apply` does the same for a retirement that
+has not yet deleted anything. After it, this build cannot be used again.
+
+### Pause and other release commands
+
+An emergency `pause`, and `resume`, `rollback-ui` and `restore-reviewed-ui`, work
+during a succession. Every other release command waits until it has finished.
+Nothing here gives work back to the legacy writers.
+
+### Rehearse
+
+`scripts/rehearse-worker-succession.mjs` runs both real builds against a local
+Temporal server and the Firebase emulators, with a publish that is stuck on the
+old build. Its header shows the command. Do a staging succession before each
+production one.
