@@ -267,7 +267,7 @@ test('sibling ownership, committed projections and original unknown requests sur
 });
 
 test('a busy list names the task that holds it only when that task needs review', async () => {
-  let state = 'needs_attention';
+  let holder: Record<string, unknown> = { state: 'needs_attention' };
   const session = 'b'.repeat(64);
   const records: Record<string, Record<string, unknown>> = {
     'lists/a': { subsplashId: 'remote-a' },
@@ -278,7 +278,7 @@ test('a busy list names the task that holds it only when that task needs review'
     collection: (key: string) => doc(path + '/' + key),
     doc: (key: string) => doc(path + '/' + key),
     get: async () => {
-      const data = path === 'durableJobs/holder' ? { state } : records[path];
+      const data = path === 'durableJobs/holder' ? holder : records[path];
       return { exists: Boolean(data), get: (field: string) => data?.[field], data: () => data };
     },
   });
@@ -307,10 +307,14 @@ test('a busy list names the task that holds it only when that task needs review'
     );
   const busy = { code: 'PUBLISHING_LIST_RESOURCE_BUSY', mutationSessionId: session };
   await expect(run()).rejects.toMatchObject({ ...busy, details: { blockingJobId: 'holder' } });
-  state = 'running';
-  const error = await run().catch((failure) => failure);
-  expect(error).toMatchObject(busy);
-  expect(error.details).toBeUndefined();
+  holder = { state: 'cancel_requested', attention: { kind: 'external_result_unknown' } };
+  await expect(run()).rejects.toMatchObject({ ...busy, details: { blockingJobId: 'holder' } });
+  for (const state of ['running', 'cancel_requested']) {
+    holder = { state };
+    const error = await run().catch((failure) => failure);
+    expect(error).toMatchObject(busy);
+    expect(error.details).toBeUndefined();
+  }
   expect(addPublishingListDestination).not.toHaveBeenCalled();
 });
 
