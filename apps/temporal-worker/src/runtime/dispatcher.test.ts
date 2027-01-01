@@ -469,6 +469,26 @@ test('a record is settled only once dispatched, and the check waits for a send i
   expect(await Promise.all(duringSend)).toEqual([false, true]);
 });
 
+test('a record that keeps failing stops asking for its events again, but still sends when it is due', async () => {
+  const path = 'durableJobOutbox/a';
+  const records: Record<string, any> = { [path]: pending({ attempt: 8 }) };
+  const { dispatcher, workflow } = harness(records);
+  workflow.start.mockRejectedValue(new Error('refused'));
+  await dispatcher.tick();
+  expect(records[path]).toMatchObject({ state: 'pending', attempt: 9 });
+  expect(await dispatcher.settled(path)).toBe(false);
+  records[path].nextAttemptAt = 0;
+  await dispatcher.tick();
+  expect(records[path]).toMatchObject({ state: 'pending', attempt: 10 });
+  expect(await dispatcher.settled(path)).toBe(true);
+  // New evidence or the next reconciliation makes it due, and then it is sent as usual.
+  records[path].nextAttemptAt = 0;
+  expect(await dispatcher.settled(path)).toBe(false);
+  workflow.start.mockResolvedValue(undefined);
+  await dispatcher.tick();
+  expect(records[path].state).toBe('dispatched');
+});
+
 test('40 jobs written at once are all sent, with no 503 and no pass for our own claims and acknowledgements', async () => {
   const records: Record<string, any> = {};
   const { dispatcher, workflow, db } = harness(records);

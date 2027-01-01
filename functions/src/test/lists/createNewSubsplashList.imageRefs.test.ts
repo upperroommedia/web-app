@@ -110,7 +110,12 @@ describe('createNewSubsplashList image refs', () => {
 
   it('saves a replacement on the image, so another list with the old copy uploads nothing', async () => {
     const record = firebaseAdmin.firestore().collection('images').doc('saved-wide');
-    await record.set({ id: 'saved-wide', type: 'wide', subsplashId: 'wide-remote' });
+    await record.set({
+      id: 'saved-wide',
+      type: 'wide',
+      subsplashId: 'wide-remote',
+      downloadLink: 'https://example.com/wide.jpg',
+    });
     mockImages.set('wide-remote', { id: 'wide-remote', type: 'square' });
     const images = [
       { id: 'saved-wide', subsplashId: 'wide-remote', type: 'wide', downloadLink: 'https://example.com/wide.jpg', name: 'Wide' } as never,
@@ -127,6 +132,25 @@ describe('createNewSubsplashList image refs', () => {
     expect(
       requests.filter(([{ url }]) => url.endsWith('/builder/v1/lists')).map(([{ data }]) => data?._embedded)
     ).toEqual(Array(2).fill({ images: [{ id: 'repaired-2', type: 'wide' }] }));
+    await record.delete();
+  });
+
+  it.each([
+    ['shape', { type: 'wide', downloadLink: 'https://example.com/a.jpg' }],
+    ['picture', { type: 'square', downloadLink: 'https://example.com/newer.jpg' }],
+  ])('does not save a replacement made from a copy with another %s', async (what, present) => {
+    const id = `changed-${what}`;
+    const record = firebaseAdmin.firestore().collection('images').doc(id);
+    await record.set({ id, subsplashId: 'old-remote', ...present });
+    mockImages.set('old-remote', { id: 'old-remote', type: 'banner' });
+    const copy = { id, subsplashId: 'old-remote', type: 'square', downloadLink: 'https://example.com/a.jpg', name: 'A' };
+    await createNewSubsplashList({
+      title: 'List',
+      images: [copy as never],
+      operationKey: `create-list-changed-${what}-${Date.now()}`,
+    });
+    expect(mockImages.size).toBe(2);
+    expect((await record.get()).get('subsplashId')).toBe('old-remote');
     await record.delete();
   });
 });

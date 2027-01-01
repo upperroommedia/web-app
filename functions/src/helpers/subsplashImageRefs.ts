@@ -154,18 +154,24 @@ const findSavedRepair = async (
 };
 
 /** Without this, every later publish that uses the image uploads another replacement. */
-const saveRepair = async (imageId: string, mismatchedRemoteId: string, repairedRemoteId: string): Promise<void> => {
+const saveRepair = async (
+  image: SubsplashPublishImageRef,
+  mismatchedRemoteId: string,
+  repairedRemoteId: string
+): Promise<void> => {
   try {
     await runDurableTransaction(firebaseAdmin.firestore(), async (tx) => {
-      const current = await tx.get(imageRecord(imageId));
+      const current = await tx.get(imageRecord(image.id));
       // Leave the record alone if it was deleted or changed since the mismatch was read.
-      if (!current.exists || (current.get('subsplashId') || imageId) !== mismatchedRemoteId) return;
+      if (!current.exists || (current.get('subsplashId') || image.id) !== mismatchedRemoteId) return;
+      // A copy can be out of date. The replacement shows the copy's picture in the copy's shape.
+      if (current.get('type') !== image.type || current.get('downloadLink') !== image.downloadLink) return;
       tx.update(current.ref, { subsplashId: repairedRemoteId });
     });
   } catch (error) {
     // The replacement is already usable, so this must not stop the publish.
     logger.warn('could not save the repaired Subsplash image reference', {
-      imageId,
+      imageId: image.id,
       error: error instanceof Error ? error.message : String(error),
     });
   }
@@ -225,7 +231,7 @@ export const repairMismatchedSubsplashImageRefs = async (
       remoteType: remoteImage?.type ?? null,
     });
     const repairedSubsplashId = await uploadImageToSubsplash(image, bearerToken, operationKey ? `${operationKey}:image:${image.type}:${expectedRemoteId}` : undefined);
-    if (image.id) await saveRepair(image.id, expectedRemoteId, repairedSubsplashId);
+    if (image.id) await saveRepair(image, expectedRemoteId, repairedSubsplashId);
     resolvedImages.push({
       ...image,
       subsplashId: repairedSubsplashId,

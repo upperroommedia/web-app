@@ -39,6 +39,8 @@ interface Lease {
   expiresAt: number;
   authority?: { releaseId: string; revision: number };
 }
+/** About 17 minutes of retries. Scheduled reconciliation continues after that. */
+const EVENT_ATTEMPTS = 10;
 export interface DispatcherOptions {
   db: Firestore;
   client: Pick<Client, 'workflow' | 'workflowService'>;
@@ -146,7 +148,11 @@ export class OutboxDispatcher {
       return { ref, value, token, expiresAt, authority };
     });
   }
-  /** Whether nothing is left to do for this record. If it is being sent here, waits for the result. */
+  /**
+   * Whether this record's event needs no redelivery. If it is being sent here, waits for the
+   * result. Each attempt writes the record and so creates more events. Without an end, one that
+   * can never be sent would multiply them, so after enough attempts it is left to reconciliation.
+   */
   async settled(path: string): Promise<boolean> {
     const read = async () => (await this.options.db.doc(path).get()).data() as OutboxRecord | undefined;
     let value = await read();
@@ -155,7 +161,10 @@ export class OutboxDispatcher {
       await sending;
       value = await read();
     }
-    return !value || value.state === 'dispatched';
+    if (!value || value.state === 'dispatched') return true;
+    return (
+      value.state === 'pending' && (value.attempt ?? 0) >= EVENT_ATTEMPTS && (value.nextAttemptAt ?? 0) > this.now()
+    );
   }
   private ownsLease(lease: Lease, current: OutboxRecord | undefined): boolean {
     return (
