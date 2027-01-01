@@ -4,12 +4,13 @@ import {
   moveFirstRowDown,
   muteNetworkEvents,
   openSermons,
+  reportList,
   seriesOrder,
   session,
   test,
   titleOf,
 } from './fixture';
-import { emptyGaps, type Frame, frames, restartFrames, shown } from './frames';
+import { emptyGaps, type Frame, frames, listHistory, restartFrames, shown } from './frames';
 import { accounts, admin, job, seriesIds, seriesSermons, sermons } from './seed';
 
 const CHECKING = 'Checking publishing status';
@@ -47,10 +48,20 @@ function expectOneLoadingState(recorded: Frame[]) {
 test.describe('returning to the app', () => {
   test('keeps the Sermons list, images and statuses while it reconnects', async ({ page }) => {
     await openSermons(page);
+    const painted = (await frames(page)).at(-1)?.rows.length;
     await restartFrames(page);
     await leaveAndReturn(page);
     await page.waitForTimeout(2500);
+    // A list that was in the page but not painted yet is not a flash. Keep the evidence either way.
+    if (!painted) await reportList(page);
     expectUntouched(await frames(page));
+    const { changes, emptyAfterFirstRow } = await listHistory(page);
+    expect(emptyAfterFirstRow, 'an empty list was painted after its rows had arrived').toEqual([]);
+    const listed = changes.slice(changes.findIndex(({ rows }) => rows));
+    expect(
+      listed.filter(({ rows, shown }) => !rows || !shown),
+      'the list was cleared or hidden, painted or not'
+    ).toEqual([]);
   });
 
   test('still applies newer data after reconnecting', async ({ page }) => {

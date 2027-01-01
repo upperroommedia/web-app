@@ -1,5 +1,5 @@
 import { expect, test as base, type Page } from '@playwright/test';
-import { recordFrames } from './frames';
+import { clearedReasons, listHistory, recordFrames } from './frames';
 import { PASSWORD, PROJECT, type Account, accounts, linkedSeriesId, seriesSermons, sermons } from './seed';
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -60,6 +60,35 @@ class Remote {
   }
 }
 
+/** When the server first answered each kind of request. */
+type Answers = Map<string, { at: number; status: number }>;
+const answersOf = new WeakMap<Page, Answers>();
+function recordAnswers(page: Page): Answers {
+  const answers: Answers = new Map();
+  answersOf.set(page, answers);
+  page.on('response', (response) => {
+    const { host, pathname } = new URL(response.url());
+    if (pathname.startsWith('/assets/') || response.request().method() === 'OPTIONS') return;
+    const name = host.includes('algolia') ? 'search' : pathname.split('/').slice(-2).join('/');
+    if (!answers.has(name)) answers.set(name, { at: Date.now(), status: response.status() });
+  });
+  return answers;
+}
+/** Prints how the list came and went, so a failure on another machine can be explained from its log. */
+export async function reportList(page: Page, answers = answersOf.get(page), title = '') {
+  const history = await Promise.race([listHistory(page), wait(5000)]).catch(() => undefined);
+  if (!history) return console.warn(`List history of "${title}": the page did not answer`);
+  const { origin, ...rest } = history;
+  const firstAnswers = [...(answers ?? [])].map(([name, { at, status }]) => [Math.round(at - origin), name, status]);
+  console.warn(
+    `List history of "${title}" (ms): ${JSON.stringify({
+      cleared: clearedReasons(rest.changes),
+      ...rest,
+      firstAnswers,
+    })}`
+  );
+}
+
 export const test = base.extend<{ account: Account; remote: Remote; search: Search }>({
   account: ['admin', { option: true }],
   storageState: async ({ account }, provide) => {
@@ -71,8 +100,9 @@ export const test = base.extend<{ account: Account; remote: Remote; search: Sear
   },
   remote: async ({}, provide) => provide(new Remote()),
   search: [
-    async ({ context, page, remote }, provide) => {
+    async ({ context, page, remote }, provide, info) => {
       const search = new Search();
+      const answers = recordAnswers(page);
       await context.route(`http://127.0.0.1:5001/${PROJECT}/**`, async (route) => {
         const name = new URL(route.request().url()).pathname.split('/').pop();
         if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
@@ -169,6 +199,7 @@ export const test = base.extend<{ account: Account; remote: Remote; search: Sear
       });
       await recordFrames(page);
       await provide(search);
+      if (info.status !== info.expectedStatus) await reportList(page, answers, info.title);
     },
     { auto: true },
   ],

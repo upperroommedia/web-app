@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import type { Page } from '@playwright/test';
+import type { Page, Request } from '@playwright/test';
 import {
   expect,
   moveFirstRowDown,
@@ -24,6 +24,7 @@ const deferred = () => {
   const wait = new Promise<void>((resolve) => (release = resolve));
   return { wait, release };
 };
+const isSearch = (request: Request) => /algolia/.test(request.url()) && request.method() === 'POST';
 const finish = (id: string, kind: string, values: Record<string, unknown> = {}) =>
   admin()
     .db.doc('durableJobs/continuity-other-editor')
@@ -236,8 +237,10 @@ test.describe('a new search', () => {
           search.hold = results.wait;
           // The earlier rows stay for a second. A slow machine must not use it up before the row is gone.
           await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+          const asked = page.waitForRequest(isSearch);
           await page.getByRole('searchbox').first().fill('homily');
-          await page.clock.runFor(200);
+          await page.clock.runFor(300); // The box waits a moment for more typing.
+          await asked;
           await expect(row).toBeVisible();
           // The answer has other rows, so their documents are read again.
           search.removed.add(target.id);
@@ -249,6 +252,7 @@ test.describe('a new search', () => {
           expect(await rows(page).count(), 'the other earlier rows were still shown').toBeGreaterThan(1);
           await page.clock.resume();
           results.release();
+          await expect(page.getByText(/^\d+ results found$/), 'the new answer arrived').toBeVisible();
           await page.waitForTimeout(2500);
           // It was listed once, left once and never came back, and no frame painted after that shows it.
           const changed = await rowChanges(page, target.id);
@@ -267,7 +271,9 @@ test.describe('a new search', () => {
   test('does not blink when its results arrive promptly', async ({ page }) => {
     await openSermons(page);
     await restartFrames(page);
+    const asked = page.waitForRequest(isSearch);
     await page.getByRole('searchbox').first().fill('homily');
+    await asked;
     await page.waitForTimeout(1500);
     const recorded = await frames(page);
     expect(recorded.filter(({ skeletons }) => skeletons.length)).toEqual([]);
@@ -306,10 +312,14 @@ test.describe('rows that cannot be confirmed', () => {
       } finally {
         await page.context().setOffline(false);
       }
-      // A test machine without a network does not announce this. When nothing is announced, Firestore
-      // tries again by itself, at most a minute and a half after its last attempt.
+      // A test machine without a network does not announce this.
       if (announced) await page.evaluate(() => window.dispatchEvent(new Event('online')));
-      else await page.clock.runFor(90_000);
+      // Otherwise Firestore tries again by itself, at most a minute and a half after its last attempt.
+      // One jump would also run out its timeouts before the real server could answer.
+      for (let second = 0; !announced && second < 90 && !(await rows(page).count()); second++) {
+        await page.clock.runFor(1000);
+        await page.waitForTimeout(100);
+      }
       await page.clock.resume();
       await expect(rows(page).first()).toBeVisible();
       await expect(offline(page)).toHaveCount(0);
@@ -318,15 +328,18 @@ test.describe('rows that cannot be confirmed', () => {
   test('do not outlive an old key on a device that returns offline', async ({ page }) => {
     await page.clock.install();
     await openSermons(page);
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
     await setHidden(page, true);
     await page.context().setOffline(true);
     try {
       await page.clock.runFor(20 * 60_000);
       await setHidden(page, false);
-      // Leaving and returning again does not start another minute.
-      await page.clock.runFor(40_000);
+      await page.clock.runFor(20_000);
+      await expect(rows(page).first()).toBeVisible();
+      // Leaving and returning again does not start the count again: 45 seconds of viewing are too many.
       await setHidden(page, true);
       await page.clock.runFor(60_000);
+      await expect(rows(page).first()).toBeVisible();
       await setHidden(page, false);
       await page.clock.runFor(25_000);
       await expect(offline(page)).toBeVisible();
