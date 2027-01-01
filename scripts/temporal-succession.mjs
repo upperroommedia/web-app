@@ -33,6 +33,7 @@ const REGISTRATION_MS = 30 * 60_000;
 export const IN_FLIGHT_MS = 60_000;
 export const POLLER_QUIET_MS = 90_000;
 const MAX_REVISIONS = 6;
+const LATEST = 'TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST';
 /** Firestore does not promise to return the fields of a map in the order they were written. */
 const sorted = (v) =>
   Array.isArray(v) ? v.map(sorted) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v;
@@ -163,6 +164,8 @@ export function createSuccession({
 
   /** Take the lease of the recorded operation, or wait for it to expire. */
   async function hold(options) {
+    const held = await readFleet();
+    if (held?.operation) await requireTraffic(held.anchors);
     return db.runTransaction(async (tx) => {
       const all = await readAll(tx);
       assertRelease(all, releaseId, options);
@@ -366,10 +369,35 @@ export function createSuccession({
       last(s.name)
     );
   }
+  /** A new revision gets requests only while all traffic goes to the latest one. After
+   * a pin to one named revision, Cloud Run accepts an update and nothing uses it. */
+  function followsLatest(s) {
+    return [s.traffic?.length ? s.traffic : s.trafficStatuses, s.trafficStatuses].every(
+      (t) => t?.length === 1 && t[0].type === LATEST && t[0].percent === 100 && !t[0].tag
+    );
+  }
+  const requireLatest = (s) =>
+    need(
+      followsLatest(s),
+      'TRAFFIC_PINNED',
+      last(s.name) + ' must send 100% of its traffic to LATEST, and not to a named revision, a tag or a split. It serves ' +
+        (s.trafficStatuses ?? []).map((t) => t.revision + ' (' + (t.percent ?? 0) + '%)').join(', ') + '; its latest revision is ' + last(s.latestReadyRevision ?? 'none') +
+        '. Set it with `gcloud run services update-traffic ' + last(s.name) + ' --project=' + projectId + ' --region=us-central1 --to-latest`, then repeat the same command'
+    );
+  /** Before any step: the two services that every move between builds updates. */
+  async function requireTraffic(anchors) {
+    for (const id of [routerId({ anchors }), dispatcherId({ anchors })]) {
+      const s = await get(id);
+      need(s, 'ANCHOR_MISSING', id);
+      requireLatest(s);
+    }
+  }
   /** Put one exact template live under a name this operation owns. Cloud Run refuses
    * a second revision with the same name, so sending again cannot create another.
-   * A repeated command goes on with new names, so a lack of quota never ends an operation. */
-  async function revise(operationId, options, id, tag, build) {
+   * A repeated command goes on with new names, so a lack of quota never ends an operation.
+   * @param undoes The tag of this operation's own change that this one takes back. A dead
+   * process may have sent that change, and it can arrive after this one has looked. */
+  async function revise(operationId, options, id, tag, build, undoes) {
     const key = 'revision-' + id + '-' + tag;
     const start = await settle(operationId, options, id);
     const plan = await readJournal(operationId, key);
@@ -384,6 +412,8 @@ export function createSuccession({
     const reached = (s) => {
       if (s.latestCreatedRevision === entry.prior) return -1;
       const name = last(s.latestCreatedRevision);
+      const undone = [id, undoes, operationId.slice(0, 8)].join('-');
+      if (undoes && (name === undone || name.startsWith(undone + '-r'))) return -1;
       const i = name === first ? 0 : name.startsWith(first + '-r') ? Number(name.slice(first.length + 2)) - 1 : NaN;
       need(Number.isSafeInteger(i) && path + nameAt(i) === s.latestCreatedRevision, 'SERVICE_DRIFT', id);
       return i;
@@ -397,6 +427,9 @@ export function createSuccession({
       if (s.latestCreatedRevision !== target) {
         need(reached(s) < index, 'SERVICE_DRIFT', id);
         private_(s, await api(base + area + id + ':getIamPolicy'));
+        // A new service whose first revision failed serves nothing yet, so it has no
+        // traffic to look at. The check after the next revision is ready covers it.
+        if (s.latestReadyRevision) requireLatest(s);
         await renew(operationId, options);
         try {
           await api(base + area + id + '?updateMask=template', 'PATCH', { etag: s.etag, template: { ...entry.template, revision: name } }, () =>
@@ -418,8 +451,8 @@ export function createSuccession({
         await renew(operationId, options);
         continue;
       }
-      const [traffic] = s.trafficStatuses ?? [];
-      need(s.trafficStatuses?.length === 1 && traffic.percent === 100 && !traffic.tag && traffic.revision === name, 'SERVICE_DRIFT', id);
+      requireLatest(s);
+      need(s.trafficStatuses[0].revision === name, 'SERVICE_DRIFT', id);
       const live = await api(base + target);
       need(live.uid, 'SERVICE_DRIFT', id);
       for (const actual of [s.template, live]) verifyServingTemplate(actual, entry.template);
@@ -428,6 +461,12 @@ export function createSuccession({
     }
     refuse('REVISION_NOT_READY', id + ': repeat the command to try again');
   }
+  /** Every build made here runs one image. A build that earlier tooling assembled may
+   * have patched one role, so an adopted record names the image of each. */
+  const imageOfRole = (generation, role) => (generation.adopted && generation.workers[role].image) || generation.image;
+  /** The router and dispatcher take one image from the build that work moves to. */
+  const requireOneImage = (generation, build) =>
+    need(generation?.image, 'BUILD_HAS_MIXED_IMAGES', 'the services of ' + build + ' run different images. It can finish its work and be retired, but work cannot return to it. Deploy a new build instead');
   /** The services of a serving build are exactly the ones its generation names. */
   async function verifyBuild(build) {
     const generation = (await generationRef(build).get()).data();
@@ -443,7 +482,7 @@ export function createSuccession({
         need(
           live.uid === pin.revisionUid &&
             live.serviceAccount === pin.account &&
-            live.containers[0].image === generation.image &&
+            live.containers[0].image === imageOfRole(generation, role) &&
             env.TEMPORAL_BUILD_ID === build &&
             env.REQUEST_ENABLED === 'true',
           'SERVICE_DRIFT',
@@ -478,7 +517,7 @@ export function createSuccession({
   const routerId = (fleet) => 'urm-http-router-' + short(fleet.anchors.router);
   const dispatcherId = (fleet) => 'urm-dispatch-' + fleet.anchors.dispatcher.slice(0, 20);
   /** One build takes new work. The rest are only watched until they finish theirs. */
-  function reviseRouter(op, options, fleet, tag, { active, draining, image }) {
+  function reviseRouter(op, options, fleet, tag, { active, draining, image }, undoes) {
     const watched = [active, ...draining];
     return revise(op.id, options, routerId(fleet), tag, (s) => {
       const template = plain(s.template);
@@ -495,7 +534,7 @@ export function createSuccession({
       c.image = image;
       c.args = ['-e', routerProgram];
       return template;
-    });
+    }, undoes);
   }
   /** The only proof that waiting work will be found: the router's own check, on
    * the real system, answering for every build it watches. */
@@ -541,6 +580,7 @@ export function createSuccession({
     const fleet = { anchors };
     const [router, dispatcher] = await Promise.all([get(routerId(fleet)), get(dispatcherId(fleet))]);
     need(router && dispatcher && ready(router) && ready(dispatcher), 'ANCHOR_MISSING');
+    [router, dispatcher].forEach(requireLatest);
     const r = envOf(router.template.containers[0]),
       d = envOf(dispatcher.template.containers[0]);
     need(understands(router.template.containers[0]), 'ROUTER_DRIFT');
@@ -549,6 +589,8 @@ export function createSuccession({
     need(d.TEMPORAL_DISPATCH_ADMISSION === 'enabled' && BUILD.test(d.TEMPORAL_BUILD_ID), 'DISPATCHER_DRIFT');
     const draining = alsoWatched(r);
     const builds_ = Object.fromEntries(await Promise.all([activeBuild, ...draining].map(async (b) => [b, await observeBuild(b)])));
+    // Without this there would be no way back from the first switch.
+    requireOneImage(builds_[activeBuild], activeBuild);
     return { activeBuild, draining, builds: builds_, router: routerIdentity(router), dispatcherImage: dispatcher.template.containers[0].image, dispatcherBuild: d.TEMPORAL_BUILD_ID, dispatcherLimits: limitsOf(dispatcher.template) };
   }
   async function observeBuild(build) {
@@ -564,10 +606,7 @@ export function createSuccession({
       workers[role].image = live_.containers[0].image;
     }
     const images = new Set(roles.map((role) => workers[role].image));
-    need(images.size === 1, 'SERVICE_DRIFT', 'images differ');
-    for (const role of roles) delete workers[role].image;
-    const [image] = images;
-    return { image, workers };
+    return { ...(images.size === 1 ? { image: workers[roles[0]].image } : {}), workers };
   }
   const binding = (role, { revision, revisionUid, account }) => ({
     revision,
@@ -587,9 +626,9 @@ export function createSuccession({
         const { image, workers } = seen.builds[build];
         if (saved.exists) {
           const g = saved.data();
-          need(g.phase === 'serving' && g.image === image && roles.every((r) => g.workers[r].revision === workers[r].revision), 'BUILD_NOT_SERVING', build);
+          need(g.phase === 'serving' && roles.every((r) => g.workers[r].revision === workers[r].revision && imageOfRole(g, r) === workers[r].image), 'BUILD_NOT_SERVING', build);
         } else
-          tx.create(saved.ref, { schemaVersion: 1, projectId, releaseId, parentBuild, buildId: build, image, operationId, phase: 'serving', adopted: true, workers });
+          tx.create(saved.ref, { schemaVersion: 1, projectId, releaseId, parentBuild, buildId: build, ...(image && { image }), operationId, phase: 'serving', adopted: true, workers });
       }
     };
   }
@@ -615,7 +654,10 @@ export function createSuccession({
     const existing = await readFleet();
     if (existing?.operation?.id === operationId) return hold();
     const seen = existing ? undefined : await observeFleet(anchors);
-    if (existing) need(digest(existing.anchors) === digest(plain(anchors)), 'ANCHOR_CHANGED');
+    if (existing) {
+      need(digest(existing.anchors) === digest(plain(anchors)), 'ANCHOR_CHANGED');
+      await requireTraffic(anchors);
+    }
     await assertTypesUnused(contracts);
     const recorded = await db.runTransaction(async (tx) => {
       const all = await readAll(tx);
@@ -801,6 +843,7 @@ export function createSuccession({
   async function moveTo(op) {
     const fleet = await readFleet();
     const target = await verifyBuild(op.to);
+    requireOneImage(target, op.to);
     // The router's image always comes from the newer of the two builds.
     const image = op.older ? (await generationRef(op.from).get()).get('image') : target.image;
     // A build that never finished its own switch has no recorded dispatcher yet.
@@ -905,6 +948,7 @@ export function createSuccession({
     if (switching) need([op.from, op.to].includes(to), 'OPERATION_ACTIVE', 'first go to ' + op.from + ' or ' + op.to);
     else need(fleet.draining.includes(to), 'BUILD_NOT_RUNNING', to);
     const [source, target] = await Promise.all([from, to].map(async (b) => (await generationRef(b).get()).data()));
+    if (target) requireOneImage(target, to);
     // The comparison made at deployment covers both directions of this one pair.
     const contract = source?.contracts?.find((c) => c.from === to);
     const forwards = target?.contracts?.find((c) => c.from === from);
@@ -975,6 +1019,7 @@ export function createSuccession({
     const before = checkFleet(await readFleet());
     let op = before.operation;
     if (op?.id !== operationId) {
+      await requireTraffic(before.anchors);
       const plan = await planReturn(to);
       need(
         !plan.acknowledge || acknowledged === plan.digest,
@@ -1048,7 +1093,7 @@ export function createSuccession({
     const id = routerId(fleet);
     const changed = await readJournal(op.id, 'revision-' + id + '-route');
     // Also when the change was only written down: a new revision outdates one that was sent.
-    if (changed) await revise(op.id, anyTime, id, 'restore', () => changed.previous);
+    if (changed) await revise(op.id, anyTime, id, 'restore', () => changed.previous, 'route');
     const router = await confirmRouter(fleet, op);
     need(digest(router) === digest(fleet.router), 'ROUTER_DRIFT');
     await owned(op.id, anyTime, async (tx) => {
@@ -1087,7 +1132,7 @@ export function createSuccession({
 
   async function rewatch(op) {
     const fleet = await readFleet();
-    await reviseRouter(op, anyTime, fleet, 'rewatch', { active: fleet.activeBuild, draining: fleet.draining, image: fleet.router.image });
+    await reviseRouter(op, anyTime, fleet, 'rewatch', { active: fleet.activeBuild, draining: fleet.draining, image: fleet.router.image }, 'route');
     const router = await confirmRouter(fleet, op);
     await owned(op.id, anyTime, async (tx, current) => {
       const { operation, ...rest } = current;
@@ -1102,6 +1147,7 @@ export function createSuccession({
     if (op?.id !== operationId) {
       need(!op, 'OPERATION_ACTIVE', op?.id);
       need(fleet.draining.includes(build), 'BUILD_NOT_DRAINING', build);
+      await requireTraffic(fleet.anchors);
       // The first router program watches the build it is named after for ever.
       const router = await get(routerId(fleet));
       need(router?.template.containers[0].args?.[1]?.includes('REQUEST_ROUTER_BUILD_RETIRED'), 'ROUTER_TOO_OLD', 'finish one succession first');
@@ -1179,6 +1225,7 @@ export function createSuccession({
     await Promise.all([fleet.activeBuild, ...fleet.draining].map(verifyBuild));
     for (const s of [router, dispatcher]) {
       need(s && ready(s), 'SERVICE_DRIFT');
+      requireLatest(s);
       private_(s, await api(base + area + last(s.name) + ':getIamPolicy'));
     }
     const r = envOf(router.template.containers[0]),
@@ -1215,7 +1262,7 @@ export function createSuccession({
       retirement: await Promise.all(builds.filter((b) => b !== live.orchestration.current).map(assess)),
     };
   }
-  return { begin, prepare, register, switchOver, planReturn, rollback, abandon, retire, assess, polling, status, release, verifyBuild, verifyFleet, observeFleet, openRuns, readFleet };
+  return { begin, prepare, register, switchOver, planReturn, rollback, abandon, retire, assess, polling, status, release, verifyBuild, verifyFleet, observeFleet, requireTraffic, openRuns, readFleet };
 }
 
 /** For the release controller, after it has taken its own lock. It may still pause,

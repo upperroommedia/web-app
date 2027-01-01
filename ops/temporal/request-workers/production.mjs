@@ -35,8 +35,12 @@ const bindings = {
     SMTP_PASSWORD: 'firestore-send-email-SMTP_PASSWORD',
   },
 };
+// Every role runs activities, and activities report failures. The dispatcher has no
+// access to this secret.
+export const reporting = { TEMPORAL_SENTRY_DSN: 'FUNCTIONS_SENTRY_DSN' };
 // `programs` describes an earlier release with the programs of its own commit.
-// Without it, plans use the programs of this checkout.
+// Without it, plans use the programs of this checkout. Only an earlier release may
+// lack the reporting secret, because it was made before its workers reported failures.
 /** Events that arrive during a batch can share the next one, so the dispatcher takes
  * several requests and has time for two batches. */
 export const dispatcherLimits = { timeout: '60s', maxInstanceRequestConcurrency: 8 };
@@ -50,7 +54,9 @@ export function prepare({ image, buildId, releaseId, versions, accounts, program
     assert(typeof version === 'string' && /^[1-9][0-9]*$/.test(version), 'Missing numeric version for ' + secret);
     return version;
   }
-  const plans = Object.entries(bindings).map(([role, secrets]) => {
+  const reports = !programs.service || versions[reporting.TEMPORAL_SENTRY_DSN] !== undefined;
+  const plans = Object.entries(bindings).map(([role, own]) => {
+    const secrets = reports ? { ...own, ...reporting } : own;
     const media = role === 'media',
       email = role === 'email';
     const runnerServiceAccount = identities[role].email;

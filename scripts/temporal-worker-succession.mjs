@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { prepare as productionPlans } from '../ops/temporal/request-workers/production.mjs';
+import { prepare as productionPlans, reporting } from '../ops/temporal/request-workers/production.mjs';
 import { createSuccession, roles } from './temporal-succession.mjs';
 import { assertAcceptedUsed, checkWorkerContract, verifyTree } from './temporal-worker-contract.mjs';
 
@@ -70,12 +70,16 @@ export function validateConfig(config) {
   for (const id of [...Object.values(config.anchors), ...Object.keys(config.trees)]) assert.match(id, BUILD);
   assert(Array.isArray(config.accepted ?? []));
   if (config.projectId === 'urm-app') assert(config.secretVersions, 'secretVersions');
+  // Staging keeps the secrets of its running services. Only failure reporting can be added.
+  else for (const name of Object.keys(config.secretVersions ?? {})) assert(Object.values(reporting).includes(name), 'secretVersions');
+  for (const version of Object.values(config.secretVersions ?? {})) assert.match(version, /^[1-9][0-9]*$/, 'secretVersions');
   return config;
 }
 
 /** Staging was assembled in steps, so a new build starts from the one that is running:
- * the same accounts, limits and secret versions, with only the build replaced. */
-export function plansFromRunning({ api, projectId, releaseId, source = program('service') }) {
+ * the same accounts, limits and secret versions, with only the build replaced, and
+ * failure reporting added when the configuration pins its secret. */
+export function plansFromRunning({ api, projectId, releaseId, secretVersions = {}, source = program('service') }) {
   return ({ buildId, image, from }) =>
     Promise.all(
       roles.map(async (role) => {
@@ -91,6 +95,11 @@ export function plansFromRunning({ api, projectId, releaseId, source = program('
         const values = { TEMPORAL_BUILD_ID: buildId, TEMPORAL_WORKER_IMAGE: image, REQUEST_RELEASE_ID: releaseId, REQUEST_ENABLED: 'false' };
         c.env = c.env.map((e) => (Object.hasOwn(values, e.name) ? { name: e.name, value: values[e.name] } : e));
         for (const name of Object.keys(values)) assert.equal(c.env.filter((e) => e.name === name).length, 1, name);
+        for (const [name, secret] of Object.entries(reporting)) {
+          if (!secretVersions[secret]) continue;
+          c.env = c.env.filter((e) => e.name !== name);
+          c.env.push({ name, valueSource: { secretKeyRef: { secret, version: secretVersions[secret] } } });
+        }
         return {
           id: 'urm-http-' + role + '-' + buildId.slice(0, 12),
           body: {
@@ -102,6 +111,51 @@ export function plansFromRunning({ api, projectId, releaseId, source = program('
         };
       })
     );
+}
+/** Firestore is written with one sign-in and Cloud Run with the other. */
+export function requireSameAccount(operator) {
+  assert(operator?.adcAndGcloudAccountMatch === true, 'Sign in to gcloud and its application default credentials with the same account');
+}
+/** This account may wake every worker, so production names the one that must run the router. */
+export function routerAccountOf({ projectId, router, accounts }) {
+  const account = router.template.serviceAccount;
+  if (projectId === 'urm-app') assert.equal(account, accounts.router.email, 'The router runs as another account');
+  return account;
+}
+/** Cloud Run starts no instance of a service whose account cannot read one of its
+ * secrets. Find that before anything is recorded. This reads access, never a value,
+ * and grants nothing: the operator decides on the commands it prints. */
+export async function checkSecretAccess({ api, projectId, plans }) {
+  const readers = new Map();
+  for (const { body } of plans) {
+    const { containers: [c], volumes = [], serviceAccount } = body.template;
+    const used = [
+      ...c.env.flatMap((e) => (e.valueSource?.secretKeyRef ? [[e.valueSource.secretKeyRef.secret, e.valueSource.secretKeyRef.version]] : [])),
+      ...volumes.flatMap((v) => (v.secret?.items ?? []).map((i) => [v.secret.secret, i.version])),
+    ];
+    for (const [name, version] of used) {
+      const secret = name.split('/').at(-1);
+      const entry = readers.get(secret) ?? { versions: new Set(), members: new Set() };
+      entry.versions.add(version);
+      entry.members.add('serviceAccount:' + serviceAccount);
+      readers.set(secret, entry);
+    }
+  }
+  const problems = [];
+  for (const [secret, { versions, members }] of [...readers].sort(([a], [b]) => a.localeCompare(b))) {
+    const url = 'https://secretmanager.googleapis.com/v1/projects/' + projectId + '/secrets/' + secret;
+    for (const version of versions) {
+      const state = await api(url + '/versions/' + version).then((v) => v.state, (e) => { if (e.status !== 404) throw e; return 'MISSING'; });
+      if (state !== 'ENABLED') problems.push('Version ' + version + ' of ' + secret + ' is ' + state);
+    }
+    const policy = await api(url + ':getIamPolicy').catch((e) => { if (e.status !== 404) throw e; return {}; });
+    const granted = new Set((policy.bindings ?? []).filter((b) => b.role === 'roles/secretmanager.secretAccessor' && !b.condition).flatMap((b) => b.members));
+    for (const member of [...members].sort())
+      if (!granted.has(member))
+        problems.push('gcloud secrets add-iam-policy-binding ' + secret + ' --project=' + projectId + ' --member=' + member + ' --role=roles/secretmanager.secretAccessor');
+  }
+  if (problems.length) throw Object.assign(new Error('The new workers could not start. Needed first:\n' + problems.join('\n')), { code: 'SECRET_ACCESS_MISSING' });
+  return [...readers.keys()].sort();
 }
 /** No Temporal call outlives the time that a rollback waits for one. */
 export function boundedService(connection, timeout = 20_000) {
@@ -164,8 +218,7 @@ async function main() {
   try {
     resources = firebaseAdmin(projectId, databases[projectId]);
     assert.equal(resources.credential, adc.credential);
-    const operator = await verifyReleaseOperator({ runtimeRoot: root }, resources.credential);
-    assert(operator.adcAndGcloudAccountMatch === true, 'Sign in to gcloud and its application default credentials with the same account');
+    requireSameAccount(await verifyReleaseOperator({ runtimeRoot: root }, resources.credential));
     const api = createReleaseApi({ getAccessToken: async () => (await resources.credential.getAccessToken()).access_token });
     const apiKey = gcloud('secrets', 'versions', 'access', 'latest', '--secret=TEMPORAL_OPERATOR_API_KEY', '--project=' + projectId);
     const namespace = projectId + '.qwejt';
@@ -179,18 +232,19 @@ async function main() {
     });
     const accounts = JSON.parse(readFileSync(resolve(root, 'ops/temporal/request-workers/production-identities.json'), 'utf8'));
     const router = await api(area(projectId) + 'urm-http-router-' + config.anchors.router.slice(0, 12));
-    const routerAccount = router.template.serviceAccount;
-    if (projectId === 'urm-app') assert.equal(routerAccount, accounts.router.email);
+    const routerAccount = routerAccountOf({ projectId, router, accounts });
+    const plansFor =
+      projectId === 'urm-app'
+        ? async ({ buildId, image }) => productionPlans({ buildId, image, releaseId, versions: config.secretVersions, accounts }).workers
+        : plansFromRunning({ api, projectId, releaseId, secretVersions: config.secretVersions });
+    const secretsFor = async (from) => checkSecretAccess({ api, projectId, plans: await plansFor({ buildId: to, image: config.image, from }) });
     succession = createSuccession({
       db: resources.firestore,
       projectId,
       releaseId,
       api,
       temporal: { namespace, service: boundedService(connection) },
-      plansFor:
-        projectId === 'urm-app'
-          ? async ({ buildId, image }) => productionPlans({ buildId, image, releaseId, versions: config.secretVersions, accounts }).workers
-          : plansFromRunning({ api, projectId, releaseId }),
+      plansFor,
       routerAccount,
       routerProgram: program('router'),
       ...createTransport({ identityToken: operatorIdentityToken }),
@@ -203,13 +257,15 @@ async function main() {
       case 'check': {
         const fleet = await succession.readFleet();
         const seen = fleet ?? (await succession.observeFleet(config.anchors));
+        await succession.requireTraffic(seen.anchors ?? config.anchors);
         const running = [seen.activeBuild, ...seen.draining];
-        show({ running, target: to, contracts: contracts(running, await firstBuild()) });
+        show({ running, target: to, contracts: contracts(running, await firstBuild()), secrets: await secretsFor(seen.activeBuild) });
         break;
       }
       case 'begin': {
         const fleet = await succession.readFleet();
         const seen = fleet ?? (await succession.observeFleet(config.anchors));
+        if (fleet?.operation?.id !== options.operationId) await secretsFor(seen.activeBuild);
         show(
           await succession.begin({
             operationId: options.operationId,

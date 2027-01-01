@@ -153,6 +153,14 @@ test('a difference that types allow is still refused until it is accepted by nam
   assert.deepEqual(check(limit, gaps(limit)).accepted, gaps(limit));
   assert.throws(() => check({ queue: "'urm-serch'" }, gaps(limit)), /WORKER_CONTRACT_INCOMPATIBLE/);
 });
+test('a long difference is shown to its end, because a person accepts all of it', () => {
+  const calls = (last) =>
+    'syncSearchDocument(ref: Ref): Promise<{ ' + Array.from({ length: 40 }, (_, i) => 'field' + i + (last ? '?' : '') + ': string; ').join('') + last + '}>; ';
+  const [change] = compareWorkerTrees(tree({ calls: calls('') }), tree({ calls: calls('retryAfterMs?: number ') })).forward.changes;
+  assert(change.after.length > 800);
+  assert.match(change.after, /field0\?.*field39\?.*retryAfterMs/s);
+  assert.match(change.before, /field0:.*field39:/s);
+});
 test('updates and queries are compared with their results, and recursive types end', () => {
   const declare = 'declare function defineUpdate<R, A extends unknown[] = []>(name: string): R; interface Node_ { next?: Node_; value: string }';
   const at = (type) => tree({ messages: `${declare} export const u = defineUpdate<${type}>('change');` });
