@@ -9,7 +9,8 @@ const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
  */
 export function dispatchWakePlan({ platform, role, settings, releaseId, evidenceDigest, operationId, surface, runnerReceipt, serviceReceipt }) {
   if (role !== 'dispatch' || !uuid.test(operationId ?? '') || !uuid.test(releaseId ?? '') || !/^[a-f0-9]{64}$/.test(evidenceDigest ?? '')) fail();
-  const workload = renderPreparationWorkload(platform, role, settings), original = serviceReceipt?.identityState;
+  const workload = renderPreparationWorkload(platform, role, settings, serviceReceipt?.identityState?.plan?.body),
+    original = serviceReceipt?.identityState;
   if (serviceReceipt?.releaseId !== releaseId || original?.stage !== 'completed' ||
     !uuid.test(serviceReceipt.operationId ?? '') || serviceReceipt.operationId !== original.plan?.operationId) fail();
   workload.body.annotations = { 'urm.upperroom.media/preparation': serviceReceipt.operationId };

@@ -48,11 +48,22 @@ function validate(config) {
     stabilizationSeconds: 180,
   });
 }
+// The same limits as ops/temporal/request-workers/production.mjs. Events that arrive during a batch
+// can share the next one only if the service accepts several requests and has time for two batches.
+const currentLimits = { maxInstanceRequestConcurrency: 8, timeout: '60s' };
+const formerLimits = { maxInstanceRequestConcurrency: 1, timeout: '30s' };
+/** A dispatcher created with the former limits keeps them, so that its saved plan still matches. */
+function dispatchLimits(existing) {
+  const template = existing?.template;
+  return template?.maxInstanceRequestConcurrency === formerLimits.maxInstanceRequestConcurrency &&
+    template.timeout === formerLimits.timeout ? formerLimits : currentLimits;
+}
 /** Private request-billed service. Ingress permits managed Eventarc/Scheduler
  * delivery; IAM remains mandatory. This body never grants public invocation.
  * The existing image's tini entrypoint is retained, only its node target changes.
+ * `existing` is the saved or live service to compare with, if there is one.
  */
-export function renderServerlessDispatchService(config, admission, callerIdentity) {
+export function renderServerlessDispatchService(config, admission, callerIdentity, existing) {
   if (!['disabled', 'enabled'].includes(admission)) throw new Error('Explicit dispatch admission required');
   validate(config);
   const names = config.identityMode === 'role' ? stagingDispatchResourceNames(config.buildId) : dispatchResourceNames(config.buildId);
@@ -103,8 +114,7 @@ export function renderServerlessDispatchService(config, admission, callerIdentit
     template: {
       serviceAccount: names.runnerServiceAccount,
       scaling: { minInstanceCount: 0, maxInstanceCount: 1 },
-      maxInstanceRequestConcurrency: 1,
-      timeout: '30s',
+      ...dispatchLimits(existing),
       containers: [
         {
           name: 'dispatch',
