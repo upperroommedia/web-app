@@ -516,8 +516,12 @@ Google authentication, Eventarc/Scheduler delivery or staging readiness.
 
 The HTTP pass now receives a copied, frozen projection of its verified caller and
 bounded delivery selector. Only an identical verified caller and selector may
-share an in-flight pass. A different event or Scheduler wake receives 503 and must
-retry; it cannot inherit another delivery's acknowledgement or claim authority.
+share an in-flight pass. Other events that arrive during a pass share the next one,
+which starts after their records were written; a Scheduler or diagnostic delivery
+waits for a pass of its own. None can inherit another delivery's acknowledgement or
+claim authority. An event is acknowledged only once its own record is dispatched, and
+one whose record already is starts no pass. A deadline or shutdown returns 503 to
+everything that is waiting.
 The existing business dispatcher still uses its canonical admission checks. Event
 metadata remains a selector, not permission to claim a record or proof of native
 delivery. The separate paused diagnostic journal, literal workflow and owned wake

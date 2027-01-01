@@ -21,7 +21,7 @@ import firestore, {
   startAfter,
   type QueryDocumentSnapshot,
 } from '../../firebase/firestore';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import SeriesCard from '../../components/SeriesCard';
 import Skeleton from '@mui/material/Skeleton';
 import Typography from '@mui/material/Typography';
@@ -185,8 +185,35 @@ const AdminSeriesPage = () => {
     [uid, isAdmin]
   );
 
+  // A refreshed sign-in token is a new user object for the same viewer. It must
+  // not restart the list; the page itself remounts when the uid or role changes.
+  const viewer = useRef(user);
+  useEffect(() => {
+    viewer.current = user;
+  }, [user]);
+  // A refused or failed listener is finished. Start another when something that could change
+  // the answer happens: a refreshed token, returning to the page or reconnecting.
+  const [attempt, setAttempt] = useState(0);
+  const failedRef = useRef(false);
+  const recover = useCallback(() => {
+    if (!failedRef.current || document.visibilityState !== 'visible') return;
+    failedRef.current = false;
+    setAttempt((count) => count + 1);
+  }, []);
+  useEffect(recover, [recover, user]);
+  useEffect(() => {
+    window.addEventListener('focus', recover);
+    window.addEventListener('online', recover);
+    document.addEventListener('visibilitychange', recover);
+    return () => {
+      window.removeEventListener('focus', recover);
+      window.removeEventListener('online', recover);
+      document.removeEventListener('visibilitychange', recover);
+    };
+  }, [recover]);
   useEffect(() => {
     if (!uid) return;
+    failedRef.current = false;
     setLoading(true);
     setError(null);
     setCursor(undefined);
@@ -201,7 +228,7 @@ const AdminSeriesPage = () => {
         phase('list_query');
         const rows = snapshot.docs.map((item) => item.data());
         rememberPage(
-          user,
+          viewer.current,
           'series',
           rows.map((series) => ({ id: series.id, label: series.name }))
         );
@@ -211,12 +238,13 @@ const AdminSeriesPage = () => {
         setError(null);
       },
       (err) => {
-        rememberPage(user, 'series', []);
+        rememberPage(viewer.current, 'series', []);
+        failedRef.current = true;
         setError(getErrorMessage(err, 'Failed to fetch series'));
         setLoading(false);
       }
     );
-  }, [uid, user, seriesQuery]);
+  }, [uid, seriesQuery, attempt]);
 
   useEffect(() => {
     if (!loading)

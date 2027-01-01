@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DispatchAuthorization, DispatchCaller } from './dispatch-caller';
+import { diagnosticSubject } from './dispatch-diagnostic';
 
 export interface DispatchPassContext {
   readonly caller: Readonly<DispatchCaller>;
@@ -17,6 +18,14 @@ export interface ServerlessDispatchOptions {
   /** One bounded pass through the durable outbox. False requests delivery retry. */
   run(signal: AbortSignal, context: Readonly<DispatchPassContext>): Promise<boolean>;
   passTimeoutMs?: number;
+  /** Whether the outbox record that an event names needs nothing more. Our own claims and
+   * acknowledgements also cause events, and those should not start another pass. */
+  settled?(recordPath: string): Promise<boolean>;
+}
+interface Pass {
+  readonly context: Readonly<DispatchPassContext>;
+  readonly result: Promise<boolean>;
+  finish(succeeded: boolean): void;
 }
 
 /** Deployed behind Cloud Run IAM, with Eventarc and Scheduler as its only invokers.
@@ -37,11 +46,59 @@ export function createServerlessDispatchHandler(options: ServerlessDispatchOptio
   if (!schedulerJobId) throw new Error('Invalid reconciliation job binding');
   const timeoutMs = options.passTimeoutMs ?? 20000;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30000) throw new Error('Invalid dispatch deadline');
-  let active: AbortController | undefined;
   let draining = false;
-  let inflight: Promise<boolean> | undefined;
-  let actualWork: Promise<boolean> | undefined;
-  let activeContextKey: string | undefined;
+  let current: { pass: Pass; controller: AbortController; work: Promise<void> } | undefined;
+  // Each waits for the current pass and then gets a full pass of its own.
+  const waiting = new Map<string, Pass>();
+  const isDiagnostic = ({ delivery }: DispatchPassContext) =>
+    delivery.kind === 'event' && diagnosticSubject.test(delivery.subject);
+  const contextKey = (context: DispatchPassContext) => JSON.stringify(context);
+  const start = (pass: Pass) => {
+    const controller = new AbortController();
+    // A deadline ends the HTTP response, not ownership of a still-running SDK call.
+    // Retain the slot until that call settles so hung dependencies cannot spawn more passes.
+    controller.signal.addEventListener(
+      'abort',
+      () => {
+        for (const refused of [pass, ...waiting.values()]) refused.finish(false);
+        waiting.clear();
+      },
+      { once: true }
+    );
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const work = Promise.resolve()
+      .then(() => options.run(controller.signal, pass.context))
+      .then(pass.finish, () => pass.finish(false))
+      .finally(() => {
+        clearTimeout(timer);
+        current = undefined;
+        const [next] = waiting;
+        if (!next) return;
+        waiting.delete(next[0]);
+        start(next[1]);
+      });
+    current = { pass, controller, work };
+  };
+  const passFor = (context: Readonly<DispatchPassContext>): Promise<boolean> => {
+    if (current?.controller.signal.aborted) return Promise.resolve(false);
+    // Only the identical authenticated delivery may join a pass that already started.
+    if (current && contextKey(current.pass.context) === contextKey(context)) return current.pass.result;
+    // Events from one caller can share the next pass: it starts after all their records were
+    // written. Scheduler and diagnostic deliveries do extra work, so each keeps its own pass.
+    const key =
+      context.delivery.kind === 'event' && !isDiagnostic(context)
+        ? `events:${context.caller.subject}`
+        : contextKey(context);
+    let pass = waiting.get(key);
+    if (!pass) {
+      let finish!: Pass['finish'];
+      const result = new Promise<boolean>((resolve) => (finish = resolve));
+      pass = { context, result, finish };
+      if (current) waiting.set(key, pass);
+      else start(pass);
+    }
+    return pass.result;
+  };
   const handler = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     request.resume();
     const end = (status: number) => response.writeHead(status, { 'cache-control': 'no-store' }).end();
@@ -111,47 +168,26 @@ export function createServerlessDispatchHandler(options: ServerlessDispatchOptio
       context = Object.freeze({ caller: Object.freeze({ kind: caller.kind, subject: caller.subject }), delivery });
     } catch { end(draining ? 503 : 403); return; }
     finally { authorizing.delete(authentication); }
-    // Only the identical authenticated delivery may share this pass. A Scheduler
-    // wake or another event must retry rather than inherit its acknowledgement or authority.
-    const contextKey = JSON.stringify(context);
-    if (inflight && activeContextKey !== contextKey) { end(503); return; }
-    if (!inflight) {
-      const controller = new AbortController();
-      active = controller;
-      activeContextKey = contextKey;
-      const aborted = new Promise<boolean>((resolve) =>
-        controller.signal.addEventListener('abort', () => resolve(false), { once: true })
-      );
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      // A deadline ends the HTTP response, not ownership of a still-running SDK call.
-      // Retain the slot until that call settles so hung dependencies cannot spawn more passes.
-      const work = Promise.resolve()
-        .then(() => options.run(controller.signal, context))
-        .finally(() => {
-          if (active === controller) {
-            active = undefined;
-            inflight = undefined;
-            actualWork = undefined;
-            activeContextKey = undefined;
-          }
-        });
-      actualWork = work;
-      inflight = Promise.race([work, aborted]).finally(() => clearTimeout(timer));
-    }
+    // Acknowledge an event only when its own record is settled. Otherwise it is delivered again,
+    // so a failed send is retried in seconds rather than at the next scheduled reconciliation.
+    const settled = delivery.kind === 'event' && !isDiagnostic(context) ? options.settled : undefined;
+    const recordPath = delivery.kind === 'event' ? delivery.subject.slice('documents/'.length) : '';
     try {
-      end((await inflight) ? 204 : 503);
-    } catch {
-      end(503);
-    }
+      if (settled && (await settled(recordPath))) { end(204); return; }
+      if (draining) { end(503); return; }
+      const succeeded = await passFor(context);
+      end(succeeded && (!settled || (await settled(recordPath))) ? 204 : 503);
+    } catch { end(503); }
   };
   return Object.assign(handler, {
     async drain(): Promise<void> {
       draining = true;
-      active?.abort();
+      const work = current?.work;
+      current?.controller.abort();
       for (const controller of authorizing) controller.abort();
       // HTTP timeout/cancellation is not SDK settlement. Keep dependencies alive
       // until the actual pass settles; interrupted leases remain for reconciliation.
-      await Promise.all([actualWork?.catch(() => undefined), options.authorization.drain()]);
+      await Promise.all([work, options.authorization.drain()]);
     },
   });
 }

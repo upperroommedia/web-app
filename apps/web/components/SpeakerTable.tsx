@@ -275,6 +275,7 @@ const SpeakerTable = ({
                                   {image && (
                                     <Image
                                       src={image.downloadLink}
+                                      image={image}
                                       alt={`Image of ${image.name}`}
                                       width={44}
                                       height={44}

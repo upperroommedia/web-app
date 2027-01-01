@@ -4,6 +4,8 @@ const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:3000';
 
 export default defineConfig({
   testDir: './tests',
+  // Needs its own build and seed: see playwright.continuity.config.ts.
+  testIgnore: '**/continuity/**',
   // Functional scenarios include fresh-context setup and browser execution.
   // Keep individual readiness/assertion deadlines independently bounded below.
   timeout: 30_000,

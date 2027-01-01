@@ -9,5 +9,7 @@ setGlobalOptions({
 });
 
 import uploadimage from '../../functions/src/handleImageUpload';
+import storeimagevariants from '../../functions/src/imageVariantTrigger';
 
 exports.uploadimage = uploadimage;
+exports.storeimagevariants = storeimagevariants;
