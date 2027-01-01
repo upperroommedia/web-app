@@ -9,11 +9,17 @@ import {
   firestoreMutationCanonicalReader,
   type MutationCanonicalReader,
 } from '../../temporal/publishing/mutationResourcePlan';
+import { providerMutationFingerprint } from '../../temporal/publishing/providerMutationGuard';
 import type { PrivatePublishingIntent } from '../../temporal/publishing/types';
 const ref = { projectId: 'test-project', jobId: 'job', workflowId: 'workflow', generation: 1 } as DurableJobRef;
 function fixture(initial: Record<string, Record<string, unknown>>) {
   const records = new Map(Object.entries(initial));
-  const document = (path: string, data: Record<string, unknown>) => ({ path, id: path.split('/').pop()!, data });
+  const document = (path: string, { _created = 'first', ...data }: Record<string, unknown>) => ({
+    path,
+    id: path.split('/').pop()!,
+    data,
+    created: String(_created),
+  });
   const reader: MutationCanonicalReader = {
     read: async (path) => (records.has(path) ? document(path, records.get(path)!) : undefined),
     collection: async (path) =>
@@ -119,13 +125,16 @@ test('a copied sermon status or clock can settle without changing an acknowledge
 });
 describe('a plan checked after its lists are held', () => {
   const row = 'lists/root/listItems/other';
+  const waiting = 'lists/root/listItems/waiting';
+  const own = 'lists/root/listItems/s';
   const initial = {
     ...base,
+    [own]: { id: 's', subsplashId: 'media-s', uploadStatus: { status: 'NOT_UPLOADED' } },
+    [waiting]: { id: 'waiting', subsplashId: 'waiting', uploadStatus: { status: 'NOT_UPLOADED' } },
     [row]: { id: 'other', subsplashId: 'other', position: 1, uploadStatus: { status: 'UPLOADED', listItemId: 'row' } },
   };
-  async function check(change: (records: Map<string, Record<string, unknown>>, read: number) => void) {
+  async function check(change: (records: Map<string, Record<string, unknown>>) => void) {
     const { reader, records } = fixture(initial);
-    let reads = 0;
     const build = () =>
       buildPublishingListDestinationPlan({
         reader,
@@ -138,33 +147,73 @@ describe('a plan checked after its lists are held', () => {
         operation: 'destination',
       });
     const plan = await build();
+    // The worker fingerprints the whole plan when it opens the session.
+    expect(providerMutationFingerprint(plan)).toMatch(/^[a-f0-9]{64}$/);
     const result = assertListDestinationPlanCurrent(plan, () => {
-      change(records, ++reads);
+      change(records);
       return build();
     });
     return result.then(
-      () => ({ outcome: 'current', reads }),
-      (error: Error) => ({ outcome: error.message, reads })
+      () => 'current',
+      (error: Error) => error.message
     );
   }
   const merge = (records: Map<string, Record<string, unknown>>, path: string, data: Record<string, unknown>) =>
     records.set(path, { ...records.get(path), ...data });
 
-  test('is refreshed when only unrelated details changed', async () => {
-    expect(await check((r) => merge(r, 'lists/root', { updatedAtMillis: 5, count: 9 }))).toEqual({
-      outcome: 'current',
-      reads: 2,
-    });
-    expect(await check((r) => merge(r, row, { title: 'Edited' }))).toEqual({ outcome: 'current', reads: 2 });
-  });
-  test('stops after three refreshes of a list that keeps changing', async () => {
-    expect(await check((r, read) => merge(r, 'lists/root', { updatedAtMillis: read }))).toEqual({
-      outcome: 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT',
-      reads: 4,
-    });
+  const published = (id: string) => ({
+    id,
+    subsplashId: id,
+    position: 1,
+    uploadStatus: { status: 'UPLOADED', listItemId: `row-${id}` },
+    physicalPlacement: { firestoreListId: 'root', subsplashListId: 'list-root', position: 1, listItemId: `row-${id}` },
   });
   test.each<[string, (records: Map<string, Record<string, unknown>>) => void]>([
-    ['a row added', (r) => r.set('lists/root/listItems/new', { id: 'new', subsplashId: 'new' })],
+    ['list counts', (r) => merge(r, 'lists/root', { updatedAtMillis: 5, count: 9 })],
+    ['the title of another sermon', (r) => merge(r, row, { title: 'Edited' })],
+    ['the row of a sermon that another publish just added', (r) => r.set('lists/root/listItems/new', published('new'))],
+    ['a waiting row that another publish just finished', (r) => r.set(waiting, published('waiting'))],
+    [
+      'a sermon added without publishing it',
+      (r) => r.set('lists/root/listItems/new', { id: 'new', subsplashId: 'new' }),
+    ],
+    [
+      'list settings copied to this membership',
+      (r) => merge(r, 'sermons/s/sermonLists/root', { rootListId: 'root', moreSermonsRef: 'x', maxListSize: 9 }),
+    ],
+  ])('goes on after a change to %s', async (_name, change) => {
+    expect(await check(change)).toBe('current');
+  });
+  test.each<[string, (records: Map<string, Record<string, unknown>>) => void]>([
+    [
+      'a new row whose publish is uncertain',
+      (r) => r.set('lists/root/listItems/new', { ...published('new'), uploadStatus: { status: 'UPLOADED' } }),
+    ],
+    [
+      'a waiting row whose publish is uncertain',
+      (r) => r.set(waiting, { ...published('waiting'), uploadStatus: { status: 'UPLOADED' } }),
+    ],
+    ['a finished publish and a removed row together', (r) => r.set(waiting, published('waiting')) && r.delete(row)],
+    ['this sermon removed from the list', (r) => r.delete('sermons/s/sermonLists/root')],
+    ['this sermon removed and added again', (r) => merge(r, 'sermons/s/sermonLists/root', { _created: 'second' })],
+    ['this sermon moved within the list', (r) => merge(r, 'sermons/s/sermonLists/root', { position: 4 })],
+    ['another Subsplash row for this sermon', (r) => merge(r, 'sermons/s/sermonLists/root', { physicalPlacement: {} })],
+    ['another list size', (r) => merge(r, 'lists/root', { maxListSize: 100 })],
+    ['a removed overflow link', (r) => merge(r, 'lists/root', { moreSermonsRef: undefined })],
+    ['a list that became an overflow page', (r) => merge(r, 'lists/root', { rootListId: 'elsewhere' })],
+    ['the row of this sermon', (r) => r.set(own, published('s'))],
+    ['the row of this sermon removed', (r) => r.delete(own)],
+    ['another media item for this sermon', (r) => merge(r, 'sermons/s', { subsplashId: 'another' })],
+    [
+      'a new overflow page',
+      (r) =>
+        merge(r, 'lists/page', { moreSermonsRef: 'list-third' }) &&
+        r.set('lists/third', { subsplashId: 'list-third', rootListId: 'root' }),
+    ],
+    [
+      'a new link row',
+      (r) => r.set('lists/root/listItems/link', { id: 'link', type: 'list', subsplashId: 'list-page' }),
+    ],
     ['a row removed', (r) => r.delete(row)],
     ['a new order', (r) => merge(r, row, { position: 2 })],
     ['another media item', (r) => merge(r, row, { subsplashId: 'another' })],
@@ -176,8 +225,8 @@ describe('a plan checked after its lists are held', () => {
       'the sermon already in the list',
       (r) => merge(r, 'sermons/s/sermonLists/root', { uploadStatus: { status: 'UPLOADED' } }),
     ],
-  ])('stops at once for %s', async (_name, change) => {
-    expect(await check(change)).toEqual({ outcome: 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT', reads: 1 });
+  ])('stops for %s', async (_name, change) => {
+    expect(await check(change)).toBe('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
   });
 });
 test('a destination owns every page and ignores sibling membership commits during revalidation', async () => {

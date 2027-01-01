@@ -27,6 +27,7 @@ jest.mock('../../subsplashUtils', () => ({ authenticateSubsplash: async () => 't
 jest.mock('./mutationResourcePlan', () => ({
   buildPublishingListDestinationPlan: jest.fn(),
   assertListDestinationPlanCurrent: jest.fn(async (_plan, rebuild) => rebuild()),
+  sameMutationResources: () => true,
 }));
 
 const ref = { projectId: 'urm-app-staging', jobId: 'job' };
@@ -140,6 +141,7 @@ test('sibling ownership, committed projections and original unknown requests sur
     resources: [{ provider: 'subsplash', account: 'app:9XTSHD', resourceType: 'list', resourceId: remoteId }],
     graphFingerprint: 'hash',
     structureFingerprint: 'hash',
+    otherRows: {},
     canonicalPaths: [],
   }));
   jest.mocked(addPublishingListDestination).mockImplementation(async (remoteId) => {
