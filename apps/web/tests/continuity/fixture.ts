@@ -323,8 +323,14 @@ export const seriesOrder = async (page: Page) => [
 ];
 export async function moveFirstRowDown(page: Page) {
   await page.locator('main [aria-roledescription="sortable"]:visible').first().focus();
-  for (const key of ['Space', 'ArrowDown', 'Space']) {
+  // Each key only counts once the page has acted on the one before, which a slow machine takes longer for.
+  for (const [key, said] of [
+    ['Space', /^(Picked up|.* was moved over)/],
+    ['ArrowDown', /item (.+) was moved over droppable area (?!\1\.)/],
+    ['Space', /was dropped/],
+  ] as const) {
     await page.keyboard.press(key);
+    await expect(page.locator('[id^="DndLiveRegion"]').filter({ hasText: said })).toHaveCount(1);
     await page.waitForTimeout(300);
   }
 }
