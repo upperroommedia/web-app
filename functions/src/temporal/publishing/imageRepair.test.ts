@@ -68,13 +68,17 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockSaveFails = false;
   mockImages.clear();
-  mockImages.set('original', { type: 'square', subsplashId: 'original' });
+  mockImages.set('original', { type: 'square', subsplashId: 'original', downloadLink: image.downloadLink });
 });
 const uploads = () => request.mock.calls.filter(([config]) => config.method === 'PUT').length;
 it('saves the replacement, so later publishes with an old copy of the image upload nothing', async () => {
   configure(true);
   await repairMismatchedSubsplashImageRefs([image], 'token', 'durable:first');
-  expect(mockImages.get('original')).toEqual({ type: 'square', subsplashId: 'allocated' });
+  expect(mockImages.get('original')).toEqual({
+    type: 'square',
+    subsplashId: 'allocated',
+    downloadLink: image.downloadLink,
+  });
   request.mockClear();
   mockReceipt.mockClear();
   for (const copy of [image, { ...image, subsplashId: 'original' }, { ...image, subsplashId: 'allocated' }])
@@ -86,7 +90,10 @@ it('saves the replacement, so later publishes with an old copy of the image uplo
 });
 it.each([
   ['was deleted', undefined],
-  ['now names a different image', { type: 'square', subsplashId: 'chosen-by-an-editor' }],
+  [
+    'now names a different image',
+    { type: 'square', subsplashId: 'chosen-by-an-editor', downloadLink: image.downloadLink },
+  ],
 ])('leaves the image record alone when it %s', async (_name, record) => {
   configure(true);
   const provider = request.getMockImplementation()!;
