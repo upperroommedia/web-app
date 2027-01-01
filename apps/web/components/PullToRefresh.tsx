@@ -1,6 +1,7 @@
 import { type RefObject, useEffect, useRef, useState } from 'react';
 import Box from '@mui/material/Box';
 import CircularProgress from '@mui/material/CircularProgress';
+import RefreshIcon from '@mui/icons-material/Refresh';
 
 type Refresh = () => unknown;
 // The page that is open offers its refresh here. Pages with unsaved work do not.
@@ -129,12 +130,7 @@ export default function PullToRefresh({ scroller }: { scroller: RefObject<HTMLEl
           opacity: 0,
         }}
       >
-        <CircularProgress
-          size={22}
-          aria-hidden
-          variant={refreshing ? 'indeterminate' : 'determinate'}
-          value={refreshing ? undefined : 75}
-        />
+        {refreshing ? <CircularProgress size={22} aria-hidden /> : <RefreshIcon color="primary" aria-hidden />}
       </Box>
     </Box>
   );
