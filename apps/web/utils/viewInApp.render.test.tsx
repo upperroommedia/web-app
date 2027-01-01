@@ -28,6 +28,17 @@ const published = (overrides: Partial<Sermon> = {}): Sermon => {
 };
 const render = (sermon: Sermon, props: Partial<React.ComponentProps<typeof ViewInApp>> = {}) =>
   renderToStaticMarkup(<ViewInApp sermon={sermon} {...props} />);
+/** Every tag with its text and attributes, apart from the link itself and Emotion's styles and class names. */
+const elements = (html: string) =>
+  [...html.matchAll(/<(\/?\w+)([^>]*)>([^<]*)/g)]
+    .map(([, tag, attributes, text]) => ({
+      tag,
+      text,
+      attributes: [...attributes.matchAll(/([\w-]+)="([^"]*)"/g)]
+        .map(([, name, value]) => [name, value])
+        .filter(([name]) => !['class', 'href', 'role'].includes(name)),
+    }))
+    .filter(({ tag }) => !tag.endsWith('style'));
 const notUploaded = { ...createEmptySermon().status, subsplash: uploadStatus.NOT_UPLOADED };
 
 beforeEach(() => {
@@ -76,9 +87,6 @@ describe('View in app', () => {
   });
 
   it('holds its space without offering a link while anything is still loading', () => {
-    // The markup is the same apart from the link itself and the styles Emotion names its classes after.
-    const shape = (html: string) =>
-      html.replace(/<style[^>]*>.*?<\/style>/g, '').replace(/ (class|href|role)="[^"]*"/g, '');
     const ready = render(published());
     for (const [mode, read] of [
       [
@@ -92,9 +100,10 @@ describe('View in app', () => {
       const waiting = render(published());
       expect(waiting).not.toContain('href');
       expect(waiting).toContain('visibility:hidden');
-      expect(shape(waiting)).toBe(shape(ready));
+      expect(elements(waiting)).toEqual(elements(ready));
     }
     expect(ready).not.toContain('visibility:hidden');
+    expect(elements(ready).map(({ text }) => text)).toEqual(expect.arrayContaining(['View in app', 'In 4 of 4 lists']));
   });
 
   it('stays available for a partly published sermon or one only in a series', () => {
