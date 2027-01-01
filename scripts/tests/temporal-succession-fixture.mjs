@@ -24,11 +24,15 @@ const versions = Object.fromEntries(
     .map((k) => [k, '1'])
 );
 const inputFor = (buildId, image) => ({ accounts, versions, releaseId, buildId, image });
-export const plansFor = async ({ buildId, image }) => prepare(inputFor(buildId, image)).workers;
+/** Later builds report their failures. The first one was made before that. */
+export const plansFor = async ({ buildId, image }) =>
+  prepare({ ...inputFor(buildId, image), versions: { ...versions, FUNCTIONS_SENTRY_DSN: '1' } }).workers;
+const firstPrograms = { service: readFileSync(new URL('../../ops/temporal/request-workers/service.cjs', import.meta.url), 'utf8') };
 const uriOf = (id) => 'https://' + id + '-yshbijirxq-uc.a.run.app';
 const area = 'projects/urm-app/locations/us-central1/services/';
 const clone = (v) => (v === undefined ? undefined : structuredClone(v));
 export const seconds = (ms) => ({ seconds: Math.floor(ms / 1000), nanos: (ms % 1000) * 1e6 });
+const latestTraffic = [{ type: 'TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST', percent: 100 }];
 const status = (code) => Object.assign(new Error('HTTP' + code), { status: code });
 
 /** Enough of Firestore for one process: serial transactions and simple filters. */
@@ -146,14 +150,25 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
       template,
       etag: 'e' + token++,
       latestCreatedRevision: full,
-      ...(broken ? {} : { latestReadyRevision: full, trafficStatuses: [{ revision, percent: 100 }] }),
+      ...(broken ? {} : { latestReadyRevision: full }),
       terminalCondition: { state: broken ? 'CONDITION_FAILED' : 'CONDITION_SUCCEEDED', message: broken ? 'Quota exceeded for total allowable ephemeral disk' : '' },
     };
+    s.traffic ??= latestTraffic;
+    // Traffic pinned to a named revision stays there; otherwise it follows the newest ready one.
+    // A service that never had a ready revision reports no traffic.
+    if (s.traffic[0].type === latestTraffic[0].type && s.latestReadyRevision) s.trafficStatuses = [{ ...latestTraffic[0], revision: s.latestReadyRevision.split('/').at(-1) }];
     s.generation = s.observedGeneration = String(Number(s.generation) + 1);
     world.services.set(id, s);
     if (!world.policies.has(id)) world.policies.set(id, { etag: 'p' + token++ });
     return s;
   }
+  /** `gcloud run services update-traffic`, to one named revision or to the latest. */
+  world.setTraffic = (id, revision) => {
+    const s = world.services.get(id);
+    s.traffic = revision ? [{ type: 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION', revision, percent: 100 }] : latestTraffic;
+    s.trafficStatuses = [{ ...s.traffic[0], revision: revision ?? s.latestReadyRevision.split('/').at(-1) }];
+    s.etag = 'e' + token++;
+  };
   const apiFor = (life) => async (url, method = 'GET', body, beforeSend) => {
     // A slow process can lose its lease between its last read and its next request.
     world.beforeSend?.(method, url);
@@ -297,7 +312,7 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
     }
   };
   // ---- the first production build, as the first cutover left it
-  const input = inputFor(first, imageOf(first));
+  const input = { ...inputFor(first, imageOf(first)), programs: firstPrograms };
   const planned = prepare(input);
   const { createHash } = await import('node:crypto');
   const candidate = {

@@ -192,6 +192,9 @@ continues as new. The router therefore watches every build that is not retired,
 and wakes the one that a run is pinned to. Two older builds may drain at the
 same time. The next succession is refused until one of them is retired. The first
 record of an environment also takes in every build that its router already watches.
+Such a build may run another image in one role. Its record then names the image of
+each role. It can finish its work and be retired, but work cannot return to it
+(`BUILD_HAS_MIXED_IMAGES`).
 
 ### Before you start
 
@@ -205,7 +208,15 @@ record of an environment also takes in every build that its router already watch
    as the role accounts, invoke the role services, read
    `TEMPORAL_OPERATOR_API_KEY`, and write the control documents. The key needs
    write access to the namespace.
-4. Write the configuration. It holds no secret values.
+4. The router and the dispatcher must send 100% of their traffic to `LATEST`, and
+   not to a named revision. Every command checks this first and otherwise stops
+   with `TRAFFIC_PINNED`, because a new revision would get no requests. Set it with
+   `gcloud run services update-traffic <service> --project=<project> --region=us-central1 --to-latest`.
+   If `latestReadyRevision` is not the one that serves now, this also deploys it.
+   A command writes nothing if traffic was pinned before it started. If it is pinned
+   while a command runs, earlier steps of that command are already done. Either way,
+   set it back and repeat the same command, also after routes have moved.
+5. Write the configuration. It holds no secret values.
 
 ```json
 {
@@ -220,8 +231,38 @@ record of an environment also takes in every build that its router already watch
 }
 ```
 
-`secretVersions` is for production only and has the same content as `versions`
-in the release's request snapshot. Staging copies its running services instead.
+In production, `secretVersions` has the content of `versions` in the release's
+request snapshot and also `FUNCTIONS_SENTRY_DSN`. Staging copies its running
+services instead, and accepts only `FUNCTIONS_SENTRY_DSN` here, which is optional.
+
+### Failure reports
+
+A new build sends its failures to the Sentry project of the functions, through
+`FUNCTIONS_SENTRY_DSN`. The first build never did, and its accounts cannot read that
+secret. Granting this is a step of the release that an administrator decides on. No
+command here does it: `check` and `begin` stop with `SECRET_ACCESS_MISSING` and print
+what is missing, for this and for every other secret. Once for each project, before
+`check`:
+
+```sh
+P=urm-app; S=FUNCTIONS_SENTRY_DSN; B=<active build, first 12 characters>
+gcloud secrets versions list $S --project=$P --filter=state=ENABLED   # the number for secretVersions
+for role in orchestration controls media images search email; do
+  account=$(gcloud run services describe urm-http-$role-$B --project=$P --region=us-central1 --format='value(spec.template.spec.serviceAccountName)')
+  gcloud secrets add-iam-policy-binding $S --project=$P --member=serviceAccount:$account --role=roles/secretmanager.secretAccessor
+done
+```
+
+To undo it, run the same with `remove-iam-policy-binding`, but **only after every
+build that has the setting is abandoned or retired**. Cloud Run reads the secret each
+time an instance starts. Without the grant, or when the pinned version is disabled or
+destroyed, it starts no instance of that build. To stop the reports of a running
+build, disable the key in Sentry instead.
+
+Anything else that is wrong with the value cannot stop a worker. An empty or malformed
+one turns reporting off, and the worker logs `"stage":"reporting","enabled":false`.
+When Sentry does not answer, a response waits at most a few seconds for it. Going back
+to a build without the setting needs nothing: its services are not changed.
 
 ### Steps
 
@@ -314,6 +355,10 @@ router's log, then repeat the command, or go back as described here.
 `REVISION_NOT_READY` means that Cloud Run could not start a revision in six
 attempts. The earlier revision keeps serving. Repeat the same command, whichever
 it was: it makes six more attempts under new names.
+`SERVICE_DRIFT` means that a service is not as this operation left it. If a command was
+cut off shortly before, its last change may have arrived late. Repeat the command.
+If `rollback` keeps giving this answer, start it again with a new operation id.
+For any other cause, find out who changed the service before you go on.
 
 ### Retire the old build
 
@@ -324,6 +369,22 @@ last route change. A status that is unknown or out of date counts as a reason.
 After a switch that stopped half-way, some roles never sent the build any work,
 so Temporal has no drain to report. Such a role counts only when the fleet record
 (`routed`) and Temporal both say so, and nothing polls for it.
+
+The first succession of an environment can leave three builds draining, because it
+takes in the two that the router already watched. The next one is then refused until
+two are retired. Retire the oldest first and one at a time, each with its own new
+operation id. Keep the build that was replaced last until no one wants to go back.
+
+`assess` is the only proof that a build is empty. A service that has been quiet for a
+day is a hint and not a proof. There is no fixed time for it:
+
+- A run that waits for a person looks every 5 minutes, and a run that waits for a
+  provider looks after 1, 2, 4 and at most 24 hours. At that point it continues on the
+  new build. Allow a day after the last switch, also after a practised rollback.
+- Temporal then needs some minutes to report the build as drained.
+- A run that keeps retrying an activity, or that an older program left waiting
+  without a timer, can stay longer. `assess` names it. Finish or resume that publish
+  in the app. Do not end the run in Temporal to get past this.
 
 ```sh
 node scripts/temporal-worker-succession.mjs retire --config c.json --build <commit> --operation <new uuid> --apply

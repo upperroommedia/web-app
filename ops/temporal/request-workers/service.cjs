@@ -15,6 +15,38 @@ const role = env.TEMPORAL_TASK_QUEUES?.slice(4);
 const region = 'us-central1';
 const boot = randomUUID();
 const event = (stage, details = {}) => console.log(JSON.stringify({ stage, role, boot, at: Date.now(), ...details }));
+// Failure reports are optional: nothing here may stop or delay a worker's start.
+let reporter;
+function startReporting() {
+  if (reporter !== undefined) return;
+  reporter = null;
+  try {
+    const observability = runtime('observability');
+    // Before the activities load: shared code reuses the first client it finds.
+    const enabled = observability.initializeWorkerReporting(project, env.TEMPORAL_BUILD_ID, [env.TEMPORAL_TASK_QUEUES], {
+      defaultIntegrations: false,
+    });
+    reporter = observability;
+    event('reporting', { enabled });
+  } catch (e) {
+    event('reporting-unavailable', { name: e?.name });
+  }
+}
+function reportFailure(code) {
+  try {
+    reporter?.reportWorkerFailure(code);
+  } catch (e) {
+    event('reporting-unavailable', { name: e?.name });
+  }
+}
+// Cloud Run takes the CPU away after the response, so send before it.
+async function flushReports() {
+  try {
+    await reporter?.flushWorkerReports();
+  } catch (e) {
+    event('reporting-unavailable', { name: e?.name });
+  }
+}
 async function metadata(path) {
   const r = await fetch('http://metadata.google.internal/computeMetadata/v1/' + path, {
     headers: { 'Metadata-Flavor': 'Google' },
@@ -249,6 +281,7 @@ function bootstrapActivities(activities, targets, verify, workflowId) {
   );
 }
 async function serveBatch(checkOnly, bootstrap = false) {
+  startReporting();
   const { loadRuntimeConfig, assertRuntimeNamespace } = runtime('config');
   const config = loadRuntimeConfig();
   const witness = await verifyService(config);
@@ -420,6 +453,8 @@ const server = createServer(async (req, res) => {
               .filter((x) => x.trim().startsWith('at '))
               .slice(0, 3),
           });
+          // The operator who sends a check sees its answer.
+          if (!check) reportFailure('TEMPORAL_REQUEST_WORKER_FAILED');
           return false;
         })
         .finally(() => {
@@ -429,6 +464,7 @@ const server = createServer(async (req, res) => {
     };
   }
   const success = await batch.promise;
+  await flushReports();
   res.writeHead(success === false ? 503 : 204).end();
 });
 for (const signal of ['SIGTERM', 'SIGINT'])
