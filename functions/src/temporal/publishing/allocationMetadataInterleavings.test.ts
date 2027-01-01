@@ -108,6 +108,7 @@ jest.mock('./audioReplacement', () => ({}));
 jest.mock('./providerMutationGuard', () => ({
   providerMutationFingerprint: jest.requireActual('./providerMutationGuard').providerMutationFingerprint,
   listProviderMutationSessionsForJob: jest.fn(),
+  PROVIDER_MUTATION_SESSIONS: 'temporalProviderMutationSessions',
 }));
 jest.mock('./durableOperationContext', () => ({
   timePublishing: <T>(_phase: string, run: () => Promise<T>) => run(),
