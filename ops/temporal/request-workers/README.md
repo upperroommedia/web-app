@@ -213,8 +213,9 @@ each role. It can finish its work and be retired, but work cannot return to it
    with `TRAFFIC_PINNED`, because a new revision would get no requests. Set it with
    `gcloud run services update-traffic <service> --project=<project> --region=us-central1 --to-latest`.
    If `latestReadyRevision` is not the one that serves now, this also deploys it.
-   When traffic is pinned in the middle of an operation, set it back and repeat the
-   same command. Nothing else is needed, also after routes have moved.
+   A command writes nothing if traffic was pinned before it started. If it is pinned
+   while a command runs, earlier steps of that command are already done. Either way,
+   set it back and repeat the same command, also after routes have moved.
 5. Write the configuration. It holds no secret values.
 
 ```json

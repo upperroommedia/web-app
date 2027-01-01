@@ -1017,6 +1017,36 @@ test('a media revision that cannot start is retried without touching the serving
   assert.match(world.services.get('urm-http-media-' + B.slice(0, 12)).latestReadyRevision, /-serve-11111111-r3$/);
   assert(world.log.some((l) => /ephemeral disk/.test(l)));
 });
+test('a new service whose very first revision cannot start is retried, and repeating the command goes on', async () => {
+  const id = 'urm-http-media-' + B.slice(0, 12);
+  for (const failures of [1, 8]) {
+    const world = await createWorld();
+    world.failStart.set(id, failures);
+    await deploy(world, { stop: 'prepare' });
+    world.onSleep = () => {
+      const s = world.services.get(id);
+      if (s && !s.latestReadyRevision) assert.equal(s.trafficStatuses, undefined);
+    };
+    // The creation is one attempt, and each command makes six more.
+    if (failures > 7) {
+      await assert.rejects(world.controller().prepare(), code('REVISION_NOT_READY'));
+      world.time += 6 * 60_000;
+    }
+    await world.controller().prepare();
+    world.time += 6 * 60_000;
+    assert.equal((await world.fleet()).operation.phase, 'prepared');
+    await deploy(world);
+    await deployed(world);
+  }
+  // It can also be given up.
+  const world = await createWorld();
+  world.failStart.set(id, 8);
+  await deploy(world, { stop: 'prepare' });
+  await assert.rejects(world.controller().prepare(), code('REVISION_NOT_READY'));
+  world.time += 6 * 60_000;
+  await world.controller().abandon();
+  assert.equal(world.has(B), 0);
+});
 test('an operation that ran out of attempts goes on when it is repeated, whichever step it was', async () => {
   const router = 'urm-http-router-' + A.slice(0, 12);
   // Seven failures: more than one command survives.

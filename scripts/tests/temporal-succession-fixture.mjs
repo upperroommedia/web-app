@@ -155,7 +155,8 @@ export async function createWorld({ db = memoryFirestore(), real } = {}) {
     };
     s.traffic ??= latestTraffic;
     // Traffic pinned to a named revision stays there; otherwise it follows the newest ready one.
-    if (s.traffic[0].type === latestTraffic[0].type) s.trafficStatuses = [{ ...latestTraffic[0], revision: s.latestReadyRevision?.split('/').at(-1) }];
+    // A service that never had a ready revision reports no traffic.
+    if (s.traffic[0].type === latestTraffic[0].type && s.latestReadyRevision) s.trafficStatuses = [{ ...latestTraffic[0], revision: s.latestReadyRevision.split('/').at(-1) }];
     s.generation = s.observedGeneration = String(Number(s.generation) + 1);
     world.services.set(id, s);
     if (!world.policies.has(id)) world.policies.set(id, { etag: 'p' + token++ });

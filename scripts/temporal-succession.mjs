@@ -423,7 +423,9 @@ export function createSuccession({
       if (s.latestCreatedRevision !== target) {
         need(reached(s) < index, 'SERVICE_DRIFT', id);
         private_(s, await api(base + area + id + ':getIamPolicy'));
-        requireLatest(s);
+        // A new service whose first revision failed serves nothing yet, so it has no
+        // traffic to look at. The check after the next revision is ready covers it.
+        if (s.latestReadyRevision) requireLatest(s);
         await renew(operationId, options);
         try {
           await api(base + area + id + '?updateMask=template', 'PATCH', { etag: s.etag, template: { ...entry.template, revision: name } }, () =>
