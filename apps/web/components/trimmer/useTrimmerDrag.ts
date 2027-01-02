@@ -24,6 +24,20 @@ interface UseTrimmerDragReturn {
   positionToTime: (clientX: number) => number;
 }
 
+/** A finger is wider than a trim handle. Reaches mostly outwards, away from the playhead. */
+export const fingerReach = (side: 'start' | 'end') => ({
+  '@media (pointer: coarse)': {
+    '&::before': {
+      content: '""',
+      position: 'absolute',
+      top: -14,
+      bottom: -8,
+      [side === 'start' ? 'left' : 'right']: -20,
+      [side === 'start' ? 'right' : 'left']: -6,
+    },
+  },
+});
+
 /**
  * Shared drag handling logic for trimmer components.
  * Handles mouse/touch events for dragging trim handles and playhead.
@@ -131,6 +145,22 @@ export function useTrimmerDrag(
     },
     [positionToTime]
   );
+
+  // React listens for touches passively, so it cannot stop iPhones from treating a drag
+  // near the edge of the screen as a swipe back to the previous page.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const keep = (event: TouchEvent) => {
+      if (event.cancelable) event.preventDefault();
+    };
+    container.addEventListener('touchstart', keep, { passive: false });
+    container.addEventListener('touchmove', keep, { passive: false });
+    return () => {
+      container.removeEventListener('touchstart', keep);
+      container.removeEventListener('touchmove', keep);
+    };
+  }, [containerRef]);
 
   // Handle mouse/touch move and up events
   // IMPORTANT: This effect only depends on dragTarget to avoid re-attaching listeners during drag.

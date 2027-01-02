@@ -270,6 +270,11 @@
 
 /* The editor can be narrower than the viewport inside an upload or edit form. */
 @container (max-width: 420px) {
+  /* Keep the handles away from the edge of a phone, where a swipe goes back a page. */
+  .controlsSliderGroup {
+    padding: 0 28px;
+  }
+
   .controlsBottomBar {
     flex-wrap: wrap;
     justify-content: space-evenly;
