@@ -35,7 +35,7 @@ export function releaseEnvironment(name) {
 
 // Tests and prose never change what runs. sentryBuildInfo.ts is rewritten by each deployment.
 const inert =
-  /(^|\/)(test|tests|__tests__|__mocks__)\/|\.(test|spec|tear)\.[cm]?[jt]sx?$|\.md$|^functions\/src\/sentryBuildInfo\.ts$/;
+  /(^|\/)(test|tests|__tests__|__mocks__)\/|\.(test|spec|tear)\.[cm]?[jt]sx?$|(^|\/)jest\.config\.[cm]?js$|\.md$|^functions\/src\/sentryBuildInfo\.ts$/;
 const backendTooling =
   /^(firebase\.json|\.firebaserc|scripts\/(temporal-deploy-guard|temporal-function-env|materialize-catalog-for-firebase|write-sentry-build-info|create-kit-deploy-config)\.mjs|scripts\/firebase-deploy-with-quota-retry\.sh)$|^\.github\/actions\/setup-backend-deploy\//;
 const workspace = /^(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig\.json|turbo\.json)$|^patches\//;

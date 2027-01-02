@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { functionsPart } from '../validate-application.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const functions = resolve(root, 'functions');
@@ -77,7 +78,13 @@ test('the two parts run every suite once, and share the time', () => {
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
-  const parts = ['test:part-1', 'test:part-2'].map((name) => list(scripts[name].match(/--shard=\d\/\d/)[0]));
+  const parts = [1, 2].map((part) =>
+    list(
+      functionsPart(part)
+        .at(-1)
+        .match(/--shard=\d\/\d/)[0]
+    )
+  );
   assert.deepEqual(parts.flat().sort(), list().sort());
   assert(parts.every((part) => part.length > 60));
   const slowest = ['listDestinationFinish.firestore.test.ts', 'membershipPublishRace.firestore.test.ts'];
@@ -87,7 +94,7 @@ test('the two parts run every suite once, and share the time', () => {
 test('all test entrypoints stop before starting emulators if typechecking fails', () => {
   assert.equal(scripts['test:ci'], 'pnpm run test');
   assert.match(scripts['typecheck:tests'], /tsc --noEmit --project tsconfig\.test\.json$/);
-  for (const name of ['test', 'test:part-1', 'test:verbose', 'test:temporal', 'test:series-locking:long']) {
+  for (const name of ['test', 'test:verbose', 'test:temporal', 'test:series-locking:long']) {
     assert(scripts[name].startsWith('pnpm run typecheck:tests && '), `Mandatory gate missing: ${name}`);
     assert(scripts[name].includes('--config ../firebase.test.json'), `Dedicated config missing: ${name}`);
     const command = scripts[name]

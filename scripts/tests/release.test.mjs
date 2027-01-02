@@ -196,6 +196,7 @@ test('each path reaches exactly the parts that use it', (t) => {
     ['function-kits/firestore-algolia-search/config-users-index/.env.urm-app', []],
     ['functions/src/test/a.test.ts', []],
     ['apps/temporal-worker/src/a.test.ts', []],
+    ['apps/temporal-worker/src/integration/jest.config.cjs', []],
     ['function-kits/firestore-algolia-search/README.md', []],
     ['.github/workflows/deploy.yml', []],
   ];
@@ -555,24 +556,51 @@ test('whatever else --force would approve silently is refused', () => {
 test('the source is built and read by the Firebase CLI, and must contain the expected codebases', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'discover-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const folder of ['scripts', 'bin', 'functions-core']) mkdirSync(join(cwd, folder));
+  for (const folder of ['scripts', 'functions-core']) mkdirSync(join(cwd, folder));
   cpSync(join(root, 'scripts/create-kit-deploy-config.mjs'), join(cwd, 'scripts/create-kit-deploy-config.mjs'));
   const entry = (codebase) => ({ codebase, source: 'functions-' + codebase, predeploy: ['echo "$RESOURCE_DIR" > built'] });
   writeFileSync(join(cwd, 'firebase.json'), JSON.stringify({ functions: [entry('core'), entry('media')] }));
   writeFileSync(join(cwd, 'functions-core/.env.urm-app'), 'PLACE=europe-west1\n');
   const answer = (codebase) =>
-    writeFileSync(join(cwd, 'bin/pnpm'), `#!/bin/sh\n[ "$FIREBASE_CLI_EXPERIMENTS" = internaltesting ] && [ -s built ] && echo "$*" > asked && cp firebase.legacy.json used.json && echo '${JSON.stringify({ status: 'success', result: { [codebase]: source({ one: {} }, { params: [{ name: 'OTHER', default: 'x' }] }) } })}'\n`, { mode: 0o755 });
-  const read = () => discoverFunctions({ id: 'functions-core', project: 'urm-app', cwd, env: { PATH: join(cwd, 'bin') + ':' + process.env.PATH } });
+    writeFileSync(
+      join(cwd, 'scripts/discover-firebase-functions.cjs'),
+      `const fs = require('fs');
+      if (!fs.statSync('built').size) process.exit(1);
+      fs.writeFileSync('asked', process.argv.slice(2).join(' '));
+      fs.copyFileSync('firebase.legacy.json', 'used.json');
+      console.log(${JSON.stringify(JSON.stringify({ [codebase]: source({ one: {} }, { params: [{ name: 'OTHER', default: 'x' }] }) }))});`
+    );
+  const read = () => discoverFunctions({ id: 'functions-core', project: 'urm-app', cwd, env: { PATH: process.env.PATH } });
   answer('core');
   const { want, parameter } = read();
   assert.deepEqual(Object.keys(want.core.endpoints), ['one']);
   assert.deepEqual([parameter('core', 'PLACE'), parameter('core', 'OTHER'), parameter('core', 'NONE')], ['europe-west1', 'x', undefined]);
-  assert.equal(readFileSync(join(cwd, 'asked'), 'utf8').trim(), 'exec firebase internaltesting:functions:discover --project urm-app --config firebase.legacy.json --json');
+  assert.equal(readFileSync(join(cwd, 'asked'), 'utf8').trim(), 'urm-app firebase.legacy.json');
   // Only the codebase in question is built and read.
   assert.deepEqual(JSON.parse(readFileSync(join(cwd, 'used.json'))).functions.map((e) => e.codebase), ['core']);
   assert.equal(readFileSync(join(cwd, 'built'), 'utf8').trim(), join(cwd, 'functions-core'));
   answer('other');
   assert.throws(read, /does not contain exactly core/);
+});
+
+test('the Firebase CLI signs in before it reads the source, and a failure says why', () => {
+  const script = join(root, 'scripts/discover-firebase-functions.cjs');
+  // Node loads the real command. Only the sign-in and the reading are replaced.
+  const ask = (action) => {
+    const stubs = `
+      const auth = require(${JSON.stringify(join(root, 'node_modules/firebase-tools/lib/requireAuth.js'))});
+      const { command } = require(${JSON.stringify(join(root, 'node_modules/firebase-tools/lib/commands/internaltesting-functions-discover.js'))});
+      let signedIn = false;
+      Object.defineProperty(auth, 'requireAuth', { value: async () => { signedIn = true; } });
+      command.prepare = async () => {};
+      command.action(async (options) => { ${action} });`;
+    return spawnSync(process.execPath, ['-e', `${stubs}\nprocess.argv = ['node', 'x', 'urm-app', 'f.json'];\nrequire(${JSON.stringify(script)});`], { encoding: 'utf8' });
+  };
+  const found = ask('return { signedIn, project: options.project, config: options.config };');
+  assert.deepEqual(JSON.parse(found.stdout), { signedIn: true, project: 'urm-app', config: 'f.json' });
+  const failed = ask("throw new Error('no access');");
+  assert.deepEqual([failed.status, failed.stdout], [1, '']);
+  assert.match(failed.stderr, /could not read the functions: no access/);
 });
 
 test('the production plan lists function changes from the records, and refuses what it cannot see', async (t) => {

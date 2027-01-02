@@ -55,6 +55,23 @@ export function recoveryRuntimeCommand(suites = Object.values(recoveryRuntimePar
   ];
 }
 
+/** One half of the functions suite. functions/testSequencer.cjs shares the suites out by duration. */
+export function functionsPart(part, after = '') {
+  return [
+    'pnpm',
+    '--dir',
+    'functions',
+    'exec',
+    'firebase',
+    'emulators:exec',
+    '--only',
+    'auth,firestore,database,storage',
+    '--config',
+    '../firebase.test.json',
+    `NODE_OPTIONS=--experimental-vm-modules pnpm exec jest --watchman=false --maxWorkers=1 --forceExit --shard=${part}/2${after}`,
+  ];
+}
+
 export function applicationStages(root = ROOT) {
   const node = (...args) => ['node', ...args];
   const pnpm = (...args) => ['pnpm', ...args];
@@ -115,10 +132,11 @@ export function applicationStages(root = ROOT) {
       node('scripts/tests/authenticated-player-browser.mjs'),
     ]),
     stage('functions', 'Validate application regressions, admission, rules and SDK compatibility', [
-      pnpm('--dir', 'functions', 'test:part-1'),
+      pnpm('--dir', 'functions', 'run', 'typecheck:tests'),
+      functionsPart(1),
     ]),
     stage('functions-rest', 'Validate the other half of the application regressions', [
-      pnpm('--dir', 'functions', 'test:part-2'),
+      functionsPart(2, ' && node ../scripts/tests/temporal-legacy-upload-drain.firestore.test.mjs'),
     ]),
     stage('worker', 'Validate workflows, replay, cancellation and native media', [
       pnpm('--dir', 'apps/temporal-worker', 'run', 'test:ci'),
