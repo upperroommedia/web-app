@@ -21,6 +21,7 @@ import { assertSynchronousProviderMutationCompleted } from '../temporal/publishi
 import { logger } from 'firebase-functions/v2';
 import { HttpsError } from 'firebase-functions/v2/https';
 import { createAxiosConfig } from '../subsplashUtils';
+import { keepRefusal } from './providerRefusal';
 import {
   SubsplashList,
   SubsplashListRow,
@@ -659,10 +660,8 @@ async function runSubsplashRequest<T>(
       });
 
       if (!isRetryable || attempt >= maxAttempts) {
-        throw new HttpsError(
-          'internal',
-          `Subsplash ${context.operation} failed for list ${context.listId ?? 'unknown'}`,
-          {
+        throw keepRefusal(
+          new HttpsError('internal', `Subsplash ${context.operation} failed for list ${context.listId ?? 'unknown'}`, {
             code: 'SUBSPLASH_REQUEST_FAILED',
             operation: context.operation,
             method: context.method,
@@ -671,7 +670,8 @@ async function runSubsplashRequest<T>(
             ...(context.rowId ? { rowId: context.rowId } : {}),
             ...(typeof upstreamStatus === 'number' ? { upstream_status: upstreamStatus } : {}),
             ...(upstream !== undefined ? { upstream } : {}),
-          }
+          }),
+          error
         );
       }
 

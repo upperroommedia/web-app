@@ -7,6 +7,7 @@ import Typography from '@mui/material/Typography';
 import type { DurableJob } from '@upperroom/contracts/temporal';
 import useAuth from '../../context/user/UserContext';
 import { useDurableJob } from '../../hooks/useDurableJobs';
+import { combineFreshness } from '../../context/jobs/jobRegistry';
 import { submitDurableCommand } from '../../utils/durableJobs';
 import { jobStateLabel } from '../../utils/durableJobPresentation';
 import { confirmedSermonAudioJob, getSermonProcessing } from '../../utils/sermonProcessing';
@@ -15,11 +16,14 @@ import { confirmedSermonAudioJob, getSermonProcessing } from '../../utils/sermon
 export default function PlainJobStatus({
   job,
   stale = false,
+  rechecking = false,
   statusLabel,
   reviewMessage,
 }: {
   job: DurableJob;
   stale?: boolean;
+  /** Stale only because the connection is being re-established: keep the last status, but allow no actions. */
+  rechecking?: boolean;
   statusLabel?: string;
   reviewMessage?: string;
 }) {
@@ -29,7 +33,9 @@ export default function PlainJobStatus({
   const child = useDurableJob(childId);
   const sourceReceived = job.kind === 'upload.create' && job.state === 'succeeded';
   const displayed = sourceReceived ? confirmedSermonAudioJob(job, child.job) : job;
-  const outdated = stale || Boolean(childId && (child.stale || child.error));
+  const freshness = combineFreshness({ stale, rechecking, error: null }, ...(childId ? [child] : []));
+  const unconfirmed = freshness.stale || Boolean(freshness.error);
+  const outdated = unconfirmed && !freshness.rechecking;
   const step = displayed?.steps.find((item) => ['running', 'retrying', 'waiting'].includes(item.state));
   const progress =
     displayed?.kind === 'audio.process' ? getSermonProcessing([displayed], undefined, outdated).percent : undefined;
@@ -37,7 +43,10 @@ export default function PlainJobStatus({
   const [command, setCommand] = useState<{ identity: string; message: string }>();
   const currentCommand = command?.identity === identity ? command : undefined;
   const canCancel = Boolean(
-    displayed?.actions.includes('cancel') && user && (user.isAdmin() || user.uid === displayed.requestedBy) && !outdated
+    displayed?.actions.includes('cancel') &&
+      user &&
+      (user.isAdmin() || user.uid === displayed.requestedBy) &&
+      !unconfirmed
   );
   const needsAttention = Boolean(
     displayed && ['failed', 'needs_attention', 'waiting_for_auth'].includes(displayed.state)

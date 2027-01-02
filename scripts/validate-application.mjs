@@ -115,14 +115,26 @@ export function applicationStages(root = ROOT) {
       node('scripts/tests/authenticated-player-browser.mjs'),
     ]),
     stage('functions', 'Validate application regressions, admission, rules and SDK compatibility', [
-      pnpm('--dir', 'functions', 'test'),
+      pnpm('--dir', 'functions', 'test:part-1'),
+    ]),
+    stage('functions-rest', 'Validate the other half of the application regressions', [
+      pnpm('--dir', 'functions', 'test:part-2'),
     ]),
     stage('worker', 'Validate workflows, replay, cancellation and native media', [
       pnpm('--dir', 'apps/temporal-worker', 'run', 'test:ci'),
     ]),
-    stage('integration', 'Validate real upload and publishing admission, dispatch and crash recovery', [
-      pnpm('run', 'test:temporal:integration'),
-    ]),
+    stage(
+      'integration',
+      'Validate real upload and publishing admission, dispatch and crash recovery',
+      [pnpm('run', 'test:temporal:integration')],
+      { INTEGRATION_PART: 'rest' }
+    ),
+    stage(
+      'integration-timer',
+      'Validate a waiting job that upgrades on its real five-minute timer',
+      [pnpm('run', 'test:temporal:integration')],
+      { INTEGRATION_PART: 'timer' }
+    ),
     stage('media', 'Validate media admission, dependencies and retention', [pnpm('run', 'test:temporal:media')]),
     stage('frontend', 'Validate browser recovery and state projections', [
       pnpm('--dir', 'apps/web', 'run', 'test:frontend:unit'),

@@ -188,6 +188,8 @@ function fixture(remote = false) {
     id: 'sermon',
     title: 'Original',
     uploaderId: 'uploader',
+    // Older pictures have both spellings, which the two fingerprints order differently.
+    images: [{ averageColorHex: '#1', average_color_hex: '#1' }],
     status: { subsplash: uploadStatus.UPLOADED },
     ...(remote ? { subsplashId: 'media' } : {}),
   };
@@ -331,6 +333,7 @@ test('root source accepts only exact original ACK provider pointer clearing and 
     id: 'sermon',
     title: 'Changed',
     uploaderId: 'uploader',
+    images: [{ averageColorHex: '#1', average_color_hex: '#1' }],
     status: { subsplash: uploadStatus.NOT_UPLOADED },
   });
   await expect(removeSermonDeletionMirrors(f.db, plan, proof)).rejects.toThrow('PROOF_INVALID');
@@ -1323,7 +1326,9 @@ test('full critical repair keeps new deletion ownership through cleanup and rest
   const { prepareProviderMutationSessionCommitFromClosedEvidence } = await import(
     '../temporal/publishing/providerMutationGuard'
   );
-  const { providerResourceKey, providerEdgeKey } = await import('../../../packages/orchestration/src/provider-usage');
+  const { providerResourceKey, providerEdgeKey, desiredProviderDeletionIntentFingerprint } = await import(
+    '../../../packages/orchestration/src/provider-usage'
+  );
   const f = fixture(true);
   f.store.set('sermons/sermon/sermonLists/local', { local: true });
   f.store.set('lists/local/listItems/sermon', { local: true });
@@ -1373,7 +1378,7 @@ test('full critical repair keeps new deletion ownership through cleanup and rest
     desiredDeletionProof: {
       jobId: ref.jobId,
       resourceType: 'media',
-      intentFingerprint: acknowledgedProjectionDigest(f.intent),
+      intentFingerprint: desiredProviderDeletionIntentFingerprint(f.intent),
     },
   });
   f.store.set(`${indexPath}/edges/${providerEdgeKey('durableJobIntents/job')}`, {

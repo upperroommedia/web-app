@@ -17,6 +17,7 @@ import {
   prepareProviderMutationSessionCommitFromClosedEvidence,
   providerMutationFingerprint,
   PROVIDER_MUTATION_SESSIONS,
+  jobHoldsProviderItems,
 } from '../../../../functions/src/temporal/publishing/providerMutationGuard';
 import {
   createDomainAttentionProjection,
@@ -440,6 +441,7 @@ export function createRuntimeActivities(
         await publishingMedia.leasePublishingAudio(ref, sermonId, sourcePath, sourceGeneration);
       },
       releaseAudio: publishingMedia.releasePublishingAudio,
+      holdsProviderItems: (ref) => jobHoldsProviderItems(db, ref),
       recordResult: async (ref, result) => {
         await domainStep(ref, 'entity', result);
       },

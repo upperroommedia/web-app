@@ -7,8 +7,11 @@ import {
 } from '@upperroom/contracts/temporal';
 import firestore, {
   collection,
+  disableNetwork,
   doc,
   documentId,
+  enableNetwork,
+  getDocFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -17,12 +20,28 @@ import firestore, {
   startAfter,
 } from '../firebase/firestore';
 import firebase from '../firebase/firebase';
+import auth from '../firebase/auth';
 import useAuth from '../context/user/UserContext';
 import { ACTIVITY_PAGE_SIZE, buildJobPage, compareJobCreationDescending, type JobPageCursor } from '../utils/jobPaging';
-import { jobRegistry, type JobSnapshot, type JobSource } from '../context/jobs/jobRegistry';
+import { combineFreshness, jobRegistry, type JobSnapshot, type JobSource } from '../context/jobs/jobRegistry';
 
-const EMPTY: JobSnapshot = { jobs: [], loading: false, stale: true, error: null };
+const EMPTY: JobSnapshot = { jobs: [], loading: false, stale: true, rechecking: false, error: null };
 const JOB_COLLECTION = 'durableJobs';
+// The viewer's own record: always readable, and nothing here listens to it, so the answer
+// cannot come from an open listener. A refusal is an answer too; listeners report their own.
+jobRegistry.ask = async () => {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  await getDocFromServer(doc(firestore, 'users', uid)).catch((error: { code?: string }) => {
+    if (error.code !== 'permission-denied') throw error;
+  });
+};
+// For a person's own retry, when nothing unconfirmed is shown any more. Everything that listens hears that
+// it is offline, until it is asked for again. Unsent writes are kept.
+jobRegistry.reconnect = () => {
+  void disableNetwork(firestore);
+  void enableNetwork(firestore);
+};
 const ACTIVE_STATES = [
   'awaiting_source',
   'queued',
@@ -94,13 +113,19 @@ function useJobWindow({
       if (!uid) return () => undefined;
       const failure = () => fail('Live activity could not be refreshed. Displayed status may be outdated.');
       if (jobId) {
-        return onSnapshot(
-          doc(firestore, JOB_COLLECTION, jobId),
-          { includeMetadataChanges: true },
-          (snapshot) => {
-            next(snapshot.exists() ? [snapshot.data() as DurableJob] : [], snapshot.metadata.fromCache);
-          },
-          failure
+        return jobRegistry.listen((seen) =>
+          onSnapshot(
+            doc(firestore, JOB_COLLECTION, jobId),
+            { includeMetadataChanges: true },
+            (snapshot) => {
+              seen(snapshot.metadata.fromCache);
+              next(snapshot.exists() ? [snapshot.data() as DurableJob] : [], snapshot.metadata.fromCache);
+            },
+            () => {
+              seen(false);
+              failure();
+            }
+          )
         );
       }
       const filters = broad || (type === 'user' && id === uid) ? [] : [where('requestedBy', '==', uid)];
@@ -110,16 +135,22 @@ function useJobWindow({
           where(documentId(), 'in', idsKey.split(',')),
           limit(10)
         );
-        return onSnapshot(
-          refsQuery,
-          { includeMetadataChanges: true },
-          (snapshot) => {
-            next(
-              snapshot.docs.map((item) => item.data() as DurableJob),
-              snapshot.metadata.fromCache
-            );
-          },
-          failure
+        return jobRegistry.listen((seen) =>
+          onSnapshot(
+            refsQuery,
+            { includeMetadataChanges: true },
+            (snapshot) => {
+              seen(snapshot.metadata.fromCache);
+              next(
+                snapshot.docs.map((item) => item.data() as DurableJob),
+                snapshot.metadata.fromCache
+              );
+            },
+            () => {
+              seen(false);
+              failure();
+            }
+          )
         );
       }
       if (type && id) filters.push(where('entity.type', '==', type), where('entity.id', '==', id));
@@ -135,16 +166,22 @@ function useJobWindow({
         ...(cursorTime !== undefined && cursorId ? [startAfter(cursorTime, cursorId)] : []),
         limit(count)
       );
-      return onSnapshot(
-        jobsQuery,
-        { includeMetadataChanges: true },
-        (snapshot) => {
-          next(
-            snapshot.docs.map((item) => item.data() as DurableJob),
-            snapshot.metadata.fromCache
-          );
-        },
-        failure
+      return jobRegistry.listen((seen) =>
+        onSnapshot(
+          jobsQuery,
+          { includeMetadataChanges: true },
+          (snapshot) => {
+            seen(snapshot.metadata.fromCache);
+            next(
+              snapshot.docs.map((item) => item.data() as DurableJob),
+              snapshot.metadata.fromCache
+            );
+          },
+          () => {
+            seen(false);
+            failure();
+          }
+        )
       );
     },
     [uid, broad, type, id, jobId, idsKey, count, activeOnly, attentionOnly, cursorTime, cursorId]
@@ -185,8 +222,7 @@ export function useVisibleJobs(activeOnly = false, attentionOnly = false): JobSn
   return {
     jobs,
     loading: actorJobs.loading || (observesSubject && subjectJobs.loading),
-    stale: actorJobs.stale || (observesSubject && subjectJobs.stale),
-    error: actorJobs.error ?? subjectJobs.error,
+    ...combineFreshness(actorJobs, ...(observesSubject ? [subjectJobs] : [])),
   };
 }
 /** Activity pages retain only one bounded live window, never an accumulated collection. */
@@ -209,8 +245,7 @@ export function useVisibleJobPage(filter: 'all' | 'active' | 'attention', cursor
   return {
     ...page,
     loading: actorJobs.loading || (observesSubject && subjectJobs.loading),
-    stale: actorJobs.stale || (observesSubject && subjectJobs.stale),
-    error: actorJobs.error ?? subjectJobs.error,
+    ...combineFreshness(actorJobs, ...(observesSubject ? [subjectJobs] : [])),
   };
 }
 export function useEntityJobs(
@@ -228,8 +263,7 @@ export function useEntityJobs(
   return {
     jobs,
     loading: recent.loading || (ids.length > 0 && active.loading),
-    stale: recent.stale || (ids.length > 0 && active.stale),
-    error: recent.error ?? active.error,
+    ...combineFreshness(recent, ...(ids.length > 0 ? [active] : [])),
   };
 }
 export function useDurableJob(jobId?: string) {
@@ -250,8 +284,7 @@ export function useEntityJobSummary(entity: DurableEntityRef, activeRefs?: Recor
     .sort(compareJobCreationDescending);
   return {
     ...status,
-    stale: status.stale || (ids.length > 0 && outsideWindow.stale),
-    error: status.error ?? outsideWindow.error,
+    ...combineFreshness(status, ...(ids.length > 0 ? [outsideWindow] : [])),
     jobs: entityJobs,
     job: entityJobs.find((job) => !isDurableJobTerminal(job.state)) ?? entityJobs[0],
   };

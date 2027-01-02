@@ -94,6 +94,7 @@ async function runDispatchRecovery(operation: 'start' | 'signal-with-start') {
   const passContexts: Readonly<DispatchPassContext>[] = [];
   const handler = createServerlessDispatchHandler({ projectId, authorization: { verify: async (_headers, kind) => ({ kind, subject: `controlled-local-${kind}` }), drain: async () => undefined }, admission: 'enabled',
     reconcileJob: `projects/${projectId}/locations/us-central1/jobs/local-reconcile`,
+    settled: path => first.settled(path),
     run: async (signal, context) => { passContexts.push(context); await first.tick(signal); return first.healthy; } });
   const server = createServer((req, res) => { void handler(req, res); });
   let closing: Promise<void> | undefined;
@@ -137,11 +138,13 @@ async function runDispatchRecovery(operation: 'start' | 'signal-with-start') {
     expect(leased.get('state')).toBe('dispatching');
     expect(leased.get('attempt')).toBe(1);
     // These are controlled local callers, not native Google-authenticated deliveries.
-    const otherCaller = await bounded(fetch(`http://127.0.0.1:${address.port}/reconcile`, {
+    // The Scheduler's own pass waits for the current one; it cannot join it.
+    let otherAnswered = false;
+    const otherCaller = fetch(`http://127.0.0.1:${address.port}/reconcile`, {
       method: 'POST', headers: { 'x-cloudscheduler-jobname': `projects/${projectId}/locations/us-central1/jobs/local-reconcile` },
-    }));
-    expect(otherCaller.status).toBe(503);
-    await otherCaller.arrayBuffer();
+    }).then(answer => { otherAnswered = true; return answer; });
+    await new Promise<void>(yes => { setTimeout(yes, 200); });
+    expect(otherAnswered).toBe(false);
     expect(starts).toBe(1);
     expect(passContexts).toHaveLength(3); // malformed, paused, then the accepted event pass
     expect(passContexts[2]).toEqual({
@@ -155,6 +158,10 @@ async function runDispatchRecovery(operation: 'start' | 'signal-with-start') {
     const aborted = await bounded(response);
     expect(aborted.status).toBe(503);
     await aborted.arrayBuffer();
+    const refused = await bounded(otherCaller);
+    expect(refused.status).toBe(503);
+    await refused.arrayBuffer();
+    expect(passContexts).toHaveLength(3);
     await new Promise<void>(yes => setImmediate(yes));
     expect(drained).toBe(false);
     releaseAck.resolve();

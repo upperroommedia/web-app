@@ -1,3 +1,4 @@
+import { pageWithin } from '../hooks/useUrlState';
 import { useResultsStart } from '../hooks/useResultsStart';
 import {
   DirectoryRows,
@@ -275,6 +276,7 @@ const SpeakerTable = ({
                                   {image && (
                                     <Image
                                       src={image.downloadLink}
+                                      image={image}
                                       alt={`Image of ${image.name}`}
                                       width={44}
                                       height={44}
@@ -301,7 +303,7 @@ const SpeakerTable = ({
           component="div"
           count={totalSpeakers}
           rowsPerPage={rowsPerPage}
-          page={page}
+          page={pageWithin(page, rowsPerPage, totalSpeakers)}
           onPageChange={(_, newPage) => {
             handlePageChange(newPage);
             returnToStart();

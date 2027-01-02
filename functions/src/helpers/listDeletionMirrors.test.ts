@@ -184,6 +184,8 @@ function fakeFirestore() {
     generation: 1,
     actorUid: 'publisher',
     payload: { kind: 'list.delete', entity, payload: { operation: 'delete', input: { listId: 'root' } } },
+    // Older pictures have both spellings, which the two fingerprints order differently.
+    image: { averageColorHex: '#1', average_color_hex: '#1' },
   };
   store.set('durableJobIntents/job-1', intent);
   store.set('durableJobs/job-1', { ...intent, state: 'running', workflowId: 'workflow-1' });
@@ -252,8 +254,8 @@ async function completedProviderDeletes(
         : {}),
     });
   }
-  const header = h.store.get(`${LIST_DELETION_MIRROR_PLANS}/${plan.planId}`)!;
   const { acknowledgedProjectionDigest: digest } = await import('../temporal/publishing/criticalAcknowledgedRepair');
+  const intentFingerprint = digest(h.store.get(`durableJobIntents/${plan.jobId}`));
   const planned = resources.map((target) => ({
     step: `delete-logical-list:${target.resourceId}:${providerPayloadFingerprint({ id: target.resourceId })}`,
     method: 'DELETE',
@@ -267,7 +269,7 @@ async function completedProviderDeletes(
     schemaVersion: 2,
     ...scope,
     sessionId,
-    intentFingerprint: header.intentFingerprint,
+    intentFingerprint,
     pageCount: 1,
     requestCount: resources.length,
     chainDigest: digest([]),
@@ -279,7 +281,7 @@ async function completedProviderDeletes(
     h.store.set(`temporalPublishingAcknowledgedProjections/${sessionId}/requestIndex/${hash(request.step)}`, {
       request,
       ready: true,
-      intentFingerprint: header.intentFingerprint,
+      intentFingerprint,
       pageDigest,
       readyPageDigest: pageDigest,
     });

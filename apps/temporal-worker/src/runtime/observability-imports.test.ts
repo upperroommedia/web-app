@@ -47,7 +47,7 @@ test.each([true, false])(
     expect(sentry.getClient()).toBe(client);
     expect(client?.getOptions()).toMatchObject({
       enabled,
-      environment: 'urm-app-staging',
+      environment: 'staging',
       release: 'worker-build',
       initialScope: { tags: { service: 'temporal-worker', role: 'orchestration' } },
     });

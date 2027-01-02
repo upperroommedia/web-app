@@ -7,7 +7,8 @@ import { useAdminDebug } from '../context/user/AdminDebugContext';
  * - Role-based navigation (Publishers vs Admins)
  * - Light/Dark mode toggle
  */
-import { useState, useContext, ReactNode, useCallback, memo } from 'react';
+import { useState, useContext, ReactNode, useCallback, useEffect, memo } from 'react';
+import { colors } from '../styles/theme';
 import { useRouter } from '../routing/useRouter';
 import Link from '../routing/Link';
 import Image from '../components/Image';
@@ -132,6 +133,11 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
     setMobileOpen(false);
   }, []);
 
+  // The status bar of a phone continues the app bar.
+  useEffect(() => {
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', colors[displayTheme].background.paper);
+  }, [displayTheme]);
+
   const toggleTheme = useCallback(() => {
     const activeTheme = resolvedTheme ?? currentTheme;
     const nextTheme = activeTheme === 'dark' ? 'light' : 'dark';
@@ -228,7 +234,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
               position: 'relative',
             }}
           >
-            <Image unoptimized src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
+            <Image src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
           </Avatar>
           <Box>
             <Typography
@@ -519,7 +525,7 @@ const SidebarLayout = ({ children }: SidebarLayoutProps) => {
                   position: 'relative',
                 }}
               >
-                <Image unoptimized src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
+                <Image src="/URM_icon.png" alt="Upper Room Media Logo" fill sizes="32px" />
               </Avatar>
               <Typography
                 variant="h6"

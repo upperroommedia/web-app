@@ -10,7 +10,10 @@ const read = (path) => readFileSync(new URL(path, root), 'utf8');
 
 test('image codebase discovers only retained handlers and cannot load retired mutation APIs', () => {
   const loaded = [];
-  const handlers = new Map([['../../functions/src/handleImageUpload', { default: Symbol('uploadimage') }]]);
+  const handlers = new Map([
+    ['../../functions/src/handleImageUpload', { default: Symbol('uploadimage') }],
+    ['../../functions/src/imageVariantTrigger', { default: Symbol('storeimagevariants') }],
+  ]);
   const dependencies = new Map([
     ...handlers,
     ['../../functions/src/sentry', { initFunctionsSentry() {}, functionsSentryDsnSecret: 'sentry' }],
@@ -30,7 +33,7 @@ test('image codebase discovers only retained handlers and cannot load retired mu
       return dependencies.get(specifier);
     },
   });
-  assert.deepEqual(Object.keys(exports).sort(), ['uploadimage']);
+  assert.deepEqual(Object.keys(exports).sort(), ['storeimagevariants', 'uploadimage']);
   for (const [specifier, value] of handlers) {
     assert.ok(loaded.includes(specifier));
     assert.ok(Object.values(exports).includes(value.default));
@@ -43,6 +46,16 @@ test('image codebase discovers only retained handlers and cannot load retired mu
   ]) {
     assert.equal(existsSync(fileURLToPath(new URL(retired, root))), false, `${retired} must remain retired`);
   }
+});
+
+test('only the record trigger and the batch make public copies', () => {
+  const makers = ['functions/src/handleImageUpload.ts', 'functions/src/Scrapers/populateImagesHelper.ts'];
+  for (const path of [...makers, 'functions/src/temporal/images/activities.ts'])
+    assert.doesNotMatch(read(path), /publishImageVariants|storeImageVariants|syncImageVariants/, path);
+  const trigger = read('functions/src/imageVariantTrigger.ts');
+  assert.match(trigger, /document: 'images\/\{imageId\}'/);
+  assert.match(trigger, /concurrency: 1,\s+minInstances: 0,\s+maxInstances: 5,/);
+  assert.doesNotMatch(trigger, /retry: true/);
 });
 
 test('image selection retains durable ingress and durable completion instead of removed callables', () => {

@@ -1,3 +1,4 @@
+import { pageWithin } from '../hooks/useUrlState';
 import { useResultsStart } from '../hooks/useResultsStart';
 import {
   DirectoryRows,
@@ -265,6 +266,7 @@ const TopicTable = ({
                                   {image && (
                                     <Image
                                       src={image.downloadLink}
+                                      image={image}
                                       alt={`Image of ${image.name}`}
                                       width={44}
                                       height={44}
@@ -291,7 +293,7 @@ const TopicTable = ({
           component="div"
           count={totalTopics}
           rowsPerPage={rowsPerPage}
-          page={page}
+          page={pageWithin(page, rowsPerPage, totalTopics)}
           onPageChange={(_, newPage) => {
             handlePageChange(newPage);
             returnToStart();

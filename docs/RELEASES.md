@@ -17,7 +17,7 @@ Every merge reaches staging, except for its worker changes (see below), and may 
 
 [`scripts/release-parts.mjs`](../scripts/release-parts.mjs) lists the parts and the files that each one is built from. For each part, the deployment compares the commit that is live there with the commit to release. It deploys the parts whose files differ. It does not look at which push started it, so a cancelled, overtaken or failed run leaves nothing behind: the next run finds the difference and deploys it.
 
-Parts go in this order: rules and indexes, Functions, kits, search, web app. The deployment stops at the first failure. It then reads the live state again, because a command that reports success is not proof.
+Parts go in this order: rules and indexes, Functions, kits, search, web app. The four Functions codebases go out in one command, side by side. The deployment stops at the first failure. It then reads the live state again, because a command that reports success is not proof.
 
 Because rules go first, a rule that takes access away can break the web app that is still live. Release the code that no longer needs the access first, and the stricter rule afterwards.
 
@@ -60,7 +60,7 @@ A deployment never rebuilds an index. If its fields or settings changed, the pla
 2. Read the plan in the run summary. It lists each part, the commits since production and what is not included. Nothing has changed yet.
 3. Approve the `temporal-production` environment, or reject it.
 
-A commit qualifies when it is on `main`, the staging workflow finished a deployment of it, and `temporal-application-validation` passed for it on `main`.
+A commit qualifies when it is on `main`, the staging workflow finished a deployment of it, and `temporal-application-validation` passed for it on `main`. That run finishes at once when the pull request already validated exactly the same files.
 
 ### Which versions may go out
 

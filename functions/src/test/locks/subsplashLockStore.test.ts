@@ -1,4 +1,6 @@
 import firebaseAdmin from '@upperroom/shared/firebase/firebaseAdmin';
+import { deleteApp, initializeApp } from 'firebase-admin/app';
+import { getDatabase } from 'firebase-admin/database';
 import { HttpsError } from 'firebase-functions/v2/https';
 import * as lockStore from '../../locks/subsplashLockStore';
 import { sortLockKeys, withSubsplashLocks } from '../../locks/withSubsplashLocks';
@@ -105,6 +107,34 @@ describe('subsplash lock store', () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it('releases its lock while another job in this process is trying to take it', async () => {
+    for (let run = 0; run < 25; run++) {
+      const lockKey = `list:release-race-${run}`;
+      await lockStore.acquireWithWait(lockKey, { ownerToken: 'holder' });
+      const next = lockStore.acquireWithWait(lockKey, { ownerToken: 'next', pollIntervalMs: 20 });
+      await lockStore.releaseLock(lockKey, 'holder');
+      await expect(next).resolves.toMatchObject({ ownerToken: 'next' });
+      await expect(lockStore.releaseLock(lockKey, 'holder')).rejects.toThrow('ownership mismatch');
+      expect(await lockStore.isSubsplashLockActive(lockKey)).toBe(true);
+      await lockStore.releaseLock(lockKey, 'next');
+      expect(await lockStore.isSubsplashLockActive(lockKey)).toBe(false);
+    }
+  });
+
+  it('keeps renewing its lease while another job in this process is trying to take it', async () => {
+    const lockKey = 'list:renew-race';
+    await lockStore.acquireWithWait(lockKey, { ownerToken: 'holder', leaseTtlMs: 600 });
+    const heartbeat = lockStore.startHeartbeat(lockKey, { ownerToken: 'holder', leaseTtlMs: 600, intervalMs: 50 });
+    const rivals = Array.from({ length: 5 }, (_, i) =>
+      lockStore.acquireWithWait(lockKey, { ownerToken: `rival-${i}`, waitTimeoutMs: 2_000, pollIntervalMs: 5 })
+    );
+    const results = await Promise.allSettled(rivals);
+    expect(results.map((result) => result.status)).toEqual(rivals.map(() => 'rejected'));
+    heartbeat.stop();
+    await lockStore.releaseLock(lockKey, 'holder');
+    expect(await lockStore.isSubsplashLockActive(lockKey)).toBe(false);
+  });
+
   it('allows stale lock takeover after lease expiry', async () => {
     const lockKey = 'series:stale-takeover';
     await lockStore.acquireWithWait(lockKey, {
@@ -124,6 +154,45 @@ describe('subsplash lock store', () => {
 
     expect(reclaimed.ownerToken).toBe('owner-fresh');
     await lockStore.releaseLock(lockKey, 'owner-fresh');
+  });
+
+  it('never deletes the lock of a job that took over after the lease expired', async () => {
+    // A second connection stands for a job in another process: this one can still hold the old value.
+    const app = initializeApp({ ...firebaseAdmin.app().options }, 'other-process');
+    const other = getDatabase(app);
+    try {
+      for (let run = 0; run < 25; run++) {
+        const lockKey = `list:takeover-${run}`;
+        const path = `subsplashLocks/${encodeURIComponent(lockKey)}`;
+        const seen = database.ref(path);
+        seen.on('value', () => undefined); // Keeps the old job's value cached here.
+        await lockStore.acquireWithWait(lockKey, { ownerToken: 'expired', leaseTtlMs: 1 });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const takeover = other.ref(path).transaction((current: { leaseExpiresAtMs: number } | null) =>
+          current && current.leaseExpiresAtMs > Date.now()
+            ? undefined
+            : { lockKey, ownerToken: 'new', leaseExpiresAtMs: Date.now() + 60_000 }
+        );
+        // Half of the releases race the takeover; the rest come after it.
+        if (run % 2) await takeover;
+        const release = lockStore.releaseLock(lockKey, 'expired').then(
+          () => 'released',
+          (error: Error) => error.message
+        );
+        expect((await takeover).committed).toBe(true);
+        const result = await release;
+        if (run % 2) expect(result).toContain('ownership mismatch');
+        expect((await other.ref(path).get()).val()).toMatchObject({ ownerToken: 'new' });
+        // A third job here is refused even while this process still sees the old value. Do not ask
+        // isSubsplashLockActive: it is only a hint, and may answer from that cached value.
+        await expect(
+          lockStore.acquireWithWait(lockKey, { ownerToken: 'rival', waitTimeoutMs: 0 })
+        ).rejects.toMatchObject({ code: 'aborted' });
+        seen.off();
+      }
+    } finally {
+      await deleteApp(app);
+    }
   });
 
   it('uses deterministic order for multi-lock acquisition', async () => {

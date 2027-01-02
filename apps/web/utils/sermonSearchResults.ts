@@ -154,8 +154,7 @@ export function hasPendingSermonLeavingSearch(
 
 // Pending uploads and the viewer's job windows can change membership on page one.
 // Reveal them together with ranked rows, then allow background refreshes in place.
-export function sermonPageState(input: {
-  opened: boolean;
+export function sermonPageReady(input: {
   failed: boolean;
   hasSettledResults: boolean;
   artificial: boolean;
@@ -166,7 +165,5 @@ export function sermonPageState(input: {
   trackedVerified: boolean;
 }) {
   const overlaysReady = !input.firstPage || (input.pendingVerified && input.activityVerified && input.trackedVerified);
-  const ready = !input.failed && !input.artificial && input.hasSettledResults && input.hitsVerified && overlaysReady;
-  const waiting = !input.failed && !ready && (!input.opened || !input.hitsVerified || input.artificial);
-  return { ready, waiting };
+  return !input.failed && !input.artificial && input.hasSettledResults && input.hitsVerified && overlaysReady;
 }

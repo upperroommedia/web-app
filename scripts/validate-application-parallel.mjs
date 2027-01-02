@@ -17,9 +17,12 @@ import {
 
 const groups = {
   integration: ['integration'],
-  functions: ['functions-startup', 'kits-native', 'functions', 'email-capture'],
+  'integration-timer': ['integration-timer'],
+  functions: ['functions-startup', 'kits-native', 'functions'],
+  'functions-rest': ['functions-rest', 'email-capture'],
   browser: ['media-contracts', 'build-web', 'media-browser', 'cold-navigation'],
-  worker: ['worker', 'media', 'frontend', 'audio-deployment', 'contracts', 'native-audio', 'kits'],
+  worker: ['worker'],
+  contracts: ['media', 'frontend', 'audio-deployment', 'contracts', 'native-audio', 'kits'],
   'recovery-controls': ['recovery-before', 'controls', 'recovery-after'],
   'recovery-checkpoint': ['checkpoint'],
   'recovery-drain': ['drain'],

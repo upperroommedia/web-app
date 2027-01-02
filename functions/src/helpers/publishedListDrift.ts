@@ -26,6 +26,7 @@ import {
   firestoreAdminListConverter,
   firestoreAdminSermonConverter,
 } from '../firestoreDataConverter';
+import { saveSermonLink, type SubsplashItem } from './sermonLinks';
 import { createAxiosConfig } from '../subsplashUtils';
 import { getOverflowChainState } from './listOverflowChain';
 import type { SubsplashImage, SubsplashListRow } from '../types/Subsplash';
@@ -80,6 +81,8 @@ type SubsplashMediaItemDetails = {
   duration?: number;
   tags?: string[];
   audio_url?: string;
+  short_code?: unknown;
+  deleted_at?: unknown;
   _embedded?: {
     images?: SubsplashImage[];
   };
@@ -701,7 +704,7 @@ const resolveImportedImages = async (images: SubsplashImage[] | undefined): Prom
 const buildImportedSermon = async (
   mediaItemId: string,
   token: string
-): Promise<Sermon> => {
+): Promise<{ sermon: Sermon; item: SubsplashItem }> => {
   const details = await getSubsplashMediaItemDetails(mediaItemId, token);
   const sermonRef = isDurablePublishingOperation()
     ? firestore.collection('sermons').doc(`subsplash-media-${providerPayloadFingerprint(mediaItemId).slice(0,32)}`)
@@ -709,7 +712,7 @@ const buildImportedSermon = async (
   const now = Date.now();
   const images = await resolveImportedImages(details._embedded?.images);
 
-  return {
+  const sermon: Sermon = {
     id: sermonRef.id,
     title: details.title ?? `Imported ${mediaItemId}`,
     subtitle: details.subtitle ?? '',
@@ -733,6 +736,7 @@ const buildImportedSermon = async (
     audioSource: 'subsplash',
     ...(details.audio_url ? { subsplashAudioUrl: details.audio_url } : {}),
   };
+  return { sermon, item: { ...details, id: mediaItemId } };
 };
 
 const mergePublishedSubsetOrder = (
@@ -860,11 +864,20 @@ export const resolvePublishedListDrift = async ({
     }
 
     if (!sermon) {
-      sermon = await buildImportedSermon(remoteItem.mediaItemId, token);
+      const { sermon: importedSermon, item } = await buildImportedSermon(remoteItem.mediaItemId, token);
+      sermon = importedSermon;
       importedSermonIds.push(sermon.id);
       const importedRef=firestore.collection('sermons').doc(sermon.id).withConverter(firestoreAdminSermonConverter);
       const imported=omitUndefinedValues(sermon as unknown as Record<string, unknown>) as unknown as Sermon;
-      await commitDurableProjection(async tx=>{tx.set(importedRef,imported);},async()=>{await importedRef.set(imported);});
+      await commitDurableProjection(async tx=>{
+        tx.set(importedRef,imported);
+        saveSermonLink(tx, firestore, importedSermon.id, item);
+      },async()=>{
+        const batch=firestore.batch();
+        batch.set(importedRef,imported);
+        saveSermonLink(batch, firestore, importedSermon.id, item);
+        await batch.commit();
+      });
     }
 
     resolvedPublishedSermons.push({

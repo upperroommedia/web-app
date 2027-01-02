@@ -10,7 +10,7 @@ const input = {
   image: 'us-central1-docker.pkg.dev/urm-app/urm-temporal/worker@sha256:' + '1'.repeat(64),
   releaseId: '00000000-0000-4000-a000-000000000001',
   versions: Object.fromEntries(
-    'SUBSPLASH_EMAIL SUBSPLASH_PASSWORD SOUNDCLOUD_CLIENT_ID SOUNDCLOUD_CLIENT_SECRET ADMIN_BASE_URL RUNTIME_ALERT_RECIPIENTS TEMPORAL_SEARCH_CONFIG DEFAULT_FROM SMTP_CONNECTION_URI firestore-send-email-SMTP_PASSWORD TEMPORAL_WORKER_API_KEY TEMPORAL_EMAIL_EGRESS_DESCRIPTOR'
+    'SUBSPLASH_EMAIL SUBSPLASH_PASSWORD SOUNDCLOUD_CLIENT_ID SOUNDCLOUD_CLIENT_SECRET ADMIN_BASE_URL RUNTIME_ALERT_RECIPIENTS TEMPORAL_SEARCH_CONFIG DEFAULT_FROM SMTP_CONNECTION_URI firestore-send-email-SMTP_PASSWORD TEMPORAL_WORKER_API_KEY TEMPORAL_EMAIL_EGRESS_DESCRIPTOR FUNCTIONS_SENTRY_DSN'
       .split(' ')
       .map((k) => [k, '1'])
   ),
@@ -77,7 +77,7 @@ for (const [name, mutate] of Object.entries({
   'idle reservation': ({ revision: r }) => (r.scaling.minInstanceCount = 1),
   'manual scaling': ({ service: s }) => (s.scaling.scalingMode = 'MANUAL'),
   'wrong account': ({ revision: r }) => (r.serviceAccount = 'other'),
-  'changed secret': ({ revision: r }) => (r.volumes[0].secret.items[0].version = 'latest'),
+  'changed secret': ({ revision: r }) => (r.volumes[0].secret.items[0].version = '1'),
   'missing role': ({ params: p }) => p.plans.pop(),
   'polling enabled': ({ revision: r }) =>
     (r.containers[0].env.find((e) => e.name === 'REQUEST_ENABLED').value = 'true'),

@@ -83,6 +83,27 @@ describe('durable projection and immutable source rules', () => {
         .get()
     );
   });
+  it('shows an app link only to admins and the uploader of its sermon, and lets no client write one', async () => {
+    const link = { subsplashId: 'media', shortCode: 't3cm6f5' };
+    await environment.withSecurityRulesDisabled(async (context) => {
+      await context.firestore().doc('sermons/linked').set({ uploaderId: 'owner', subsplashId: 'media' });
+      await context.firestore().doc('sermonLinks/linked').set(link);
+      await context.firestore().doc('sermonLinks/deleted-sermon').set(link);
+    });
+    const as = (uid: string, role?: string) => environment.authenticatedContext(uid, role ? { role } : {}).firestore();
+    const admin = as('admin', 'admin');
+    await assertSucceeds(admin.doc('sermonLinks/none').get());
+    for (const db of [admin, as('owner', 'uploader'), as('owner', 'publisher')]) {
+      await assertSucceeds(db.doc('sermonLinks/linked').get());
+      await assertFails(db.collection('sermonLinks').get());
+      await assertFails(db.doc('sermonLinks/new').set(link));
+      await assertFails(db.doc('sermonLinks/linked').update({ shortCode: 'evil123' }));
+      await assertFails(db.doc('sermonLinks/linked').delete());
+    }
+    await assertFails(as('owner', 'uploader').doc('sermonLinks/deleted-sermon').get());
+    for (const db of [as('other', 'uploader'), as('owner'), environment.unauthenticatedContext().firestore()])
+      await assertFails(db.doc('sermonLinks/linked').get());
+  });
   it('limits debug preferences to the signed-in admin and a single boolean', async () => {
     const db = environment.authenticatedContext('owner', { role: 'admin' }).firestore();
     const ref = db.doc('adminPreferences/owner');

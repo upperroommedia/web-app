@@ -16,7 +16,11 @@ import {
   prepareProviderMutationPlanCommit,
   runPublishingListDestination,
 } from './durableOperationContext';
-import { buildPublishingListDestinationPlan, assertListDestinationPlanCurrent } from './mutationResourcePlan';
+import {
+  buildPublishingListDestinationPlan,
+  assertListDestinationPlanCurrent,
+  sameMutationResources,
+} from './mutationResourcePlan';
 import { isTransientGrpcError } from './operationErrors';
 import {
   ForeignProviderMutationLockError,
@@ -34,14 +38,17 @@ import {
   ListDestinationCapacityError,
 } from './listDestinationAuthority';
 /** A task that itself needs review will not release the list on its own, so name it. */
-async function heldByAnotherTask(db: Firestore, sessionId?: string) {
+export async function heldByAnotherTask(db: Firestore, sessionId?: string) {
   const busy = failure('PUBLISHING_LIST_RESOURCE_BUSY', sessionId);
   try {
     const owner = sessionId && (await db.collection(PROVIDER_MUTATION_SESSIONS).doc(sessionId).get());
     const jobId = owner && owner.get('scope.jobId');
     if (typeof jobId !== 'string') return busy;
     const job = await db.collection('durableJobs').doc(jobId).get();
-    return job.get('state') === 'needs_attention' ? Object.assign(busy, { details: { blockingJobId: jobId } }) : busy;
+    // A cancelled task that is still cleaning up by itself has nothing to review.
+    const needsReview =
+      job.get('state') === 'needs_attention' || (job.get('state') === 'cancel_requested' && job.get('attention'));
+    return needsReview ? Object.assign(busy, { details: { blockingJobId: jobId } }) : busy;
   } catch {
     return busy;
   }
@@ -77,6 +84,23 @@ function acknowledgedRequests(requests: QuerySnapshot) {
     ),
   };
 }
+
+/** The lists to hold changed before anything was opened or sent. */
+class ListChainChangedError extends Error {}
+/** Another publish can finish between planning and holding the lists, for example
+ * after adding an overflow page. Start this destination again, as if it came later. */
+const planAgainWhenChainChanges =
+  <T>(publish: (destination: T) => Promise<void>) =>
+  async (destination: T): Promise<void> => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        return await publish(destination);
+      } catch (error) {
+        if (!(error instanceof ListChainChangedError)) throw error;
+      }
+    }
+    throw failure('PUBLISHING_LIST_RESOURCE_BUSY');
+  };
 
 type Destination = Pick<ListDestination, 'listId' | 'rootId'>;
 export async function runListDestinationGroups<T extends Destination>(
@@ -222,7 +246,7 @@ export async function publishListDestinations({
         let mediaCheck: Promise<void> | undefined;
         return runListDestinationGroups(
           destinations,
-          async ({ listId, rootId, remoteId }) => {
+          planAgainWhenChainChanges(async ({ listId, rootId, remoteId }) => {
             const destinationKey = providerMutationFingerprint(listId);
             const operation = listDestinationOperation(ref, listId);
             const scope = { projectId: ref.projectId, jobId: ref.jobId, operation };
@@ -365,24 +389,33 @@ export async function publishListDestinations({
             const checkedMedia = (mediaCheck ??= timePublishing('list.mediaCheck', () =>
               assertSubsplashMediaItemExists(mediaItem, token)
             ));
-            const [plan] = await Promise.all([rebuild(), checkedMedia]).catch((error: unknown) => {
+            const [planned] = await Promise.all([rebuild(), checkedMedia]).catch((error: unknown) => {
               if (error instanceof Error && error.message === 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT')
                 return changedBeforeSend();
               throw error;
             });
-            if (!plan.resources.some((r) => r.resourceId === remoteId)) return changedBeforeSend();
+            if (!planned.resources.some((r) => r.resourceId === remoteId)) return changedBeforeSend();
             let acquired = false;
             const lockStart = performance.now();
             let enteredAt: number | undefined;
             let completed = false;
             try {
               await withSubsplashLocks(
-                plan.resources.map((r) => `list:${r.resourceId}`),
+                planned.resources.map((r) => `list:${r.resourceId}`),
                 () =>
                   runPublishingListDestination(operation, async () => {
                     enteredAt = performance.now();
                     recordPublishingTime('list.acquireLease', lockStart, true, ref.jobId);
-                    await timePublishing('list.authorize', authorize);
+                    // Plan again now that nothing else can publish to these lists.
+                    const [plan] = await Promise.all([
+                      timePublishing('list.replan', rebuild),
+                      timePublishing('list.authorize', authorize),
+                    ]).catch((error: unknown) => {
+                      if (error instanceof Error && error.message === 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT')
+                        throw new ListChainChangedError();
+                      throw error;
+                    });
+                    if (!sameMutationResources(plan, planned)) throw new ListChainChangedError();
                     await timePublishing('tx.openList', () => beginProviderMutationPlan(plan));
                     acquired = true;
                     try {
@@ -445,7 +478,7 @@ export async function publishListDestinations({
               if (enteredAt !== undefined)
                 recordPublishingTime('list.leaseThroughRelease', enteredAt, completed, ref.jobId);
             }
-          },
+          }),
           priorityRoots
         );
       },

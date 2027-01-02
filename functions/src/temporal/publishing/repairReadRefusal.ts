@@ -1,3 +1,4 @@
+import { retryAfterMs as requestedWait } from '../../helpers/providerRefusal';
 import type { CriticalRepairResult } from './criticalRepair';
 
 /** The provider was too busy to answer a read, so nothing changed. Report the repair as still
@@ -8,9 +9,7 @@ export function pauseAfterRefusedRead(error: unknown): CriticalRepairResult & { 
     config?: { method?: string };
   };
   if (![429, 503].includes(response?.status ?? 0) || (config?.method ?? 'get').toLowerCase() !== 'get') throw error;
-  const header = String(response!.headers?.['retry-after'] ?? '').trim();
-  const requested = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
-  const retryAfterMs = Number.isFinite(requested) ? Math.max(0, requested) : 0;
+  const retryAfterMs = requestedWait(response!.headers);
   console.warn(JSON.stringify({ event: 'repair_read_refused', status: response!.status, retryAfterMs }));
   return { state: 'blocked', code: 'PUBLISHING_CRITICAL_REPAIR_PROJECTION_PENDING', retryAfterMs };
 }

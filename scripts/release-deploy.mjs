@@ -22,16 +22,30 @@ const firebase = (environment, config, only, ...flags) => [
   ...(config ? ['--config', config] : []), '--only', only, '--non-interactive', ...flags,
 ];
 
-/** The commands for one part. `force` only after the functions were compared. The guard reads the arguments after `--` to decide whether the
+/** The four Functions codebases share one Firebase command. Firebase builds and updates them side
+ * by side, and the workflow does not wait for each of them in turn. Every other part has its own. */
+export function deploymentSteps(ordered) {
+  const steps = [];
+  for (const p of ordered) {
+    const together = p.id.startsWith('functions-') && steps.at(-1)?.[0].id.startsWith('functions-');
+    if (together) steps.at(-1).push(p);
+    else steps.push([p]);
+  }
+  return steps;
+}
+
+/** The commands for one step: one part, or several Functions codebases. `force` only after the functions were compared. The guard reads the arguments after `--` to decide whether the
  * running workers support them, so each Firebase target stays visible there. */
-export function commandsFor(id, environment, commit, { force = false } = {}) {
+export function commandsFor(step, environment, commit, { force = false } = {}) {
+  const ids = [step].flat();
+  const [id] = ids;
   const recorded = (...command) =>
     guard(environment, '--', 'node', 'scripts/release-record.mjs', environment.name, id, commit, '--', ...command);
   const flags = force ? ['--force'] : [];
-  const codebase = (name) => [
+  const codebases = () => [
     ['node', 'scripts/materialize-catalog-for-firebase.mjs'],
     ['node', 'scripts/create-kit-deploy-config.mjs', '--legacy'],
-    guard(environment, '--materialize-function-env', '--', ...firebase(environment, 'firebase.legacy.json', 'functions:' + name, ...flags)),
+    guard(environment, '--materialize-function-env', '--', ...firebase(environment, 'firebase.legacy.json', ids.map((one) => one.replace('functions-', 'functions:')).join(','), ...flags)),
   ];
   const kits = (selection) => [
     ['node', 'scripts/create-kit-deploy-config.mjs', '--install', selection],
@@ -52,15 +66,16 @@ export function commandsFor(id, environment, commit, { force = false } = {}) {
           `gcloud storage buckets update gs://${environment.bucket} --cors-file=config/storage-cors/${environment.name}.json`
       ),
     ],
-    'functions-core': () => codebase('core'),
-    'functions-media': () => codebase('media'),
-    'functions-image': () => codebase('image'),
-    'functions-integrations': () => codebase('integrations'),
+    'functions-core': codebases,
+    'functions-media': codebases,
+    'functions-image': codebases,
+    'functions-integrations': codebases,
     kits: () => kits('--without-search'),
     search: () => kits('--only-search'),
     web: () => [['bash', 'scripts/deploy-static-web.sh', environment.webTarget]],
   };
-  if (!Object.hasOwn(commands, id)) throw new Error(`This pipeline does not release ${id}`);
+  for (const one of ids) if (!Object.hasOwn(commands, one)) throw new Error(`This pipeline does not release ${one}`);
+  if (ids.length > 1 && !ids.every((one) => one.startsWith('functions-'))) throw new Error('Only Functions codebases are deployed together');
   return commands[id]();
 }
 
@@ -119,22 +134,27 @@ export async function deploy({
   if (refusals.length) throw new Error('Nothing was deployed.\n' + refusals.join('\n'));
   const done = [];
   let failure;
-  for (const p of deploymentOrder(plan)) {
+  for (const step of deploymentSteps(deploymentOrder(plan))) {
     // Earlier parts take a while. What --force approves must still be what was checked.
-    const changes = p.functions && (await inspect(p.id));
-    if (changes && JSON.stringify(changes) !== JSON.stringify(p.functions)) {
-      failure = `${p.name}: the live functions changed after they were checked. It and the parts after it were not started.`;
-      break;
+    // It approves everything in its command, so every part of the step is compared.
+    let force = false;
+    for (const p of step.filter((q) => q.functions)) {
+      const changes = await inspect(p.id);
+      if (JSON.stringify(changes) !== JSON.stringify(p.functions))
+        failure ??= `${p.name}: the live functions changed after they were checked. It and the parts after it were not started.`;
+      force ||= needsForce(changes);
     }
-    log(`::group::${p.name}`);
+    if (failure) break;
+    const names = step.map((p) => p.name).join(', ');
+    log(`::group::${names}`);
     clean();
-    const failed = commandsFor(p.id, environment, commit, { force: Boolean(changes) && needsForce(changes) }).find((command) => run(command) !== 0);
+    const failed = commandsFor(step.map((p) => p.id), environment, commit, { force }).find((command) => run(command) !== 0);
     log('::endgroup::');
     if (failed) {
-      failure = `${p.name} failed. Parts after it were not started.`;
+      failure = `${names} failed. Parts after ${step.length > 1 ? 'them' : 'it'} were not started.`;
       break;
     }
-    done.push(p.id);
+    done.push(...step.map((p) => p.id));
   }
   const after = await read();
   if (!failure) {

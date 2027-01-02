@@ -22,6 +22,7 @@ import {
   runDurablePublishingOperation,
 } from './durableOperationContext';
 import { isTransientGrpcError } from './operationErrors';
+import { waitForRefusingProvider } from './providerWait';
 import { listProviderReceiptsForJob } from './providerReceipts';
 import { cancelPublishingEffects } from './cancellation';
 import { abortProvablyUnsentProviderMutationSessionsForJob } from './providerMutationGuard';
@@ -54,6 +55,7 @@ export interface PublishingEntityActivityStore {
     reasonCode: string,
     prepare?: (tx: Transaction) => Promise<() => void>
   ): Promise<void>;
+  holdsProviderItems?(ref: DurableJobRef): Promise<boolean>;
   recordResult(ref: DurableJobRef, result: PublishingStepResult): Promise<void>;
   leaseAudio(ref: DurableJobRef, sermonId?: string, sourcePath?: string, sourceGeneration?: string): Promise<void>;
   releaseAudio(ref: DurableJobRef): Promise<{ released: boolean }>;
@@ -131,7 +133,7 @@ export function createPublishingEntityActivities(store: PublishingEntityActivity
         value === 'PROVIDER_MUTATION_UNRESOLVED' ||
         value === 'PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED'
     );
-    const code = mutationCode
+    const classified = mutationCode
       ? mutationCode
       : reason === 'PROVIDER_RESULT_AMBIGUOUS'
       ? 'PROVIDER_CREATE_AMBIGUOUS'
@@ -156,6 +158,12 @@ export function createPublishingEntityActivities(store: PublishingEntityActivity
         ].includes(candidate)
       ? candidate
       : 'ENTITY_MUTATION_FAILED';
+    const wait = await waitForRefusingProvider(
+      error,
+      classified,
+      store.holdsProviderItems && (() => store.holdsProviderItems!(ref))
+    );
+    const code = wait.waitForProvider ? 'PUBLISHING_TRANSIENT' : classified;
     const result: EntityActivityResult = {
       state: ['PROVIDER_CREATE_AMBIGUOUS', 'PUBLISHING_DRIFT'].includes(code)
         ? 'needs_review'
@@ -173,6 +181,7 @@ export function createPublishingEntityActivities(store: PublishingEntityActivity
         ? 'blocked'
         : 'failed',
       code,
+      ...wait,
       ...(mutationSessionId ? { mutationSessionId } : {}),
       ...(receiptId ? { receiptId } : {}),
       ...(code === 'PUBLISHING_PROVIDER_ALLOCATION_PENDING' && blockingJobId ? { blockingJobId } : {}),

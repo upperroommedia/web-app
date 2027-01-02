@@ -51,6 +51,7 @@ import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
 import { jobStateLabel, stoppedRepairMessage } from '../utils/durableJobPresentation';
 import { publicationStatus, publishingJob, sermonDeletionStatus } from '../utils/sermonActivity';
 import { getSermonProcessing } from '../utils/sermonProcessing';
+import { sermonCardSize } from '../utils/sermonCardSize';
 
 const ManagePublishingPopup = deferred(() => import('./ManagePublishingPopup'));
 
@@ -233,11 +234,12 @@ const SermonListCard: FunctionComponent<Props> = ({
   const isSubsplashComplete = subsplashTotal > 0 && subsplashUploaded === subsplashTotal;
   const isCurrentlyPlaying = audioPlayerCurrentSermonId === currentSermon.id && playing;
   const jobEntity = useMemo(() => ({ type: 'sermon' as const, id: currentSermon.id }), [currentSermon.id]);
-  const {
-    job: latestJob,
-    jobs,
-    stale: jobStateStale,
-  } = useEntityJobSummary(jobEntity, currentSermon.activeDurableJobs);
+  const { job: latestJob, jobs, stale, rechecking } = useEntityJobSummary(jobEntity, currentSermon.activeDurableJobs);
+  // A known status stays while the connection is re-established. If that takes
+  // too long or fails, it is shown as unconfirmed again.
+  const jobStateStale = stale && !rechecking;
+  const [statusConfirmed, setStatusConfirmed] = useState(false);
+  if (!stale && !statusConfirmed) setStatusConfirmed(true);
   const {
     pending: isPending,
     processing: isProcessing,
@@ -442,34 +444,64 @@ const SermonListCard: FunctionComponent<Props> = ({
     return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: '2-digit' });
   };
 
+  // The rest of the card shows that audio is ready and what is published. Nothing else shows
+  // that an edit reached its destinations.
+  const successShown =
+    latestJob?.state === 'succeeded' &&
+    latestJob.kind !== 'sermon.update' &&
+    !jobStateStale &&
+    !stoppedRepairMessage(latestJob);
   const deletion = sermonDeletionStatus(jobs, currentSermon.id, jobStateStale);
   const publication =
     deletion ??
     (isProcessed && canPublish && !isProcessing
       ? publicationStatus(currentSermon, publishingJob(jobs, currentSermon), jobStateStale)
       : undefined);
+  // Below the text rather than under it, so that it takes no height of its own. On larger
+  // screens every progress bar runs along the bottom of the card's content instead.
+  const statusBar = { height: 2, borderRadius: 1, position: 'absolute', left: 0, right: 0, bottom: -3 };
   const publicationLine = publication && (
-    <Box role="status" aria-live="polite" sx={{ minWidth: 0, width: '100%' }}>
+    <Box
+      role="status"
+      aria-live="polite"
+      sx={{ position: isMobile ? 'relative' : 'static', minWidth: 0, width: '100%', flexShrink: 0 }}
+    >
       <Typography
         component="div"
+        noWrap={!isMobile}
         title={publication.detail}
         sx={{
-          fontSize: isMobile ? '0.72rem' : '0.81rem',
+          // On a phone the longest status just fits one line beside the picture.
+          fontSize: { xs: '0.69rem', sm: '0.7rem', md: '0.81rem' },
           fontWeight: 600,
-          lineHeight: 1.35,
+          // A tablet card has 16px between the speaker and its controls.
+          lineHeight: { xs: 1.35, sm: 1.2, md: 1.35 },
           color: publication.warning ? 'warning.main' : 'text.secondary',
+          // Nothing is known on a first load. Its answer usually takes a moment, so
+          // fill the reserved line once instead of flashing a placeholder first.
+          ...(jobStateStale &&
+            !statusConfirmed && {
+              animation: 'publication-pending 1ms 1s both',
+              '@keyframes publication-pending': { from: { opacity: 0 }, to: { opacity: 1 } },
+            }),
         }}
       >
         {publication.label}
-        {!deletion && !jobStateStale && subsplashTotal > 0
+        {/* A phone has one line, and the count is on the lists chip above. Here it goes with
+          statuses about lists or needing review. */}
+        {!deletion &&
+        !jobStateStale &&
+        subsplashTotal > 0 &&
+        (!isMobile || publication.warning || publication.label.includes('lists'))
           ? ' · ' + subsplashUploaded + '/' + subsplashTotal + ' lists'
           : ''}
       </Typography>
-      {publication.busy && (
-        <LinearProgress aria-label={publication.label} sx={{ height: 2, borderRadius: 1, mt: 0.5 }} />
-      )}
+      {publication.busy && <LinearProgress aria-label={publication.label} sx={statusBar} />}
     </Box>
   );
+  const processingText = `${processingStageLabel === 'Queued' ? 'Audio queued' : processingStageLabel}${
+    processingProgress !== undefined ? ` ${Math.round(processingProgress)}%` : ''
+  }`;
   const processingBar = showProcessingBar && (
     <LinearProgress
       aria-label={processingStageLabel}
@@ -480,13 +512,16 @@ const SermonListCard: FunctionComponent<Props> = ({
         width: '100%',
         borderRadius: 1,
         overflow: 'hidden',
-        mt: 0.5,
+        ...(!isMobile || canPublish ? statusBar : undefined),
         bgcolor: alpha(theme.palette.warning.main, 0.15),
         '& .MuiLinearProgress-bar': { bgcolor: 'warning.main' },
       }}
     />
   );
-  const imageSize = isDesktop ? 150 : isTablet ? 90 : 70;
+  const { image: imageSize, height: cardHeight } = sermonCardSize(
+    isDesktop ? 'desktop' : isTablet ? 'tablet' : 'phone',
+    canPublish
+  );
   const sermonImage = currentSermon.images?.find((image) => image.type === 'square');
   const seriesImage =
     series?.images?.find((img) => img.type === 'wide') ||
@@ -527,6 +562,7 @@ const SermonListCard: FunctionComponent<Props> = ({
   const renderPlayButton = () => (
     <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexShrink: 0 }}>
       <IconButton
+        data-track="play_sermon"
         aria-label={isCurrentlyPlaying ? 'Pause sermon' : 'Play sermon'}
         onClick={handlePlayPause}
         size="small"
@@ -722,7 +758,7 @@ const SermonListCard: FunctionComponent<Props> = ({
       <Link
         href={`/admin/series/${series.id}`}
         onClick={(e) => e.stopPropagation()}
-        style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+        style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', minWidth: 0 }}
       >
         {tag}
       </Link>
@@ -732,9 +768,7 @@ const SermonListCard: FunctionComponent<Props> = ({
   const renderProcessingChip = () =>
     isProcessing || isSourceStopped ? (
       <Chip
-        label={`${processingStageLabel === 'Queued' ? 'Audio queued' : processingStageLabel}${
-          processingProgress !== undefined ? ` ${Math.round(processingProgress)}%` : ''
-        }`}
+        label={processingText}
         size="small"
         color="warning"
         variant="outlined"
@@ -828,11 +862,12 @@ const SermonListCard: FunctionComponent<Props> = ({
           overflow: 'hidden',
           mb: { xs: 1, sm: 1.5 },
           height: isMobile ? 'auto' : imageSize,
-          minHeight: imageSize,
+          minHeight: cardHeight,
           width: '100%',
           position: 'relative',
           contentVisibility: 'auto',
-          containIntrinsicSize: 'auto ' + imageSize + 'px',
+          // Excludes the card's 1px borders.
+          containIntrinsicSize: 'auto ' + (cardHeight - 2) + 'px',
           '&::before': {
             content: '""',
             position: 'absolute',
@@ -854,19 +889,20 @@ const SermonListCard: FunctionComponent<Props> = ({
           },
         }}
       >
-        {/* Square Image */}
+        {/* Square image. If large text makes a phone's card taller, the picture stays whole and centered. */}
         <Box
           sx={{
             flexShrink: 0,
             width: imageSize,
-            height: imageSize,
+            height: isMobile ? 'auto' : imageSize,
+            display: 'flex',
+            alignItems: 'center',
             bgcolor: sermonImage?.averageColorHex || 'action.hover',
           }}
         >
-          <SermonCover
-            previewId={sermonImage?.cardPreview ? sermonImage.id : undefined}
-            src={sermonImage?.downloadLink || '/URM_icon.png'}
-          />
+          <Box sx={{ width: imageSize, height: imageSize }}>
+            <SermonCover image={sermonImage} size={imageSize} src={sermonImage?.downloadLink || '/URM_icon.png'} />
+          </Box>
         </Box>
 
         {/* Content Area */}
@@ -885,10 +921,12 @@ const SermonListCard: FunctionComponent<Props> = ({
               sx={{
                 display: 'flex',
                 flexDirection: 'column',
-                gap: 0.45,
+                // The most that keeps a row with a status line within its 82px.
+                gap: 0.25,
                 flex: 1,
                 minWidth: 0,
                 justifyContent: 'space-between',
+                containerType: 'inline-size',
               }}
             >
               <Box
@@ -919,24 +957,39 @@ const SermonListCard: FunctionComponent<Props> = ({
               </Box>
 
               <Box
-                sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 0.5, minWidth: 0 }}
+                sx={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 0.5,
+                  minWidth: 0,
+                  // The series tag arrives after the row; keep its height out of the layout.
+                  [!canPublish && publicationLine ? 'minHeight' : 'height']: '0.875rem',
+                }}
               >
-                <Typography
-                  color="text.secondary"
-                  noWrap
-                  sx={{
-                    lineHeight: 1.2,
-                    fontSize: '0.55rem',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    minWidth: 0,
-                    flex: 1,
-                  }}
-                >
-                  {currentSermon.speakers?.map((speaker) => speaker.name).join(', ') || 'Unknown Speaker'}
-                </Typography>
-                {isProcessed ? renderSeriesTag(true) : null}
+                {/* Without a reserved status line, a deletion takes the speaker's place. */}
+                {!canPublish && publicationLine ? (
+                  publicationLine
+                ) : (
+                  <>
+                    <Typography
+                      color="text.secondary"
+                      noWrap
+                      sx={{
+                        lineHeight: 1.2,
+                        fontSize: '0.55rem',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        minWidth: 0,
+                        flex: 1,
+                      }}
+                    >
+                      {currentSermon.speakers?.map((speaker) => speaker.name).join(', ') || 'Unknown Speaker'}
+                    </Typography>
+                    {isProcessed ? renderSeriesTag(true) : null}
+                  </>
+                )}
               </Box>
 
               <Box
@@ -944,10 +997,16 @@ const SermonListCard: FunctionComponent<Props> = ({
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
-                  columnGap: 0.5,
-                  rowGap: 0.25,
-                  flexWrap: 'wrap',
+                  gap: 0.5,
                   minWidth: 0,
+                  // Under 11rem the text is large for the screen, not just the screen narrow.
+                  // The row may then grow to show every label in full.
+                  '@container (max-width: 11rem)': {
+                    flexWrap: 'wrap',
+                    '& .MuiStack-root': { flexWrap: 'wrap' },
+                    '& .MuiChip-root': { height: 'auto', minHeight: 16 },
+                    '& .MuiChip-root .MuiChip-label': { whiteSpace: 'normal' },
+                  },
                 }}
               >
                 <Stack direction="row" spacing={0.35} alignItems="center" sx={{ minWidth: 0, flexShrink: 0 }}>
@@ -977,30 +1036,57 @@ const SermonListCard: FunctionComponent<Props> = ({
                   sx={{ minWidth: 0, maxWidth: '100%', flexShrink: 1 }}
                 >
                   {renderPendingChip()}
-                  {renderProcessingChip()}
+                  {!canPublish && renderProcessingChip()}
                   {renderErrorIndicator()}
                 </Stack>
 
                 {isProcessed && canPublish ? (
-                  <Stack direction="row" spacing={0.35} alignItems="center" sx={{ flexShrink: 0 }}>
+                  // Both read "Publishing…" at times. On the narrowest phones they shorten; the
+                  // status line below names the destinations in full.
+                  <Stack
+                    direction="row"
+                    spacing={0.35}
+                    useFlexGap
+                    alignItems="center"
+                    sx={{ minWidth: 0, '& .MuiChip-root': { minWidth: 0 } }}
+                  >
                     {renderSoundCloudStatus()}
                     {renderSubsplashStatus()}
                   </Stack>
                 ) : null}
               </Box>
-              {processingBar}
-              {publicationLine}
+              {canPublish ? (
+                // Reserves one line. There is no hover here to reveal a cut-off status, so a
+                // longer one wraps and makes its own row taller.
+                <Box sx={{ position: 'relative', minHeight: '0.972rem', flexShrink: 0, minWidth: 0 }}>
+                  {publicationLine || (
+                    <>
+                      {(isProcessing || isSourceStopped) && (
+                        <Typography
+                          sx={{ fontSize: '0.72rem', fontWeight: 600, lineHeight: 1.35, color: 'warning.main' }}
+                        >
+                          {processingText}
+                        </Typography>
+                      )}
+                      {processingBar}
+                    </>
+                  )}
+                </Box>
+              ) : (
+                processingBar
+              )}
             </Box>
           ) : (
             <Box
               sx={{
                 display: 'flex',
                 flexDirection: 'column',
-                gap: 0.5,
+                gap: { md: 0.5 },
                 flex: 1,
                 minHeight: 0,
                 minWidth: 0,
                 justifyContent: 'space-between',
+                position: 'relative',
               }}
             >
               <Box
@@ -1010,11 +1096,12 @@ const SermonListCard: FunctionComponent<Props> = ({
                   alignItems: 'flex-start',
                   justifyContent: 'space-between',
                   minWidth: 0,
+                  flexShrink: 0,
                   overflow: 'hidden',
                   width: '100%',
                 }}
               >
-                <Stack gap={0.5} sx={{ flex: 1, minWidth: 0, width: 0, overflow: 'hidden' }}>
+                <Stack gap={{ sm: 0.25, md: 0.5 }} sx={{ flex: 1, minWidth: 0, width: 0, overflow: 'hidden' }}>
                   <Typography
                     fontWeight={600}
                     noWrap
@@ -1059,7 +1146,8 @@ const SermonListCard: FunctionComponent<Props> = ({
                     minHeight: 0,
                     display: '-webkit-box',
                     WebkitBoxOrient: 'vertical',
-                    WebkitLineClamp: 3,
+                    // Two lines and a status take less room than three.
+                    WebkitLineClamp: publicationLine ? 2 : 3,
                     overflow: 'hidden',
                     wordBreak: 'break-word',
                     textOverflow: 'ellipsis',
@@ -1068,6 +1156,9 @@ const SermonListCard: FunctionComponent<Props> = ({
                   {currentSermon.description}
                 </Typography>
               )}
+
+              {/* Between the text and the controls, so neither moves when it comes and goes. */}
+              {publicationLine}
 
               <Box sx={{ display: 'flex', flexDirection: 'row', gap: { xs: 0.35, sm: 0.5 }, flexShrink: 0 }}>
                 <Stack
@@ -1080,7 +1171,8 @@ const SermonListCard: FunctionComponent<Props> = ({
                     direction="row"
                     spacing={{ xs: 0.35, sm: 0.5 }}
                     alignItems="center"
-                    sx={{ overflow: 'hidden', minWidth: 0 }}
+                    // The play button's size, which is missing until the audio is ready.
+                    sx={{ overflow: 'hidden', minWidth: 0, minHeight: { sm: 26, md: 30 } }}
                   >
                     {isProcessed ? renderPlayButton() : null}
                     <Typography
@@ -1094,7 +1186,7 @@ const SermonListCard: FunctionComponent<Props> = ({
                       <Typography
                         variant="caption"
                         color="text.secondary"
-                        sx={{ fontSize: { xs: '0.55rem', sm: '0.65rem' } }}
+                        sx={{ fontSize: { xs: '0.55rem', sm: '0.65rem' }, whiteSpace: 'nowrap' }}
                       >
                         • {formatDuration(currentSermon.durationSeconds)}
                       </Typography>
@@ -1104,11 +1196,53 @@ const SermonListCard: FunctionComponent<Props> = ({
                       direction="row"
                       spacing={{ xs: 0.35, sm: 0.5 }}
                       alignItems="center"
-                      useFlexGap
-                      sx={{ flexWrap: 'wrap', minWidth: 0 }}
+                      // A long series name gives way to these.
+                      sx={{ flexShrink: 0, maxWidth: '100%' }}
                     >
                       {renderPendingChip()}
                       {renderProcessingChip()}
+                      {!publication && latestJob && !isProcessing && !isSourceStopped && !successShown && (
+                        <Chip
+                          size="small"
+                          variant="outlined"
+                          label={
+                            jobStateStale
+                              ? 'Reconnecting'
+                              : stoppedRepairMessage(latestJob)
+                              ? jobStateLabel(latestJob)
+                              : latestJob.state === 'needs_attention'
+                              ? 'Needs attention'
+                              : latestJob.state === 'retrying'
+                              ? 'Retrying'
+                              : latestJob.state === 'cancel_requested'
+                              ? 'Cancellation requested'
+                              : latestJob.state === 'reconciling'
+                              ? 'Checking destination'
+                              : latestJob.state === 'succeeded'
+                              ? 'Completed'
+                              : latestJob.state === 'failed'
+                              ? 'Failed'
+                              : latestJob.state === 'waiting_for_auth'
+                              ? 'Reconnect provider'
+                              : latestJob.state === 'cancelled'
+                              ? 'Cancelled'
+                              : latestJob.state === 'queued'
+                              ? 'Queued'
+                              : latestJob.steps.find((step) => ['running', 'retrying', 'waiting'].includes(step.state))
+                                  ?.label || latestJob.state.replaceAll('_', ' ')
+                          }
+                          color={
+                            stoppedRepairMessage(latestJob)
+                              ? 'warning'
+                              : latestJob.state === 'needs_attention' || latestJob.state === 'failed'
+                              ? 'warning'
+                              : latestJob.state === 'succeeded'
+                              ? 'success'
+                              : 'info'
+                          }
+                          sx={{ '& .MuiChip-label': { fontSize: '0.7rem' } }}
+                        />
+                      )}
                       {renderErrorIndicator()}
                     </Stack>
                   </Stack>
@@ -1119,58 +1253,13 @@ const SermonListCard: FunctionComponent<Props> = ({
               </Box>
 
               {processingBar}
-              {publicationLine}
-              {!publication && latestJob && !isProcessing && !isSourceStopped && (
-                <Chip
-                  size="small"
-                  variant="outlined"
-                  label={
-                    jobStateStale
-                      ? 'Reconnecting'
-                      : stoppedRepairMessage(latestJob)
-                      ? jobStateLabel(latestJob)
-                      : latestJob.state === 'needs_attention'
-                      ? 'Needs attention'
-                      : latestJob.state === 'retrying'
-                      ? 'Retrying'
-                      : latestJob.state === 'cancel_requested'
-                      ? 'Cancellation requested'
-                      : latestJob.state === 'reconciling'
-                      ? 'Checking destination'
-                      : latestJob.state === 'succeeded'
-                      ? 'Completed'
-                      : latestJob.state === 'failed'
-                      ? 'Failed'
-                      : latestJob.state === 'waiting_for_auth'
-                      ? 'Reconnect provider'
-                      : latestJob.state === 'cancelled'
-                      ? 'Cancelled'
-                      : latestJob.state === 'queued'
-                      ? 'Queued'
-                      : latestJob.steps.find((step) => ['running', 'retrying', 'waiting'].includes(step.state))
-                          ?.label || latestJob.state.replaceAll('_', ' ')
-                  }
-                  color={
-                    stoppedRepairMessage(latestJob)
-                      ? 'warning'
-                      : latestJob.state === 'needs_attention' || latestJob.state === 'failed'
-                      ? 'warning'
-                      : latestJob.state === 'succeeded'
-                      ? 'success'
-                      : 'info'
-                  }
-                  sx={{ mt: 0.5, alignSelf: 'flex-start' }}
-                />
-              )}
               {!publication &&
                 publishTaskRunning &&
                 !jobStateStale &&
                 ['running', 'queued', 'reconciling'].includes(activeJob?.state ?? '') && (
                   <LinearProgress
                     sx={{
-                      height: 2,
-                      borderRadius: 1,
-                      mt: 0.5,
+                      ...statusBar,
                       bgcolor: alpha(theme.palette.info.main, 0.12),
                       '& .MuiLinearProgress-bar': { bgcolor: 'info.main' },
                     }}

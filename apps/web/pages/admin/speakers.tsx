@@ -1,5 +1,7 @@
+import { usePullRefresh } from '../../components/PullToRefresh';
+import { pageWithin, urlPage, urlRows, urlSort, urlText, useTypedSearch, useUrlState } from '../../hooks/useUrlState';
 import Typography from '@mui/material/Typography';
-import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import CreateSpeakerPopup, { CreateSpeakerFormValues } from '../../components/CreateSpeakerPopup';
 import SpeakerTable from '../../components/SpeakerTable';
 import { Order } from '../../context/types';
@@ -45,6 +47,15 @@ import { buildCreateSpeakerPayload } from '../../utils/speakers/createSpeakerCli
 const listSpeakerRequestsCallable = createFunctionV2<ListSpeakerRequestsInputType, ListSpeakerRequestsOutputType>(
   'listspeakerrequests'
 );
+const urlSpec = {
+  q: urlText,
+  sort: urlSort<keyof ISpeaker>(['sermonCount', 'name'], {
+    field: 'sermonCount',
+    order: getDefaultSpeakerSortOrder('sermonCount'),
+  }),
+  page: urlPage,
+  rows: urlRows,
+};
 const AdminSpeakers = () => {
   const { sharedSearchClient: searchClient, loading: searchClientLoading, clearCache } = useAlgoliaSearch();
   const [trackedSpeakerId, setTrackedSpeakerId] = useState('');
@@ -53,16 +64,15 @@ const AdminSpeakers = () => {
     .filter((job) => ['succeeded', 'failed', 'cancelled', 'superseded'].includes(job.state))
     .map((job) => `${job.jobId}:${job.revision}`)
     .join('|');
-  const [speakerInput, setSpeakerInput] = useState<string>('');
-  const [debouncedSpeakerInput, setDebouncedSpeakerInput] = useState<string>('');
-  const [page, setPage] = useState<number>(0);
-  const [rowsPerPage, setRowsPerPage] = useState(25);
+  const [view, setView] = useUrlState(urlSpec);
+  const { q: debouncedSpeakerInput, page, rows: rowsPerPage } = view;
+  const { field: sortProperty, order: sortOrder } = view.sort;
+  const commitSearch = useCallback((q: string) => setView({ q, page: 0 }), [setView]);
+  const [speakerInput, setSpeakerInput] = useTypedSearch(debouncedSpeakerInput, commitSearch);
   const [speakers, setSpeakers] = useState<ISpeaker[]>([]);
   const [speakersLoading, setSpeakersLoading] = useState<boolean>(false);
   const [totalSpeakers, setTotalSpeakers] = useState<number>(0);
   const [createSpeakerPopupOpen, setCreateSpeakerPopupOpen] = useState<boolean>(false);
-  const [sortProperty, setSortProperty] = useState<keyof ISpeaker>('sermonCount');
-  const [sortOrder, setSortOrder] = useState<Order>(getDefaultSpeakerSortOrder('sermonCount'));
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
   useEffect(() => {
     if (!settledJobRevision) return;
@@ -88,16 +98,11 @@ const AdminSpeakers = () => {
     [debouncedSpeakerInput, sortProperty]
   );
 
+  // A saved page can be past the end after rows were removed.
   useEffect(() => {
-    const timeoutId = window.setTimeout(() => {
-      setDebouncedSpeakerInput(speakerInput);
-      setPage(0);
-    }, 300);
-
-    return () => {
-      window.clearTimeout(timeoutId);
-    };
-  }, [speakerInput]);
+    if (totalSpeakers && page !== pageWithin(page, rowsPerPage, totalSpeakers))
+      setView({ page: pageWithin(page, rowsPerPage, totalSpeakers) });
+  }, [page, rowsPerPage, setView, totalSpeakers]);
 
   useEffect(() => {
     speakerNamePageCursorsRef.current = [];
@@ -243,18 +248,20 @@ const AdminSpeakers = () => {
   }, [refreshNonce]);
 
   const handleSort = async (property: keyof ISpeaker, order: Order) => {
-    setSortProperty(property);
-    setSortOrder(order);
-    setPage(0);
+    setView({ sort: { field: property, order }, page: 0 });
   };
 
+  usePullRefresh(async () => {
+    await clearCache();
+    setRefreshNonce((value) => value + 1);
+  });
+
   const handlePageChange = async (newPage: number) => {
-    setPage(newPage);
+    setView({ page: newPage });
   };
 
   const handleChangeRowsPerPage = async (event: ChangeEvent<HTMLInputElement>) => {
-    setRowsPerPage(parseInt(event.target.value, 10));
-    setPage(0);
+    setView({ rows: parseInt(event.target.value, 10), page: 0 });
   };
 
   const handleSearchChange = (value: string) => {

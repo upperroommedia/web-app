@@ -1,3 +1,4 @@
+import { reloadPage, usePullRefresh } from '../../../components/PullToRefresh';
 import { useState } from 'react';
 import Link from '../../../routing/Link';
 import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
@@ -13,6 +14,7 @@ import { ACTIVITY_PAGE_SIZE, type JobPageCursor } from '../../../utils/jobPaging
 import { recoverPendingDurableRequests } from '../../../utils/durableJobs';
 
 export default function ActivityPage() {
+  usePullRefresh(reloadPage);
   const { user } = useAuth();
   const identity = `${user?.uid ?? ''}:${Boolean(user?.isAdmin())}`;
   const [paginationIdentity, setPaginationIdentity] = useState(identity);
@@ -25,7 +27,10 @@ export default function ActivityPage() {
   const [recovering, setRecovering] = useState(false);
   const [recoveryNotice, setRecoveryNotice] = useState('');
   const [recoveredIds, setRecoveredIds] = useState<string[]>([]);
-  const { jobs, loading, stale, error, hasOlder, olderCursor } = useVisibleJobPage(filter, cursors[cursors.length - 1]);
+  const { jobs, loading, stale, rechecking, error, hasOlder, olderCursor } = useVisibleJobPage(
+    filter,
+    cursors[cursors.length - 1]
+  );
   const visible = jobs.filter(
     (job) =>
       filter === 'all' ||
@@ -105,11 +110,13 @@ export default function ActivityPage() {
           : ''}
       </Typography>
       {error && <Alert severity="warning">{error}</Alert>}
-      {stale && !loading && !error && <Alert severity="info">Reconnecting. Displayed status may be outdated.</Alert>}
+      {stale && !rechecking && !loading && !error && (
+        <Alert severity="info">Reconnecting. Displayed status may be outdated.</Alert>
+      )}
       {loading && <Typography role="status">Loading activity…</Typography>}
       {!loading && visible.length === 0 && <Typography>No tasks in this view.</Typography>}
       {visible.map((job) => (
-        <JobStatusPanel key={job.jobId} job={job} compact stale={stale} />
+        <JobStatusPanel key={job.jobId} job={job} compact stale={stale} rechecking={rechecking} />
       ))}
       <Stack direction="row" gap={1} flexWrap="wrap" component="nav" aria-label="Activity pages">
         <Button

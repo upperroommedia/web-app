@@ -10,6 +10,7 @@ import type {
 import { listProviderReceiptsForJob } from './providerReceipts';
 import { runDurablePublishingOperation } from './durableOperationContext';
 import { describeError, isTransientGrpcError } from './operationErrors';
+import { waitForRefusingProvider } from './providerWait';
 
 /** Domain composition remains outside Firebase/Temporal transports and is testable with provider adapters. */
 export function createPublishingActivities(dependencies: PublishingDomainDependencies) {
@@ -118,6 +119,9 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
           : undefined;
       const transportTransient =
         isTransientGrpcError(error) ||
+        // A row still names a track that another task is removing. It is cleaned within seconds, and a
+        // retry replays what the provider has already confirmed.
+        (error instanceof Error && error.message === 'PROVIDER_RESOURCE_CLEANUP_RESERVED') ||
         ['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'ERR_NETWORK', 'EAI_AGAIN'].includes(candidate ?? '') ||
         (typeof responseStatus === 'number' && (responseStatus === 429 || responseStatus >= 500));
       const code = ['PROVIDER_MUTATION_UNRESOLVED', 'PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED'].includes(
@@ -185,6 +189,11 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
             receipts.find((value) => value.receipt.state === 'confirmed')?.receiptId;
         } catch {}
       }
+      const wait = await waitForRefusingProvider(
+        error,
+        code,
+        dependencies.holdsProviderItems && (() => dependencies.holdsProviderItems!(ref))
+      );
       // Provider messages may contain credentials or URLs. Only stable classifications enter history.
       const result: PublishingStepResult = {
         state:
@@ -210,7 +219,8 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
               code === 'PUBLISHING_LEGACY_SOUNDCLOUD_RETENTION_REQUIRED'
             ? 'blocked'
             : 'failed',
-        code,
+        code: wait.waitForProvider ? 'PUBLISHING_TRANSIENT' : code,
+        ...wait,
         ...(receiptId ? { receiptId } : {}),
         ...(blockingJobId ? { blockingJobId } : {}),
         ...(mutationSessionId ? { mutationSessionId } : {}),
@@ -309,6 +319,9 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
         : failureType &&
           ['PERMISSION_CHANGED', 'PUBLISHING_PERMISSION_CHANGED', 'permission-denied'].includes(failureType)
         ? { state: 'blocked', code: 'PUBLISHING_PERMISSION_CHANGED' }
+        : // The same write would be refused again, so running the step again only hides the cause.
+        failureType === 'OPERATION_INVALID'
+        ? { state: 'failed', code: 'PUBLISHING_OPERATION_FAILED' }
         : { state: 'failed', code: 'PUBLISHING_TRANSIENT' };
       const known: PublishingStep[] = [
         'subsplash-media',

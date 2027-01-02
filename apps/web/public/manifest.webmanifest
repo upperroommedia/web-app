@@ -1,0 +1,20 @@
+{
+  "id": "/",
+  "name": "Upper Room Media Uploader",
+  "short_name": "URM Uploader",
+  "description": "Upload, publish and organize Upper Room Media sermons.",
+  "start_url": "/admin/sermons",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0f1115",
+  "theme_color": "#1a1d23",
+  "icons": [
+    { "src": "/app-icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/app-icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/app-icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Upload Sermon", "url": "/", "icons": [{ "src": "/app-icon-192.png", "sizes": "192x192" }] },
+    { "name": "Series", "url": "/admin/series", "icons": [{ "src": "/app-icon-192.png", "sizes": "192x192" }] }
+  ]
+}

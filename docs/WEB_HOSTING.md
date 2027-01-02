@@ -22,6 +22,46 @@ original source. The Latin font subset loads first. Other scripts keep the
 original variable font. Sentry error capture starts immediately and the
 masked replay recorder starts on interaction or after five seconds.
 
+## Artwork delivery
+
+Covers, thumbnails and avatars load files that already exist. They never call
+an image-resizing function.
+
+- **Public artwork** (originals under `speaker-images/`, or on Subsplash's CDN)
+  has four WebP copies at
+  `image-variants/v1/{imageId}/{dateAddedMillis}/{width}.webp` in the images
+  bucket.
+- **Uploads made in the app** are private (`durable-image-sources/`) and stay
+  private after approval and publishing. They get no public copy. Signed-in
+  users see one small preview stored at `images/{id}/previews/card`. The page
+  reads it when the cover is within about one screen of view.
+- **If a copy is missing**, the browser shows the original file and doesn't ask
+  for the copy again for two minutes.
+
+The `storeimagevariants` function makes the public copies. It runs when an
+`images` record is created, gets a new picture or date, or is deleted. It has no
+minimum instances, handles one image at a time in at most five instances, and
+ignores other edits to a record, so a script that writes many records only
+queues work. It has no retry policy: it tries a failed image three times and
+then logs `Smaller image copies need the image variant batch or manual cleanup`.
+
+Copies are cached for 30 days and never change, so **give a replaced picture a
+new `dateAddedMillis`**. Deleting an image deletes its copies under every date.
+**A browser or shared cache that already holds one can still show it for up to
+30 days.** If you delete an `images` record by hand, the function deletes the
+copies, but you must delete the original yourself.
+
+Fill in any copies the function missed with the batch. It is a dry run unless `--apply` repeats
+the project ID. It changes only files under `image-variants/v1/`, and it can be
+stopped and rerun safely. Each copy records which picture it was made from. The
+batch keeps copies of the image's present picture and replaces any others. Copies
+made before that was recorded are kept if they name the original's current upload. Run `pnpm run build:packages` first.
+
+```sh
+pnpm run batch:image-variants --project urm-app --out /tmp/image-variants
+pnpm run batch:image-variants --project urm-app --out /tmp/image-variants --apply urm-app
+```
+
 ## Development and verification
 
 Run `pnpm dev` from the repository root. The frontend listens on port 3000. The local proxy uses the Functions emulator. Existing `NEXT_PUBLIC_*` configuration names are retained for shared Firebase code. The Vite configuration compiles only explicitly listed values.

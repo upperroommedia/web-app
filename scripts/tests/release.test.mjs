@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { cleanCheckout, commandsFor, deploy } from '../release-deploy.mjs';
+import { cleanCheckout, commandsFor, deploy, deploymentSteps } from '../release-deploy.mjs';
 import { compareFunctions, compareInventories, discoverFunctions, inventory, needsForce } from '../release-functions.mjs';
 import { functionsCommit, google, hostingCommit, readLive, recordedCommit, settleLock, unlock, workersCommit } from '../release-live.mjs';
 import { deploymentOrder, parts, planParts, planRelease, releaseEnvironment, repository } from '../release-parts.mjs';
@@ -62,12 +62,15 @@ function running(environment, live, { fail = () => false } = {}) {
         run: (command) => {
           // Only the last command of a part deploys it. The ones before prepare files.
           const text = command.join('\n');
-          const id = releasable.find((p) => commandsFor(p, environment, commit).at(-1).join('\n') === text);
-          if (!id) return 0;
-          log.push(id);
-          if (fail(id)) return 1;
-          live[id] = { commit };
-          return 0;
+          const codebases = command.find((arg) => /^functions:/.test(arg))?.split(',').map((name) => name.replace(':', '-'));
+          const ids = codebases ?? releasable.filter((p) => commandsFor(p, environment, commit).at(-1).join('\n') === text);
+          if (codebases) assert.equal(commandsFor(ids, environment, commit).at(-1).join('\n'), text);
+          // Firebase can finish some codebases of a command and fail on another.
+          for (const id of ids) {
+            log.push(id);
+            if (!fail(id)) live[id] = { commit };
+          }
+          return ids.some(fail) ? 1 : 0;
         },
         ...options,
       });
@@ -108,7 +111,7 @@ test('#408 and #410: whatever stopped the first run, the second one deploys the 
     let failing = true;
     const env = running(staging, f.live, { fail: (id) => failing && id === broken });
     const first = await env.deploy(f, f.c408);
-    assert.match(first.failure, /failed\. Parts after it were not started/);
+    assert.match(first.failure, /failed\. Parts after (it|them) were not started/);
     assert.equal(env.live.web.commit, f.c406);
     failing = false;
     const second = await env.deploy(f, f.c410);
@@ -262,6 +265,13 @@ test('every deployment runs through the guard, and the guard can see each Fireba
       assert.doesNotMatch(last.join(' '), environment === staging ? /urm-app(?!-staging)/ : /urm-app-staging/);
     }
   assert.throws(() => commandsFor('workers', production, commit), /does not release workers/);
+  assert.throws(() => commandsFor(['functions-core', 'web'], production, commit), /Only Functions codebases/);
+  const order = (...ids) => deploymentSteps(ids.map((id) => ({ id }))).map((step) => step.map((p) => p.id));
+  assert.deepEqual(order('firestore', ...allFunctions, 'kits', 'search', 'web'), [['firestore'], allFunctions, ['kits'], ['search'], ['web']]);
+  assert.deepEqual(order('web', 'functions-media', 'functions-core'), [['web'], ['functions-media', 'functions-core']]);
+  const together = commandsFor(allFunctions, production, commit);
+  assert.equal(together.length, 3, 'one guarded command deploys all codebases');
+  assert(together.at(-1).includes('functions:core,functions:media,functions:image,functions:integrations'));
   assert(commandsFor('search', staging, commit).at(-1).includes('--include-staging-search'));
   assert(!commandsFor('kits', staging, commit).at(-1).includes('--include-staging-search'));
   assert(!commandsFor('search', production, commit).at(-1).includes('--include-staging-search'));
@@ -605,8 +615,9 @@ test('a production release stops at the first failure and can continue or go bac
   let broken = 'functions-media';
   const env = running(production, everywhere(a), { fail: (id) => id === broken });
   const stopped = await env.deploy(f, b, expect(env.live, a));
-  assert.deepEqual([stopped.done, env.log], [['firestore', 'functions-core'], ['firestore', 'functions-core', 'functions-media']]);
-  assert.match(stopped.failure, /Functions: media failed/);
+  assert.deepEqual([stopped.done, env.log], [['firestore'], ['firestore', 'functions-core', 'functions-media']]);
+  assert.match(stopped.failure, /Functions: core, Functions: media failed/);
+  assert.equal(stopped.live['functions-core'], b, 'what Firebase did finish is reported, and not deployed again');
   assert.equal(stopped.live.web, a, 'the browser keeps the old version while the backend is incomplete');
   broken = undefined;
   const again = await env.deploy(f, b, expect(env.live, b));

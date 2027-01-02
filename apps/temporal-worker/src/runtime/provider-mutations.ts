@@ -371,6 +371,8 @@ export function createProviderMutationRegistry(options: {
         session,
         assertCurrentInTransaction: (tx) => options.assertCurrentInTransaction(tx, ref).then(() => {}),
       });
+      // It holds nothing and can never send, so the same step may open its next plan.
+      context(ref).delete(input.operation);
     },
   };
 }

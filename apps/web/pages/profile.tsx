@@ -6,6 +6,7 @@ import useAuth from '../context/user/UserContext';
 import Button, { ButtonProps } from '@mui/material/Button';
 import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
+import { UsageSetting } from '../components/UsageNotice';
 import UserAvatar from '../components/UserAvatar';
 import SidebarLayout from '../layout/SidebarLayout';
 import Stack from '@mui/material/Stack';
@@ -84,6 +85,7 @@ const Profile: React.FC & { PageLayout?: React.ComponentType<{ children: React.R
         <Typography align="center" variant="body1" color="text.primary">
           Role: {user.role ? user.role : 'No role assigned'}
         </Typography>
+        <UsageSetting />
         <MediumButton onClick={() => logoutUser()}>Logout</MediumButton>
       </Box>
     </>

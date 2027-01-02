@@ -134,7 +134,20 @@ const sermonWriteTrigger = firestore.onDocumentWritten(
           const current = stripNonPropagatedFields(canonical as SermonWithSearchSync);
           // New list item documents embed the sermon; retain placement/publication fields.
           if (mirror.type === 'sermon' && mirror.mediaItem) {
-            return { mediaItem: current, name: current.title, images: current.images };
+            // Some of these rows also hold their own copy of the track, which keeps it in use.
+            const track = mirror.soundCloudTrackId !== undefined && !current.soundCloudTrackId;
+            return {
+              mediaItem: current,
+              name: current.title,
+              images: current.images,
+              ...(track
+                ? {
+                    soundCloudTrackId: FieldValue.delete(),
+                    soundCloudTrackUrl: FieldValue.delete(),
+                    soundCloudPublication: FieldValue.delete(),
+                  }
+                : {}),
+            };
           }
           return canonicalMirrorPatch(current, mirror, [
             'dateString',

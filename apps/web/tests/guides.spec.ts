@@ -24,7 +24,7 @@ test('welcome can be dismissed, reopened and replayed without changing the uploa
   await welcome.getByRole('button', { name: 'Dismiss invitation' }).click();
   await expect(welcome).toHaveCount(0);
   const preference = getAdminDb().doc('walkthroughPreferences/' + MEDIA_FIXTURE_ADMIN.uid + '/roles/admin');
-  await expect.poll(async () => (await preference.get()).get('dismissedThrough')).toBe(1);
+  await expect.poll(async () => (await preference.get()).get('dismissedThrough')).toBe(2);
   await page.reload();
   await expect(title).toBeVisible();
   await expect(welcome).toHaveCount(0);
@@ -36,8 +36,13 @@ test('welcome can be dismissed, reopened and replayed without changing the uploa
   await expect(dialog.getByLabel('Preview as')).toHaveCount(0);
   await dialog.getByRole('tab', { name: 'What’s new' }).click();
   await expect(dialog.getByText(/Request accepted/)).toBeVisible();
-  await dialog.getByRole('button', { name: 'Walk me through it' }).click();
   const tour = page.locator('.urm-tour');
+  await dialog.getByRole('button', { name: 'Walk me through it' }).first().click();
+  await expect(tour.getByText('Add the uploader to your Home Screen')).toBeVisible();
+  await tour.getByRole('button', { name: 'Next', exact: true }).click();
+  await expect(tour.getByText('See a sermon in the app')).toBeVisible();
+  await tour.getByRole('button', { name: 'Finish', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Walk me through it' }).last().click();
   await expect(tour.getByText('Choose whether to publish')).toBeVisible();
   await expect(page.locator('[data-guide="automatic"].driver-active-element')).toBeVisible();
   await tour.getByRole('button', { name: 'Next', exact: true }).click();

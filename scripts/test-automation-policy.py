@@ -72,12 +72,12 @@ class AutomationPolicy(unittest.TestCase):
         self.assertEqual(set(summary["needs"]), set(workflow["jobs"]) - {"durable-application"})
         step = summary["steps"][0]
         good = {"PLAN_RESULT": "success", "PLATFORM_RESULT": "success", "KITS_RESULT": "success", "MODE": "full",
-                "GROUP_RESULT": "success", "GITHUB_RUN_ATTEMPT": "1", "PATH": os.environ["PATH"]}
+                "GROUP_RESULT": "success", "CONTINUITY_RESULT": "success", "GITHUB_RUN_ATTEMPT": "1", "PATH": os.environ["PATH"]}
         self.assertEqual(set(step["env"]) - set(good), {"RETRY_PLAN", "MISSING", "REFRESH"})
         def status(**changes):
             return subprocess.run(["bash", "-e", "-c", step["run"]], env={**good, **changes}, capture_output=True).returncode
         self.assertEqual(status(), 0)
-        for name in ("PLAN_RESULT", "PLATFORM_RESULT", "KITS_RESULT", "GROUP_RESULT"):
+        for name in ("PLAN_RESULT", "PLATFORM_RESULT", "KITS_RESULT", "GROUP_RESULT", "CONTINUITY_RESULT"):
             for result in ("failure", "cancelled", "skipped"):
                 self.assertNotEqual(status(**{name: result}), 0, (name, result))
 

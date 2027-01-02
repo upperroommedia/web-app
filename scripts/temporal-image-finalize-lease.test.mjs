@@ -16,6 +16,8 @@ function compile(relativePath) {
 const compiled = compile('../functions/src/handleImageUpload.ts');
 const profileCompiled = compile('../functions/src/providerSandbox/profile.ts');
 const httpCompiled = compile('../functions/src/providerSandbox/http.ts');
+const refusalCompiled = compile('../functions/src/helpers/providerRefusal.ts');
+const upstreamErrorsCompiled = compile('../functions/src/helpers/upstreamHttpErrors.ts');
 class HttpsError extends Error {
   constructor(code, message = code) {
     super(message);
@@ -44,11 +46,21 @@ function fixture({
   const logs = [];
   let options;
   let sourceOptions;
+  let canonical;
   const record = (name) => calls.push(name);
   const firestore = {
     collection(name) {
       assert.equal(name, 'images');
-      return { withConverter: () => ({ doc: () => ({ set: async () => record('canonical-write') }) }) };
+      return {
+        withConverter: () => ({
+          doc: () => ({
+            set: async (image) => {
+              canonical = image;
+              record('canonical-write');
+            },
+          }),
+        }),
+      };
     },
   };
   const remote = { download: async () => record('download') };
@@ -113,6 +125,9 @@ function fixture({
     },
     'node:async_hooks': { AsyncLocalStorage },
     './profile': profile,
+    '../helpers/providerRefusal': evaluate(refusalCompiled, {
+      './upstreamHttpErrors': evaluate(upstreamErrorsCompiled, {}),
+    }),
     '@upperroom/shared/firebase/firebaseAdmin': admin,
     '../temporal/publishing/durableOperationContext': {
       getDurablePublishingJobId: () => assert.fail('Legacy live transport must not inspect a durable context'),
@@ -190,6 +205,13 @@ function fixture({
         }
       },
     },
+    './imageVariants': {
+      retireReplacedVariants: async ({ path: name, generation }) => {
+        assert.equal(name, event.data.name);
+        assert.equal(generation, event.data.generation);
+        record('retire-variants');
+      },
+    },
     './temporal/images/admission': { enqueueSystemImage: async () => record('durable-ingress') },
     './temporal/publishing/providerTransportPolicy': {
       assertProviderMutationTransportAllowed: () => record('provider-fence'),
@@ -198,11 +220,12 @@ function fixture({
   };
   const exports = evaluate(compiled, modules);
   return {
-    invoke: () => exports.default(event),
+    invoke: (supplied = event) => exports.default(supplied),
     calls,
     logs,
     options: () => options,
     sourceOptions: () => sourceOptions,
+    canonical: () => canonical,
     request: (config) => http.default(config),
   };
 }
@@ -240,7 +263,7 @@ test('accepted legacy work pins source generation and acknowledges effects befor
   assert.equal(f.options().operation, 'uploadimage');
   assert.equal(f.options().projectId, 'urm-app');
   assert.equal(f.sourceOptions().generation, event.data.generation);
-  for (const effect of ['metadata-write', 'provider-post', 'provider-put', 'canonical-write']) {
+  for (const effect of ['retire-variants', 'metadata-write', 'provider-post', 'provider-put', 'canonical-write']) {
     assert.ok(f.calls.indexOf(effect) > f.calls.indexOf('effects-ack'));
   }
   assert.equal(f.calls.at(-1), 'lease-completed');
@@ -260,8 +283,16 @@ test('failure after effect acknowledgement rejects the lease and cleans its priv
 test('Temporal-owned deployment uses only the durable ingress path', async () => {
   const f = fixture({ owner: 'temporal' });
   await f.invoke();
-  assert.deepEqual(f.calls, ['durable-ingress']);
+  assert.deepEqual(f.calls, ['storage-client', 'retire-variants', 'durable-ingress']);
 });
+
+// The record is published with this upload; its own trigger makes the copies.
+for (const change of [{ metadata: undefined }, { contentType: undefined }, { contentType: 'text/plain' }])
+  test(`a replaced original is cleaned up even when the upload is skipped: ${JSON.stringify(change)}`, async () => {
+    const f = fixture({ owner: 'temporal' });
+    await f.invoke({ ...event, data: { ...event.data, metadata: event.data.metadata, ...change } });
+    assert.deepEqual(f.calls, ['storage-client', 'retire-variants']);
+  });
 
 test('actual staging profile without explicit sandbox mode refuses transport without any side effect', async () => {
   const f = fixture({ projectId: 'urm-app-staging' });

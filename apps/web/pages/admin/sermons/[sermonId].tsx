@@ -40,6 +40,7 @@ import PlayCircleIcon from '@mui/icons-material/PlayCircle';
 import PauseCircleIcon from '@mui/icons-material/PauseCircle';
 import NavigateNextIcon from '@mui/icons-material/NavigateNext';
 import CalendarTodayIcon from '@mui/icons-material/CalendarToday';
+import ScheduleIcon from '@mui/icons-material/Schedule';
 import UploadIcon from '@mui/icons-material/Upload';
 import AddIcon from '@mui/icons-material/Add';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
@@ -48,10 +49,12 @@ import { alpha, useTheme } from '@mui/material/styles';
 
 import AppLayout from '../../../layout/AppLayout';
 import SeriesCover from '../../../components/SeriesCover';
+import Image from '../../../components/Image';
 import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import AvatarWithDefaultImage from '../../../components/AvatarWithDefaultImage';
 import DeleteEntityPopup from '../../../components/DeleteEntityPopup';
 import SermonPublishPanel from '../../../components/SermonPublishPanel';
+import ViewInApp from '../../../components/ViewInApp';
 import firestore, { doc, getDoc, getDocs, collection, query, where, limit } from '../../../firebase/firestore';
 import storage, { ref, getDownloadURL } from '../../../firebase/storage';
 import { sermonStatusType } from '../../../types/SermonTypes';
@@ -134,7 +137,9 @@ const SermonDetailsPage = () => {
   );
   const sermon = sermonSnapshot?.data();
   const processingEntity = useMemo(() => ({ type: 'sermon' as const, id: sermonId ?? '' }), [sermonId]);
-  const { jobs: sermonJobs, stale: sermonJobsStale } = useEntityJobSummary(processingEntity, sermon?.activeDurableJobs);
+  const { jobs: sermonJobs, stale, rechecking } = useEntityJobSummary(processingEntity, sermon?.activeDurableJobs);
+  // Keep a known status on screen while its connection is re-established.
+  const sermonJobsStale = stale && !rechecking;
   const deletion = request
     ? sermonDeletionStatus(receipt.jobs, sermonId, receipt.stale || Boolean(receipt.error), request)
     : sermonDeletionStatus(sermonJobs, sermonId, sermonJobsStale);
@@ -445,6 +450,8 @@ const SermonDetailsPage = () => {
     );
   }
 
+  const artwork = sermon.images?.find((img) => img.type === 'square');
+
   return (
     <>
       <title>{sermon.title} | Admin | Upper Room Media</title>
@@ -487,17 +494,15 @@ const SermonDetailsPage = () => {
                   sm: '120px minmax(0, 1fr) 120px',
                   md: '160px minmax(0, 1fr) 160px',
                 },
-                gridTemplateAreas: {
-                  xs: '"artwork info" "actions actions"',
-                  sm: '"artwork info actions"',
-                },
+                // The cover and actions span both rows, so the app link sits right under the details.
+                gridTemplateRows: { sm: 'auto 1fr' },
                 gap: { xs: 1.5, sm: 2, md: 3 },
                 mb: { xs: 2, sm: 3 },
                 alignItems: 'flex-start',
               }}
             >
               {/* Cover Image - On the left */}
-              <Box data-testid="sermon-detail-artwork" sx={{ gridArea: 'artwork', flexShrink: 0 }}>
+              <Box data-testid="sermon-detail-artwork" sx={{ gridRow: { sm: '1 / span 2' }, flexShrink: 0 }}>
                 <Stack spacing={1.25} sx={{ width: { xs: 80, sm: 120, md: 160 } }}>
                   <Box
                     sx={{
@@ -506,14 +511,18 @@ const SermonDetailsPage = () => {
                       borderRadius: { xs: 1, sm: 2 },
                       overflow: 'hidden',
                       boxShadow: 2,
-                      bgcolor: sermon.images?.find((img) => img.type === 'square')?.averageColorHex || 'action.hover',
-                      backgroundImage: sermon.images?.find((img) => img.type === 'square')?.downloadLink
-                        ? `url(${sermon.images.find((img) => img.type === 'square')?.downloadLink})`
-                        : 'url(/URM_icon.png)',
-                      backgroundSize: 'cover',
-                      backgroundPosition: 'center',
+                      bgcolor: artwork?.averageColorHex || 'action.hover',
                     }}
-                  />
+                  >
+                    <Image
+                      src={artwork?.downloadLink || '/URM_icon.png'}
+                      image={artwork}
+                      alt=""
+                      sizes="160px"
+                      priority
+                      style={{ display: 'block', width: '100%', height: '100%', objectFit: 'cover' }}
+                    />
+                  </Box>
                   {sermon.status.audioStatus === sermonStatusType.PROCESSED && (
                     <Button
                       variant="contained"
@@ -538,7 +547,7 @@ const SermonDetailsPage = () => {
               </Box>
 
               {/* Info Section - Center */}
-              <Box data-testid="sermon-detail-info" sx={{ gridArea: 'info', minWidth: 0 }}>
+              <Box data-testid="sermon-detail-info" sx={{ minWidth: 0 }}>
                 <Stack spacing={{ xs: 1.25, sm: 1.75, md: 2 }}>
                   <Box>
                     <Typography
@@ -698,13 +707,16 @@ const SermonDetailsPage = () => {
                           </Typography>
                         </Stack>
                         {sermon.durationSeconds > 0 && (
-                          <Typography
-                            variant="body2"
-                            color="text.secondary"
-                            sx={{ fontSize: { xs: '0.7rem', sm: '0.85rem' } }}
-                          >
-                            <strong>Duration:</strong> {formatDuration(sermon.durationSeconds)}
-                          </Typography>
+                          <Stack direction="row" spacing={0.5} alignItems="center">
+                            <ScheduleIcon sx={{ fontSize: { xs: 14, sm: 18 }, color: 'text.secondary' }} />
+                            <Typography
+                              variant="body2"
+                              color="text.secondary"
+                              sx={{ fontSize: { xs: '0.7rem', sm: '0.85rem' } }}
+                            >
+                              <strong>Duration:</strong> {formatDuration(sermon.durationSeconds)}
+                            </Typography>
+                          </Stack>
                         )}
                       </Stack>
 
@@ -737,11 +749,17 @@ const SermonDetailsPage = () => {
                 </Stack>
               </Box>
 
+              {/* A full-width row on phones, under the details elsewhere. Takes no space when there is no link. */}
+              <Box sx={{ gridColumn: { xs: '1 / -1', sm: '2' }, minWidth: 0, '&:empty': { display: 'none' } }}>
+                <ViewInApp sermon={sermon} unconfirmed={publication?.uncertainLists} checking={sermonJobsStale} />
+              </Box>
+
               {/* Action Buttons - On the right */}
               <Box
                 data-testid="sermon-detail-actions"
                 sx={{
-                  gridArea: 'actions',
+                  gridColumn: { xs: '1 / -1', sm: '3' },
+                  gridRow: { sm: '1 / span 2' },
                   flexShrink: 0,
                   display: 'flex',
                   flexDirection: 'column',
@@ -986,6 +1004,7 @@ const SermonDetailsPage = () => {
                   <SermonPublishPanel
                     sermon={sermon}
                     showActivityHistory={false}
+                    showViewInApp={false}
                     onUpdate={() => {
                       if (sermon.seriesId) {
                         void refreshSeriesState(sermon.seriesId);

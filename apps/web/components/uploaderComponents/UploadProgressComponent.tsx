@@ -18,6 +18,7 @@ import Alert from '@mui/material/Alert';
 import type { DurableAdmissionReceipt, DurableJob } from '@upperroom/contracts/temporal';
 import { AudioSource, AudioTransferProgress } from '../../utils/uploadFile';
 import { useDurableJob } from '../../hooks/useDurableJobs';
+import { combineFreshness } from '../../context/jobs/jobRegistry';
 import { confirmedSermonAudioJob, getSermonProcessing } from '../../utils/sermonProcessing';
 import useAuth from '../../context/user/UserContext';
 import { submitDurableCommand } from '../../utils/durableJobs';
@@ -132,15 +133,18 @@ export default function UploadProgressComponent({
   const currentJob = sourceReceived ? audioJob : job;
   const stale =
     Boolean(receipt?.jobId && (source.stale || source.error)) || Boolean(childId && (audio.stale || audio.error));
+  // Display only. Retry and cancel wait for `stale` to clear.
+  const reconnecting =
+    stale && !combineFreshness(...(receipt?.jobId ? [source] : []), ...(childId ? [audio] : [])).rechecking;
   const isComplete = Boolean(
-    !isUploading && sourceReceived && audioJob?.state === 'succeeded' && !stale && !uploadProgress.error
+    !isUploading && sourceReceived && audioJob?.state === 'succeeded' && !reconnecting && !uploadProgress.error
   );
   const isError = Boolean(
     uploadProgress.error || (currentJob && ['failed', 'needs_attention', 'waiting_for_auth'].includes(currentJob.state))
   );
   const stopped = Boolean(currentJob && ['cancelled', 'superseded'].includes(currentJob.state));
   const fileTransfer = isUploading && audioSource?.type === 'File' && uploadProgress.phase === 'transferring';
-  const processing = audioJob && getSermonProcessing([audioJob], undefined, stale);
+  const processing = audioJob && getSermonProcessing([audioJob], undefined, reconnecting);
   const percent = fileTransfer
     ? Math.max(0, Math.min(100, Number.isFinite(uploadProgress.percent) ? uploadProgress.percent : 0))
     : !isUploading
@@ -150,7 +154,7 @@ export default function UploadProgressComponent({
   const isOpen = isUploading || Boolean(receipt) || uploadProgress.error;
   const canDismiss = !isUploading && !isNavigatingToSermon;
   const showProgress = !isComplete && !isError && !stopped;
-  const statusTitle = stale
+  const statusTitle = reconnecting
     ? 'Reconnecting...'
     : stopped
     ? 'Upload stopped'
@@ -550,7 +554,7 @@ export default function UploadProgressComponent({
             </Box>
           )}
 
-          {stale && (
+          {reconnecting && (
             <Alert severity="info" sx={{ mt: 2 }}>
               Reconnecting. Displayed status may be outdated.
             </Alert>
@@ -560,7 +564,7 @@ export default function UploadProgressComponent({
               Keep this page open until your upload is confirmed.
             </Typography>
           )}
-          {receipt && !isUploading && !isComplete && !stale && (
+          {receipt && !isUploading && !isComplete && !reconnecting && (
             <Typography variant="body2" color="text.secondary" sx={{ mt: 2, textAlign: 'center' }} role="status">
               {job?.state === 'awaiting_source'
                 ? 'Keep the original audio file available. Its transfer still needs to finish.'
@@ -576,7 +580,7 @@ export default function UploadProgressComponent({
             sourceReceived &&
             !isError &&
             !stopped &&
-            !stale && (
+            !reconnecting && (
               <Typography variant="body2" sx={{ mt: 1, textAlign: 'center' }}>
                 Automatic publishing requested. You can close this page and check publishing status on the sermon later.
               </Typography>

@@ -17,7 +17,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { handoffRequestWorkerRoutes, verifyRequestWorkers } from './temporal-release-request-services.mjs';
 import { verifyServingTemplate } from './temporal-request-activation.mjs';
-import { dispatcherLimits } from '../ops/temporal/request-workers/production.mjs';
+import { dispatcherLimits, followNewestKey } from '../ops/temporal/request-workers/production.mjs';
 
 export const roles = ['controls', 'email', 'images', 'media', 'orchestration', 'search'];
 export const FLEET = '_control/requestWorkerFleet';
@@ -394,8 +394,10 @@ export function createSuccession({
   }
   /** Put one exact template live under a name this operation owns. Cloud Run refuses
    * a second revision with the same name, so sending again cannot create another.
-   * A repeated command goes on with new names, so a lack of quota never ends an operation. */
-  async function revise(operationId, options, id, tag, build) {
+   * A repeated command goes on with new names, so a lack of quota never ends an operation.
+   * @param undoes The tag of this operation's own change that this one takes back. A dead
+   * process may have sent that change, and it can arrive after this one has looked. */
+  async function revise(operationId, options, id, tag, build, undoes) {
     const key = 'revision-' + id + '-' + tag;
     const start = await settle(operationId, options, id);
     const plan = await readJournal(operationId, key);
@@ -410,6 +412,8 @@ export function createSuccession({
     const reached = (s) => {
       if (s.latestCreatedRevision === entry.prior) return -1;
       const name = last(s.latestCreatedRevision);
+      const undone = [id, undoes, operationId.slice(0, 8)].join('-');
+      if (undoes && (name === undone || name.startsWith(undone + '-r'))) return -1;
       const i = name === first ? 0 : name.startsWith(first + '-r') ? Number(name.slice(first.length + 2)) - 1 : NaN;
       need(Number.isSafeInteger(i) && path + nameAt(i) === s.latestCreatedRevision, 'SERVICE_DRIFT', id);
       return i;
@@ -423,7 +427,9 @@ export function createSuccession({
       if (s.latestCreatedRevision !== target) {
         need(reached(s) < index, 'SERVICE_DRIFT', id);
         private_(s, await api(base + area + id + ':getIamPolicy'));
-        requireLatest(s);
+        // A new service whose first revision failed serves nothing yet, so it has no
+        // traffic to look at. The check after the next revision is ready covers it.
+        if (s.latestReadyRevision) requireLatest(s);
         await renew(operationId, options);
         try {
           await api(base + area + id + '?updateMask=template', 'PATCH', { etag: s.etag, template: { ...entry.template, revision: name } }, () =>
@@ -511,7 +517,7 @@ export function createSuccession({
   const routerId = (fleet) => 'urm-http-router-' + short(fleet.anchors.router);
   const dispatcherId = (fleet) => 'urm-dispatch-' + fleet.anchors.dispatcher.slice(0, 20);
   /** One build takes new work. The rest are only watched until they finish theirs. */
-  function reviseRouter(op, options, fleet, tag, { active, draining, image }) {
+  function reviseRouter(op, options, fleet, tag, { active, draining, image }, undoes) {
     const watched = [active, ...draining];
     return revise(op.id, options, routerId(fleet), tag, (s) => {
       const template = plain(s.template);
@@ -527,8 +533,8 @@ export function createSuccession({
       // an earlier step having installed it.
       c.image = image;
       c.args = ['-e', routerProgram];
-      return template;
-    });
+      return followNewestKey(template);
+    }, undoes);
   }
   /** The only proof that waiting work will be found: the router's own check, on
    * the real system, answering for every build it watches. */
@@ -559,7 +565,7 @@ export function createSuccession({
       c.image = image;
       const own = build === fleet.anchors.dispatcher;
       setEnv(c, { TEMPORAL_BUILD_ID: build, TEMPORAL_DISPATCH_SERVICE_BUILD: own ? undefined : fleet.anchors.dispatcher });
-      return template;
+      return followNewestKey(template);
     });
   }
 
@@ -1087,7 +1093,7 @@ export function createSuccession({
     const id = routerId(fleet);
     const changed = await readJournal(op.id, 'revision-' + id + '-route');
     // Also when the change was only written down: a new revision outdates one that was sent.
-    if (changed) await revise(op.id, anyTime, id, 'restore', () => changed.previous);
+    if (changed) await revise(op.id, anyTime, id, 'restore', () => changed.previous, 'route');
     const router = await confirmRouter(fleet, op);
     need(digest(router) === digest(fleet.router), 'ROUTER_DRIFT');
     await owned(op.id, anyTime, async (tx) => {
@@ -1126,7 +1132,7 @@ export function createSuccession({
 
   async function rewatch(op) {
     const fleet = await readFleet();
-    await reviseRouter(op, anyTime, fleet, 'rewatch', { active: fleet.activeBuild, draining: fleet.draining, image: fleet.router.image });
+    await reviseRouter(op, anyTime, fleet, 'rewatch', { active: fleet.activeBuild, draining: fleet.draining, image: fleet.router.image }, 'route');
     const router = await confirmRouter(fleet, op);
     await owned(op.id, anyTime, async (tx, current) => {
       const { operation, ...rest } = current;

@@ -1,3 +1,4 @@
+import { pageWithin } from '../hooks/useUrlState';
 import { useResultsStart } from '../hooks/useResultsStart';
 import {
   DirectoryRows,
@@ -369,6 +370,7 @@ const ListTable = ({
                                   {image && (
                                     <Image
                                       src={image.downloadLink}
+                                      image={image}
                                       alt={`Image of ${image.name}`}
                                       width={44}
                                       height={44}
@@ -398,7 +400,7 @@ const ListTable = ({
           component="div"
           count={totalLists}
           rowsPerPage={rowsPerPage}
-          page={page}
+          page={pageWithin(page, rowsPerPage, totalLists)}
           onPageChange={(_, newPage) => {
             handlePageChange(newPage);
             returnToStart();

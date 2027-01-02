@@ -45,6 +45,7 @@ export default function UploadButton({
       variant="contained"
       color="primary"
       startIcon={<CloudUploadIcon />}
+      data-track="upload"
       disabled={submitting || !user.canUpload()}
       onClick={async () => {
         if (inFlight.current) return;

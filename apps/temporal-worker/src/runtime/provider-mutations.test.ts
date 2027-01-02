@@ -9,6 +9,7 @@ import {
   prepareProviderMutationSessionCommit,
   prepareProviderMutationSessionCommitFromClosedEvidence,
   providerMutationFingerprint,
+  providerMutationResourceKey,
 } from '../../../../functions/src/temporal/publishing/providerMutationGuard';
 import {
   assertAcknowledgedProjectionRequestPrepared,
@@ -496,4 +497,28 @@ test('a permission or SDK change during closed-source verification prevents its 
     })
   ).rejects.toMatchObject({ code: 'PERMISSION_CHANGED' });
   expect(prepareProviderMutationSessionCommit).not.toHaveBeenCalled();
+});
+test('a step can open a new plan after it abandoned an unsent one', async () => {
+  const f = setup();
+  await f.registry.beginProviderMutationPlan(f.ref, f.plan);
+  const scope = { ...f.ref, operation: 'lists' },
+    path = `temporalProviderMutationSessions/${providerMutationFingerprint(scope)}`,
+    lock = providerMutationResourceKey(scope, f.plan.resources[0]);
+  f.records.set(path, {
+    schemaVersion: 1,
+    scope,
+    resources: f.plan.resources,
+    resourceKeys: [lock],
+    state: 'active',
+  });
+  f.records.set(`temporalProviderMutationLocks/${lock}`, { state: 'held', sessionId: path.split('/')[1] });
+  const get = f.tx.get;
+  f.tx.get = async (ref: any) => (ref.path.endsWith('/requests') ? { docs: [] } : get(ref));
+  f.tx.getAll = (...refs: any[]) => Promise.all(refs.map(f.tx.get));
+  f.tx.update = (ref: any, value: any) => f.records.set(ref.path, { ...f.records.get(ref.path), ...value });
+  const next = { ...f.plan, operation: 'lists:again-2' };
+  await expect(f.registry.beginProviderMutationPlan(f.ref, next)).rejects.toThrow();
+  await f.registry.abortProviderMutationPlan(f.ref, { operation: 'lists' });
+  expect(f.records.get(path).state).toBe('aborted');
+  await f.registry.beginProviderMutationPlan(f.ref, next);
 });

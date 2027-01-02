@@ -64,7 +64,7 @@ function readMarker(ref: DurableJobRef, snap: DocumentSnapshot) {
     row.scope !== undefined ||
     row.state !== undefined ||
     !Array.isArray(destinations) ||
-    destinations.length < 2 ||
+    destinations.length < 1 ||
     destinations.length > 500 ||
     !destinations.every(isListDestination) ||
     !Number.isSafeInteger(row.generation) ||

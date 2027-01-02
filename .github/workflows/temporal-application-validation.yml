@@ -21,6 +21,10 @@ jobs:
   impact:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       groups: ${{ steps.plan.outputs.groups }}
@@ -35,6 +39,8 @@ jobs:
       - name: Check validation bootstrap and retry planning
         run: node --test scripts/tests/ci-bootstrap.test.mjs
       - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: node scripts/application-validation-impact.mjs
 
   platform:
@@ -56,7 +62,9 @@ jobs:
           sha256sum -c helm.sha256
           tar -xzf helm-v4.3.0-linux-amd64.tar.gz
       - name: Validate fail-closed platform contracts
-        run: node --test scripts/temporal-production-preflight.test.mjs scripts/temporal-release-request-services.test.mjs ops/temporal/request-workers/*.test.* scripts/temporal-platform.test.mjs scripts/temporal-release.test.mjs scripts/temporal-backup.test.mjs scripts/temporal-apphosting-rollout.test.mjs scripts/temporal-restore-witness.test.mjs scripts/temporal-backfill-provider-usage.test.mjs scripts/temporal-search-lifecycle-retirement.test.mjs scripts/temporal-retire-search-lifecycle.test.mjs
+        run: node --test scripts/temporal-production-preflight.test.mjs scripts/temporal-release-request-services.test.mjs ops/temporal/request-workers/*.test.* ops/temporal/key-renewal/*.test.* scripts/temporal-platform.test.mjs scripts/temporal-release.test.mjs scripts/temporal-backup.test.mjs scripts/temporal-apphosting-rollout.test.mjs scripts/temporal-restore-witness.test.mjs scripts/temporal-backfill-provider-usage.test.mjs scripts/temporal-search-lifecycle-retirement.test.mjs scripts/temporal-retire-search-lifecycle.test.mjs
+      - name: Validate the key refresh of the YouTube computer
+        run: python3 ops/temporal/request-workers/newest_key_test.py
       - name: Validate pinned chart render and database CRDs
         env:
           HELM_BIN: /tmp/linux-amd64/helm
@@ -95,7 +103,8 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22.23.3'
-      - name: Install pinned Temurin JDK
+      - &install-jdk
+        name: Install pinned Temurin JDK
         # Match the verified archive used by ops/local-validation/Dockerfile.
         run: |
           jdk_archive="$RUNNER_TEMP/temurin-21.0.12.1.tar.gz"
@@ -110,7 +119,8 @@ jobs:
           "$jdk_home/bin/java" -version
           echo "JAVA_HOME=$jdk_home" >> "$GITHUB_ENV"
           echo "$jdk_home/bin" >> "$GITHUB_PATH"
-      - name: Install pinned pnpm
+      - &install-pnpm
+        name: Install pinned pnpm
         timeout-minutes: 4
         run: |
           npm install --global --fetch-retries=2 --fetch-timeout=45000 pnpm@12.11.2
@@ -151,10 +161,47 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # Separate machines, not workers: the demo emulators and preview origin use fixed ports.
+  list-continuity:
+    name: List continuity (${{ matrix.part }})
+    needs: impact
+    if: ${{ needs.impact.outputs.mode == 'full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The parts are defined in apps/web/playwright.continuity.config.ts.
+        part: [cards, recovery, phone-lists, desktop-lists, rest]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '22.23.3'
+      - *install-jdk
+      - *install-pnpm
+      - name: Install locked workspace
+        run: pnpm install --frozen-lockfile
+      - name: Install the browser builds of the locked Playwright version
+        run: pnpm --dir apps/web exec playwright install --with-deps chromium webkit
+      - name: Check loaded lists frame by frame
+        env:
+          CONTINUITY_PART: ${{ matrix.part }}
+        run: pnpm --dir apps/web run test:continuity
+      - name: Preserve continuity failure screenshots
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: list-continuity-failure-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
+          path: apps/web/.tmp/continuity/results/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 3
+
   # GitHub's "Re-run failed jobs" retains successful siblings from the old
   # attempt. Rebuild their evidence instead of mixing attempts in the join.
   retry-plan:
-    needs: [impact, application-group]
+    needs: [impact, application-group, list-continuity]
     if: ${{ success() && github.run_attempt != '1' && needs.impact.outputs.mode == 'full' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -188,7 +235,7 @@ jobs:
     steps: *validation-steps
 
   durable-application:
-    needs: [impact, platform, kits, application-group, retry-plan, complete-attempt]
+    needs: [impact, platform, kits, application-group, list-continuity, retry-plan, complete-attempt]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 8
@@ -203,12 +250,13 @@ jobs:
           MISSING: ${{ needs.retry-plan.outputs.missing }}
           REFRESH: ${{ needs.complete-attempt.result }}
           GROUP_RESULT: ${{ needs.application-group.result }}
+          CONTINUITY_RESULT: ${{ needs.list-continuity.result }}
         run: |
           test "$PLAN_RESULT" = success
           test "$PLATFORM_RESULT" = success
           test "$KITS_RESULT" = success
-          case "$MODE/$GROUP_RESULT" in
-            full/success)
+          case "$MODE/$GROUP_RESULT/$CONTINUITY_RESULT" in
+            full/success/success)
               if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
                 test "$RETRY_PLAN" = success
                 if [[ "$MISSING" == '[]' ]]; then
@@ -218,7 +266,8 @@ jobs:
                 fi
               fi
               ;;
-            prose/skipped) echo 'Independent prose changes only. No application release evidence was produced.' ;;
+            reused/skipped/skipped) echo 'The merged pull request already passed every check on exactly these files.' ;;
+            prose/skipped/skipped) echo 'Independent prose changes only. No application release evidence was produced.' ;;
             *) exit 1 ;;
           esac
       - uses: actions/checkout@v7.0.1

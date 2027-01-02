@@ -2038,10 +2038,7 @@ export async function readSermonDeletionCertifiedSourceHeaderInTransaction(
   )
     fail();
   await assertCertifiedEmptySermonDestination(tx, db, header);
-  const program = await sourceProgramDigest(tx, db, header),
-    intentFingerprint = acknowledgedProjectionDigest(
-      (await tx.get(db.doc(`durableJobIntents/${header.jobId}`))).data()
-    );
+  const program = await sourceProgramDigest(tx, db, header);
   const immutable = {
     schemaVersion: header.schemaVersion,
     projectId: header.projectId,
@@ -2069,7 +2066,7 @@ export async function readSermonDeletionCertifiedSourceHeaderInTransaction(
     headerPath: local(db, header).path,
     headerDigest: acknowledgedProjectionDigest(immutable),
     sourceProgramDigest: program,
-    intentFingerprint,
+    intentFingerprint: header.intentFingerprint,
     generation: header.generation,
     workflowId: header.workflowId,
   };

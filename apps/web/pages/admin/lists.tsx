@@ -1,4 +1,15 @@
-import { ChangeEvent, useEffect, useState } from 'react';
+import { usePullRefresh } from '../../components/PullToRefresh';
+import {
+  pageWithin,
+  urlChoice,
+  urlPage,
+  urlRows,
+  urlSort,
+  urlText,
+  useTypedSearch,
+  useUrlState,
+} from '../../hooks/useUrlState';
+import { ChangeEvent, useEffect, useState, useCallback } from 'react';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -26,6 +37,14 @@ import { getDefaultListSortOrder } from '../../utils/algolia/listSorting';
 import type { ListSortableProperty } from '../../utils/algolia/listSorting';
 import { List, ListType } from '../../types/List';
 
+const urlSpec = {
+  q: urlText,
+  type: urlChoice<ListType | ''>(Object.values(ListType), ''),
+  sort: urlSort<ListSortableProperty>(['name'], { field: 'name', order: getDefaultListSortOrder('name') }),
+  page: urlPage,
+  rows: urlRows,
+};
+
 const AdminList = () => {
   const {
     sharedSearchClient: searchClient,
@@ -33,16 +52,14 @@ const AdminList = () => {
     error: searchClientError,
     clearCache,
   } = useAlgoliaSearch();
-  const [searchValue, setSearchValue] = useState<string>('');
-  const [debouncedSearchValue, setDebouncedSearchValue] = useState<string>('');
-  const [listTypeFilter, setListTypeFilter] = useState<ListType | ''>('');
-  const [page, setPage] = useState<number>(0);
-  const [rowsPerPage, setRowsPerPage] = useState<number>(25);
+  const [view, setView] = useUrlState(urlSpec);
+  const { q: debouncedSearchValue, type: listTypeFilter, page, rows: rowsPerPage } = view;
+  const { field: sortProperty, order: sortOrder } = view.sort;
+  const commitSearch = useCallback((q: string) => setView({ q, page: 0 }), [setView]);
+  const [searchValue, setSearchValue] = useTypedSearch(debouncedSearchValue, commitSearch);
   const [lists, setLists] = useState<List[]>([]);
   const [listsLoading, setListsLoading] = useState<boolean>(false);
   const [totalLists, setTotalLists] = useState<number>(0);
-  const [sortProperty, setSortProperty] = useState<ListSortableProperty>('name');
-  const [sortOrder, setSortOrder] = useState<Order>(getDefaultListSortOrder('name'));
   const [newListPopup, setNewListPopup] = useState<boolean>(false);
   const [editListPopup, setEditListPopup] = useState<boolean>(false);
   const [deleteListPopup, setDeleteListPopup] = useState<boolean>(false);
@@ -62,16 +79,11 @@ const AdminList = () => {
     void clearCache().then(() => setRefreshNonce((value) => value + 1));
   }, [clearCache, completedRevision]);
 
+  // A saved page can be past the end after rows were removed.
   useEffect(() => {
-    const timeoutId = window.setTimeout(() => {
-      setDebouncedSearchValue(searchValue);
-      setPage(0);
-    }, 300);
-
-    return () => {
-      window.clearTimeout(timeoutId);
-    };
-  }, [searchValue]);
+    if (totalLists && page !== pageWithin(page, rowsPerPage, totalLists))
+      setView({ page: pageWithin(page, rowsPerPage, totalLists) });
+  }, [page, rowsPerPage, setView, totalLists]);
 
   useEffect(() => {
     if (!searchClient) {
@@ -151,18 +163,20 @@ const AdminList = () => {
   };
 
   const handleSort = async (property: ListSortableProperty, order: Order) => {
-    setSortProperty(property);
-    setSortOrder(order);
-    setPage(0);
+    setView({ sort: { field: property, order }, page: 0 });
   };
 
+  usePullRefresh(async () => {
+    await clearCache();
+    setRefreshNonce((value) => value + 1);
+  });
+
   const handlePageChange = async (newPage: number) => {
-    setPage(newPage);
+    setView({ page: newPage });
   };
 
   const handleChangeRowsPerPage = async (event: ChangeEvent<HTMLInputElement>) => {
-    setRowsPerPage(parseInt(event.target.value, 10));
-    setPage(0);
+    setView({ rows: parseInt(event.target.value, 10), page: 0 });
   };
 
   const isLoading = listsLoading || searchClientLoading;
@@ -192,8 +206,7 @@ const AdminList = () => {
               setSearchValue(value);
             }}
             onFilterChange={(value) => {
-              setListTypeFilter(value);
-              setPage(0);
+              setView({ type: value, page: 0 });
             }}
             onAddList={() => setNewListPopup(true)}
             onEditList={(list) => {

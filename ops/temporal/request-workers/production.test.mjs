@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { prepare, planServingRevisions } from './production.mjs';
+import { followNewestKey, prepare, planServingRevisions } from './production.mjs';
 const accounts = createRequire(import.meta.url)('./production-identities.json');
 const input = {
   accounts,
@@ -10,7 +10,7 @@ const input = {
   image: 'us-central1-docker.pkg.dev/urm-app/urm-temporal/worker@sha256:' + '1'.repeat(64),
   releaseId: '00000000-0000-4000-a000-000000000001',
   versions: Object.fromEntries(
-    'SUBSPLASH_EMAIL SUBSPLASH_PASSWORD SOUNDCLOUD_CLIENT_ID SOUNDCLOUD_CLIENT_SECRET ADMIN_BASE_URL RUNTIME_ALERT_RECIPIENTS TEMPORAL_SEARCH_CONFIG DEFAULT_FROM SMTP_CONNECTION_URI firestore-send-email-SMTP_PASSWORD TEMPORAL_WORKER_API_KEY TEMPORAL_EMAIL_EGRESS_DESCRIPTOR'
+    'SUBSPLASH_EMAIL SUBSPLASH_PASSWORD SOUNDCLOUD_CLIENT_ID SOUNDCLOUD_CLIENT_SECRET ADMIN_BASE_URL RUNTIME_ALERT_RECIPIENTS TEMPORAL_SEARCH_CONFIG DEFAULT_FROM SMTP_CONNECTION_URI firestore-send-email-SMTP_PASSWORD TEMPORAL_WORKER_API_KEY TEMPORAL_EMAIL_EGRESS_DESCRIPTOR FUNCTIONS_SENTRY_DSN'
       .split(' ')
       .map((k) => [k, '1'])
   ),
@@ -37,6 +37,18 @@ test('production candidates cannot wake, cross projects or reserve instances', (
   assert.throws(() => prepare({ ...input, accounts: { ...accounts, media: accounts.email } }));
   assert.throws(() => prepare({ ...input, versions: { ...input.versions, TEMPORAL_WORKER_API_KEY: 'latest' } }));
 });
+test('the audio limits fit its scratch disk', () => {
+  const { workers } = prepare(input);
+  const { volumes, containers } = workers.find((x) => x.body.labels['urm-role'] === 'media').body.template;
+  const GiB = 2 ** 30;
+  const limit = (name) => Number(containers[0].env.find((v) => v.name === 'TEMPORAL_MEDIA_' + name).value);
+  assert.equal(volumes.find((v) => v.name === 'scratch').emptyDir.sizeLimit, '10Gi');
+  assert(limit('WORKSPACE_MAX_BYTES') >= limit('MAX_SOURCE_BYTES') + 2 * limit('MAX_OUTPUT_BYTES'));
+  // Leaves room for what the file system keeps for itself.
+  assert(limit('WORKSPACE_MAX_BYTES') + limit('DISK_HEADROOM_BYTES') <= 9 * GiB);
+  // functions/src/temporal/sourceSessions.ts refuses uploads above the same size.
+  assert.equal(limit('MAX_SOURCE_BYTES'), 3 * GiB);
+});
 test('prepared dispatcher cannot poll or dispatch and has no provider secrets', () => {
   const {
     dispatcher: { body, id },
@@ -60,6 +72,16 @@ test('prepared dispatcher cannot poll or dispatch and has no provider secrets', 
   assert(c.resources.cpuIdle);
 });
 
+test('every service follows the newest Temporal key, and no other secret', () => {
+  const { workers, dispatcher, router } = prepare(input);
+  const urls = Object.fromEntries(
+    workers.map(({ id, body }) => [body.labels['urm-role'], 'https://' + id + '-yshbijirxq-uc.a.run.app'])
+  );
+  for (const { body } of [...workers, dispatcher, router(urls)])
+    for (const { secret } of body.template.volumes.filter((v) => v.secret))
+      assert.equal(secret.items[0].version, secret.secret === 'TEMPORAL_WORKER_API_KEY' ? 'latest' : '1');
+  assert.throws(() => followNewestKey({ volumes: [] }), /no single Temporal key/);
+});
 test('only provider roles mount pinned production credentials', () => {
   const { workers, dispatcher } = prepare(input);
   const shared = ['SUBSPLASH_EMAIL', 'SUBSPLASH_PASSWORD'];
@@ -75,6 +97,35 @@ test('only provider roles mount pinned production credentials', () => {
   }
   for (const name of [...shared, ...sound])
     assert.throws(() => prepare({ ...input, versions: { ...input.versions, [name]: undefined } }));
+});
+
+test('every new build reports failures, and a release made before that keeps its exact plan', () => {
+  const { FUNCTIONS_SENTRY_DSN: pinned, ...before } = input.versions;
+  const current = prepare({ ...input, versions: { ...before, FUNCTIONS_SENTRY_DSN: '7' } });
+  const of = (body) => body.template.containers[0].env.filter((e) => e.name === 'TEMPORAL_SENTRY_DSN');
+  assert.equal(current.workers.length, 6);
+  for (const { body } of current.workers)
+    assert.deepEqual(of(body), [
+      { name: 'TEMPORAL_SENTRY_DSN', valueSource: { secretKeyRef: { secret: 'FUNCTIONS_SENTRY_DSN', version: '7' } } },
+    ]);
+  // Its account cannot read the secret.
+  assert.deepEqual(of(current.dispatcher.body), []);
+  for (const version of [undefined, 'latest', 7])
+    assert.throws(
+      () => prepare({ ...input, versions: { ...before, FUNCTIONS_SENTRY_DSN: version } }),
+      /FUNCTIONS_SENTRY_DSN/
+    );
+  const service = current.workers[0].body.template.containers[0].args[1];
+  const earlier = prepare({ ...input, versions: before, programs: { service } });
+  const without = structuredClone(current.workers);
+  for (const { body } of without) {
+    const [c] = body.template.containers;
+    c.env = c.env.filter((e) => e.name !== 'TEMPORAL_SENTRY_DSN');
+    body.template.volumes.find((v) => v.name === 'temporal-api').secret.items[0].version = '1';
+  }
+  assert.equal(JSON.stringify(earlier.workers), JSON.stringify(without));
+  // A release that had the secret is described with it.
+  assert.equal(prepare({ ...input, programs: { service } }).workers.flatMap((w) => of(w.body)).length, 6);
 });
 
 test('production deadlines use the bound dispatcher, only live collections and isolated queues', () => {
