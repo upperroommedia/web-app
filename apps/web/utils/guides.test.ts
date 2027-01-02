@@ -30,6 +30,7 @@ it.each(['admin', 'publisher', 'uploader'] as const)('shows returning %s account
   expect(returningCard?.guide.id).toBe('changes');
   const updates = JSON.stringify(releasesFor(role));
   expect(updates).toContain('Source received');
+  expect(releasesFor(role)[0].notes.join()).toMatch(/Add to Home Screen.*View in app/);
   expect(updates.includes('Request accepted')).toBe(role !== 'uploader');
   expect(updates.includes('Publish automatically')).toBe(role !== 'uploader');
 });
