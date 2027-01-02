@@ -119,6 +119,9 @@ export function createPublishingActivities(dependencies: PublishingDomainDepende
           : undefined;
       const transportTransient =
         isTransientGrpcError(error) ||
+        // A row still names a track that another task is removing. It is cleaned within seconds, and a
+        // retry replays what the provider has already confirmed.
+        (error instanceof Error && error.message === 'PROVIDER_RESOURCE_CLEANUP_RESERVED') ||
         ['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'ERR_NETWORK', 'EAI_AGAIN'].includes(candidate ?? '') ||
         (typeof responseStatus === 'number' && (responseStatus === 429 || responseStatus >= 500));
       const code = ['PROVIDER_MUTATION_UNRESOLVED', 'PROVIDER_MUTATION_RESULT_REPAIR_REQUIRED'].includes(

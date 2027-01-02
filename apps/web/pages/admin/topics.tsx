@@ -1,4 +1,6 @@
-import { ChangeEvent, useDeferredValue, useMemo, useState } from 'react';
+import { reloadPage, usePullRefresh } from '../../components/PullToRefresh';
+import { pageWithin, urlPage, urlRows, urlSort, urlText, useTypedSearch, useUrlState } from '../../hooks/useUrlState';
+import { ChangeEvent, useCallback, useDeferredValue, useEffect, useMemo } from 'react';
 import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
 import { useCollectionData } from 'react-firebase-hooks/firestore';
@@ -9,18 +11,24 @@ import useAuth from '../../context/user/UserContext';
 import { Order } from '../../context/types';
 import { topicConverter, Topic } from '../../types/Topic';
 
+const urlSpec = {
+  q: urlText,
+  sort: urlSort<keyof Topic>(['title', 'itemsCount'], { field: 'title', order: 'asc' }),
+  page: urlPage,
+  rows: urlRows,
+};
 const AdminTopics = () => {
   const topicsQuery = useMemo(
     () => query(collection(firestore, 'topics').withConverter(topicConverter), orderBy('title')),
     []
   );
   const [topics, loading, error] = useCollectionData(topicsQuery);
-  const [searchValue, setSearchValue] = useState<string>('');
-  const deferredSearchValue = useDeferredValue(searchValue);
-  const [page, setPage] = useState<number>(0);
-  const [rowsPerPage, setRowsPerPage] = useState<number>(25);
-  const [sortProperty, setSortProperty] = useState<keyof Topic>('title');
-  const [sortOrder, setSortOrder] = useState<Order>('asc');
+  const [view, setView] = useUrlState(urlSpec);
+  const { page, rows: rowsPerPage } = view;
+  const { field: sortProperty, order: sortOrder } = view.sort;
+  const commitSearch = useCallback((q: string) => setView({ q, page: 0 }), [setView]);
+  const [searchValue, setSearchValue] = useTypedSearch(view.q, commitSearch);
+  const deferredSearchValue = useDeferredValue(view.q);
 
   const filteredTopics = useMemo(() => {
     const normalizedSearchValue = deferredSearchValue.trim().toLowerCase();
@@ -43,24 +51,29 @@ const AdminTopics = () => {
     });
   }, [deferredSearchValue, sortOrder, sortProperty, topics]);
 
+  // A saved page can be past the end after rows were removed.
+  useEffect(() => {
+    if (filteredTopics.length && page !== pageWithin(page, rowsPerPage, filteredTopics.length))
+      setView({ page: pageWithin(page, rowsPerPage, filteredTopics.length) });
+  }, [page, rowsPerPage, setView, filteredTopics.length]);
+
   const paginatedTopics = useMemo(
     () => filteredTopics.slice(page * rowsPerPage, page * rowsPerPage + rowsPerPage),
     [filteredTopics, page, rowsPerPage]
   );
 
   const handleSort = async (property: keyof Topic, order: Order) => {
-    setSortProperty(property);
-    setSortOrder(order);
-    setPage(0);
+    setView({ sort: { field: property, order }, page: 0 });
   };
 
+  usePullRefresh(reloadPage);
+
   const handlePageChange = async (newPage: number) => {
-    setPage(newPage);
+    setView({ page: newPage });
   };
 
   const handleChangeRowsPerPage = async (event: ChangeEvent<HTMLInputElement>) => {
-    setRowsPerPage(parseInt(event.target.value, 10));
-    setPage(0);
+    setView({ rows: parseInt(event.target.value, 10), page: 0 });
   };
 
   return (
@@ -82,10 +95,7 @@ const AdminTopics = () => {
           handlePageChange={handlePageChange}
           handleChangeRowsPerPage={handleChangeRowsPerPage}
           handleSort={handleSort}
-          onSearchChange={(value) => {
-            setSearchValue(value);
-            setPage(0);
-          }}
+          onSearchChange={setSearchValue}
         />
       )}
     </Box>

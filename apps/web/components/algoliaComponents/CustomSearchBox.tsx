@@ -43,6 +43,8 @@ const CustomSearchBox = (props: UseSearchBoxProps & { TextFieldEndAdornment?: Re
   }, [query]);
 
   useEffect(() => {
+    // Searching again for the same words would also return to page 1.
+    if (localQuery === query) return;
     const timeoutId = window.setTimeout(() => {
       refine(localQuery);
     }, 250);
@@ -50,7 +52,7 @@ const CustomSearchBox = (props: UseSearchBoxProps & { TextFieldEndAdornment?: Re
     return () => {
       window.clearTimeout(timeoutId);
     };
-  }, [localQuery, refine]);
+  }, [localQuery, query, refine]);
 
   return (
     <SearchBoxField

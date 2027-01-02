@@ -1,4 +1,4 @@
-import { prefetchListDiscovery, publishListDestinations } from './listDestinations';
+import { heldByAnotherTask, prefetchListDiscovery, publishListDestinations } from './listDestinations';
 import { chooseListDestinationFormat } from './listDestinationAuthority';
 import { preparePublishingMetadataCheckpoint, assertPublishingMetadataCheckpoint } from './metadataCheckpoint';
 import {
@@ -32,6 +32,8 @@ import {
   abortProvablyUnsentProviderMutationSessionsForJob,
   jobHoldsProviderItems,
   ForeignProviderMutationLockError,
+  PROVIDER_MUTATION_SESSIONS,
+  providerMutationFingerprint,
 } from './providerMutationGuard';
 import { reconcilePublishingDeletionCheckpoints } from './providerDeletion';
 import { deletePublishingSubsplashMedia, deletePublishingSoundCloudTrack } from './providerDeletion';
@@ -217,6 +219,50 @@ async function publishingAllocationInput(
 }
 /** An edit owns one complete membership graph until its canonical selection commits. */
 const membershipMutationScope = new AsyncLocalStorage<string>();
+/** Holds every list and series of a step. Another task may hold one of them, or finish
+ * between planning and holding them. Nothing was sent in either case, so the step waits or
+ * plans again. An aborted session can never send, so each new plan gets a session of its own. */
+async function openMutationPlan<T extends Awaited<ReturnType<typeof buildPublishingMutationResourcePlan>>>(
+  ref: PublishingJobRef,
+  rebuild: () => Promise<T>
+): Promise<T> {
+  let attempt = 1;
+  const numbered = async () => {
+    const plan = await rebuild();
+    return attempt === 1 ? plan : { ...plan, operation: `${plan.operation}:again-${attempt}` };
+  };
+  const aborted = async (operation: string) => {
+    const id = providerMutationFingerprint({ projectId: ref.projectId, jobId: ref.jobId, operation });
+    return (await db().collection(PROVIDER_MUTATION_SESSIONS).doc(id).get()).get('state') === 'aborted';
+  };
+  const busy = () =>
+    Object.assign(new Error('Another task is changing the selected lists.'), { code: 'PUBLISHING_LIST_RESOURCE_BUSY' });
+  for (let changes = 0; changes < 3; changes++) {
+    let plan = await numbered();
+    if (!plan.resources.length) return plan;
+    while (await aborted(plan.operation)) {
+      if (++attempt > 50) fail('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
+      plan = await numbered();
+    }
+    try {
+      await beginProviderMutationPlan(plan);
+    } catch (error) {
+      // We have not acquired this plan or issued any of its requests.
+      if (error instanceof ForeignProviderMutationLockError)
+        throw await heldByAnotherTask(db(), error.mutationSessionId);
+      throw error;
+    }
+    try {
+      await assertMutationResourcePlanCurrent(plan, numbered);
+      return plan;
+    } catch {
+      // Only a proved unsent/rejected session may be abandoned. An original ACK
+      // or unknown request keeps its ownership and replaces this error with review.
+      await abortProviderMutationPlan({ operation: plan.operation });
+    }
+  }
+  throw busy();
+}
 async function beginMembershipMutation(
   ref: PublishingJobRef,
   intent: PrivatePublishingIntent,
@@ -233,29 +279,7 @@ async function beginMembershipMutation(
       }`,
     };
   };
-  const plan = await rebuild();
-  try {
-    await beginProviderMutationPlan(plan);
-  } catch (error) {
-    // We have not acquired this membership plan or issued any of its requests.
-    if (step === 'lists' && intent.action === 'publish' && error instanceof ForeignProviderMutationLockError)
-      throw Object.assign(new Error('Another publishing job owns the selected lists.'), {
-        code: 'PUBLISHING_LIST_RESOURCE_BUSY',
-        mutationSessionId: error.mutationSessionId,
-      });
-    throw error;
-  }
-  try {
-    await assertMutationResourcePlanCurrent(plan, rebuild);
-  } catch {
-    // Only a proved unsent/rejected session may be abandoned. An original ACK
-    // or unknown request keeps its ownership and replaces this error with review.
-    await abortProviderMutationPlan({ operation: plan.operation });
-    throw Object.assign(
-      new Error('This step stopped before changing destination relationships. Refresh and start a new task.'),
-      { code: 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT' }
-    );
-  }
+  const plan = await openMutationPlan(ref, rebuild);
   return { operation: plan.operation, ownsSettlement: true };
 }
 /** The production callable's private pending record is original evidence of a confirmed media POST.
@@ -909,20 +933,9 @@ export function createFirebasePublishingDependencies(store: Store): PublishingDo
           if (created.status !== 'success' || !created.subsplashId) fail('PUBLISHING_SERIES_PARTIAL');
         }
       }
-      const rebuild = () => buildPublishingMutationResourcePlan({ db: db(), ref, intent, logicalStep: 'lists' });
-      const plan = await rebuild();
-      if (plan.resources.length) {
-        await beginProviderMutationPlan(plan);
-        try {
-          await assertMutationResourcePlanCurrent(plan, rebuild);
-        } catch {
-          await abortProviderMutationPlan({ operation: plan.operation });
-          throw Object.assign(
-            new Error('This step stopped before changing destination relationships. Refresh and start a new task.'),
-            { code: 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT' }
-          );
-        }
-      }
+      const plan = await openMutationPlan(ref, () =>
+        buildPublishingMutationResourcePlan({ db: db(), ref, intent, logicalStep: 'lists' })
+      );
       await membershipMutationScope.run(plan.operation, () =>
         reconcilePublishingUpdateMemberships(ref, intent, { ...dependencies, ...store })
       );

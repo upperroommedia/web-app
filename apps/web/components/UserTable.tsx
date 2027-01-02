@@ -1,3 +1,4 @@
+import { pageWithin, urlPage, urlRows, urlSort, useUrlState } from '../hooks/useUrlState';
 import { useResultsStart } from '../hooks/useResultsStart';
 import {
   DirectoryRows,
@@ -47,6 +48,14 @@ const headCells: readonly HeadCell[] = [
   { id: 'lastSignIn', label: 'Last Sign In' },
   { id: 'role', label: 'Role' },
 ];
+const urlSpec = {
+  sort: urlSort<SortKey>(
+    headCells.map(({ id }) => id),
+    { field: 'email', order: 'asc' }
+  ),
+  page: urlPage,
+  rows: urlRows,
+};
 
 const getDisplayName = (user: DirectoryUserWithLoading): string => {
   const mergedName = `${user.firstName ?? ''} ${user.lastName ?? ''}`.trim();
@@ -180,12 +189,12 @@ const UserTable = (props: {
   loading: boolean;
   toolbarActions?: ReactNode;
 }) => {
-  const [order, setOrder] = useState<Order>('asc');
-  const [orderBy, setOrderBy] = useState<SortKey>('email');
   const { user: currentUser } = useAuth();
   const [searchQuery, setSearchQuery] = useState('');
-  const [page, setPage] = useState(0);
-  const [rowsPerPage, setRowsPerPage] = useState(25);
+  // The search is a name or an email address, so it stays out of the address bar.
+  const [view, setView] = useUrlState(urlSpec);
+  const { page, rows: rowsPerPage } = view;
+  const { field: orderBy, order } = view.sort;
 
   const { enabled: debug } = useAdminDebug();
   const { anchor, returnToStart } = useResultsStart();
@@ -206,25 +215,22 @@ const UserTable = (props: {
   }, [debug, normalizedSearch, order, orderBy, props.usersWithLoading]);
 
   const sort = (key: SortKey, direction: Order) => {
-    setPage(0);
-    setOrderBy(key);
-    setOrder(direction);
+    setView({ sort: { field: key, order: direction }, page: 0 });
   };
   const handleRequestSort = (_: React.MouseEvent<unknown>, property: SortKey) => {
     sort(property, orderBy === property && order === 'asc' ? 'desc' : 'asc');
   };
 
   const handleChangePage = (_event: unknown, newPage: number) => {
-    setPage(newPage);
+    setView({ page: newPage });
     returnToStart();
   };
 
   const handleChangeRowsPerPage = (event: ChangeEvent<HTMLInputElement>) => {
-    setRowsPerPage(parseInt(event.target.value, 10));
-    setPage(0);
+    setView({ rows: parseInt(event.target.value, 10), page: 0 });
   };
 
-  const currentPage = Math.min(page, Math.max(0, Math.ceil(sortedUsers.length / rowsPerPage) - 1));
+  const currentPage = pageWithin(page, rowsPerPage, sortedUsers.length);
   const paginatedUsers = sortedUsers.slice(currentPage * rowsPerPage, (currentPage + 1) * rowsPerPage);
   const initialLoading = props.loading && !props.usersWithLoading.length;
   const empty = searchQuery ? 'No users found matching “' + searchQuery + '”' : 'No users found';
@@ -272,7 +278,7 @@ const UserTable = (props: {
         search={searchQuery}
         onSearch={(value) => {
           setSearchQuery(value);
-          setPage(0);
+          setView({ page: 0 });
         }}
         actions={props.toolbarActions}
       />

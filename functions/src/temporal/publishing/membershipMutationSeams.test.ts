@@ -53,7 +53,13 @@ jest.mock('../../helpers/seriesHelpers', () => ({ getSeriesItems: jest.fn() }));
 jest.mock('../../helpers/seriesRemoteState', () => ({ createSeriesMediaItemMembershipHash: jest.fn() }));
 jest.mock('../../helpers/publishedListDrift', () => ({ auditPublishedListDrift: jest.fn() }));
 jest.mock('../../locks/withSubsplashLocks', () => ({ withSubsplashLocks: jest.fn() }));
-jest.mock('./listDestinations', () => ({ prefetchListDiscovery: jest.fn(), publishListDestinations: jest.fn() }));
+jest.mock('./listDestinations', () => ({
+  prefetchListDiscovery: jest.fn(),
+  publishListDestinations: jest.fn(),
+  heldByAnotherTask: jest.fn(async (_db, mutationSessionId) =>
+    Object.assign(new Error('busy'), { code: 'PUBLISHING_LIST_RESOURCE_BUSY', mutationSessionId })
+  ),
+}));
 jest.mock('./listDestinationAuthority', () => ({ chooseListDestinationFormat: jest.fn() }));
 jest.mock('./desiredDeletionCancellation', () => ({ abortCancelledDesiredProviderDeletions: jest.fn() }));
 jest.mock('./allocationBarrier', () => ({
@@ -121,6 +127,13 @@ jest.mock('./providerReadiness', () => ({}));
 jest.mock('./cancellation', () => ({ cancelPublishingEffects: jest.fn(async () => ({ state: 'completed' })) }));
 jest.mock('./audioReplacement', () => ({}));
 jest.mock('./providerMutationGuard', () => ({
+  PROVIDER_MUTATION_SESSIONS: 'temporalProviderMutationSessions',
+  providerMutationFingerprint: (value: unknown) => JSON.stringify(value),
+  ForeignProviderMutationLockError: class extends Error {
+    constructor(code: string, readonly mutationSessionId: string) {
+      super(code);
+    }
+  },
   listProviderMutationSessionsForJob: jest.fn(),
   abortProvablyUnsentProviderMutationSessionsForJob: jest.fn(async () => []),
 }));
@@ -184,6 +197,11 @@ import {
   prepareProviderMutationEffectsClosed,
 } from './durableOperationContext';
 import { assertMutationResourcePlanCurrent } from './mutationResourcePlan';
+import {
+  ForeignProviderMutationLockError,
+  PROVIDER_MUTATION_SESSIONS,
+  providerMutationFingerprint,
+} from './providerMutationGuard';
 import { prepareSermonDeletionMirrors, removeSermonDeletionMirrors } from '../../helpers/sermonDeletionMirrors';
 import { reconcilePublishingUpdateMemberships, commitPublishingUpdateMemberships } from './updateMembership';
 const ref: PublishingJobRef = { projectId: 'project', jobId: 'job' };
@@ -270,15 +288,59 @@ test('adding to one list uses the per-list path, which tolerates other publishes
   expect(beginProviderMutationPlan).not.toHaveBeenCalled();
   expect(addToListDomain).not.toHaveBeenCalled();
 });
-test('canonical graph drift stops all provider requests after acquisition', async () => {
-  jest.mocked(assertMutationResourcePlanCurrent).mockRejectedValueOnce(Error('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT'));
-  await expect(dependencies().deps.mutateLists(ref, intent())).rejects.toMatchObject({
-    code: 'PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT',
+const changed = () => Error('PROVIDER_MUTATION_GRAPH_CHANGED_UNSENT');
+const session = (operation: string) =>
+  `${PROVIDER_MUTATION_SESSIONS}/${providerMutationFingerprint({ ...ref, operation })}`;
+const operations = () => jest.mocked(beginProviderMutationPlan).mock.calls.map(([plan]) => plan.operation);
+test('a list that changed while it was being claimed is planned again before anything is sent', async () => {
+  jest.mocked(assertMutationResourcePlanCurrent).mockRejectedValueOnce(changed());
+  jest.mocked(abortProviderMutationPlan).mockImplementationOnce(async ({ operation }) => {
+    mockEvents.push('abort');
+    mockRecords.set(session(operation), { state: 'aborted' });
   });
-  expect(abortProviderMutationPlan).toHaveBeenCalledTimes(1);
+  await dependencies().deps.mutateLists(ref, intent());
+  const [first, second] = operations();
+  // An aborted session can never send again, so the new plan needs its own.
+  expect(second).toBe(`${first}:again-2`);
+  expect(mockEvents.slice(0, 5)).toEqual(['acquire', 'abort', 'acquire', 'revalidate', 'remove']);
+  expect(prepareProviderMutationPlanCommit).toHaveBeenCalledTimes(1);
+});
+test('a later attempt skips every session that an earlier attempt aborted', async () => {
+  await dependencies().deps.mutateLists(ref, intent());
+  const [first] = operations();
+  jest.mocked(beginProviderMutationPlan).mockClear();
+  mockRecords.set(session(first), { state: 'aborted' });
+  mockRecords.set(session(`${first}:again-2`), { state: 'aborted' });
+  await dependencies().deps.mutateLists(ref, intent());
+  expect(operations()).toEqual([`${first}:again-3`]);
+});
+test('lists that keep changing make the step wait instead of stopping for review', async () => {
+  jest
+    .mocked(assertMutationResourcePlanCurrent)
+    .mockRejectedValueOnce(changed())
+    .mockRejectedValueOnce(changed())
+    .mockRejectedValueOnce(changed());
+  jest.mocked(abortProviderMutationPlan).mockImplementation(async ({ operation }) => {
+    mockRecords.set(session(operation), { state: 'aborted' });
+  });
+  await expect(dependencies().deps.mutateLists(ref, intent())).rejects.toMatchObject({
+    code: 'PUBLISHING_LIST_RESOURCE_BUSY',
+  });
+  expect(new Set(operations()).size).toBe(3);
   expect(addToListDomain).not.toHaveBeenCalled();
   expect(removeFromListDomain).not.toHaveBeenCalled();
-  expect(prepareProviderMutationPlanCommit).not.toHaveBeenCalled();
+});
+test.each(['unpublish', 'publish', 'update'] as const)('%s waits for a list another task holds', async (action) => {
+  const held = new ForeignProviderMutationLockError('PROVIDER_MUTATION_UNRESOLVED', 'b'.repeat(64));
+  jest.mocked(beginProviderMutationPlan).mockRejectedValueOnce(held);
+  const value = { ...intent(), action, payload: { ...intent().payload, hasMembershipSelection: true } };
+  const { deps } = dependencies();
+  await expect(
+    action === 'update' ? deps.updateMemberships(ref, value) : deps.mutateLists(ref, value)
+  ).rejects.toMatchObject({ code: 'PUBLISHING_LIST_RESOURCE_BUSY', mutationSessionId: 'b'.repeat(64) });
+  expect(abortProviderMutationPlan).not.toHaveBeenCalled();
+  expect(addToListDomain).not.toHaveBeenCalled();
+  expect(removeFromListDomain).not.toHaveBeenCalled();
 });
 test('an edit reuses its whole graph and commits the final selection with ownership settlement', async () => {
   const edit = {

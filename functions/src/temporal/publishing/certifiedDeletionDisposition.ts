@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
 import type { DurableJobRef } from '@upperroom/contracts/temporal';
+import { desiredProviderDeletionIntentFingerprint } from '../../../../packages/orchestration/src/provider-usage';
+import { acknowledgedProjectionDigest } from './acknowledgedProjectionDigest';
 import type { FrozenProjectionRequest } from './criticalAcknowledgedRepair';
 import type { CertifiedPublishingDeletionHandle, CertifiedPublishingDeletionAuthorizer } from './criticalDeletionGuard';
 import {
@@ -207,10 +209,14 @@ async function originalProof(tx: Transaction, db: Firestore, input: SourceInput)
   }
   if (ready.get('finalFragment') !== true) fail();
   const sourceHeader = await input.validateSourceHeaderInTransaction(tx, request);
+  // The plan and the header each have their own fingerprint of the same intent.
+  const intent = (await tx.get(db.doc(`durableJobIntents/${input.ref.jobId}`))).data();
   if (
     !/^temporal(?:Sermon|List|Series|Speaker)DeletionMirrorPlans\/[a-f0-9]{64}$/.test(sourceHeader.headerPath) ||
     ![sourceHeader.headerDigest, sourceHeader.sourceProgramDigest, sourceHeader.intentFingerprint].every(sha) ||
-    sourceHeader.intentFingerprint !== data.intentFingerprint ||
+    !intent ||
+    data.intentFingerprint !== acknowledgedProjectionDigest(intent) ||
+    sourceHeader.intentFingerprint !== desiredProviderDeletionIntentFingerprint(intent) ||
     !Number.isSafeInteger(sourceHeader.generation) ||
     sourceHeader.generation < 1 ||
     !sourceHeader.workflowId

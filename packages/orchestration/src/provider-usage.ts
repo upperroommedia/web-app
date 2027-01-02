@@ -1,3 +1,4 @@
+import { acknowledgedProjectionDigest } from './acknowledged-projection-digest';
 import { readDocuments } from './read-documents';
 import { createHash } from 'node:crypto';
 import { FieldValue, type Firestore, type Transaction, type DocumentReference } from 'firebase-admin/firestore';
@@ -387,7 +388,7 @@ export async function prepareReviewedLegacySoundCloudRetentionBinding(
     !intentDoc.exists ||
     intent.projectId !== owner.projectId ||
     intent.jobId !== owner.jobId ||
-    certificate.intentFingerprint !== desiredProviderDeletionIntentFingerprint(intent) ||
+    certificate.intentFingerprint !== acknowledgedProjectionDigest(intent) ||
     certificate.generation !== intent.generation ||
     !jobDoc.exists ||
     job.projectId !== owner.projectId ||
@@ -505,7 +506,7 @@ export async function prepareReviewedLegacySoundCloudRetentionBinding(
     (snapshot.get('state') === 'reserved' &&
       (proof?.jobId !== owner.jobId ||
         proof.resourceType !== 'track' ||
-        proof.intentFingerprint !== certificate.intentFingerprint ||
+        proof.intentFingerprint !== desiredProviderDeletionIntentFingerprint(intent) ||
         proof.generation !== certificate.generation)) ||
     (edge.exists &&
       (edge.get('canonicalPath') !== path ||
@@ -934,6 +935,16 @@ function desiredOwnCanonicalEdge(
       parts[0] === 'lists' &&
       scope.chainIds.has(parts[1]) &&
       (parts.length === 2 || (parts.length === 4 && parts[2] === 'listItems'))
+    );
+  // List rows copy the sermon, its SoundCloud track included. They drop the track when the sermon
+  // does, and the deletion settles only after every copy is gone. That update finds rows by their id.
+  if (input.resourceType === 'track' && scope.entityType === 'sermon')
+    return (
+      parts.length === 4 &&
+      parts[0] === 'lists' &&
+      parts[2] === 'listItems' &&
+      parts[3] === scope.entityId &&
+      objectRecord(data).id === scope.entityId
     );
   if (input.resourceType === 'series' && scope.kind === 'series.delete')
     return parts.length === 4 && parts[0] === 'series' && parts[1] === scope.entityId && parts[2] === 'seriesItems';

@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { followNewestKey, prepare as productionPlans, reporting } from '../ops/temporal/request-workers/production.mjs';
+import { followNewestKey, mediaLimits, prepare as productionPlans, reporting, scratchDisk } from '../ops/temporal/request-workers/production.mjs';
 import { createSuccession, roles } from './temporal-succession.mjs';
 import { assertAcceptedUsed, checkWorkerContract, verifyTree } from './temporal-worker-contract.mjs';
 
@@ -77,8 +77,9 @@ export function validateConfig(config) {
 }
 
 /** Staging was assembled in steps, so a new build starts from the one that is running:
- * the same accounts, limits and secret versions, with only the build replaced, and
- * failure reporting added when the configuration pins its secret. */
+ * the same accounts, limits and secret versions, with only the build replaced, the
+ * audio limits and scratch disk that production has, and failure reporting added when
+ * the configuration pins its secret. */
 export function plansFromRunning({ api, projectId, releaseId, secretVersions = {}, source = program('service') }) {
   return ({ buildId, image, from }) =>
     Promise.all(
@@ -93,7 +94,12 @@ export function plansFromRunning({ api, projectId, releaseId, secretVersions = {
         c.image = image;
         c.command = ['node'];
         c.args = ['-e', source];
-        const values = { TEMPORAL_BUILD_ID: buildId, TEMPORAL_WORKER_IMAGE: image, REQUEST_RELEASE_ID: releaseId, REQUEST_ENABLED: 'false' };
+        const media = role === 'media';
+        if (media) {
+          assert.equal(template.volumes.filter((v) => v.name === scratchDisk.name).length, 1, 'scratch');
+          template.volumes = template.volumes.map((v) => (v.name === scratchDisk.name ? structuredClone(scratchDisk) : v));
+        }
+        const values = { TEMPORAL_BUILD_ID: buildId, TEMPORAL_WORKER_IMAGE: image, REQUEST_RELEASE_ID: releaseId, REQUEST_ENABLED: 'false', ...(media ? mediaLimits : {}) };
         c.env = c.env.map((e) => (Object.hasOwn(values, e.name) ? { name: e.name, value: values[e.name] } : e));
         for (const name of Object.keys(values)) assert.equal(c.env.filter((e) => e.name === name).length, 1, name);
         for (const [name, secret] of Object.entries(reporting)) {
