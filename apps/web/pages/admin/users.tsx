@@ -1,3 +1,4 @@
+import { usePullRefresh } from '../../components/PullToRefresh';
 import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
 import { directorySource, useDirectoryData } from '../../hooks/useDirectoryData';
 import RefreshIcon from '@mui/icons-material/Refresh';
@@ -110,6 +111,7 @@ const AdminUsers = ({ user }: { user: User }) => {
   const { data: roleRequests, loading: loadingRoleRequests, refresh: fetchRoleRequests } = requests;
   const current =
     section === 'Users' ? users : section === 'Requests' ? requests : section === 'Invites' ? history : undefined;
+  usePullRefresh(() => current?.refresh());
   const [pendingRoles, setPendingRoles] = useState<Record<string, boolean>>({});
   const directory = useMemo(() => {
     const busy = new Set(

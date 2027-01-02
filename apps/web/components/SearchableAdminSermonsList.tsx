@@ -1,3 +1,4 @@
+import { usePullRefresh } from './PullToRefresh';
 import { phase, milestone } from '../utils/pageTiming';
 import { useResultsStart } from '../hooks/useResultsStart';
 import { useSermonSearchRouting } from '../hooks/useSermonSearchRouting';
@@ -120,6 +121,7 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
   const { user } = useAuth();
   const {
     searchClient,
+    clearCache,
     loading: searchClientLoading,
     resume,
     error: searchClientError,
@@ -156,6 +158,11 @@ const SearchableAdminSermonList: FunctionComponent<{ hiddenSermonIds?: string[] 
     if (search.attach(searchClient)) setRefreshKey((key) => key + 1);
     if (searchClient) setOpenedScope(search.scope);
   }, [search, searchClient]);
+  usePullRefresh(async () => {
+    resume(true);
+    await clearCache();
+    setRefreshKey((key) => key + 1);
+  });
   const opened = openedScope === scope;
   const closed = accessDenied || (!searchClient && !opened && (Boolean(searchClientError) || !searchClientLoading));
 

@@ -1,3 +1,4 @@
+import { usePullRefresh } from '../../components/PullToRefresh';
 import {
   pageWithin,
   urlChoice,
@@ -164,6 +165,11 @@ const AdminList = () => {
   const handleSort = async (property: ListSortableProperty, order: Order) => {
     setView({ sort: { field: property, order }, page: 0 });
   };
+
+  usePullRefresh(async () => {
+    await clearCache();
+    setRefreshNonce((value) => value + 1);
+  });
 
   const handlePageChange = async (newPage: number) => {
     setView({ page: newPage });

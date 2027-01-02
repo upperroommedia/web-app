@@ -1,3 +1,4 @@
+import { usePullRefresh } from '../../components/PullToRefresh';
 import { pageWithin, urlPage, urlRows, urlSort, urlText, useTypedSearch, useUrlState } from '../../hooks/useUrlState';
 import Typography from '@mui/material/Typography';
 import { ChangeEvent, useEffect, useMemo, useRef, useState, useCallback } from 'react';
@@ -249,6 +250,11 @@ const AdminSpeakers = () => {
   const handleSort = async (property: keyof ISpeaker, order: Order) => {
     setView({ sort: { field: property, order }, page: 0 });
   };
+
+  usePullRefresh(async () => {
+    await clearCache();
+    setRefreshNonce((value) => value + 1);
+  });
 
   const handlePageChange = async (newPage: number) => {
     setView({ page: newPage });
