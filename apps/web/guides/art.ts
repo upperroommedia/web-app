@@ -20,6 +20,8 @@ const drawings: Record<Picture, string> = {
     '<rect x="30" y="36" width="68" height="47" rx="9" fill="white"/><path d="M46 36v-4a18 18 0 0 1 36 0" stroke-width="6"/><circle cx="64" cy="55" r="7" fill="#ff963d"/><path d="M64 62v8" stroke-width="5"/>',
   people:
     '<circle cx="83" cy="39" r="12" fill="white"/><path d="M61 73a22 19 0 1 1 44 0z" fill="#ffc283"/><circle cx="50" cy="34" r="15" fill="white"/><path d="M21 78a29 25 0 1 1 58 0z" fill="white"/><path d="M37 56q13 25 26 0" fill="#ff963d"/>',
+  phone:
+    '<rect x="41" y="12" width="46" height="76" rx="9" fill="white"/><path d="M58 19h12"/><rect x="49" y="28" width="12" height="12" rx="3" fill="#ffc283"/><rect x="67" y="28" width="12" height="12" rx="3" fill="#ffc283"/><rect x="49" y="47" width="30" height="30" rx="7" fill="#ff973f"/><path d="M64 54v16m-8-8h16" stroke="#fff" stroke-width="4"/>',
 };
 
 export function artFor(picture: Picture) {

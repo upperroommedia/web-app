@@ -34,11 +34,19 @@ test('pulling Sermons down refreshes the results in place', async ({ page, searc
   await expect(row(page, 5)).toBeVisible();
   await drag(page, 0, 250, false);
   await expect(indicator(page)).toHaveCSS('opacity', '1');
+  // The list itself comes down with the finger and uncovers the spinner.
+  const resting = (await page.getByTestId('main-content-scroll').boundingBox())!.y;
+  const top = async () => (await page.getByTestId('pull-page').boundingBox())!.y - resting;
+  expect(await top()).toBeGreaterThan(80);
+  const spinner = (await indicator(page).boundingBox())!;
+  expect(spinner.y + spinner.height - resting).toBeLessThan(await top());
   await drag(page, 0, 250);
   await expect(page.getByRole('status', { name: 'Refreshing' })).toBeVisible();
   await expect(row(page, 5)).toHaveCount(0);
   await expect(row(page, 0)).toBeVisible();
   await expect(indicator(page)).toHaveCSS('opacity', '0');
+  await expect(page.getByTestId('pull-page')).toHaveCSS('transform', 'none');
+  expect(await top()).toBe(0);
 });
 
 test('a short pull, a sideways move and a list that is scrolled do not refresh', async ({ page, search }) => {
