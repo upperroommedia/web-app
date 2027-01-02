@@ -117,9 +117,8 @@ export function discoverFunctions({ id, project, cwd = process.cwd(), env = proc
   writeFileSync(join(cwd, file), JSON.stringify(config));
   for (const entry of config.functions)
     for (const command of [entry.predeploy ?? []].flat()) run('bash', ['-euc', command], { RESOURCE_DIR: join(cwd, entry.source) });
-  const output = run('pnpm', ['exec', 'firebase', 'internaltesting:functions:discover', '--project', project, '--config', file, '--json'], { FIREBASE_CLI_EXPERIMENTS: 'internaltesting' });
-  const { status, result: want } = JSON.parse(output);
-  if (status !== 'success' || JSON.stringify(Object.keys(want).sort()) !== JSON.stringify([...codebases].sort()))
+  const want = JSON.parse(run('node', ['scripts/discover-firebase-functions.cjs', project, file]));
+  if (JSON.stringify(Object.keys(want).sort()) !== JSON.stringify([...codebases].sort()))
     throw new Error(`${part(id).name}: the source does not contain exactly ${codebases.join(', ')}`);
   const parameter = (codebase, name) => {
     const entry = config.functions.find((e) => (e.kit ? Object.hasOwn(e.instances, codebase) : e.codebase === codebase));
