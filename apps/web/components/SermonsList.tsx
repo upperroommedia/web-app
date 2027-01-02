@@ -6,6 +6,7 @@ import SermonListCard from './SermonListCard';
 
 import { Sermon } from '../types/SermonTypes';
 import useAudioPlayer from '../context/audio/audioPlayerContext';
+import { usePlaybackPlaying } from '../context/audio/audioPlayback';
 import List from '@mui/material/List';
 import Box from '@mui/material/Box';
 import RemainingTimeComponent from './RemainingTimeComponent';
@@ -17,7 +18,8 @@ interface Props {
 }
 
 const SermonsList = ({ sermons, minimal }: Props) => {
-  const { playing, currentSermon, setCurrentSermon } = useAudioPlayer();
+  const { currentSermon, setCurrentSermon } = useAudioPlayer();
+  const playing = usePlaybackPlaying();
 
   return (
     <Box display="flex" justifyContent={'start'} width={1}>

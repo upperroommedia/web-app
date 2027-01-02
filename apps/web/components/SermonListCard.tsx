@@ -45,6 +45,7 @@ import useAuth from '../context/user/UserContext';
 import LinearProgress from '@mui/material/LinearProgress';
 import { sermonConverter } from '../types/Sermon';
 import SermonCover from './SermonCover';
+import { usePlaybackActions } from '../context/audio/audioPlayback';
 import AvatarWithDefaultImage from './AvatarWithDefaultImage';
 import { useEntityJobSummary } from '../hooks/useDurableJobs';
 import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
@@ -232,6 +233,7 @@ const SermonListCard: FunctionComponent<Props> = ({
   const subsplashTotal = currentSermon.numberOfLists ?? 0;
   const isSubsplashPartial = subsplashUploaded > 0 && subsplashUploaded < subsplashTotal;
   const isSubsplashComplete = subsplashTotal > 0 && subsplashUploaded === subsplashTotal;
+  const { togglePaused } = usePlaybackActions();
   const isCurrentlyPlaying = audioPlayerCurrentSermonId === currentSermon.id && playing;
   const jobEntity = useMemo(() => ({ type: 'sermon' as const, id: currentSermon.id }), [currentSermon.id]);
   const { job: latestJob, jobs, stale, rechecking } = useEntityJobSummary(jobEntity, currentSermon.activeDurableJobs);
@@ -426,7 +428,7 @@ const SermonListCard: FunctionComponent<Props> = ({
     if (audioPlayerCurrentSermonId !== currentSermon.id) {
       audioPlayerSetCurrentSermon(currentSermon);
     } else {
-      audioPlayerSetCurrentSermon(undefined);
+      togglePaused();
     }
   };
 

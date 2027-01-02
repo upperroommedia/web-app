@@ -101,6 +101,15 @@ export const shouldDropClientSentryEvent = (event: Event): boolean => {
     return true;
   }
 
+  // A dropped connection during a search. The page already shows no results, or keeps the old ones.
+  if (
+    exceptionType === 'RetryError' &&
+    exceptionValue.includes('Unreachable hosts') &&
+    getTagValue(event, 'error.surface') === 'handled-ui'
+  ) {
+    return true;
+  }
+
   if (apiTarget.includes('installations/request-failed')) {
     return true;
   }
