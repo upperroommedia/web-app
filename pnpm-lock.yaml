@@ -249,7 +249,7 @@ overrides:
   '@tootallnate/once': 3.0.1
   cookie: 0.7.0
   fast-xml-parser: 5.12.2
-  cloudevents>uuid: 11.1.1
+  cloudevents>uuid: ^14.0.0
   miniflare>ws: 8.23.4
   get-uri>basic-ftp: 6.2.3
   preact: 10.28.4
@@ -1205,8 +1205,8 @@ importers:
         specifier: 3.3.0
         version: 3.3.0
       uuid:
-        specifier: 11.1.1
-        version: 11.1.1
+        specifier: 14.0.0
+        version: 14.0.0
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -8901,6 +8901,10 @@ packages:
     resolution: {integrity: sha512-vIYxrBCC/N/K+Js3qSN88go7kIfNPssr/hHCesKCQNAjmgvYS2oqr69kIufEG+O4+PfezOH4EbIeHCfFov8ZgQ==}
     hasBin: true
 
+  uuid@14.0.0:
+    resolution: {integrity: sha512-Qo+uWgilfSmAhXCMav1uYFynlQO7fMFiMVZsQqZRMIXp0O7rR7qjkj+cPvBHLgBqi960QCoo/PH2/6ZtVqKvrg==}
+    hasBin: true
+
   uuid@14.0.3:
     resolution: {integrity: sha512-Sc5u1VVln93y1Xnz4R+CunOZc7R9LUcTmhj7Rc7Eg3HVcf7rVn2FOoa812fe0W8p3jD7xeoGSYbfqCGGH2B6xw==}
     hasBin: true
@@ -13628,7 +13632,7 @@ snapshots:
       json-bigint: 1.0.0
       process: 0.11.10
       util: 0.12.5
-      uuid: 11.1.1
+      uuid: 14.0.3
 
   clsx@2.1.1: {}
 
@@ -18825,6 +18829,8 @@ snapshots:
   utils-merge@1.0.1: {}
 
   uuid@11.1.1: {}
+
+  uuid@14.0.0: {}
 
   uuid@14.0.3: {}
 
