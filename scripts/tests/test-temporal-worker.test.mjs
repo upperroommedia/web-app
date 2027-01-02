@@ -56,7 +56,7 @@ if(args.includes('--listTests')) {
   writeFileSync(process.env.FIXTURE_READY,JSON.stringify({nested:nested.pid}));
   record('end');
  } else if(config.signal) process.kill(process.pid,config.signal);
- else {record('end',{proof:process.env.FIXTURE_PROOF});process.exitCode=config.code||0;}
+ else {if(config.delay)await new Promise(done=>setTimeout(done,config.delay));record('end',{proof:process.env.FIXTURE_PROOF});process.exitCode=config.code||0;}
 }
 `
     );
@@ -81,6 +81,7 @@ const options = (f, extra = {}) => ({
   jestPath: f.jestPath,
   env: f.env,
   suiteStdio: 'ignore',
+  concurrency: 1,
   ...extra,
 });
 
@@ -180,6 +181,32 @@ test('a failing suite preserves exit code and leaves subsequent suites honestly 
     );
     assert.equal(summary.suites[0].exitCode, 17);
     assert.equal((await rows(f.journal)).length, 4);
+  }));
+
+test('suites run side by side; after a failure the running ones finish and no other starts', async () =>
+  fixture(async (f) => {
+    const third = join(f.root, 'third suite.test.ts');
+    await writeFile(third, '{}');
+    await writeFile(f.first, '{"code":17}');
+    await writeFile(f.second, '{"delay":1500}');
+    const FIXTURE_DISCOVERY = JSON.stringify([f.first, f.second, third]);
+    const env = { ...f.env, FIXTURE_DISCOVERY };
+    await assert.rejects(runWorkerTests(options(f, { concurrency: 2, env })), (error) => {
+      assert.equal(error.exitCode, 17);
+      assert.deepEqual(
+        error.summary.suites.map((row) => row.status),
+        ['failed', 'passed', 'not-run']
+      );
+      return true;
+    });
+    await writeFile(f.first, '{"delay":1500}');
+    const summary = await runWorkerTests(options(f, { concurrency: 2, env }));
+    assert.deepEqual(
+      summary.suites.map((row) => [row.path, row.status]),
+      [f.first, f.second, third].map((path) => [path, 'passed'])
+    );
+    assert(summary.suites[1].startedAt < summary.suites[0].finishedAt, 'Expected an overlap');
+    assert.deepEqual(JSON.parse(await readFile(f.env.URM_WORKER_TEST_SUMMARY_PATH, 'utf8')), summary);
   }));
 
 test('a signalled suite fails with signal identity and never runs the next suite', async () =>

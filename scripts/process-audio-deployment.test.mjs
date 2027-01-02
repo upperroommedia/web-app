@@ -439,7 +439,7 @@ test('application CI runs both audio deployment suites for workflow and host cha
   assert.doesNotMatch(workflow, /^\s+paths(?:-ignore)?:/m);
   const validationCommand = 'node scripts/validate-application-parallel.mjs run';
   assert.equal(workflow.split(validationCommand).length - 1, 1);
-  const deployment = groupStages('worker').find(stage => stage.id === 'audio-deployment');
+  const deployment = groupStages('contracts').find(stage => stage.id === 'audio-deployment');
   assert.deepEqual(deployment.commands, [
     ['node', '--test', 'scripts/process-audio-deployment.test.mjs', 'scripts/test-process-audio-hetzner-isolation.mjs'],
   ]);

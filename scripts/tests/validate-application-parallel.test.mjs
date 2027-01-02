@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { groupNames, groupStages, joinGroups } from '../validate-application-parallel.mjs';
-import { proseOnlyDiff, validationMode } from '../application-validation-impact.mjs';
+import { proseOnlyDiff, validatedPullRequestRun, validationMode } from '../application-validation-impact.mjs';
 import { applicationStages, recoveryRuntimeCommand } from '../validate-application.mjs';
 
 const sha = (value) => createHash('sha256').update(value).digest('hex');
@@ -55,11 +55,11 @@ function fixture(change = () => {}) {
   return Object.fromEntries(entries.reverse());
 }
 
-test('out-of-order groups reproduce all 19 canonical stages and command records in order and retain the complete worker bytes', () => {
+test('out-of-order groups reproduce all 21 canonical stages and command records in order and retain the complete worker bytes', () => {
   const inputs = fixture();
   const { application, workerBytes } = joinGroups(inputs, expected);
   assert.deepEqual(application.source, expected.source);
-  assert.equal(application.stages.length, 19);
+  assert.equal(application.stages.length, 21);
   assert.deepEqual(
     application.stages.map((row) => [row.id, row.commands.map((cmd) => cmd.argvSha256)]),
     applicationStages().map((stage) => [stage.id, stage.commands.map((cmd) => sha(JSON.stringify(cmd)))])
@@ -165,7 +165,7 @@ test('impact uses the actual complete git PR graph and fails closed for mismatch
   assert.equal(validationMode('pull_request', pr, git('rev-parse', 'HEAD'), cwd), 'full');
 });
 
-test('the required check passes only when every group and both list continuity shards passed', () => {
+test('the required check passes only when every group and every list continuity part passed', () => {
   const workflow = readFileSync(
     new URL('../../.github/workflows/temporal-application-validation.yml', import.meta.url),
     'utf8'
@@ -194,12 +194,74 @@ test('the required check passes only when every group and both list continuity s
     status({ GITHUB_RUN_ATTEMPT: '2', RETRY_PLAN: 'success', MISSING: '["worker"]', REFRESH: 'success' }),
     0
   );
-  assert.equal(status({ MODE: 'prose', GROUP_RESULT: 'skipped', CONTINUITY_RESULT: 'skipped' }), 0);
+  for (const MODE of ['prose', 'reused']) {
+    assert.equal(status({ MODE, GROUP_RESULT: 'skipped', CONTINUITY_RESULT: 'skipped' }), 0);
+    assert.equal(status({ MODE, GROUP_RESULT: 'failure', CONTINUITY_RESULT: 'skipped' }), 1);
+    assert.equal(status({ MODE, PLAN_RESULT: 'failure', GROUP_RESULT: 'skipped', CONTINUITY_RESULT: 'skipped' }), 1);
+  }
   for (const result of ['failure', 'cancelled', 'skipped', '']) {
     assert.equal(status({ CONTINUITY_RESULT: result }), 1);
     assert.equal(status({ GROUP_RESULT: result }), 1);
   }
-  assert.match(workflow, /shard: \[1, 2\]\n[\s\S]*CONTINUITY_ARGS: --shard=\$\{\{ matrix\.shard \}\}\/2\n/);
+  // The machines together run every part that the configuration knows.
+  const config = readFileSync(new URL('../../apps/web/playwright.continuity.config.ts', import.meta.url), 'utf8');
+  const parts = config.match(/const PARTS = \[(.*)\];/)[1].replaceAll("'", '');
+  assert(workflow.includes(`part: [${parts}]\n`));
+  assert(workflow.includes('CONTINUITY_PART: ${{ matrix.part }}\n'));
   // A rerun after a continuity failure must also rebuild the evidence of this attempt.
   assert.match(workflow, /retry-plan:\n {4}needs: \[impact, application-group, list-continuity\]/);
+});
+
+test('a merged commit reuses only a complete run of its own pull request over exactly the same files', async () => {
+  const repository = 'upperroommedia/web-app';
+  const [commit, head, tree] = ['c', 'd', 'e'].map((letter) => letter.repeat(40));
+  const attempt = async (change = () => {}) => {
+    const f = {
+      event: { ref: 'refs/heads/main', after: commit, repository: { full_name: repository } },
+      pulls: [
+        {
+          merged_at: '2027-01-02T00:00:00Z',
+          merge_commit_sha: commit,
+          base: { ref: 'main' },
+          head: { sha: head, repo: { full_name: repository } },
+        },
+      ],
+      ours: { sha: commit, tree: { sha: tree } },
+      theirs: { sha: head, tree: { sha: tree } },
+      runs: [{ id: 7 }],
+      run: { event: 'pull_request', head_repository: { full_name: repository } },
+      readRun: async (id, sha) => {
+        assert.deepEqual([id, sha], [7, head]);
+        return f.run;
+      },
+    };
+    change(f);
+    const read = async (path) => {
+      if (path === `/commits/${commit}/pulls`) return f.pulls;
+      if (path === `/git/commits/${commit}`) return f.ours;
+      if (path === `/git/commits/${head}`) return f.theirs;
+      assert.match(path, new RegExp(`\\?event=pull_request&status=success&head_sha=${head}&`));
+      return { workflow_runs: f.runs };
+    };
+    return validatedPullRequestRun(f.event, commit, read, (...args) => f.readRun(...args));
+  };
+  assert.equal(await attempt(), 7);
+  for (const change of [
+    (f) => (f.event.after = head),
+    (f) => (f.event.ref = 'refs/heads/staging'),
+    (f) => (f.event.repository.full_name = 'someone/web-app'),
+    (f) => (f.pulls = []),
+    (f) => f.pulls.push(f.pulls[0]),
+    (f) => (f.pulls[0].merged_at = null),
+    (f) => (f.pulls[0].merge_commit_sha = head),
+    (f) => (f.pulls[0].head.repo.full_name = 'someone/web-app'),
+    (f) => (f.pulls[0].head.repo = null),
+    (f) => (f.theirs.tree.sha = 'f'.repeat(40)),
+    (f) => (f.ours = {}),
+    (f) => (f.runs = []),
+    (f) => (f.run.event = 'workflow_dispatch'),
+    (f) => (f.run.head_repository.full_name = 'someone/web-app'),
+    (f) => (f.readRun = async () => Promise.reject(new Error('incomplete evidence'))),
+  ])
+    assert.equal(await attempt(change), undefined, String(change));
 });

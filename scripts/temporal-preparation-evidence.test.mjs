@@ -37,7 +37,7 @@ with zipfile.ZipFile(b,'w') as z:
  z.writestr('application-summary.json',json.dumps(x['application']))
  z.writestr('temporal-worker-summary.json',json.dumps(x['worker']))
 sys.stdout.buffer.write(b.getvalue())`], { input: JSON.stringify(scenario) });
-  const ci = { head: buildId, sourceTree: tree, mergeTree: tree, mergeRef, parents: [base, buildId], ciRun: 123, artifactId: 456, applicationStages: 19, artifactArchiveDigest: `sha256:${sha(zip)}` };
+  const ci = { head: buildId, sourceTree: tree, mergeTree: tree, mergeRef, parents: [base, buildId], ciRun: 123, artifactId: 456, applicationStages: applicationStages().length, artifactArchiveDigest: `sha256:${sha(zip)}` };
   const run = { id: 123, head_sha: buildId, status: 'completed', conclusion: 'success', path: '.github/workflows/temporal-application-validation.yml', repository: { full_name: 'upperroommedia/web-app' }, run_attempt: 1 };
   const artifact = { id: 456, expired: false, digest: ci.artifactArchiveDigest, workflow_run: { id: 123, head_sha: buildId }, name: 'application-validation-123-1' };
   const source = { bucket: 'urm-app-staging_cloudbuild', object: 'source/example.tgz', generation: '12345' };
