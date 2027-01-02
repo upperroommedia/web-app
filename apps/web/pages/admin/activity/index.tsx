@@ -1,3 +1,4 @@
+import { reloadPage, usePullRefresh } from '../../../components/PullToRefresh';
 import { useState } from 'react';
 import Link from '../../../routing/Link';
 import { isDurableJobTerminal } from '@upperroom/contracts/temporal';
@@ -13,6 +14,7 @@ import { ACTIVITY_PAGE_SIZE, type JobPageCursor } from '../../../utils/jobPaging
 import { recoverPendingDurableRequests } from '../../../utils/durableJobs';
 
 export default function ActivityPage() {
+  usePullRefresh(reloadPage);
   const { user } = useAuth();
   const identity = `${user?.uid ?? ''}:${Boolean(user?.isAdmin())}`;
   const [paginationIdentity, setPaginationIdentity] = useState(identity);
