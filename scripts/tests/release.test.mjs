@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -8,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { cleanCheckout, commandsFor, deploy, deploymentSteps } from '../release-deploy.mjs';
 import { compareFunctions, compareInventories, discoverFunctions, inventory, needsForce } from '../release-functions.mjs';
+import { retryingReads } from '../release-github.mjs';
 import { functionsCommit, google, hostingCommit, readLive, recordedCommit, settleLock, unlock, workersCommit } from '../release-live.mjs';
 import { deploymentOrder, parts, planParts, planRelease, releaseEnvironment, repository } from '../release-parts.mjs';
 import { missingAccess, requirements } from '../release-permissions.mjs';
@@ -1112,4 +1114,45 @@ test('production is reachable only from the release workflow on main, after appr
   for (const file of ['workflows/deploy.yml', 'workflows/deploy-staging.yml', 'workflows/release-production.yml', 'actions/setup-backend-deploy/action.yml'])
     for (const [, action] of readFileSync(join(root, '.github', file), 'utf8').matchAll(/uses: (\S+)/g))
       if (!action.startsWith('./')) assert.match(action, /@[0-9a-f]{40}$/, `${file}: ${action}`);
+});
+
+test('a read survives connections that the server closed while a part was deploying', async (t) => {
+  // Like Google, this server closes an idle connection without announcing when.
+  const server = spawn(process.execPath, ['-e', `
+    const server = require('net').createServer((socket) => {
+      socket.on('error', () => {});
+      socket.on('data', () => {
+        socket.write('HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\n{}');
+        setTimeout(() => socket.resetAndDestroy(), 300);
+      });
+    });
+    server.listen(0, '127.0.0.1', () => console.log(server.address().port));`]);
+  t.after(() => server.kill());
+  const url = `http://127.0.0.1:${String((await once(server.stdout, 'data'))[0]).trim()}/v1/x`;
+  const afterDeploying = async (request) => {
+    await (await request(url)).json();
+    // The connection goes back to the pool.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // The deployment command: nothing else runs in this process until it ends.
+    spawnSync('sleep', ['0.6']);
+    return (await request(url)).status;
+  };
+  await assert.rejects(afterDeploying(fetch), /fetch failed/);
+  assert.equal(await afterDeploying(retryingReads(fetch, { wait: 1 })), 200);
+});
+
+test('only a read without an answer is repeated, and the error names the request', async () => {
+  const counted = (answer) => {
+    const request = async () => (request.calls++, answer());
+    return Object.assign(request, { calls: 0 });
+  };
+  const broken = () => { throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } }); };
+  for (const [options, answer, calls] of [[{}, broken, 4], [{ method: 'PATCH' }, broken, 1], [{ method: 'POST' }, broken, 1]]) {
+    const request = counted(answer);
+    await assert.rejects(retryingReads(request, { wait: 1 })('https://example.com/v1/x?secret=1', options), (error) => error.message === `${options.method ?? 'GET'} /v1/x: fetch failed: ECONNRESET`);
+    assert.equal(request.calls, calls);
+  }
+  const refused = counted(() => ({ status: 503 }));
+  assert.equal((await retryingReads(refused)('https://example.com/')).status, 503);
+  assert.equal(refused.calls, 1);
 });
