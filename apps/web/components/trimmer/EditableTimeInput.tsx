@@ -443,7 +443,7 @@ function EditableTimeInput({ type, label, sx, disabled, onCommitSeek, resetValue
           maxLength: 10, // HH:MM:SS.m
         }}
         sx={{
-          width: '140px',
+          width: { xs: '130px', sm: '140px' },
           '& .MuiInputBase-input': {
             fontVariantNumeric: 'tabular-nums',
             letterSpacing: '0.5px',
@@ -466,7 +466,8 @@ function EditableTimeInput({ type, label, sx, disabled, onCommitSeek, resetValue
           sx={{
             display: 'inline-flex',
             position: 'absolute',
-            right: -28,
+            // Towards the middle, so it cannot make a phone screen scroll sideways.
+            ...(type === 'start' ? { right: -28 } : { left: -28 }),
             top: '50%',
             transform: 'translateY(-50%)',
             opacity: hasChanged ? 1 : 0,

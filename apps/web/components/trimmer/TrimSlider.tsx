@@ -3,7 +3,7 @@ import Box from '@mui/material/Box';
 import { useTrimmerStore, formatTimeWithSubseconds } from '../../context/trimmerStore';
 import { alpha, useTheme } from '@mui/material/styles';
 import { colors } from '../../styles/theme';
-import { useTrimmerDrag } from './useTrimmerDrag';
+import { fingerReach, useTrimmerDrag } from './useTrimmerDrag';
 
 interface TrimSliderProps {
   /** Optional callback when seeking (for syncing with media player) */
@@ -161,6 +161,7 @@ function TrimSlider({ onSeek, onTrimDragEnd, height = 14 }: TrimSliderProps) {
           transform: 'translateX(-100%)',
           bgcolor: handleColor,
           borderRadius: '3px 0 0 3px',
+          ...fingerReach('start'),
           cursor: 'ew-resize',
           display: 'flex',
           alignItems: 'center',
@@ -198,6 +199,7 @@ function TrimSlider({ onSeek, onTrimDragEnd, height = 14 }: TrimSliderProps) {
           width: `${handleWidth}px`,
           bgcolor: handleColor,
           borderRadius: '0 3px 3px 0',
+          ...fingerReach('end'),
           cursor: 'ew-resize',
           display: 'flex',
           alignItems: 'center',
