@@ -3,7 +3,7 @@ import Box from '@mui/material/Box';
 import { useTrimmerStore, formatTimeWithSubseconds } from '../../context/trimmerStore';
 import { alpha, useTheme } from '@mui/material/styles';
 import { colors } from '../../styles/theme';
-import { useTrimmerDrag } from './useTrimmerDrag';
+import { fingerReach, useTrimmerDrag } from './useTrimmerDrag';
 
 interface TrimmerTimelineProps {
   /** Optional callback when seeking (for syncing with media player) */
@@ -124,6 +124,8 @@ function TrimmerTimeline({ onSeek, height = 80, showTimeMarkers = true, backgrou
         width: '100%',
         userSelect: 'none',
         touchAction: 'none',
+        // Keep the handles away from the edge of a phone, where a swipe goes back a page.
+        px: { xs: 3, sm: 0 },
         pt: 4, // Space for playhead tooltip
         pb: 1,
       }}
@@ -222,6 +224,7 @@ function TrimmerTimeline({ onSeek, height = 80, showTimeMarkers = true, backgrou
             transform: 'translateX(-100%)',
             bgcolor: handleColor,
             borderRadius: '4px 0 0 4px',
+            ...fingerReach('start'),
             cursor: 'ew-resize',
             display: 'flex',
             alignItems: 'center',
@@ -258,6 +261,7 @@ function TrimmerTimeline({ onSeek, height = 80, showTimeMarkers = true, backgrou
             width: `${handleWidth}px`,
             bgcolor: handleColor,
             borderRadius: '0 4px 4px 0',
+            ...fingerReach('end'),
             cursor: 'ew-resize',
             display: 'flex',
             alignItems: 'center',
