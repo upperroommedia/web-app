@@ -72,6 +72,7 @@ function AppLink({ sermon, link, lists }: { sermon: Sermon; link: SermonLink; li
     >
       <Button
         component="a"
+        data-track="view_in_app"
         href={loading ? undefined : address}
         // An app link in a new tab would leave an empty tab behind.
         target={address === link.href ? '_blank' : undefined}

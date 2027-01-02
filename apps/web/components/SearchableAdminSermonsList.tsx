@@ -25,7 +25,12 @@ import { useAlgoliaSearch } from '../context/search/AlgoliaSearchContext';
 
 function FilterButton({ onToggle }: { onToggle: () => void }) {
   return (
-    <IconButton onClick={onToggle} sx={{ display: { xs: 'block', lg: 'none' } }} aria-label="Toggle filters">
+    <IconButton
+      data-track="sermon_filters"
+      onClick={onToggle}
+      sx={{ display: { xs: 'block', lg: 'none' } }}
+      aria-label="Toggle filters"
+    >
       <FilterIcon />
     </IconButton>
   );

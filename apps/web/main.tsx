@@ -9,6 +9,7 @@ import AppLoading from './components/AppLoading';
 import auth from './firebase/auth';
 import { initialLogin } from './routing/initialRoute';
 import { routes } from './routing/routes';
+import { trackPage } from './utils/usage';
 
 function RouteError() {
   const error = useRouteError();
@@ -62,7 +63,15 @@ async function start() {
   ]);
 
   let key = router.state.location.key;
+  let shown: string | undefined;
+  const showPage = ({ initialized, navigation, location, matches }: typeof router.state) => {
+    if (!initialized || navigation.state !== 'idle' || location.pathname === shown) return;
+    shown = location.pathname;
+    trackPage(matches.at(-1)?.route.path ?? '*');
+  };
+  showPage(router.state);
   router.subscribe((state) => {
+    showPage(state);
     const target = state.navigation.location ?? state.location;
     if (target.key !== key) {
       key = target.key;
