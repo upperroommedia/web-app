@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { searchDeploymentBlocker } from './temporal-staging-search-env.mjs';
 import { inventory } from './release-functions.mjs';
+import { retryingReads } from './release-github.mjs';
 import { COMMIT, parts } from './release-parts.mjs';
 
 export const RECORDS = '_control/deployedParts';
@@ -31,10 +32,10 @@ export function decode(value) {
 const decodeFields = (fields = {}) => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, decode(v)]));
 
 export function google({ project, token = accessToken(), request = fetch }) {
+  const send = retryingReads(request);
   async function call(url, { method = 'GET', body, missing = false } = {}) {
-    const response = await request(url, {
+    const response = await send(url, {
       method,
-      signal: AbortSignal.timeout(60_000),
       headers: { Authorization: 'Bearer ' + token(), 'x-goog-user-project': project, 'Content-Type': 'application/json' },
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
