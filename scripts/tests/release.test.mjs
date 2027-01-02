@@ -196,6 +196,7 @@ test('each path reaches exactly the parts that use it', (t) => {
     ['function-kits/firestore-algolia-search/config-users-index/.env.urm-app', []],
     ['functions/src/test/a.test.ts', []],
     ['apps/temporal-worker/src/a.test.ts', []],
+    ['apps/temporal-worker/src/integration/jest.config.cjs', []],
     ['function-kits/firestore-algolia-search/README.md', []],
     ['.github/workflows/deploy.yml', []],
   ];

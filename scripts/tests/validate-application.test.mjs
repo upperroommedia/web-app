@@ -4,7 +4,7 @@ import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
-import { applicationStages, runStages } from '../validate-application.mjs';
+import { applicationStages, runStages, functionsPart } from '../validate-application.mjs';
 
 async function temporary(run) {
   const root = await mkdtemp(join(tmpdir(), 'urm-validation-'));
@@ -157,7 +157,10 @@ test('shared complete stage contract preserves mandatory suites, one build, dist
   assert(stages.findIndex((s) => s.id === 'media-browser') < stages.findIndex((s) => s.id === 'functions'));
   assert.deepEqual(
     ['functions', 'functions-rest'].map((id) => stages.find((s) => s.id === id).commands),
-    [[['pnpm', '--dir', 'functions', 'test:part-1']], [['pnpm', '--dir', 'functions', 'test:part-2']]]
+    [
+      [['pnpm', '--dir', 'functions', 'run', 'typecheck:tests'], functionsPart(1)],
+      [functionsPart(2, ' && node ../scripts/tests/temporal-legacy-upload-drain.firestore.test.mjs')],
+    ]
   );
   const sdk = stages.find((s) => s.id === 'recovery-sdk');
   assert.deepEqual(
