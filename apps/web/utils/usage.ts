@@ -5,6 +5,74 @@ import type { Analytics } from 'firebase/analytics';
 type Client = { analytics: Analytics; sdk: typeof import('firebase/analytics') };
 let client: Promise<Client | undefined> | undefined;
 let page = '/';
+let role = 'none';
+
+const CHOICE = 'urm:usage-choice:v1';
+type Choice = 'yes' | 'no' | undefined;
+let choice: Choice;
+let choiceRead = false;
+const listeners = new Set<() => void>();
+
+/** Staging, tests and local work are not real use. */
+export const usageMeasured = () =>
+  typeof window !== 'undefined' && process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID === 'urm-app';
+
+/** What this person chose on this device, if anything. */
+export function usageChoice(): Choice {
+  if (!choiceRead) {
+    choiceRead = true;
+    try {
+      const saved = window.localStorage.getItem(CHOICE);
+      if (saved === 'yes' || saved === 'no') choice = saved;
+    } catch {
+      /* Without storage, the choice lasts until the page closes. */
+    }
+  }
+  return choice;
+}
+
+/** In and around Europe, including the UK, people are asked before anything is measured. */
+export function asksFirst(zone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
+  return (
+    !zone ||
+    !zone.includes('/') ||
+    /^(Europe|Arctic|Etc)\/|^Atlantic\/(Azores|Canary|Faroe|Faeroe|Madeira|Reykjavik|Jan_Mayen)$|^Asia\/(Nicosia|Famagusta)$|^Africa\/Ceuta$|^America\/(Cayenne|Guadeloupe|Martinique|Marigot)$|^Indian\/(Mayotte|Reunion)$/.test(
+      zone
+    )
+  );
+}
+
+/** The notice appears after sign-in, so the login page is not measured before a choice. */
+export const usageAllowed = () => usageChoice() === 'yes' || (!usageChoice() && page !== '/login' && !asksFirst());
+
+export function subscribeToUsageChoice(listener: () => void) {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+}
+
+export function chooseUsage(next: 'yes' | 'no') {
+  const before = usageAllowed();
+  choice = next;
+  choiceRead = true;
+  try {
+    window.localStorage.setItem(CHOICE, next);
+  } catch {
+    /* See usageChoice. */
+  }
+  listeners.forEach((listener) => listener());
+  if (next === 'yes' && !before) {
+    client?.then((ready) => ready?.sdk.setAnalyticsCollectionEnabled(ready.analytics, true)).catch(() => undefined);
+    trackRole(role);
+    trackPage(page);
+  }
+  if (next === 'no') {
+    client?.then((ready) => ready?.sdk.setAnalyticsCollectionEnabled(ready.analytics, false)).catch(() => undefined);
+    const parent = window.location.hostname.split('.').slice(-2).join('.');
+    for (const name of document.cookie.split('; ').map((cookie) => cookie.split('=')[0]))
+      if (/^_ga(_|$)/.test(name))
+        for (const domain of ['', `; Domain=${parent}`]) document.cookie = `${name}=; Max-Age=0; Path=/${domain}`;
+  }
+}
 
 const place = () => ({ page_location: window.location.origin + page, page_title: page, page_referrer: '' });
 
@@ -26,12 +94,11 @@ async function load(): Promise<Client | undefined> {
 }
 
 function send(work: (client: Client, at: ReturnType<typeof place>) => void) {
-  // Staging and tests are not real use.
-  if (typeof window === 'undefined' || process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID !== 'urm-app') return;
+  if (!usageMeasured() || !usageAllowed()) return;
   client ??= load();
   const at = place();
   // Blocked or offline measurement must never affect the app.
-  client.then((ready) => ready && work(ready, at)).catch(() => undefined);
+  client.then((ready) => ready && usageAllowed() && work(ready, at)).catch(() => undefined);
 }
 
 /** GA4 names: letters, digits and underscores, at most 40 characters. */
@@ -56,10 +123,12 @@ export function trackPage(pattern: string) {
   });
 }
 
-export function trackRole(role: string | undefined) {
+export function trackRole(current: string | undefined) {
+  role = current ?? 'none';
+  const reported = role;
   send(({ sdk, analytics }) => {
     const installed = window.matchMedia('(display-mode: standalone)').matches ? 'yes' : 'no';
-    sdk.setUserProperties(analytics, { role: role ?? 'none', installed });
+    sdk.setUserProperties(analytics, { role: reported, installed });
   });
 }
 

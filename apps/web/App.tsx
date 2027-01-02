@@ -8,6 +8,7 @@ import Box from '@mui/material/Box';
 import React, { lazy, Suspense, useEffect, useMemo } from 'react';
 import { ThemeProvider as NextThemesProvider, useTheme } from 'next-themes';
 import { darkTheme, lightTheme } from './styles/theme';
+import { UsageNotice } from './components/UsageNotice';
 import { trackPresses } from './utils/usage';
 import { scheduleReplay } from './instrumentation-client';
 import { installConsoleErrorCapture } from './utils/reportHandledError';
@@ -53,6 +54,7 @@ function AppContent() {
   return (
     <MuiThemeProvider theme={muiTheme}>
       <CssBaseline />
+      {!login && <UsageNotice />}
       {login ? (
         page
       ) : (
