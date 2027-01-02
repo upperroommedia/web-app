@@ -393,12 +393,10 @@ Operational observability defaults:
 
 ## Deploying Cloud Run process-audio
 
-Cloud Run still exists and is still deployed for the non-YouTube path.
+Cloud Run still exists. A merge does not deploy it. [Deploying to Google Cloud Run](../../apps/process-audio/README.md#deploying-to-google-cloud-run) has the command.
 
-Primary workflow/scripts:
+Scripts:
 
-- [staging-process-audio-deploy.yml](/Users/yasaad/Projects/upper-room-media/web-app/.github/workflows/staging-process-audio-deploy.yml)
-- [main-process-audio-deploy.yml](/Users/yasaad/Projects/upper-room-media/web-app/.github/workflows/main-process-audio-deploy.yml)
 - [scripts/deploy-process-audio.sh](/Users/yasaad/Projects/upper-room-media/web-app/scripts/deploy-process-audio.sh)
 - [apps/process-audio/cloudbuild.yaml](/Users/yasaad/Projects/upper-room-media/web-app/apps/process-audio/cloudbuild.yaml)
 

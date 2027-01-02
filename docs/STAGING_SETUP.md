@@ -1,6 +1,6 @@
 # Staging Infrastructure Setup
 
-This repository is now configured for staging-first promotions and selective Firebase backend deploys. The staging domain uses classic Firebase Hosting. See [Web builds and Hosting](WEB_HOSTING.md). Complete these one-time external setup steps before the first staging deployment.
+Every push to `main` deploys what changed to staging. See [Releases](RELEASES.md). The staging domain uses classic Firebase Hosting. See [Web builds and Hosting](WEB_HOSTING.md). Complete these one-time external setup steps before the first staging deployment.
 
 ## Publishing simulation
 
@@ -148,47 +148,27 @@ readiness and admission opening; pausing remains available if the role is missin
 Allow IAM changes to propagate, then verify a real authenticated source upload.
 Keep job ownership, reservation size and immutable-source rules enforced.
 
-## 5. Configure GitHub OIDC for staging deploy workflow
+## 5. Configure GitHub OIDC for staging deployments
 
-Create a Workload Identity Provider and service account with Firebase deploy permissions, then add these repository secrets:
-
-- `GCP_WORKLOAD_IDENTITY_PROVIDER`
-- `GCP_SERVICE_ACCOUNT_EMAIL`
+`deploy.yml` names the workload identity provider and the service account directly. Google should accept them only from `deploy-staging.yml` on `main`, in the `staging` environment.
 
 ## 6. Validate the pipeline
 
-1. Open a PR from any feature branch into `staging` and confirm `staging-selective-deploy` passes.
-2. Merge into `staging` and confirm selective deploy executes.
-3. For web changes, confirm `staging-classic-hosting` deploys only the staging Hosting site.
-4. Verify the public custom domain serves the same Vite shell as `urm-app-staging.web.app` and that the admin status API rejects anonymous calls.
-5. Open PR `staging -> main` and confirm `main-from-staging` passes.
-6. Open PR `feature -> main` and confirm `main-from-staging` fails.
+1. Merge a pull request into `main` and confirm that `deploy-staging` deploys only the parts it changed.
+2. Verify the public custom domain serves the same Vite shell as `urm-app-staging.web.app` and that the admin status API rejects anonymous calls.
+3. Start **Release to production**, read the plan and reject it.
 
 ## 7. Vercel parity
 
 In the Upper Room Media team account, update the Vercel project root directory for this project to `apps/web` so Vercel and App Hosting build the same deploy unit.
 
-## 8. Function kits and temporary search exception
+## 8. Function kits and search
 
-See the [production migration procedure](PRODUCTION_SETUP.md#8-extension-to-function-kit-migration) and [Firebase's migration guide](https://firebase.google.com/docs/extensions/users/migrate). The replacement email and image kits have been deployed to staging. The email native trigger and completed-record probes were verified (HTTP 204), and the original email extension is retired. The staging image extension remains available for its existing hosted routing. The existing staging Algolia application no longer resolves in DNS, and the user chose to skip staging search while completing production migration. Its disappearance from the Algolia account has not been established from DNS failure alone.
+See the [production migration procedure](PRODUCTION_SETUP.md#8-extension-to-function-kit-migration) and [Firebase's migration guide](https://firebase.google.com/docs/extensions/users/migrate). The replacement email and image kits have been deployed to staging. The email native trigger and completed-record probes were verified (HTTP 204), and the original email extension is retired. The staging image extension remains available for its existing hosted routing.
 
-Staging CI therefore generates its kit deployment configuration with search excluded:
+Staging search uses its own Algolia application, indexes and keys. Do not reuse production indexes or production write-key bindings for staging. The [release pipeline](RELEASES.md#search) deploys the search kit with the other parts, unless a controlled release is in progress, admission is paused or it needs newer workers. The [onboarding guide](temporal/STAGING_SEARCH_ONBOARDING.md) describes how staging search was first set up.
 
-```bash
-node scripts/create-kit-deploy-config.mjs --install --without-search
-pnpm exec firebase deploy --project urm-app-staging --config firebase.kits.json --only functions
-```
-
-Staging's original Algolia extensions remain installed. The attempted replacement `images-index` instance was removed and its backfill queue paused. Search is unavailable until an Algolia application and project-specific search/write credentials are restored. Do not reuse production indexes or production write-key bindings for staging.
-
-The staging web configuration also sets `NEXT_PUBLIC_ALGOLIA_SEARCH_ENABLED=false` at build time. All browser search clients, secured-key initialization and Algolia preconnects honor this setting, so inherited credentials cannot send requests to the missing application. Speaker, list and image selection retain bounded Firestore browsing with pagination and retry controls; full-text search displays an unavailable message. Browsing never substitutes an unbounded collection scan.
-
-When staging search is restored:
-
-1. Create or recover a staging Algolia application and separate indexes.
-2. Update all five staging instance configurations and their Secret Manager write-key bindings, plus App Hosting/Functions `ALGOLIA_SEARCH_API_KEY` and the staging web application ID.
-3. Remove `--without-search` from the staging workflow after configuration is ready, set `NEXT_PUBLIC_ALGOLIA_SEARCH_ENABLED=true` in `apps/web/apphosting.staging.yaml`, and build a new App Hosting rollout. A runtime-only change cannot update an already compiled browser bundle.
-4. Deploy the replacements, resume/recreate the managed backfill queues as needed, and verify indexing and real web search before retiring the original extensions.
+`NEXT_PUBLIC_ALGOLIA_SEARCH_ENABLED` in `apps/web/apphosting.staging.yaml` is read when the web app is built, so changing it needs a new web deployment. When it is `false`, the browser sends no search requests, and speaker, list and image selection fall back to bounded Firestore browsing.
 
 Email authentication was verified in both projects without sending real messages. Continue to use local/mocked delivery for package tests and avoid creating email queue messages merely to smoke-test deployment. Preserve the delivery lease and configured Firestore TTL.
 

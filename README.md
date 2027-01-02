@@ -154,35 +154,14 @@ pnpm --dir functions exec firebase emulators:exec \
 
 Kit unit tests run independently with `npm test` from each kit source directory (`source/` for the image kit). The email tests mock outbound delivery; image tests use local HTTP inputs and real Sharp processing.
 
-## Release Branch Contract
+## Releases
 
-- Feature work merges into `staging`.
-- Production promotion must happen via PR from `staging` into `main`.
-- PRs into `main` from any non-`staging` branch are blocked by CI (`main-from-staging`).
+Every pull request targets `main` and is squash-merged. A push to `main` deploys what changed to staging. Production is released by hand from a commit that staging already runs, after an approval. See [Releases](docs/RELEASES.md).
 
 ### Automated pull requests
 
-GitHub opens [Dependabot security updates](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference#target-branch) against the default branch. The npm configuration groups security fixes and keeps routine version updates off. The API-only `route-dependabot` workflow moves verified same-repository npm updates to `staging`. It never checks out code or approves or merges PRs.
+Dependabot opens grouped npm security updates against `main`. Routine version updates are off. The nightly media updater keeps one rolling pull request and closes it once `main` has the current pins. Neither approves or merges anything.
 
-The read-only `main-from-staging` workflow verifies the new target and tests the exact update merged locally with staging. This also covers base edits that generate no follow-up Actions event. If routing fails, check the router run and retarget the verified update to staging. Resolve genuine lockfile conflicts there, then use the normal release process. Security alerts can stay open until the fix reaches `main`.
-
-The nightly media updater refreshes its single rolling PR when its input files change on staging. It skips unchanged revisions and closes its own PR once staging has all the current pins.
-
-Run `python3 scripts/test-automation-policy.py` with PyYAML and jq to exercise the routing rules offline.
-
-## Staging Deployment Pipeline
-
-- Pushes to `staging` run `.github/workflows/staging-selective-deploy.yml`.
-- Deploys are path-filtered and target Firebase project `urm-app-staging`.
-- Firebase App Hosting is configured to build from `apps/web`.
-- Vercel should use `apps/web` as the project root in the Upper Room Media team account.
-- App Hosting automatic rollouts remain enabled for `web-staging` on the `staging` branch. Backend selective-deploy workflows do not trigger App Hosting rollouts.
-- Function-kit changes deploy in a separate job after the original function codebases; staging currently excludes Algolia kits.
-- Use `workflow_dispatch` with `force_full_redeploy=true` for a full staging redeploy.
-
-## Required GitHub Secrets For Staging Deploys
-
-- `GCP_WORKLOAD_IDENTITY_PROVIDER` (Workload Identity Provider resource name)
-- `GCP_SERVICE_ACCOUNT_EMAIL` (service account used by GitHub OIDC auth)
+Run `python3 scripts/test-automation-policy.py` with PyYAML and jq to check the workflow rules offline.
 
 See [docs/STAGING_SETUP.md](docs/STAGING_SETUP.md) and [docs/STAGING_DEPLOY_ROLLBACK.md](docs/STAGING_DEPLOY_ROLLBACK.md) for setup and rollback procedures.

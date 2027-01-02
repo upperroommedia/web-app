@@ -15,10 +15,6 @@ inputs:
     description: Whether to run workspace lifecycle scripts during dependency installation
     required: false
     default: 'true'
-  materialize_catalog:
-    description: Whether to materialize catalog dependencies for Firebase function deploys
-    required: false
-    default: 'false'
 
 runs:
   using: composite
@@ -40,24 +36,24 @@ runs:
         fi
 
     - name: Authenticate to Google Cloud (OIDC)
-      uses: google-github-actions/auth@v3.0.0
+      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
       with:
         workload_identity_provider: ${{ inputs.workload_identity_provider }}
         service_account: ${{ inputs.service_account }}
 
     - name: Set up gcloud
-      uses: google-github-actions/setup-gcloud@v3.0.1
+      uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
       with:
         project_id: ${{ inputs.gcp_project }}
 
     - name: Set up Node.js
-      uses: actions/setup-node@v7.1.0
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version-file: package.json
         package-manager-cache: false
 
     - name: Set up pnpm
-      uses: pnpm/action-setup@v6.1.0
+      uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
 
     - name: Install dependencies
       shell: bash
@@ -69,8 +65,3 @@ runs:
         else
           pnpm install --frozen-lockfile --ignore-scripts
         fi
-
-    - name: Materialize catalog dependencies for Firebase deploy
-      if: ${{ inputs.materialize_catalog == 'true' }}
-      shell: bash
-      run: node scripts/materialize-catalog-for-firebase.mjs

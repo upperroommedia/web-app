@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assertStagingSearchEnvironmentRelease } from './temporal-staging-search-env.mjs';
+import { assertStagingSearchEnvironmentRelease, searchDeploymentBlocker } from './temporal-staging-search-env.mjs';
 import { firebaseEnvironmentSources } from './temporal-release-lib.mjs';
 import { selectKitDeployConfig } from './create-kit-deploy-config.mjs';
 const input = {
@@ -59,4 +59,26 @@ test('a later durable upgrade may include already-Temporal search without reopen
       control: { ...input.control, domains: { search: { owner: 'temporal' }, images: { owner: 'temporal' } } },
     })
   );
+});
+
+test('an ordinary deployment may include staging search only while nothing is paused and Temporal owns it', () => {
+  const control = { releaseId: 'release', admission: 'open', domains: { search: { owner: 'temporal', admission: 'open' } } };
+  const ordinary = { project: 'urm-app-staging', commit: 'a'.repeat(40), control };
+  assert.equal(searchDeploymentBlocker(control), undefined);
+  assert.doesNotThrow(() => assertStagingSearchEnvironmentRelease(ordinary));
+  for (const [changed, reason] of [
+    [undefined, /no release/],
+    [{ ...control, releaseId: undefined }, /no release/],
+    [{ ...control, admission: 'paused' }, /paused/],
+    [{ ...control, admission: undefined }, /paused/],
+    [{ ...control, domains: {} }, /own search/],
+    [{ ...control, domains: { search: { owner: 'legacy', admission: 'open' } } }, /own search/],
+    [{ ...control, domains: { search: { owner: 'temporal', admission: 'paused' } } }, /paused/],
+  ]) {
+    assert.match(searchDeploymentBlocker(changed), reason);
+    assert.throws(() => assertStagingSearchEnvironmentRelease({ ...ordinary, control: changed }), /reviewed/);
+  }
+  // Naming a release always means its exact checks. The other project has its own path.
+  assert.throws(() => assertStagingSearchEnvironmentRelease({ ...ordinary, release: { ...input.release, releaseId: 'other' } }));
+  assert.throws(() => assertStagingSearchEnvironmentRelease({ ...ordinary, project: 'urm-app' }));
 });

@@ -385,6 +385,23 @@ test('staging search env generation needs an explicit matching reviewed release 
         () => assertCheckoutSource(root, commit, { ...options, release: { ...release, releaseId: 'other' } }),
         /exact active reviewed/
       );
+      // An ordinary deployment, once nothing is paused.
+      const open = {
+        ...control,
+        admission: 'open',
+        domains: Object.fromEntries(RELEASE_DOMAINS.map((d) => [d, { owner: 'temporal', admission: 'open' }])),
+      };
+      await writeFile(
+        join(root, file),
+        upsertFunctionFlags('# Provider settings\n', {
+          ...flagsForControl(open),
+          ...providerRuntimeEnvironment('urm-app-staging'),
+          TEMPORAL_RELEASE_COMMIT: commit,
+        })
+      );
+      const ordinary = { project: 'urm-app-staging', control: open, includeStagingSearch: true };
+      assert.equal(assertCheckoutSource(root, commit, ordinary), commit);
+      assert.throws(() => assertCheckoutSource(root, commit, { ...ordinary, includeStagingSearch: false }), /source differs/);
     },
     { firebase, sourceFiles: { [file]: '# Provider settings\n' } }
   );

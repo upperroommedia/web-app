@@ -11,6 +11,10 @@ Only if you run `pnpm build` and then want to continue in dev mode for explorati
 
 This ensures the auth login user exists for local testing.
 
+## Releases
+
+Pull requests target `main`; there is no staging branch. A push to `main` deploys to staging. Production is released by hand after an approval. See [docs/RELEASES.md](docs/RELEASES.md).
+
 ## Firebase Test Harness
 
 When running emulator-backed functions tests, do not point Jest directly at the already-running dev emulators.
@@ -64,7 +68,7 @@ When working on `apps/web`:
 - keep App Hosting secrets and Cloud Functions secrets separate; `apphosting.yaml` secrets do not flow into Cloud Functions
 - keep [apps/web/apphosting.yaml](/Users/yasaad/Projects/upper-room-media/web-app/apps/web/apphosting.yaml) aligned with the current Sentry secret names
 - keep `WEB_APP_SENTRY_AUTH_TOKEN` available to App Hosting builds so Vite can upload source maps during the build
-- remember local `firebase.json` points App Hosting deploys at backend `web-staging`; production App Hosting should roll from the `main` branch/backend wiring documented in setup docs rather than a naive `firebase deploy --project urm-app --only apphosting`
+- do not deploy App Hosting: automatic rollouts are off for both backends and the web app is released to classic Hosting
 - if source maps are required, provide `SENTRY_AUTH_TOKEN` at build time; event capture does not depend on it
 
 When working on Firebase Cloud Functions:

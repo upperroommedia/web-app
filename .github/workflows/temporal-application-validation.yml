@@ -1,37 +1,92 @@
 name: Temporal application validation
 
+# Every pull request runs all of this once, whatever it changes. "durable-application" is the
+# required check. It always reports, so no path filter can leave a pull request waiting.
 on:
   pull_request:
   push:
-    branches: [staging, main]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: temporal-validation-${{ github.ref }}
+  # A new push replaces the run of a pull request. On main each commit keeps its own run,
+  # because a production release needs the result for its exact commit.
+  group: temporal-validation-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
   impact:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       groups: ${{ steps.plan.outputs.groups }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          # Only non-release PRs can qualify for the prose exception.
-          fetch-depth: ${{ github.event_name == 'pull_request' && github.base_ref != 'staging' && github.base_ref != 'main' && '0' || '1' }}
+          # Only PRs into other branches can qualify for the prose exception.
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.base_ref != 'main' && '0' || '1' }}
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22.23.3'
       - name: Check validation bootstrap and retry planning
         run: node --test scripts/tests/ci-bootstrap.test.mjs
       - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: node scripts/application-validation-impact.mjs
+
+  platform:
+    name: Platform contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '22.23.3'
+      - name: Install QA validators
+        run: |
+          python3 -m venv /tmp/temporal-validator
+          /tmp/temporal-validator/bin/pip install pyyaml==6.0.3 jsonschema==4.25.1
+          curl -fsSL https://get.helm.sh/helm-v4.3.0-linux-amd64.tar.gz -o /tmp/helm-v4.3.0-linux-amd64.tar.gz
+          curl -fsSL https://get.helm.sh/helm-v4.3.0-linux-amd64.tar.gz.sha256sum -o /tmp/helm.sha256
+          cd /tmp
+          sha256sum -c helm.sha256
+          tar -xzf helm-v4.3.0-linux-amd64.tar.gz
+      - name: Validate fail-closed platform contracts
+        run: node --test scripts/temporal-production-preflight.test.mjs scripts/temporal-release-request-services.test.mjs ops/temporal/request-workers/*.test.* ops/temporal/key-renewal/*.test.* scripts/temporal-platform.test.mjs scripts/temporal-release.test.mjs scripts/temporal-backup.test.mjs scripts/temporal-apphosting-rollout.test.mjs scripts/temporal-restore-witness.test.mjs scripts/temporal-backfill-provider-usage.test.mjs scripts/temporal-search-lifecycle-retirement.test.mjs scripts/temporal-retire-search-lifecycle.test.mjs
+      - name: Validate the key refresh of the YouTube computer
+        run: python3 ops/temporal/request-workers/newest_key_test.py
+      - name: Validate pinned chart render and database CRDs
+        env:
+          HELM_BIN: /tmp/linux-amd64/helm
+          PYTHON_BIN: /tmp/temporal-validator/bin/python
+        run: node scripts/validate-temporal-manifests.mjs
+      - name: Validate update automation
+        run: /tmp/temporal-validator/bin/python scripts/test-automation-policy.py
+
+  # The kits are deployed from their own npm lockfiles, which the workspace install does not use.
+  kits:
+    name: Independent npm kits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '22.23.3'
+      - run: |
+          for kit in function-kits/{firestore-algolia-search,firestore-send-email,image-processing-api/source}; do
+            (cd "$kit" && npm ci --no-audit --no-fund && npm test)
+          done
 
   application-group:
     name: Application group (${{ matrix.group }})
@@ -55,6 +110,7 @@ jobs:
           jdk_archive="$RUNNER_TEMP/temurin-21.0.12.1.tar.gz"
           jdk_home="$RUNNER_TEMP/temurin-21.0.12.1"
           curl --fail --location --silent --show-error \
+            --connect-timeout 10 --retry 5 --retry-all-errors --retry-max-time 180 \
             'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.12.1%2B1/OpenJDK21U-jdk_x64_linux_hotspot_21.0.12.1_1.tar.gz' \
             --output "$jdk_archive"
           echo "ce79869e1307ed8ee1e2baa86a412b1eb5b75d10a01006d788a6f968bcfaee94  $jdk_archive" | sha256sum --check
@@ -108,7 +164,7 @@ jobs:
 
   # Separate machines, not workers: the demo emulators and preview origin use fixed ports.
   list-continuity:
-    name: List continuity (${{ matrix.shard }} of 2)
+    name: List continuity (${{ matrix.part }})
     needs: impact
     if: ${{ needs.impact.outputs.mode == 'full' }}
     runs-on: ubuntu-24.04
@@ -116,7 +172,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        # The parts are defined in apps/web/playwright.continuity.config.ts.
+        part: [cards, recovery, phone-lists, desktop-lists, rest]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.1.0
@@ -130,13 +187,13 @@ jobs:
         run: pnpm --dir apps/web exec playwright install --with-deps chromium webkit
       - name: Check loaded lists frame by frame
         env:
-          CONTINUITY_ARGS: --shard=${{ matrix.shard }}/2
+          CONTINUITY_PART: ${{ matrix.part }}
         run: pnpm --dir apps/web run test:continuity
       - name: Preserve continuity failure screenshots
         if: ${{ failure() }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: list-continuity-failure-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          name: list-continuity-failure-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
           path: apps/web/.tmp/continuity/results/
           include-hidden-files: true
           if-no-files-found: ignore
@@ -179,7 +236,7 @@ jobs:
     steps: *validation-steps
 
   durable-application:
-    needs: [impact, application-group, list-continuity, retry-plan, complete-attempt]
+    needs: [impact, platform, kits, application-group, list-continuity, retry-plan, complete-attempt]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 8
@@ -187,6 +244,8 @@ jobs:
       - name: Require the planned jobs to complete
         env:
           PLAN_RESULT: ${{ needs.impact.result }}
+          PLATFORM_RESULT: ${{ needs.platform.result }}
+          KITS_RESULT: ${{ needs.kits.result }}
           MODE: ${{ needs.impact.outputs.mode }}
           RETRY_PLAN: ${{ needs.retry-plan.result }}
           MISSING: ${{ needs.retry-plan.outputs.missing }}
@@ -195,6 +254,8 @@ jobs:
           CONTINUITY_RESULT: ${{ needs.list-continuity.result }}
         run: |
           test "$PLAN_RESULT" = success
+          test "$PLATFORM_RESULT" = success
+          test "$KITS_RESULT" = success
           case "$MODE/$GROUP_RESULT/$CONTINUITY_RESULT" in
             full/success/success)
               if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
@@ -206,6 +267,7 @@ jobs:
                 fi
               fi
               ;;
+            reused/skipped/skipped) echo 'The merged pull request already passed every check on exactly these files.' ;;
             prose/skipped/skipped) echo 'Independent prose changes only. No application release evidence was produced.' ;;
             *) exit 1 ;;
           esac

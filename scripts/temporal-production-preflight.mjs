@@ -11,29 +11,6 @@ const hosting =
 const cloud = 'https://run.googleapis.com/v2/';
 const tasks = 'https://cloudtasks.googleapis.com/v2/' + area + '/queues/';
 
-export function verifyMerge({ pr, event, head, base, parents, tree, sourceTree, actor }) {
-  assert.match(head, /^[0-9a-f]{40}$/);
-  assert.match(base, /^[0-9a-f]{40}$/);
-  assert.equal(event.repository.id, 457572675);
-  assert.equal(event.ref, 'refs/heads/main');
-  assert.equal(event.forced, false);
-  assert.equal(event.before, base);
-  assert.equal(event.after, head);
-  assert.match(pr.head.sha, /^[0-9a-f]{40}$/);
-  assert.deepEqual(parents, [base, pr.head.sha]);
-  assert.equal(pr.merged, true);
-  assert.equal(pr.merge_commit_sha, head);
-  assert.equal(pr.base.repo.id, 457572675);
-  assert.equal(pr.head.repo.id, 457572675);
-  assert.equal(pr.base.ref, 'main');
-  assert.equal(pr.head.ref, 'staging');
-  assert.equal(pr.merged_by.type, 'User');
-  assert.equal(pr.merged_by.id, actor);
-  assert.equal(event.sender.id, actor);
-  assert.match(tree, /^[0-9a-f]{40}$/);
-  assert.equal(tree, sourceTree);
-}
-
 export async function checkProductionSnapshot(input, api, expectedSource) {
   if (expectedSource !== undefined) {
     assert.match(expectedSource, /^[0-9a-f]{40}$/);

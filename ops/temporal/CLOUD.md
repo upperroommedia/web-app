@@ -209,7 +209,7 @@ A worker-only upgrade on the single server may require stopping the previous idl
 
 ### Staging search candidate
 
-The search-only initial-cutover runs only after the existing six-domain release is complete. It uses the existing global pause and measured grace checkpoints. Search remains excluded from automatic/force-full staging kit deploys. A manual `staging_search_release` input selects only the search kit through the normal deployment guard at `ownership-changed`; environment materialization requires the matching active immutable search-only descriptor. Do not start lifecycle indexing to bootstrap while admission is paused.
+The search-only initial-cutover runs only after the existing six-domain release is complete. It uses the existing global pause and measured grace checkpoints. During it, automatic deployments are refused. The operator deploys only the search kit through the deployment guard at `ownership-changed`, with `--include-staging-search` and the matching active immutable search-only descriptor. Once the release is complete and Temporal owns search, the [release pipeline](../../docs/RELEASES.md) deploys the kit. Do not start lifecycle indexing to bootstrap while admission is paused.
 
 The staging examples include the sixth role with its own `temporal-search@urm-app-staging.iam.gserviceaccount.com` GKE identity or the reviewed attached identity on the simple VM. The search deployment has one replica requesting 100m CPU/256MiB and capped at 1 CPU/512MiB. Validate actual retained-version node headroom before scheduling; these resource bounds are not a cloud cost or capacity receipt. Search does not require a new node or paid provider plan by default.
 

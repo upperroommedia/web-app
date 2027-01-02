@@ -221,6 +221,18 @@ Keep at least one live smoke test in staging, but use the deterministic local lo
 
 ## Deploying to Google Cloud Run
 
+An operator deploys this service from a clean checkout of the commit on `main`, signed in to `gcloud` with application default credentials. The guard takes the same lock as the release pipeline. `gcloud run services describe` shows the two values that the service uses now.
+
+```bash
+pnpm install --frozen-lockfile --filter functions --prod --ignore-scripts
+export PROCESS_AUDIO_ALLOWED_CALLER_EMAILS='["<caller>@<project>.iam.gserviceaccount.com"]'
+export PROCESS_AUDIO_OIDC_AUDIENCES='["https://<service address>"]'
+node scripts/temporal-deploy-guard.mjs --project urm-app-staging -- \
+  bash scripts/deploy-process-audio.sh staging "$(git rev-parse HEAD)"
+```
+
+For production, use `--project urm-app` and `production`. If it fails, the lock stays: follow [DEPLOY_GUARD.md](../../ops/temporal/DEPLOY_GUARD.md#reconcile-a-retained-failed-operation).
+
 Runtime failure alert recipients are injected from the Secret Manager secret `RUNTIME_ALERT_RECIPIENTS` during Cloud Run deploys. The app also supports `PROCESS_AUDIO_ALERT_RECIPIENTS`, `RUNTIME_ALERT_RECIPIENTS`, or `RUNTIME_ALERT_EMAILS`, but deploy should bind `RUNTIME_ALERT_RECIPIENTS`.
 
 The current production split is:

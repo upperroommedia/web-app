@@ -6,8 +6,8 @@ The public shell contains no user data. Firebase rules and backend handlers enfo
 
 ## Staging delivery
 
-The staging site is `urm-app-staging`. Its GitHub workflow builds from a clean
-staging commit and runs the Hosting emulator before taking the existing
+The staging site is `urm-app-staging`. The [release pipeline](RELEASES.md) builds from a clean
+commit on `main` and runs the Hosting emulator before taking the existing
 deployment lock. Production stays on its own App Hosting backend. Keep
 automatic staging App Hosting builds disabled once DNS points to classic
 Hosting. Verify the same shell and compressed hashed scripts on both the
@@ -81,10 +81,10 @@ The test build uses a synthetic project and rejects live origins. Never deploy i
 
 ## Release sequence
 
-1. Check the active Temporal release before changing either backend. Leave automatic rollouts paused while the controller owns the release. Do not promote unfinished staging changes to main.
+1. Check the active Temporal release before changing either backend. Leave automatic rollouts paused while the controller owns the release. Keep unfinished work behind a flag.
 2. Deploy the compatible core functions through the existing release process. Confirm that unauthenticated access to `youtubeauthstatus` returns 401. Keep minimum instances at zero.
 3. Verify the destination site, connected domains, Firebase Auth authorized domains and OAuth callbacks. Record the current Hosting version for rollback. The production default site already has a legacy release. Publishing to that site replaces its current content.
-4. Use a clean checkout of the reviewed branch tip, Firebase CLI credentials, Application Default Credentials for the deployment guard and Secret Manager access. Run `bash scripts/deploy-static-web.sh staging` for staging. After the production promotion and site cutover are approved, run `bash scripts/deploy-static-web.sh prod` from main. Each command builds a fresh artifact, verifies static routes and runs the deployment through the existing release guard.
+4. The release pipeline runs `scripts/deploy-static-web.sh` for both environments. To run it by hand, use a clean checkout of a commit on `main`, Firebase CLI credentials, Application Default Credentials for the deployment guard and Secret Manager access. Run `bash scripts/deploy-static-web.sh staging` for staging. For an approved production release, run `bash scripts/deploy-static-web.sh prod`. Each command builds a fresh artifact, verifies static routes and runs the deployment through the existing release guard.
 5. Check login, a direct sermon URL, uploader navigation, playback and the admin status page on the target site before moving custom domains. Verify Sentry source maps and CDN headers. Use the Firebase Hosting release history to roll back the site if required.
 
 The existing App Hosting domains can serve the same static artifact using `apps/web/serve.mjs` while domains move. This compatibility server has zero minimum instances. Classic Hosting serves static files directly and requires no web process. Only the authenticated status endpoint is rewritten to a function. Keep both web hosting configurations separate from backend and rules deployments.

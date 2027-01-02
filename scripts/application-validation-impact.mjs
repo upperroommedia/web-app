@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { appendFile, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { readFullApplicationRun } from './application-evidence.mjs';
 import { groupNames } from './validate-application-parallel.mjs';
 
 // Historical reports and architecture records have no build/test consumers.
@@ -19,7 +20,7 @@ export function proseOnlyDiff(raw) {
 }
 
 export function validationMode(eventName, pr, commit, cwd) {
-  if (eventName !== 'pull_request' || !pr?.base?.ref || ['staging', 'main'].includes(pr.base.ref)) return 'full';
+  if (eventName !== 'pull_request' || !pr?.base?.ref || pr.base.ref === 'main') return 'full';
   const base = pr.base.sha,
     head = pr.head?.sha;
   if (![base, head, commit].every((id) => /^[a-f0-9]{40}$/.test(id ?? ''))) return 'full';
@@ -61,9 +62,62 @@ export function validationMode(eventName, pr, commit, cwd) {
   return 'full';
 }
 
+const REPOSITORY = 'upperroommedia/web-app';
+const readGithub = (path) =>
+  JSON.parse(
+    execFileSync('gh', ['api', `repos/${REPOSITORY}${path}`], {
+      encoding: 'utf8',
+      timeout: 60000,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  );
+
+/**
+ * The pull request run that already checked exactly the files of a merged commit, if there is one.
+ * Anything missing, different or unreadable means that the commit gets the full validation.
+ */
+export async function validatedPullRequestRun(event, commit, read = readGithub, readRun = readFullApplicationRun) {
+  try {
+    if (event?.repository?.full_name !== REPOSITORY || event.deleted || event.after !== commit) return undefined;
+    const merged = (await read(`/commits/${commit}/pulls`)).filter(
+      (pr) =>
+        pr.merged_at &&
+        pr.merge_commit_sha === commit &&
+        `refs/heads/${pr.base?.ref}` === event.ref &&
+        // A fork's branch can hold a workflow that this repository never reviewed.
+        pr.head?.repo?.full_name === REPOSITORY
+    );
+    if (merged.length !== 1) return undefined;
+    const head = merged[0].head.sha;
+    const [ours, theirs] = [await read(`/git/commits/${commit}`), await read(`/git/commits/${head}`)];
+    if (ours.sha !== commit || !/^[a-f0-9]{40}$/.test(ours.tree?.sha ?? '') || theirs.tree?.sha !== ours.tree.sha)
+      return undefined;
+    const { workflow_runs: runs } = await read(
+      `/actions/workflows/temporal-application-validation.yml/runs?event=pull_request&status=success&head_sha=${head}&per_page=5`
+    );
+    for (const { id } of runs) {
+      // Also proves that it was a full run, and that the files it checked are the files of its head.
+      const run = await readRun(id, head).catch(() => undefined);
+      if (run?.event === 'pull_request' && run.head_repository?.full_name === REPOSITORY) return id;
+    }
+  } catch {
+    // An unreadable answer cannot suppress validation.
+  }
+  return undefined;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const event = JSON.parse(await readFile(process.env.GITHUB_EVENT_PATH, 'utf8'));
-  const mode = validationMode(process.env.GITHUB_EVENT_NAME, event.pull_request, process.env.GITHUB_SHA);
+  const { GITHUB_EVENT_NAME: name, GITHUB_SHA: commit } = process.env;
+  const reused = name === 'push' ? await validatedPullRequestRun(event, commit) : undefined;
+  const mode = reused ? 'reused' : validationMode(name, event.pull_request, commit);
   await appendFile(process.env.GITHUB_OUTPUT, 'mode=' + mode + '\ngroups=' + JSON.stringify(groupNames) + '\n');
-  console.log(mode === 'full' ? 'Running complete application validation.' : 'Only independent prose changed.');
+  console.log(
+    {
+      full: 'Running complete application validation.',
+      prose: 'Only independent prose changed.',
+      reused: `Run ${reused} already validated exactly these files.`,
+    }[mode]
+  );
 }

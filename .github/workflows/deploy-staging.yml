@@ -1,0 +1,59 @@
+name: Deploy to staging
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Redeploy every part, changed or not
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+# One deployment runs and one waits. A newer push replaces the waiting run, which GitHub then
+# shows as cancelled. Nothing is lost: every run deploys the newest commit of main.
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  target:
+    name: Find the newest commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.newest.outputs.commit }}
+    steps:
+      - id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo '::error::Staging deploys main only'; exit 1; }
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            echo "::notice title=Superseded::${GITHUB_SHA:0:8} is no longer the newest commit. This run deploys ${commit:0:8}, which contains it."
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  staging:
+    name: Staging
+    needs: target
+    permissions:
+      actions: read
+      contents: read
+      deployments: write
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      commit: ${{ needs.target.outputs.commit }}
+      force: ${{ inputs.force || false }}
+    secrets:
+      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}

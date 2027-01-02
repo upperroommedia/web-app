@@ -1,0 +1,148 @@
+# The one deployment path. deploy-staging.yml and release-production.yml call it with an
+# exact environment and commit. It has no trigger of its own and no default environment.
+name: Deploy one commit
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: staging or production
+        required: true
+        type: string
+      commit:
+        description: Full commit to deploy
+        required: true
+        type: string
+      expected:
+        description: Production state that the approved plan was based on
+        required: false
+        default: ''
+        type: string
+      force:
+        description: Redeploy unchanged parts too (staging only)
+        required: false
+        default: false
+        type: boolean
+      allow_rollback:
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      SENTRY_AUTH_TOKEN:
+        required: false
+
+permissions: {}
+
+jobs:
+  # One job, because the deployment lock allows one change at a time and because GitHub
+  # asks for approval again for every job that starts later.
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    environment: ${{ inputs.environment == 'production' && 'temporal-production' || inputs.environment == 'staging' && 'staging' || '' }}
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    outputs:
+      live: ${{ steps.deploy.outputs.live }}
+      state: ${{ steps.deploy.outputs.state }}
+    steps:
+      - name: Check the request
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$ENVIRONMENT" == staging || "$ENVIRONMENT" == production ]]
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Before anything from this commit runs. Full ref names, because a tag can be named main.
+      - name: Check that the commit is on main
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$COMMIT" ]]
+          git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main || { echo '::error::This commit is not on main'; exit 1; }
+      # Named here rather than in secrets, so nothing can fall back to the other environment.
+      # Google accepts the production pair only from release-production.yml on main, after approval.
+      - uses: ./.github/actions/setup-backend-deploy
+        with:
+          gcp_project: ${{ inputs.environment == 'production' && 'urm-app' || inputs.environment == 'staging' && 'urm-app-staging' || '' }}
+          workload_identity_provider: ${{ inputs.environment == 'production' && 'projects/747878690617/locations/global/workloadIdentityPools/urm-production-release/providers/github' || inputs.environment == 'staging' && 'projects/251680231116/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider' || '' }}
+          service_account: ${{ inputs.environment == 'production' && 'urm-release-deployer@urm-app.iam.gserviceaccount.com' || inputs.environment == 'staging' && 'github-staging-deployer@urm-app-staging.iam.gserviceaccount.com' || '' }}
+      - name: Deploy the parts that are not live yet
+        id: deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          COMMIT: ${{ inputs.commit }}
+          EXPECTED: ${{ inputs.expected }}
+          FORCE: ${{ inputs.force }}
+          ALLOW_ROLLBACK: ${{ inputs.allow_rollback }}
+        run: |
+          options=()
+          [[ -z "$EXPECTED" ]] || options+=(--expected "$EXPECTED")
+          [[ "$FORCE" != true ]] || options+=(--force)
+          [[ "$ALLOW_ROLLBACK" != true ]] || options+=(--allow-rollback)
+          node scripts/release-deploy.mjs deploy --environment "$ENVIRONMENT" --commit "$COMMIT" "${options[@]}"
+      - name: Record the Functions release in Sentry
+        if: ${{ !cancelled() && steps.deploy.outputs.functions == 'true' }}
+        continue-on-error: true
+        uses: getsentry/action-release@6fb9aeade7061441cf3864e34fbe11a1457ad7dc # v3.7.1
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: upper-room-media
+        with:
+          projects: firebase-functions
+          environment: ${{ inputs.environment }}
+          release: firebase-functions@${{ inputs.environment }}-${{ inputs.commit }}
+          set_commits: auto
+          ignore_missing: true
+          ignore_empty: true
+      - name: Record the web release in Sentry
+        if: ${{ !cancelled() && steps.deploy.outputs.web == 'true' }}
+        continue-on-error: true
+        uses: getsentry/action-release@6fb9aeade7061441cf3864e34fbe11a1457ad7dc # v3.7.1
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: upper-room-media
+        with:
+          projects: web-app
+          environment: ${{ inputs.environment }}
+          release: web-app@${{ inputs.environment }}-${{ inputs.commit }}
+          set_commits: auto
+          ignore_missing: true
+          ignore_empty: true
+
+  # The job name carries the commit and a digest of the recorded state. The production gate
+  # checks both, because anyone who can push could create a look-alike deployment record.
+  record:
+    name: Record ${{ inputs.environment }} at ${{ inputs.commit }} (${{ needs.deploy.outputs.state }})
+    needs: deploy
+    # A staging record means the whole deployment finished. Production records a partial one too.
+    if: ${{ !cancelled() && needs.deploy.outputs.live != '' && (needs.deploy.result == 'success' || inputs.environment == 'production') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Record what is live
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          COMMIT: ${{ inputs.commit }}
+          LIVE: ${{ needs.deploy.outputs.live }}
+          RESULT: ${{ needs.deploy.result }}
+        run: node scripts/release-promote.mjs record
