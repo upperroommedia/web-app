@@ -168,6 +168,7 @@ export function startTour(
     do {
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       if (stopped) return;
+      if (!step.target) break;
       el = targetFor(step.target);
       if (el && (!step.menu || el.getBoundingClientRect().left >= 0)) break;
       if (step.target === 'publish' && targetFor('destinations')) break;

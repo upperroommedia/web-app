@@ -1,7 +1,6 @@
-import { type RefObject, useEffect, useRef, useState } from 'react';
+import { type ReactNode, type RefObject, useEffect, useRef, useState } from 'react';
 import Box from '@mui/material/Box';
 import CircularProgress from '@mui/material/CircularProgress';
-import RefreshIcon from '@mui/icons-material/Refresh';
 
 type Refresh = () => unknown;
 // The page that is open offers its refresh here. Pages with unsaved work do not.
@@ -27,14 +26,23 @@ export const reloadPage = () =>
     window.location.reload();
   });
 
+// Far enough to refresh on release. The page rests here, below the spinner, until it is done.
 const READY = 64;
-const FURTHEST = 96;
-/** The page follows more slowly the further it is pulled. */
-export const pulled = (distance: number) => FURTHEST * (1 - Math.exp(-Math.max(0, distance) / (FURTHEST * 1.6)));
+/** The page follows the finger more slowly the further it is pulled, like a native list. */
+export const pulled = (distance: number, height: number) =>
+  height * (1 - 1 / ((Math.max(0, distance) * 0.55) / height + 1));
 
 /** An installed app has no reload button, and browsers only offer this gesture for a page that
- * scrolls as a whole. This one scrolls inside `scroller`. */
-export default function PullToRefresh({ scroller }: { scroller: RefObject<HTMLElement | null> }) {
+ * scrolls as a whole. This one scrolls inside `scroller`. The page itself moves down and uncovers
+ * the spinner behind it. */
+export default function PullToRefresh({
+  scroller,
+  children,
+}: {
+  scroller: RefObject<HTMLElement | null>;
+  children: ReactNode;
+}) {
+  const page = useRef<HTMLDivElement>(null);
   const indicator = useRef<HTMLDivElement>(null);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -47,11 +55,16 @@ export default function PullToRefresh({ scroller }: { scroller: RefObject<HTMLEl
     let busy = false;
     let closed = false;
     const show = (offset: number, moving: boolean) => {
-      const style = indicator.current?.style;
-      if (!style) return;
-      style.transition = moving ? 'none' : 'transform 200ms, opacity 200ms';
-      style.transform = `translateY(${offset}px) rotate(${offset * 3}deg)`;
-      style.opacity = String(Math.min(1, offset / READY));
+      if (!page.current || !indicator.current) return;
+      const ease = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
+      page.current.style.transition = moving ? 'none' : `transform 350ms ${ease}`;
+      // No transform at rest: it would change how fixed and sticky parts of the page are placed.
+      page.current.style.transform = offset ? `translateY(${offset}px)` : '';
+      const style = indicator.current.style;
+      style.transition = moving ? 'none' : `transform 350ms ${ease}, opacity 200ms`;
+      // In the middle of the gap, turning with the pull. It appears once there is room for it.
+      style.transform = `translateY(${offset / 2 - 14}px) rotate(${offset * 3}deg)`;
+      style.opacity = String(Math.min(1, Math.max(0, (offset - 24) / (READY - 24))));
     };
     const settle = () => {
       start = undefined;
@@ -79,7 +92,7 @@ export default function PullToRefresh({ scroller }: { scroller: RefObject<HTMLEl
         pulling = true;
       }
       if (event.cancelable) event.preventDefault();
-      distance = pulled(down);
+      distance = pulled(down, area.clientHeight);
       show(distance, true);
     };
     const onEnd = async () => {
@@ -110,28 +123,28 @@ export default function PullToRefresh({ scroller }: { scroller: RefObject<HTMLEl
   }, [scroller]);
 
   return (
-    <Box sx={{ position: 'sticky', top: 0, height: 0, zIndex: 'appBar', pointerEvents: 'none' }}>
-      <Box
-        ref={indicator}
-        data-testid="pull-indicator"
-        role="status"
-        aria-label={refreshing ? 'Refreshing' : undefined}
-        sx={{
-          position: 'absolute',
-          top: -44,
-          left: 'calc(50% - 20px)',
-          width: 40,
-          height: 40,
-          display: 'grid',
-          placeItems: 'center',
-          borderRadius: '50%',
-          bgcolor: 'background.paper',
-          boxShadow: 3,
-          opacity: 0,
-        }}
-      >
-        {refreshing ? <CircularProgress size={22} aria-hidden /> : <RefreshIcon color="primary" aria-hidden />}
+    <>
+      <Box sx={{ position: 'sticky', top: 0, height: 0, pointerEvents: 'none' }}>
+        <Box
+          ref={indicator}
+          data-testid="pull-indicator"
+          role="status"
+          aria-label={refreshing ? 'Refreshing' : undefined}
+          sx={{ position: 'absolute', top: 0, left: 'calc(50% - 14px)', width: 28, height: 28, opacity: 0 }}
+        >
+          <CircularProgress
+            size={28}
+            color="inherit"
+            variant={refreshing ? 'indeterminate' : 'determinate'}
+            value={80}
+            aria-hidden
+            sx={{ color: 'text.secondary' }}
+          />
+        </Box>
       </Box>
-    </Box>
+      <div ref={page} data-testid="pull-page">
+        {children}
+      </div>
+    </>
   );
 }

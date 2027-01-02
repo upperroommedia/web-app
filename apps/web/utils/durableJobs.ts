@@ -9,6 +9,7 @@ import type {
 import firebase, { isDevelopment } from '../firebase/firebase';
 import auth, { onAuthStateChanged } from '../firebase/auth';
 import { createFunctionV2, isRetryableCallableTransportError } from './createFunction';
+import { track } from './usage';
 import { jobRegistry } from '../context/jobs/jobRegistry';
 
 const PREFIX = 'urm:durable:v1:';
@@ -194,10 +195,12 @@ export async function submitDurableIntent(
   try {
     const receipt = await submit({ ...input, requestId: pending.requestId });
     forget(pending.key);
+    track(input.kind);
     return receipt;
   } catch (error) {
     if (!isRetryableCallableTransportError(error)) {
       forget(pending.key);
+      track('failed.' + input.kind);
       throw error;
     }
     try {
@@ -207,6 +210,7 @@ export async function submitDurableIntent(
       const receipt = await getReceipt({ requestId: pending.requestId });
       if (receipt) {
         forget(pending.key);
+        track(input.kind);
         return receipt;
       }
     } catch {
