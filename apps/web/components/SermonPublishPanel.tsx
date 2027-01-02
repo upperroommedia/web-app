@@ -584,6 +584,7 @@ function SermonPublishPanel({
             />
           }
           aria-expanded={advancedOpen}
+          data-track="publish_options"
           data-guide="destinations"
           aria-controls={advancedConfigId}
           onClick={() => setAdvancedOpen((previous) => !previous)}

@@ -1,4 +1,5 @@
 import { phase, milestone, catalogSource } from '../../utils/pageTiming';
+import { track } from '../../utils/usage';
 import { useProviderEnvironment } from '../../context/provider/ProviderEnvironmentContext';
 import { useAdminDebug } from '../../context/user/AdminDebugContext';
 /**
@@ -633,6 +634,8 @@ const Uploader = (props: UploaderProps) => {
       }
     }
 
+    if (!props.existingSermon)
+      for (const [field, { error }] of Object.entries(nextFormErrors)) if (error) track('upload_missing_' + field);
     setFormErrors(nextFormErrors);
     return Object.values(nextFormErrors).every((uploaderFieldError) => !uploaderFieldError.error);
   }, [
@@ -664,6 +667,11 @@ const Uploader = (props: UploaderProps) => {
     },
     [setSermon]
   );
+
+  const startedWith = props.existingSermon ? undefined : audioSource?.type;
+  useEffect(() => {
+    if (startedWith) track(startedWith === 'File' ? 'upload_chose_file' : 'upload_chose_youtube');
+  }, [startedWith]);
 
   // Convert selected topic lists to sermon.topics string array
   useEffect(() => {
@@ -1322,6 +1330,7 @@ const Uploader = (props: UploaderProps) => {
               size="small"
               variant="text"
               sx={{ minWidth: 'auto', px: 0.5, textTransform: 'none' }}
+              data-track="upload_list_options"
               data-guide={props.existingSermon ? undefined : 'lists'}
               onClick={() => setShowAdvancedListConfig((prev) => !prev)}
             >
@@ -1520,6 +1529,7 @@ const Uploader = (props: UploaderProps) => {
                         inputProps={{ 'aria-label': 'Upload from Youtube Url toggle' }}
                       />
                     }
+                    data-track="upload_youtube_switch"
                     data-guide="audio"
                     label="Upload from Youtube Url"
                   />
@@ -1555,6 +1565,7 @@ const Uploader = (props: UploaderProps) => {
                   <Box sx={{ textAlign: 'center', mb: 1 }}>
                     <FormControlLabel
                       sx={{ mr: 0 }}
+                      data-track="upload_publish_automatically"
                       data-guide="automatic"
                       label="Publish automatically"
                       control={
@@ -1618,7 +1629,12 @@ const Uploader = (props: UploaderProps) => {
                       onUploadSuccess={handleUploadSuccess}
                     />
                   </Box>
-                  <Button variant="outlined" color="secondary" onClick={() => clearForm()}>
+                  <Button
+                    data-track="upload_clear_form"
+                    variant="outlined"
+                    color="secondary"
+                    onClick={() => clearForm()}
+                  >
                     Clear Form
                   </Button>
                 </Box>

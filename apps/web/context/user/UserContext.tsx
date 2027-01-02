@@ -16,6 +16,7 @@ import {
 } from 'firebase/auth';
 import auth from '../../firebase/auth';
 import { SignupForm, userCredentials } from '../types';
+import { trackRole } from '../../utils/usage';
 import { canUserRolePublish, canUserRoleUpload, isUserRoleAdmin, User, UserRoleType } from '../../types/User';
 import { stagingPasswordResetMessage } from '../../utils/providerSimulation';
 import { getFirebaseAuthDomain, getFirebaseProjectId } from '../../shared/firebaseProjectConfig';
@@ -72,6 +73,7 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
             role,
           });
           Sentry.setTag('role', role);
+          trackRole(role);
           Sentry.setContext('auth', {
             uid: user.uid,
             role,

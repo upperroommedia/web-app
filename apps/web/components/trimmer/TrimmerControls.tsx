@@ -76,6 +76,7 @@ function TrimmerControls({
       <IconButton
         onClick={handlePlayPause}
         disabled={disabled}
+        data-track="trim_play"
         aria-label={isPlaying ? 'Pause' : 'Play'}
         size={iconSize}
         color="primary"

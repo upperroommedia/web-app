@@ -17,7 +17,8 @@ export type Picture =
   | 'received'
   | 'sermons'
   | 'publish'
-  | 'people';
+  | 'people'
+  | 'phone';
 export interface Step {
   title: string;
   text: string;
@@ -96,6 +97,16 @@ const people: Step = {
   text: 'Open Users to review role requests and manage access. Give uploaders permission to prepare sermons and publishers permission to send them to listeners.',
   picture: 'people',
   target: 'people',
+};
+const homeScreen: Step = {
+  title: 'Add the uploader to your Home Screen',
+  text: 'On iPhone, open this site in Safari, tap Share and choose Add to Home Screen. On Android, open the Chrome menu and choose Install app or Add to Home screen.',
+  picture: 'phone',
+};
+const viewInApp: Step = {
+  title: 'See a sermon in the app',
+  text: 'Open a published sermon and tap View in app. On your phone, it opens that sermon in the Upper Room Media app so you can see what listeners see.',
+  picture: 'sermons',
 };
 const access: Guide = {
   id: 'start',
@@ -182,7 +193,22 @@ export function releasesFor(role: Role): Release[] {
   const summary = publishing
     ? 'Choose automatic publishing and learn when it’s safe to leave the page.'
     : 'Learn when it’s safe to leave and how to find your sermon again.';
+  const phoneTitle = 'Use the uploader like an app';
   return [
+    {
+      version: 2,
+      title: phoneTitle,
+      notes: [
+        'Save the uploader to your Home Screen to open it full screen, like any other app. On iPhone, open this site in Safari, tap Share and choose Add to Home Screen. On Android, open the Chrome menu and choose Install app or Add to Home screen.',
+        'Published sermons now have a View in app button. On your phone, it opens that sermon in the Upper Room Media app.',
+      ],
+      tour: {
+        id: 'changes',
+        title: phoneTitle,
+        summary: 'Save it to your Home Screen and open published sermons in the app.',
+        steps: [homeScreen, viewInApp],
+      },
+    },
     {
       version: 1,
       title,

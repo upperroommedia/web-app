@@ -165,21 +165,22 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
             scrollPaddingBottom: MAIN_SCROLL_BOTTOM_INSET,
           }}
         >
-          <PullToRefresh scroller={scroller} />
-          <Box
-            sx={{
-              px: { xs: 2, sm: 3, md: 4 },
-              pt: { xs: 2, sm: 3, md: 4 },
-              pb: { xs: 2, sm: 3, md: 4 },
-              maxWidth: '100%',
-            }}
-          >
-            <ProviderSimulationBanner />
-            <GuideStage>
-              {(router.pathname === '/' || router.pathname === '/admin/sermons') && <GuideInvitation />}
-              {children}
-            </GuideStage>
-          </Box>
+          <PullToRefresh scroller={scroller}>
+            <Box
+              sx={{
+                px: { xs: 2, sm: 3, md: 4 },
+                pt: { xs: 2, sm: 3, md: 4 },
+                pb: { xs: 2, sm: 3, md: 4 },
+                maxWidth: '100%',
+              }}
+            >
+              <ProviderSimulationBanner />
+              <GuideStage>
+                {(router.pathname === '/' || router.pathname === '/admin/sermons') && <GuideInvitation />}
+                {children}
+              </GuideStage>
+            </Box>
+          </PullToRefresh>
         </Box>
       </SidebarLayout>
     </>

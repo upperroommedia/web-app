@@ -6,6 +6,7 @@ import type { Sermon } from '../types/SermonTypes';
 import type { List } from '../types/List';
 import type { UploadProgress } from '../context/types';
 import { submitDurableIntent, submitDurableCommand } from './durableJobs';
+import { track } from './usage';
 import { retryStorageUpload } from './retryStorageUpload';
 import {
   buildStableUploadPayload,
@@ -233,6 +234,7 @@ const uploadFile = async (props: UploadFileProps): Promise<AudioAdmissionReceipt
       else if (['failed', 'cancelled', 'superseded'].includes(job.state))
         throw new Error('An administrator must review this upload before another file can be sent.');
     }
+    track('upload_received');
     props.setUploadProgress({
       error: false,
       phase: 'admitted',
@@ -241,6 +243,7 @@ const uploadFile = async (props: UploadFileProps): Promise<AudioAdmissionReceipt
     });
     return receipt;
   } catch (error) {
+    track('upload_failed');
     props.setUploadProgress({
       error: true,
       percent: 0,
