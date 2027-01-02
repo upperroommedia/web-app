@@ -16,9 +16,9 @@ import {
 } from './validate-application.mjs';
 
 const groups = {
-  integration: ['integration'],
+  integration: ['functions-startup', 'kits-native', 'integration'],
   'integration-timer': ['integration-timer'],
-  functions: ['functions-startup', 'kits-native', 'functions'],
+  functions: ['functions'],
   'functions-rest': ['functions-rest', 'email-capture'],
   browser: ['media-contracts', 'build-web', 'media-browser', 'cold-navigation'],
   worker: ['worker'],
