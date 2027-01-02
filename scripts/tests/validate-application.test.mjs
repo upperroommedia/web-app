@@ -147,15 +147,18 @@ test('cancellation settles a real owned child and cannot report a successful ful
 test('shared complete stage contract preserves mandatory suites, one build, distinct cold navigation and dedicated serial emulators', () => {
   const root = '/actual checkout with spaces',
     stages = applicationStages(root);
-  assert.equal(stages.length, 19);
-  assert.equal(new Set(stages.map((s) => s.id)).size, 19);
+  assert.equal(stages.length, 21);
+  assert.equal(new Set(stages.map((s) => s.id)).size, 21);
   const commands = stages.flatMap((s) => s.commands);
   assert.deepEqual(commands[0], ['pnpm', 'install', '--frozen-lockfile']);
   assert.equal(commands.filter((a) => a.includes('--build-production')).length, 1);
   assert.equal(commands.filter((a) => a.includes('--cold-navigation')).length, 1);
   assert(stages.findIndex((s) => s.id === 'build-web') < stages.findIndex((s) => s.id === 'media-browser'));
   assert(stages.findIndex((s) => s.id === 'media-browser') < stages.findIndex((s) => s.id === 'functions'));
-  assert.deepEqual(stages.find((s) => s.id === 'functions').commands, [['pnpm', '--dir', 'functions', 'test']]);
+  assert.deepEqual(
+    ['functions', 'functions-rest'].map((id) => stages.find((s) => s.id === id).commands),
+    [[['pnpm', '--dir', 'functions', 'test:part-1']], [['pnpm', '--dir', 'functions', 'test:part-2']]]
+  );
   const sdk = stages.find((s) => s.id === 'recovery-sdk');
   assert.deepEqual(
     sdk.commands.find((args) => args.includes('scripts/integration/temporal-orchestration-handoff.native.mjs')),
@@ -194,7 +197,7 @@ test('invalid invocation replaces a stale pass before any tool or validation com
     const summary = JSON.parse(await readFile(summaryPath, 'utf8'));
     assert.equal(summary.passed, false);
     assert.equal(summary.phase, 'preflight');
-    assert.equal(summary.stages.length, 19);
+    assert.equal(summary.stages.length, 21);
     assert(summary.stages.every((s) => s.status === 'not-run'));
   }));
 

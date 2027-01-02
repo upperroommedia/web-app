@@ -6,10 +6,23 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
-import { constants } from 'node:os';
+import { availableParallelism, constants } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const WORKER_ROOT = fileURLToPath(new URL('../apps/temporal-worker/', import.meta.url));
+// Most of the time goes to waiting on real timers, so suites share a machine well.
+// One processor stays free for the Temporal servers that the suites start.
+const CONCURRENCY = Math.min(3, Math.max(1, availableParallelism() - 1));
+// Started first, so that no long suite is left to run alone at the end.
+const LONGEST = [
+  'publishing/replay-older-histories.test.ts',
+  'search/rebuild.test.ts',
+  'publishing/publishing.test.ts',
+];
+const longestFirst = (path) => {
+  const index = LONGEST.findIndex((name) => path.endsWith('/' + name));
+  return index < 0 ? LONGEST.length : index;
+};
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 export function filterArguments(args) {
   const discovery = [],
@@ -105,6 +118,7 @@ export async function runWorkerTests({
   suiteStdio = 'inherit',
   cleanupGraceMs = 10000,
   forcedGraceMs = 2000,
+  concurrency = CONCURRENCY,
   summaryPath = workerSummaryPath(workerRoot, env),
 } = {}) {
   assert(process.platform !== 'win32', 'Worker process isolation requires POSIX process groups');
@@ -124,41 +138,55 @@ export async function runWorkerTests({
     filters: args,
     suites: [],
   };
-  const save = async () => {
-    if (!summaryPath) return;
-    await mkdir(dirname(resolve(summaryPath)), { recursive: true });
-    await writeFile(summaryPath, JSON.stringify(summary, null, 2) + '\n');
+  let saving = Promise.resolve();
+  // Suites finish at any moment; their reports are written one after another.
+  const save = () =>
+    (saving = saving.then(async () => {
+      if (!summaryPath) return;
+      await mkdir(dirname(resolve(summaryPath)), { recursive: true });
+      await writeFile(summaryPath, JSON.stringify(summary, null, 2) + '\n');
+    }));
+  const running = new Map();
+  const settle = (child) => {
+    if (!running.has(child)) running.set(child, settleGroup(child.pid, cleanupGraceMs, forcedGraceMs));
+    const cleanup = running.get(child);
+    // The awaited child records this rejection; do not leave an unhandled promise.
+    cleanup.catch(() => {});
+    return cleanup;
   };
-  let active, cancelled, cleanup, failure;
+  const active = new Set();
+  let cancelled, failure;
   const cancel = (signal) => {
     cancelled ??= signal;
-    if (active?.pid) cleanup ??= settleGroup(active.pid, cleanupGraceMs, forcedGraceMs);
-    // The awaited child records this rejection; do not leave an unhandled promise.
-    cleanup?.catch(() => {});
+    for (const child of active) if (child.pid) settle(child);
   };
   const onTerm = () => cancel('SIGTERM'),
     onInt = () => cancel('SIGINT');
   process.on('SIGTERM', onTerm);
   process.on('SIGINT', onInt);
+  // Output that suites would otherwise mix on the same terminal is kept until each has finished.
+  const together = concurrency > 1 && suiteStdio === 'inherit';
   const command = async (commandArgs, collect = false, row) => {
     assert(!cancelled, `Worker tests interrupted by ${cancelled}`);
     const chunks = [];
     let outputBytes = 0,
       overflow = false;
-    active = spawn(process.execPath, [jestPath, ...commandArgs], {
+    const child = spawn(process.execPath, [jestPath, ...commandArgs], {
       cwd: workerRoot,
       env,
       detached: true,
-      stdio: collect ? ['ignore', 'pipe', 'inherit'] : suiteStdio,
+      stdio: collect ? ['ignore', 'pipe', 'inherit'] : together ? ['ignore', 'pipe', 'pipe'] : suiteStdio,
     });
-    const child = active;
+    active.add(child);
+    const output = [];
+    if (together && !collect)
+      for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => output.push(chunk));
     if (row) row.pid = child.pid;
     if (collect)
       child.stdout.on('data', (chunk) => {
         if (outputBytes + chunk.length > 4 * 1024 * 1024) {
           overflow = true;
-          cleanup ??= settleGroup(child.pid, cleanupGraceMs, forcedGraceMs);
-          cleanup.catch(() => {});
+          settle(child);
         } else {
           chunks.push(chunk);
           outputBytes += chunk.length;
@@ -169,13 +197,14 @@ export async function runWorkerTests({
       child.once('exit', (code, signal) => done({ code, signal }));
     });
     const leftover = child.pid && groupAlive(child.pid);
-    if (leftover) cleanup ??= settleGroup(child.pid, cleanupGraceMs, forcedGraceMs);
-    await cleanup;
-    cleanup = undefined;
+    if (leftover) settle(child);
+    await running.get(child);
     // Discovery stdout can finish draining after exit; descendants have settled.
-    if (collect && child.stdout && !child.stdout.readableEnded && !child.stdout.destroyed)
-      await new Promise((done) => child.stdout.once('close', done));
-    active = undefined;
+    for (const stream of [child.stdout, child.stderr])
+      if (stream && !stream.readableEnded && !stream.destroyed) await new Promise((done) => stream.once('close', done));
+    active.delete(child);
+    // One suite's output at a time, or it cannot be read.
+    if (output.length) process.stdout.write(Buffer.concat(output));
     assert(!cancelled, `Worker tests interrupted by ${cancelled}`);
     assert(!overflow, 'Jest discovery exceeded its output bound');
     assert(!leftover, 'Jest left an owned descendant running');
@@ -203,12 +232,14 @@ export async function runWorkerTests({
     };
     summary.suites = paths.map((path) => ({ path, status: 'not-run' }));
     await save();
-    for (const [index, row] of summary.suites.entries()) {
+    const waiting = [...summary.suites].sort((a, b) => longestFirst(a.path) - longestFirst(b.path));
+    let started = 0;
+    const runSuite = async (row) => {
       row.status = 'running';
       row.argv = ['--runInBand', '--runTestsByPath', row.path, ...filters.suite];
       row.startedAt = new Date().toISOString();
-      const started = Date.now();
-      console.log(`\nWorker suite ${index + 1}/${paths.length}: ${relative(workerRoot, row.path)}`);
+      const began = Date.now();
+      console.log(`\nWorker suite ${++started}/${paths.length}: ${relative(workerRoot, row.path)}`);
       try {
         const result = await command(row.argv, false, row);
         row.pid = result.pid;
@@ -222,18 +253,31 @@ export async function runWorkerTests({
         if (error.signal) row.signal = error.signal;
         throw error;
       } finally {
-        row.elapsedMs = Date.now() - started;
+        row.elapsedMs = Date.now() - began;
         row.finishedAt = new Date().toISOString();
         await save();
       }
-    }
+    };
+    // After a failure the suites that already run finish, and no other one starts.
+    const lane = async () => {
+      while (waiting.length && !failure && !cancelled) {
+        try {
+          await runSuite(waiting.shift());
+        } catch (error) {
+          failure ??= error;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, lane));
+    if (failure) throw failure;
+    assert(!cancelled, `Worker tests interrupted by ${cancelled}`);
     summary.passed = true;
   } catch (error) {
     failure = error;
     summary.error = error.message;
   } finally {
     try {
-      await (cleanup ?? settleGroup(active?.pid, cleanupGraceMs, forcedGraceMs));
+      await Promise.all([...active].map((child) => child.pid && settle(child)));
     } catch (error) {
       failure ??= error;
       summary.error = error.message;
@@ -254,7 +298,9 @@ export async function runWorkerTests({
     error.summary = summary;
     throw error;
   }
-  console.log(`Worker suites passed: ${summary.suites.length}/${summary.suites.length} (fresh process per suite)`);
+  console.log(
+    `Worker suites passed: ${summary.suites.length}/${summary.suites.length} (fresh process per suite, ${concurrency} at a time)`
+  );
   return summary;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

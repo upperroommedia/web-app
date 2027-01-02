@@ -124,7 +124,7 @@ import json, sys
 s = json.load(open(sys.argv[1]))
 assert s.get('passed') is True, 'Validator summary did not attest full success'
 assert s.get('source', {}).get('commit') == sys.argv[2], 'Validated commit differs from frozen source'
-assert len(s.get('stages', [])) == 19, 'Full validation must account for all 19 stages'
+assert len(s.get('stages', [])) == 21, 'Full validation must account for all 21 stages'
 assert all(stage.get('status') == 'passed' and stage.get('commands') and all(command.get('code') == 0 and not command.get('signal') and not command.get('error') for command in stage['commands']) for stage in s['stages']), 'A stage or command did not pass'
 PY
   docker rm "$name" >/dev/null

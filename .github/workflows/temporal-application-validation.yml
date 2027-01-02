@@ -17,6 +17,10 @@ jobs:
   impact:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       groups: ${{ steps.plan.outputs.groups }}
@@ -31,6 +35,8 @@ jobs:
       - name: Check validation bootstrap and retry planning
         run: node --test scripts/tests/ci-bootstrap.test.mjs
       - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: node scripts/application-validation-impact.mjs
 
   application-group:
@@ -55,6 +61,7 @@ jobs:
           jdk_archive="$RUNNER_TEMP/temurin-21.0.12.1.tar.gz"
           jdk_home="$RUNNER_TEMP/temurin-21.0.12.1"
           curl --fail --location --silent --show-error \
+            --connect-timeout 10 --retry 5 --retry-all-errors --retry-max-time 180 \
             'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.12.1%2B1/OpenJDK21U-jdk_x64_linux_hotspot_21.0.12.1_1.tar.gz' \
             --output "$jdk_archive"
           echo "ce79869e1307ed8ee1e2baa86a412b1eb5b75d10a01006d788a6f968bcfaee94  $jdk_archive" | sha256sum --check
@@ -108,7 +115,7 @@ jobs:
 
   # Separate machines, not workers: the demo emulators and preview origin use fixed ports.
   list-continuity:
-    name: List continuity (${{ matrix.shard }} of 2)
+    name: List continuity (${{ matrix.part }})
     needs: impact
     if: ${{ needs.impact.outputs.mode == 'full' }}
     runs-on: ubuntu-24.04
@@ -116,7 +123,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        # The parts are defined in apps/web/playwright.continuity.config.ts.
+        part: [cards, recovery, phone-lists, desktop-lists, rest]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.1.0
@@ -130,13 +138,13 @@ jobs:
         run: pnpm --dir apps/web exec playwright install --with-deps chromium webkit
       - name: Check loaded lists frame by frame
         env:
-          CONTINUITY_ARGS: --shard=${{ matrix.shard }}/2
+          CONTINUITY_PART: ${{ matrix.part }}
         run: pnpm --dir apps/web run test:continuity
       - name: Preserve continuity failure screenshots
         if: ${{ failure() }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: list-continuity-failure-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          name: list-continuity-failure-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
           path: apps/web/.tmp/continuity/results/
           include-hidden-files: true
           if-no-files-found: ignore
@@ -206,6 +214,7 @@ jobs:
                 fi
               fi
               ;;
+            reused/skipped/skipped) echo 'The merged pull request already passed every check on exactly these files.' ;;
             prose/skipped/skipped) echo 'Independent prose changes only. No application release evidence was produced.' ;;
             *) exit 1 ;;
           esac

@@ -50,7 +50,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   s.head = args.find(a => a.startsWith('URM_EXPECTED_COMMIT=')).split('=')[1]; save(s); console.log('fixture-container'); return;
  }
  case 'start': {
-  const count = mode === 'missing-stage' ? 18 : 19;
+  const count = mode === 'missing-stage' ? 20 : 21;
   const summary = { passed: true, source: { commit: mode === 'wrong-source' ? 'wrong' : s.head }, stages: Array.from({length:count}, (_,i)=>({id:'fixture-'+i,status:'passed',commands:[{code:mode==='failed-command' && i===0 ? 1 : 0}]})) };
   fs.writeFileSync(s.artifacts+'/application-summary.json', JSON.stringify(summary));
   s.started = true; save(s); return;

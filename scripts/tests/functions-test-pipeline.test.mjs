@@ -68,10 +68,26 @@ test('strict compiler rejects a real type error without emitting output', () => 
   );
 });
 
+test('the two parts run every suite once, and share the time', () => {
+  const list = (...args) => {
+    const result = spawnSync(process.execPath, [require.resolve('jest/bin/jest'), '--listTests', '--json', ...args], {
+      cwd: functions,
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const parts = ['test:part-1', 'test:part-2'].map((name) => list(scripts[name].match(/--shard=\d\/\d/)[0]));
+  assert.deepEqual(parts.flat().sort(), list().sort());
+  assert(parts.every((part) => part.length > 60));
+  const slowest = ['listDestinationFinish.firestore.test.ts', 'membershipPublishRace.firestore.test.ts'];
+  assert(parts.every((part) => part.some((path) => slowest.some((name) => path.endsWith('/' + name)))));
+});
+
 test('all test entrypoints stop before starting emulators if typechecking fails', () => {
   assert.equal(scripts['test:ci'], 'pnpm run test');
   assert.match(scripts['typecheck:tests'], /tsc --noEmit --project tsconfig\.test\.json$/);
-  for (const name of ['test', 'test:verbose', 'test:temporal', 'test:series-locking:long']) {
+  for (const name of ['test', 'test:part-1', 'test:verbose', 'test:temporal', 'test:series-locking:long']) {
     assert(scripts[name].startsWith('pnpm run typecheck:tests && '), `Mandatory gate missing: ${name}`);
     assert(scripts[name].includes('--config ../firebase.test.json'), `Dedicated config missing: ${name}`);
     const command = scripts[name]

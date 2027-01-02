@@ -27,6 +27,8 @@ module.exports = {
   // Recycle the single worker between suites instead of retaining every Node22 VM/module context.
   // Full-suite commands must omit --runInBand, which disables worker recycling.
   workerIdleMemoryLimit: '1024MiB',
+  // Shares suites between `--shard` parts by how long they take.
+  testSequencer: '<rootDir>/testSequencer.cjs',
   // Silence console output by default unless VERBOSE is set
   silent: !process.env.VERBOSE,
   verbose: !!process.env.VERBOSE,
