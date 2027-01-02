@@ -1,3 +1,4 @@
+import { acknowledgedProjectionDigest } from './acknowledged-projection-digest';
 import { readDocuments } from './read-documents';
 import { createHash } from 'node:crypto';
 import { FieldValue, type Firestore, type Transaction, type DocumentReference } from 'firebase-admin/firestore';
@@ -387,7 +388,7 @@ export async function prepareReviewedLegacySoundCloudRetentionBinding(
     !intentDoc.exists ||
     intent.projectId !== owner.projectId ||
     intent.jobId !== owner.jobId ||
-    certificate.intentFingerprint !== desiredProviderDeletionIntentFingerprint(intent) ||
+    certificate.intentFingerprint !== acknowledgedProjectionDigest(intent) ||
     certificate.generation !== intent.generation ||
     !jobDoc.exists ||
     job.projectId !== owner.projectId ||
@@ -505,7 +506,7 @@ export async function prepareReviewedLegacySoundCloudRetentionBinding(
     (snapshot.get('state') === 'reserved' &&
       (proof?.jobId !== owner.jobId ||
         proof.resourceType !== 'track' ||
-        proof.intentFingerprint !== certificate.intentFingerprint ||
+        proof.intentFingerprint !== desiredProviderDeletionIntentFingerprint(intent) ||
         proof.generation !== certificate.generation)) ||
     (edge.exists &&
       (edge.get('canonicalPath') !== path ||
