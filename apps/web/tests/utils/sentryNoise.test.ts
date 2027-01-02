@@ -181,4 +181,13 @@ describe('shouldDropClientSentryEvent', () => {
       })
     ).toBe(true);
   });
+
+  it('drops a search that lost its connection only when the page handled it', () => {
+    const event = (surface?: string) => ({
+      exception: { values: [{ type: 'RetryError', value: 'Unreachable hosts - the search service could not be reached.' }] },
+      tags: surface ? { 'error.surface': surface } : {},
+    });
+    expect(shouldDropClientSentryEvent(event('handled-ui'))).toBe(true);
+    expect(shouldDropClientSentryEvent(event())).toBe(false);
+  });
 });

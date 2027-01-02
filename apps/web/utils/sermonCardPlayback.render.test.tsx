@@ -20,6 +20,7 @@ jest.mock('../firebase/firestore', () => ({
   getDoc: jest.fn(),
 }));
 jest.mock('react-firebase-hooks/firestore', () => ({ useDocument: () => [undefined, false, undefined] }));
+jest.mock('../context/audio/audioPlayback', () => ({ usePlaybackActions: () => ({ togglePaused: jest.fn() }) }));
 jest.mock('../utils/createFunction', () => ({ createFunctionV2: jest.fn() }));
 jest.mock('../hooks/useDurableJobs', () => ({ useEntityJobSummary: () => ({ job: undefined, jobs: [], stale: false }) }));
 jest.mock('../components/UserAvatar', () => ({ __esModule: true, default: () => null }));
