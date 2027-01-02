@@ -102,7 +102,11 @@ function record() {
           status: status && getComputedStyle(status).opacity !== '0' ? status.textContent ?? '' : '',
         };
       }),
-      spinner: Boolean(document.querySelector('main .MuiCircularProgress-root')),
+      spinner: [...document.querySelectorAll('main .MuiCircularProgress-root')].some((spinner) => {
+        // The one behind the page is invisible until the page is pulled down.
+        const pull = spinner.closest('[data-testid="pull-indicator"]');
+        return !pull || getComputedStyle(pull).opacity !== '0';
+      }),
       background: getComputedStyle(document.body ?? document.documentElement).backgroundColor,
     };
     const key = JSON.stringify(frame);
